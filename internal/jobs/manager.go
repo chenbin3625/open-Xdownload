@@ -2965,6 +2965,17 @@ func (m *Manager) retryFailedTweets(ctx context.Context, saveCtx context.Context
 			}
 			continue
 		}
+		if filter := cfg.ArchiveFilter; filter != nil && !filter.IsEmpty() {
+			hadMedia := len(tweet.Media) > 0
+			kept, ok := filterTweetByRules(tweet, filter)
+			if !ok || (hadMedia && len(kept.Media) == 0) {
+				if err := m.store.DeleteFailedTweet(saveCtx, item.ID); err != nil {
+					return retried, err
+				}
+				continue
+			}
+			tweet = kept
+		}
 		refreshedMedia := false
 		parseOpts := parserOptionsFromConfig(cfg)
 		if m.parser != nil && strings.TrimSpace(tweet.URL) != "" {
@@ -2980,6 +2991,17 @@ func (m *Manager) retryFailedTweets(ctx context.Context, saveCtx context.Context
 		}
 		if ctx.Err() != nil {
 			return retried, ctx.Err()
+		}
+		if filter := cfg.ArchiveFilter; filter != nil && !filter.IsEmpty() {
+			hadMedia := len(tweet.Media) > 0
+			kept, ok := filterTweetByRules(tweet, filter)
+			if !ok || (hadMedia && len(kept.Media) == 0) {
+				if err := m.store.DeleteFailedTweet(saveCtx, item.ID); err != nil {
+					return retried, err
+				}
+				continue
+			}
+			tweet = kept
 		}
 		if err := m.store.RememberMediaContext(saveCtx, tweet); err != nil {
 			return retried, err

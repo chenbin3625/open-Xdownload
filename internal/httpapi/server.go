@@ -261,6 +261,13 @@ func (s *Server) updateConfig(w http.ResponseWriter, r *http.Request) {
 	// 环境变量接管的字段：请求里回显的值不能参与校验（见下方 ProxyURL/DownloadDir），
 	// 落库值由 storage 的 ResolveSubmission 保证保留库内值，这里原样透传 patch。
 	cfg := stored
+	for key := range fields {
+		if strings.EqualFold(key, "archiveFilter") {
+			cfg.ArchiveFilter = nil
+			cfg.ArchiveFilterJSON = ""
+			break
+		}
+	}
 	payload, err := json.Marshal(fields)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, storage.ErrValidation("配置格式无效"))

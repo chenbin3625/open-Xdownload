@@ -223,7 +223,7 @@ func tweetFromResultDepth(rawURL string, fallbackUsername string, fallbackID str
 		Author:           author,
 		Media:            parseTweetResultMedia(result, options),
 		ConversationID:   legacy.Get("conversation_id_str").String(),
-		ReplyToID:        legacy.Get("in_reply_to_status_id_str").String(),
+		ReplyToID:        firstString(legacy.Get("in_reply_to_status_id_str"), legacy.Get("in_reply_to_status_id")),
 		QuotedTweetID:    legacy.Get("quoted_status_id_str").String(),
 		RetweetedTweetID: legacy.Get("retweeted_status_id_str").String(),
 		Article:          parseTweetArticle(result),
@@ -313,11 +313,35 @@ func parseTweetResultMedia(result gjson.Result, options ParseOptions) []Media {
 	return items
 }
 
+func isGraphQLRetweet(result gjson.Result) bool {
+	result = unwrapTweetResult(result)
+	legacy := result.Get("legacy")
+	if strings.TrimSpace(legacy.Get("retweeted_status_id_str").String()) != "" {
+		return true
+	}
+	for _, path := range []string{
+		"legacy.retweeted_status_results.result",
+		"retweeted_status_results.result",
+		"legacy.retweeted_status_result.result",
+		"retweeted_status_result.result",
+	} {
+		if nested := result.Get(path); nested.Exists() && !isEmptyResult(nested) {
+			return true
+		}
+	}
+	return false
+}
+
 func collectTweetResultMedia(result gjson.Result, items *[]Media, seen map[string]struct{}, options ParseOptions, depth int) {
 	if !result.Exists() || depth > 2 {
 		return
 	}
 	result = unwrapTweetResult(result)
+	// X 的 GraphQL 响应会把被转推原推的 extended_entities.media / entities.media 复制一份
+	// 到外层转推的 legacy 里；关闭"引用/转推媒体入库"时，纯转推本身没有原创媒体，必须直接跳过。
+	if depth == 0 && !options.IncludeNestedTweets && isGraphQLRetweet(result) {
+		return
+	}
 	legacy := result.Get("legacy")
 	appendUniqueMedia(items, seen, parseMedia(result.Get("media_entities2")))
 	if legacy.Exists() {
@@ -561,8 +585,25 @@ func parseSyndicationMedia(result gjson.Result, options ParseOptions) []Media {
 	return items
 }
 
+func isSyndicationRetweet(result gjson.Result) bool {
+	result = unwrapSyndicationResult(result)
+	if firstString(result.Get("retweeted_status_id_str"), result.Get("retweeted_status_id"), result.Get("retweeted_tweet_id")) != "" {
+		return true
+	}
+	for _, path := range []string{"retweeted_tweet", "retweeted_status", "retweeted_status_result", "retweeted_tweet_result"} {
+		if nested := result.Get(path); nested.Exists() && !isEmptyResult(nested) {
+			return true
+		}
+	}
+	return false
+}
+
 func collectSyndicationMedia(result gjson.Result, items *[]Media, seen map[string]struct{}, options ParseOptions, depth int) {
 	if !result.Exists() || depth > 2 {
+		return
+	}
+	result = unwrapSyndicationResult(result)
+	if depth == 0 && !options.IncludeNestedTweets && isSyndicationRetweet(result) {
 		return
 	}
 	for _, item := range result.Get("mediaDetails").Array() {

@@ -43,7 +43,7 @@ export function DownloadSettingsFields({
       </div>
     </div>
 
-    <div className="rounded-card border border-line bg-surface-muted/30 p-3">
+    <div className="settings-filter-panel rounded-card border border-line bg-surface-muted/30 p-3">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <Button
           size="small"

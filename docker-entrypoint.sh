@@ -112,10 +112,30 @@ fix_owner() {
   fi
 }
 
+fix_data_files_owner() {
+  dir="$(strip_trailing_slashes "$1")"
+  [ -n "$dir" ] && [ -d "$dir" ] && [ ! -L "$dir" ] || return 0
+  # 主程序会把 SQLite 数据库及 sidecar 设为 0600；用户修改 PUID/PGID 后若只 chown
+  # 数据目录本身，旧属主的库文件/锁文件仍会导致启动报 permission denied。
+  # 仅修正这几个已知顶层常规文件（不递归、跳过软链），耗时可忽略。
+  for name in open-xdownload.db open-xdownload.db-wal open-xdownload.db-shm open-xdownload.db.lock; do
+    file="$dir/$name"
+    if [ -f "$file" ] && [ ! -L "$file" ]; then
+      current="$(stat -c '%u:%g' -- "$file" 2>/dev/null || true)"
+      if [ "$current" != "$PUID:$PGID" ]; then
+        if ! chown -h "$PUID:$PGID" -- "$file"; then
+          echo "warning: chown $PUID:$PGID $file failed; continuing with existing ownership" >&2
+        fi
+      fi
+    fi
+  done
+}
+
 if [ "$PUID" -ne 0 ] || [ "$PGID" -ne 0 ]; then
   validate_dir "$OPEN_XDOWNLOAD_DATA_DIR"
   validate_dir "$OPEN_XDOWNLOAD_DOWNLOAD_DIR"
   fix_owner "$OPEN_XDOWNLOAD_DATA_DIR"
+  fix_data_files_owner "$OPEN_XDOWNLOAD_DATA_DIR"
   fix_owner "$OPEN_XDOWNLOAD_DOWNLOAD_DIR"
   exec su-exec "$PUID:$PGID" "$@"
 fi

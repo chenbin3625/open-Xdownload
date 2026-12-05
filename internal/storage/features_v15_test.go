@@ -2,6 +2,7 @@ package storage
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"testing"
@@ -187,5 +188,43 @@ func TestV15FeaturesStorageEndToEnd(t *testing.T) {
 	delRes, err := store.DeleteTweets(ctx, []string{"1001"}, true)
 	if err != nil || delRes.DeletedRecords != 1 || delRes.DeletedFiles != 1 {
 		t.Fatalf("DeleteTweets: %+v err=%v", delRes, err)
+	}
+}
+
+func TestUpdateConfigPatchReplacesArchiveFilterFields(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	downloadDir := filepath.Join(dir, "downloads")
+	if err := os.MkdirAll(downloadDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	store, err := Open(filepath.Join(dir, "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	if _, err := store.UpdateConfig(ctx, config.AppConfig{
+		DownloadDir:   downloadDir,
+		ArchiveFilter: &config.ArchiveFilter{ExcludeRetweets: true, ExcludeReplies: true, MediaTypes: []string{"photo"}},
+	}); err != nil {
+		t.Fatalf("UpdateConfig: %v", err)
+	}
+	// PATCH 只保留 excludeRetweets 时，未出现的 excludeReplies 与 mediaTypes 必须被清除。
+	updated, err := store.UpdateConfigPatch(ctx, map[string]json.RawMessage{
+		"archiveFilter": json.RawMessage(`{"excludeRetweets":true}`),
+	})
+	if err != nil {
+		t.Fatalf("UpdateConfigPatch: %v", err)
+	}
+	if updated.ArchiveFilter == nil || !updated.ArchiveFilter.ExcludeRetweets || updated.ArchiveFilter.ExcludeReplies || len(updated.ArchiveFilter.MediaTypes) != 0 {
+		t.Fatalf("archiveFilter should be replaced by patch, got %+v", updated.ArchiveFilter)
+	}
+	reloaded, err := store.GetConfig(ctx)
+	if err != nil {
+		t.Fatalf("GetConfig: %v", err)
+	}
+	if reloaded.ArchiveFilter == nil || !reloaded.ArchiveFilter.ExcludeRetweets || reloaded.ArchiveFilter.ExcludeReplies || len(reloaded.ArchiveFilter.MediaTypes) != 0 {
+		t.Fatalf("persisted archiveFilter mismatch: %+v", reloaded.ArchiveFilter)
 	}
 }

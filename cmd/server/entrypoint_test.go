@@ -223,4 +223,48 @@ source "$script"
 			t.Fatalf("PUID=0 PGID=1000 should chown and su-exec: err=%v output=%s", err, output)
 		}
 	})
+
+	t.Run("fixes ownership of top-level sqlite db files in data dir without following symlinks", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		dataDir := t.TempDir()
+		downloadsDir := t.TempDir()
+		dbFile := filepath.Join(dataDir, "open-xdownload.db")
+		walFile := filepath.Join(dataDir, "open-xdownload.db-wal")
+		if err := os.WriteFile(dbFile, []byte("db"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(walFile, []byte("wal"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		outside := filepath.Join(t.TempDir(), "outside")
+		if err := os.WriteFile(outside, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		lockLink := filepath.Join(dataDir, "open-xdownload.db.lock")
+		if err := os.Symlink(outside, lockLink); err != nil {
+			t.Skipf("symlink unsupported: %v", err)
+		}
+		cmd := exec.CommandContext(ctx, bash, "-c", `
+id() { echo 0; }
+stat() { echo 0:0; }
+chown() { echo "CHOWN:$*"; }
+exec() { echo "EXEC:$*"; }
+script=$1
+set -- open-xdownload
+source "$script"
+`, "entrypoint-test", entrypoint)
+		cmd.Env = append(os.Environ(), "PUID=1000", "PGID=1000", "OPEN_XDOWNLOAD_DATA_DIR="+dataDir, "OPEN_XDOWNLOAD_DOWNLOAD_DIR="+downloadsDir)
+		output, err := cmd.CombinedOutput()
+		text := string(output)
+		if err != nil {
+			t.Fatalf("entrypoint failed: err=%v output=%s", err, text)
+		}
+		if !strings.Contains(text, "CHOWN:-h 1000:1000 -- "+dbFile) || !strings.Contains(text, "CHOWN:-h 1000:1000 -- "+walFile) {
+			t.Fatalf("expected db and wal files to be chowned, output=%s", text)
+		}
+		if strings.Contains(text, lockLink) {
+			t.Fatalf("symlinked lock file must not be chowned, output=%s", text)
+		}
+	})
 }

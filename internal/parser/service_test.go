@@ -227,6 +227,16 @@ func TestTweetFromGraphQLResultMergesEquivalentMediaAcrossRetweet(t *testing.T) 
 			]}}
 		}}
 	}`)
+	// 关闭"引用/转推媒体入库"时，X 复制到外层转推 legacy.extended_entities.media
+	// 中的被转推媒体也不得入库。
+	defaultTweet, err := TweetFromGraphQLResultWithOptions("", "root", "200", result, ParseOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(defaultTweet.Media) != 0 {
+		t.Fatalf("retweet should have no media when IncludeNestedTweets=false, got %#v", defaultTweet.Media)
+	}
+
 	tweet, err := TweetFromGraphQLResultWithOptions("", "root", "200", result, ParseOptions{IncludeNestedTweets: true})
 	if err != nil {
 		t.Fatal(err)
@@ -243,6 +253,29 @@ func TestTweetFromGraphQLResultMergesEquivalentMediaAcrossRetweet(t *testing.T) 
 		if urls[index] != url {
 			t.Fatalf("media URLs = %#v, want %#v", urls, want)
 		}
+	}
+}
+
+func TestSyndicationRetweetSkipsDuplicatedMediaWhenNestedDisabled(t *testing.T) {
+	result := gjson.Parse(`{
+		"id_str": "300",
+		"text": "RT @orig: hello",
+		"created_at": "2026-11-10T10:00:00.000Z",
+		"retweeted_status_id_str": "301",
+		"mediaDetails": [{"type": "photo", "media_url_https": "https://pbs.twimg.com/media/rt.jpg"}],
+		"photos": [{"url": "https://pbs.twimg.com/media/rt.jpg"}],
+		"retweeted_status": {
+			"id_str": "301",
+			"text": "hello",
+			"created_at": "2026-11-10T09:00:00.000Z",
+			"mediaDetails": [{"type": "photo", "media_url_https": "https://pbs.twimg.com/media/rt.jpg"}]
+		}
+	}`)
+	if items := parseSyndicationMedia(result, ParseOptions{}); len(items) != 0 {
+		t.Fatalf("expected 0 media for syndication retweet when IncludeNestedTweets=false, got %#v", items)
+	}
+	if items := parseSyndicationMedia(result, ParseOptions{IncludeNestedTweets: true}); len(items) != 1 {
+		t.Fatalf("expected 1 media for syndication retweet when IncludeNestedTweets=true, got %#v", items)
 	}
 }
 

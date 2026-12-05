@@ -1699,17 +1699,19 @@ func (s *Store) updateConfig(ctx context.Context, cfg config.AppConfig, fields m
 	current = current.Normalized()
 	if fields != nil {
 		cfg = current
+		for key := range fields {
+			if strings.EqualFold(key, "archiveFilter") {
+				cfg.ArchiveFilter = nil
+				cfg.ArchiveFilterJSON = ""
+				break
+			}
+		}
 		payload, err := json.Marshal(fields)
 		if err != nil {
 			return config.AppConfig{}, ErrValidation("配置格式无效")
 		}
 		if err := json.Unmarshal(payload, &cfg); err != nil {
 			return config.AppConfig{}, ErrValidation("配置字段类型无效")
-		}
-		for key := range fields {
-			if strings.EqualFold(key, "archiveFilter") && cfg.ArchiveFilter == nil {
-				cfg.ArchiveFilterJSON = ""
-			}
 		}
 	}
 
