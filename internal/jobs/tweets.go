@@ -87,6 +87,9 @@ func (m *Manager) archiveFullTimeline(ctx, saveCtx context.Context, job storage.
 		stats.Tweets += part.Tweets
 		stats.Downloaded += part.Downloaded
 		stats.SkippedMedia += part.SkippedMedia
+		stats.SkippedUnavailable += part.SkippedUnavailable
+		stats.SkippedOversized += part.SkippedOversized
+		stats.SkippedPersistent += part.SkippedPersistent
 		stats.Failed += part.Failed
 		stats.Issues = append(stats.Issues, part.Issues...)
 		state.Count += len(page.Tweets)
@@ -193,6 +196,9 @@ func (m *Manager) replayArchivedTweetMedia(ctx, saveCtx context.Context, job sto
 			}
 			stats.Downloaded += part.Downloaded
 			stats.SkippedMedia += part.SkippedMedia
+			stats.SkippedUnavailable += part.SkippedUnavailable
+			stats.SkippedOversized += part.SkippedOversized
+			stats.SkippedPersistent += part.SkippedPersistent
 			stats.Failed += part.Failed
 			stats.Issues = append(stats.Issues, part.Issues...)
 		}

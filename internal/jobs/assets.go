@@ -214,25 +214,10 @@ func (m *Manager) saveAsset(ctx, saveCtx context.Context, document config.Storag
 }
 
 func (m *Manager) downloadAssetMedia(ctx, saveCtx context.Context, job storage.Job, cfg config.AppConfig, document config.StorageDocument, mediaURL, tweetID string, photo bool, published time.Time, previewURLs ...string) (mediaDownloadResult, error) {
-	return m.downloadAssetMediaWithTweet(ctx, saveCtx, job, cfg, document, nil, mediaURL, tweetID, photo, published, previewURLs...)
+	return m.downloadMediaWithContext(ctx, saveCtx, job, cfg, mediaDownloadOptions{document: &document}, mediaURL, tweetID, "", "", photo, published, previewURLs...)
 }
 
-func (m *Manager) downloadAssetMediaWithTweet(ctx, saveCtx context.Context, job storage.Job, cfg config.AppConfig, document config.StorageDocument, tweetHint *parser.TweetData, mediaURL, tweetID string, photo bool, published time.Time, previewURLs ...string) (mediaDownloadResult, error) {
-	key := downloader.MediaIdentity(mediaURL)
-	release, err := m.lockMedia(ctx, key)
-	if err != nil {
-		return mediaDownloadResult{}, err
-	}
-	if release != nil {
-		defer release()
-	}
-	existing, unavailable, err := m.store.GetMediaDownloadState(saveCtx, tweetID, mediaURL)
-	if err != nil {
-		return mediaDownloadResult{}, err
-	}
-	if unavailable {
-		return mediaDownloadResult{skipped: true, unavailable: true}, nil
-	}
+func (m *Manager) downloadAssetMediaWithTweet(ctx, saveCtx context.Context, job storage.Job, cfg config.AppConfig, document config.StorageDocument, tweetHint *parser.TweetData, existing *storage.DownloadRecord, skipRemote mediaDownloadResult, key, mediaURL, tweetID string, photo bool, published time.Time, previewURLs ...string) (mediaDownloadResult, error) {
 	kind := config.AssetVideo
 	mediaType := parser.MediaVideo
 	if photo {
@@ -360,6 +345,9 @@ func (m *Manager) downloadAssetMediaWithTweet(ctx, saveCtx context.Context, job 
 	}
 	if asset == nil {
 		if source.path == "" {
+			if skipRemote.unavailable {
+				return skipRemote, nil
+			}
 			dir, dirErr := ensureTempDir()
 			if dirErr != nil {
 				return mediaDownloadResult{}, dirErr
@@ -379,7 +367,7 @@ func (m *Manager) downloadAssetMediaWithTweet(ctx, saveCtx context.Context, job 
 							return mediaDownloadResult{}, fmt.Errorf("记录永久不可用媒体失败: %v: %w", markErr, downloadErr)
 						}
 						_, _ = m.store.CreateFailedMedia(saveCtx, storage.FailedMedia{JobID: job.ID, MediaURL: mediaURL, Error: downloadErr.Error()})
-						return mediaDownloadResult{skipped: true, unavailable: true}, nil
+						return mediaDownloadResult{skipped: true, unavailable: true, skipReason: downloadErr.Error()}, nil
 					}
 				}
 				return mediaDownloadResult{}, downloadErr

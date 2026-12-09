@@ -113,6 +113,12 @@ const (
 	// 任务行（自动重试任务行随失败条目膨胀），恢复为 200 同时修正手动"全部重试"
 	// 每次只处理 20 条的行为。
 	retryBatchLimit = 200
+	// 单个媒体 URL 自动重试失败达到上限后，后续归档跳过该 URL 的回源请求。
+	// 手动"全部重试"（force）不受该上限影响。
+	maxFailedTweetRetries = 12
+	// persistentSkipReasonPrefix 是写入 unavailable_media 的"重试耗尽"原因前缀；
+	// 归档时据此把这类跳过与 X 侧永久失效区分开。
+	persistentSkipReasonPrefix = "连续重试"
 )
 
 var (
@@ -775,6 +781,8 @@ func (m *Manager) processTweetLink(ctx context.Context, saveCtx context.Context,
 		return
 	}
 	downloaded, unavailable, unresolved := 0, 0, 0
+	manualRetry := archiveErr == nil && isManualMediaRetry(job)
+	var retryErrors []error
 	lastProgressSave := time.Time{}
 	for index, media := range tweet.Media {
 		if ctx.Err() != nil {
@@ -799,6 +807,15 @@ func (m *Manager) processTweetLink(ctx context.Context, saveCtx context.Context,
 			if isCancellation(ctx, err) {
 				m.handleInterrupt(ctx, saveCtx, job)
 				return
+			}
+			var databaseError interface{ Code() int }
+			if manualRetry && !isDiskFatalError(err) && !errors.As(err, &databaseError) {
+				if _, recordErr := m.store.CreateFailedMedia(saveCtx, storage.FailedMedia{JobID: job.ID, MediaURL: mediaURL, Error: err.Error()}); recordErr != nil {
+					m.fail(saveCtx, job, "", recordErr)
+					return
+				}
+				retryErrors = append(retryErrors, fmt.Errorf("媒体 %d: %w", index+1, err))
+				continue
 			}
 			failStatus := "failed"
 			if downloaded > 0 {
@@ -829,13 +846,18 @@ func (m *Manager) processTweetLink(ctx context.Context, saveCtx context.Context,
 		job.Message = fmt.Sprintf("下载完成：永久不可用 %d 个，已跳过", unavailable)
 	}
 	job.Error = ""
+	failedDownloads := len(retryErrors)
 	if unresolved > 0 {
+		retryErrors = append(retryErrors, fmt.Errorf("%d 个媒体未解析到下载地址", unresolved))
+	}
+	mediaErr := errors.Join(retryErrors...)
+	if mediaErr != nil {
 		job.Status = storage.JobCompletedWithErrors
-		job.Error = fmt.Sprintf("%d 个媒体未解析到下载地址", unresolved)
+		job.Error = mediaErr.Error()
 		job.Message = "下载部分完成：" + job.Error
 	}
 	mediaStatus := "completed"
-	if unresolved > 0 || unavailable > 0 {
+	if mediaErr != nil || unavailable > 0 {
 		mediaStatus = "partial"
 		if downloaded == 0 {
 			mediaStatus = "failed"
@@ -843,6 +865,10 @@ func (m *Manager) processTweetLink(ctx context.Context, saveCtx context.Context,
 	}
 	if err := m.store.SetTweetMediaResult(saveCtx, job.ID, tweet.ID, mediaStatus, job.Error); err != nil {
 		m.fail(saveCtx, job, "", err)
+		return
+	}
+	if failedDownloads > 0 && downloaded == 0 {
+		m.fail(saveCtx, job, "", mediaErr)
 		return
 	}
 	if mediaStatus == "completed" {
@@ -1148,6 +1174,9 @@ func (m *Manager) download(ctx context.Context, saveCtx context.Context, job sto
 type mediaDownloadResult struct {
 	skipped     bool
 	unavailable bool
+	// skipReason 是 unavailable_media 中记录的原因，用于区分永久失效和自动重试
+	// 耗尽的持续失败。为空表示未知原因，按永久不可用统计。
+	skipReason string
 }
 
 // FetchTweetWithAuth 在账号池存在可用 X 账号时通过已认证 GraphQL 拉取单条推文，
@@ -1167,26 +1196,31 @@ func (m *Manager) FetchTweetWithAuth(ctx context.Context, cfg config.AppConfig, 
 }
 
 func (m *Manager) downloadMedia(ctx context.Context, saveCtx context.Context, job storage.Job, cfg config.AppConfig, mediaURL string, tweetID string, dir string, filenameHint string, largePhoto bool, modTime time.Time, previewURLs ...string) (mediaDownloadResult, error) {
-	return m.downloadMediaWithContext(ctx, saveCtx, job, cfg, nil, nil, mediaURL, tweetID, dir, filenameHint, largePhoto, modTime, previewURLs...)
+	return m.downloadMediaWithContext(ctx, saveCtx, job, cfg, mediaDownloadOptions{}, mediaURL, tweetID, dir, filenameHint, largePhoto, modTime, previewURLs...)
 }
 
-func (m *Manager) downloadMediaWithContext(ctx context.Context, saveCtx context.Context, job storage.Job, cfg config.AppConfig, frozenDoc *config.StorageDocument, tweetHint *parser.TweetData, mediaURL string, tweetID string, dir string, filenameHint string, largePhoto bool, modTime time.Time, previewURLs ...string) (mediaDownloadResult, error) {
+type mediaDownloadOptions struct {
+	document   *config.StorageDocument
+	tweet      *parser.TweetData
+	forceRetry bool
+	// 非零时核对该条目入队以来、当前 URL 的实际自动重试记录。
+	checkRetriesSince time.Time
+}
+
+func isManualMediaRetry(job storage.Job) bool {
+	return job.Kind == storage.JobKindTweetLink && job.ArchiveMode == storage.ArchiveMedia && job.Source.Normalized() == storage.JobSourceManual
+}
+
+func (m *Manager) downloadMediaWithContext(ctx context.Context, saveCtx context.Context, job storage.Job, cfg config.AppConfig, opts mediaDownloadOptions, mediaURL string, tweetID string, dir string, filenameHint string, largePhoto bool, modTime time.Time, previewURLs ...string) (mediaDownloadResult, error) {
 	var document config.StorageDocument
-	if frozenDoc != nil {
-		document = *frozenDoc
+	if opts.document != nil {
+		document = *opts.document
 	} else {
 		var err error
 		document, err = m.store.FreezeJobStorage(saveCtx, job.ID)
 		if err != nil {
 			return mediaDownloadResult{}, err
 		}
-	}
-	if document.Enabled {
-		return m.downloadAssetMediaWithTweet(ctx, saveCtx, job, cfg, document, tweetHint, mediaURL, tweetID, largePhoto, modTime, previewURLs...)
-	}
-	previewURL := ""
-	if len(previewURLs) > 0 {
-		previewURL = previewURLs[0]
 	}
 	// 媒体锁按媒体身份（而不是 URL 字符串）串行化：同一份媒体的不同 URL 写法、以及
 	// tweet_id 为空的直接媒体 URL 任务都落到同一把锁上，避免并发各自下载同一媒体、
@@ -1203,9 +1237,56 @@ func (m *Manager) downloadMediaWithContext(ctx context.Context, saveCtx context.
 	if err != nil {
 		return mediaDownloadResult{}, err
 	}
+	var retryMarker *storage.UnavailableMedia
+	var skipRemoteReason string
 	if unavailable {
-		return mediaDownloadResult{skipped: true, unavailable: true}, nil
+		retryMarker, err = m.store.GetUnavailableMedia(saveCtx, mediaURL)
+		if err != nil {
+			return mediaDownloadResult{}, err
+		}
+		if retryMarker != nil {
+			if !isPersistentMediaSkipReason(retryMarker.Error) {
+				return mediaDownloadResult{skipped: true, unavailable: true, skipReason: retryMarker.Error}, nil
+			}
+			if !opts.forceRetry && !isManualMediaRetry(job) {
+				skipRemoteReason = retryMarker.Error
+			}
+		}
 	}
+	if retryMarker == nil && !opts.checkRetriesSince.IsZero() {
+		skipRemoteReason, err = m.exhaustedMediaRetryReason(saveCtx, mediaURL, opts.checkRetriesSince)
+		if err != nil {
+			return mediaDownloadResult{}, err
+		}
+	}
+	// 两条存储路径都先验证已有文件或资产，再决定是否跳过回源。仅有下载记录
+	// 不能证明文件仍在，转推或引用也可能已经保存了可复用的副本。
+	var skipRemote mediaDownloadResult
+	if skipRemoteReason != "" {
+		skipRemote = mediaDownloadResult{skipped: true, unavailable: true, skipReason: skipRemoteReason}
+	}
+	var result mediaDownloadResult
+	if document.Enabled {
+		result, err = m.downloadAssetMediaWithTweet(ctx, saveCtx, job, cfg, document, opts.tweet, existing, skipRemote, mediaKey, mediaURL, tweetID, largePhoto, modTime, previewURLs...)
+	} else {
+		previewURL := ""
+		if len(previewURLs) > 0 {
+			previewURL = previewURLs[0]
+		}
+		result, err = m.downloadLegacyMedia(ctx, saveCtx, job, cfg, existing, skipRemote, mediaKey, mediaURL, tweetID, dir, filenameHint, largePhoto, modTime, previewURL)
+	}
+	if err != nil {
+		return result, err
+	}
+	if retryMarker == nil && skipRemote.unavailable && result.unavailable {
+		err = m.store.UpsertUnavailableMedia(saveCtx, storage.UnavailableMedia{MediaURL: mediaURL, TweetID: tweetID, Error: skipRemoteReason})
+	} else if retryMarker != nil && !result.unavailable {
+		err = m.store.DeleteUnavailableMediaIfReason(saveCtx, mediaURL, retryMarker.Error)
+	}
+	return result, err
+}
+
+func (m *Manager) downloadLegacyMedia(ctx, saveCtx context.Context, job storage.Job, cfg config.AppConfig, existing *storage.DownloadRecord, skipRemote mediaDownloadResult, mediaKey, mediaURL, tweetID, dir, filenameHint string, largePhoto bool, modTime time.Time, previewURL string) (mediaDownloadResult, error) {
 	target, err := filestore.New(cfg)
 	if err != nil {
 		return mediaDownloadResult{}, err
@@ -1220,6 +1301,9 @@ func (m *Manager) downloadMediaWithContext(ctx context.Context, saveCtx context.
 	}
 	if skipped {
 		return mediaDownloadResult{skipped: true}, nil
+	}
+	if skipRemote.unavailable {
+		return skipRemote, nil
 	}
 	options := downloader.Options{
 		ModTime:           modTime,
@@ -1264,7 +1348,7 @@ func (m *Manager) downloadMediaWithContext(ctx context.Context, saveCtx context.
 					return mediaDownloadResult{}, fmt.Errorf("记录永久不可用媒体失败: %v: %w", markErr, err)
 				}
 				_, _ = m.store.CreateFailedMedia(saveCtx, storage.FailedMedia{JobID: job.ID, MediaURL: mediaURL, Error: err.Error()})
-				return mediaDownloadResult{skipped: true, unavailable: true}, nil
+				return mediaDownloadResult{skipped: true, unavailable: true, skipReason: err.Error()}, nil
 			}
 			// 首次观察：走正常失败流程，不标记 unavailable_media。
 		}
@@ -1520,8 +1604,14 @@ type archiveStats struct {
 	// 保持 Job.Message 的 "跳过 N" 形状不变，避免破坏前端展示契约。
 	SkippedUsers int
 	SkippedMedia int
-	Failed       int
-	Issues       []string
+	// 以下三类是"已知不可下载"的媒体：永久不可用（404/410/DMCA）、超过大小上限、
+	// 以及自动重试达到上限的持续失败。它们不计入 Failed，避免任务永久停留在
+	// completed_with_errors；对外文案单独展示数量。
+	SkippedUnavailable int
+	SkippedOversized   int
+	SkippedPersistent  int
+	Failed             int
+	Issues             []string
 }
 
 // jobMetrics 汇总单个任务从入队到终态的接口/翻页/让出与耗时指标。任务分段或限流
@@ -1577,6 +1667,9 @@ func (s *archiveStats) merge(delta archiveStats) {
 	s.Downloaded += delta.Downloaded
 	s.SkippedUsers += delta.SkippedUsers
 	s.SkippedMedia += delta.SkippedMedia
+	s.SkippedUnavailable += delta.SkippedUnavailable
+	s.SkippedOversized += delta.SkippedOversized
+	s.SkippedPersistent += delta.SkippedPersistent
 	s.Failed += delta.Failed
 	s.Issues = append(s.Issues, delta.Issues...)
 }
@@ -1959,6 +2052,9 @@ func (m *Manager) archiveUsers(ctx context.Context, saveCtx context.Context, job
 		stats.Downloaded += delta.Downloaded
 		stats.SkippedUsers += delta.SkippedUsers
 		stats.SkippedMedia += delta.SkippedMedia
+		stats.SkippedUnavailable += delta.SkippedUnavailable
+		stats.SkippedOversized += delta.SkippedOversized
+		stats.SkippedPersistent += delta.SkippedPersistent
 		stats.Failed += delta.Failed
 		stats.Issues = append(stats.Issues, delta.Issues...)
 	}
@@ -2657,7 +2753,7 @@ func (m *Manager) archiveTweetsBatch(ctx context.Context, saveCtx context.Contex
 					break
 				}
 				tweet := tweets[work.tweetIdx]
-				res, dlErr := m.downloadMediaWithContext(ctx, saveCtx, job, cfg, &frozenDoc, &tweet, work.mediaURL, tweet.ID, dir, work.filenameHint, work.media.Type == parser.MediaPhoto, tweet.CreatedAt, work.media.PreviewURL)
+				res, dlErr := m.downloadMediaWithContext(ctx, saveCtx, job, cfg, mediaDownloadOptions{document: &frozenDoc, tweet: &tweet}, work.mediaURL, tweet.ID, dir, work.filenameHint, work.media.Type == parser.MediaPhoto, tweet.CreatedAt, work.media.PreviewURL)
 				outcomes[i] = mediaDownloadOutcome{result: res, err: dlErr}
 				if dlErr != nil {
 					var databaseError interface{ Code() int }
@@ -2696,7 +2792,7 @@ func (m *Manager) archiveTweetsBatch(ctx context.Context, saveCtx context.Contex
 						}
 						work := works[i]
 						tweet := tweets[work.tweetIdx]
-						res, dlErr := m.downloadMediaWithContext(batchCtx, saveCtx, job, cfg, &frozenDoc, &tweet, work.mediaURL, tweet.ID, dir, work.filenameHint, work.media.Type == parser.MediaPhoto, tweet.CreatedAt, work.media.PreviewURL)
+						res, dlErr := m.downloadMediaWithContext(batchCtx, saveCtx, job, cfg, mediaDownloadOptions{document: &frozenDoc, tweet: &tweet}, work.mediaURL, tweet.ID, dir, work.filenameHint, work.media.Type == parser.MediaPhoto, tweet.CreatedAt, work.media.PreviewURL)
 						outcomes[i] = mediaDownloadOutcome{result: res, err: dlErr}
 						if dlErr != nil {
 							var databaseError interface{ Code() int }
@@ -2750,6 +2846,11 @@ func (m *Manager) archiveTweetsBatch(ctx context.Context, saveCtx context.Contex
 					}
 					return stats, batchFatalErr
 				}
+				if errors.Is(out.err, httpx.ErrBodyTooLarge) {
+					stats.SkippedOversized++
+					tweetErrors = append(tweetErrors, "媒体文件过大，已跳过")
+					continue
+				}
 				stats.Failed++
 				tweetErrors = append(tweetErrors, out.err.Error())
 				stats.Issues = append(stats.Issues, fmt.Sprintf("推文 %s 下载媒体 %d 失败: %v", tweet.ID, mediaIndex+1, out.err))
@@ -2764,9 +2865,13 @@ func (m *Manager) archiveTweetsBatch(ctx context.Context, saveCtx context.Contex
 				continue
 			}
 			if out.result.unavailable {
-				tweetErrors = append(tweetErrors, "媒体永久不可用")
-				stats.Failed++
-				stats.Issues = append(stats.Issues, fmt.Sprintf("推文 %s 的媒体 %d 永久不可用", tweet.ID, mediaIndex+1))
+				if isPersistentMediaSkipReason(out.result.skipReason) {
+					tweetErrors = append(tweetErrors, "媒体持续失败，已跳过")
+					stats.SkippedPersistent++
+				} else {
+					tweetErrors = append(tweetErrors, "媒体永久不可用")
+					stats.SkippedUnavailable++
+				}
 			} else {
 				succeeded++
 				if out.result.skipped {
@@ -3014,7 +3119,10 @@ func (m *Manager) retryFailedTweets(ctx context.Context, saveCtx context.Context
 			continue
 		}
 		dir := retryEntityDir(target, entity, tweet)
-		failed := false
+		opts := mediaDownloadOptions{forceRetry: force}
+		if !force && item.RetryCount >= maxFailedTweetRetries {
+			opts.checkRetriesSince = item.CreatedAt
+		}
 		downloadable := false
 		succeeded := 0
 		var mediaErrors []string
@@ -3029,7 +3137,7 @@ func (m *Manager) retryFailedTweets(ctx context.Context, saveCtx context.Context
 			}
 			downloadable = true
 			// 跳过已下载的媒体，避免重试时把之前已成功的部分再下一遍。
-			result, err := m.downloadMedia(ctx, saveCtx, job, cfg, mediaURL, tweet.ID, dir, tweetFilename(cfg, tweet, index), media.Type == parser.MediaPhoto, tweet.CreatedAt, media.PreviewURL)
+			result, err := m.downloadMediaWithContext(ctx, saveCtx, job, cfg, opts, mediaURL, tweet.ID, dir, tweetFilename(cfg, tweet, index), media.Type == parser.MediaPhoto, tweet.CreatedAt, media.PreviewURL)
 			if err != nil {
 				var databaseError interface{ Code() int }
 				if isCancellation(ctx, err) || errors.As(err, &databaseError) {
@@ -3038,14 +3146,20 @@ func (m *Manager) retryFailedTweets(ctx context.Context, saveCtx context.Context
 				if isDiskFatalError(err) {
 					return retried, fmt.Errorf("磁盘写入失败，中止重试: %w", err)
 				}
+				if errors.Is(err, httpx.ErrBodyTooLarge) {
+					mediaErrors = append(mediaErrors, "媒体文件过大，已跳过")
+					continue
+				}
 				mediaErrors = append(mediaErrors, err.Error())
 				if _, recordErr := m.store.CreateFailedMedia(saveCtx, storage.FailedMedia{JobID: job.ID, MediaURL: mediaURL, Error: err.Error()}); recordErr != nil {
 					return retried, recordErr
 				}
-				failed, lastErr = true, err
-				break
+				lastErr = err
+				continue
 			}
-			if result.unavailable {
+			if isPersistentMediaSkipReason(result.skipReason) {
+				mediaErrors = append(mediaErrors, result.skipReason)
+			} else if result.unavailable {
 				mediaErrors = append(mediaErrors, "媒体永久不可用")
 			} else {
 				succeeded++
@@ -3078,7 +3192,7 @@ func (m *Manager) retryFailedTweets(ctx context.Context, saveCtx context.Context
 			}
 			continue
 		}
-		if !failed {
+		if lastErr == nil {
 			if err := m.store.DeleteFailedTweet(saveCtx, item.ID); err != nil {
 				return retried, err
 			}
@@ -3119,9 +3233,9 @@ func queryIDStaleHint(err error) error {
 	return fmt.Errorf("X 接口 queryId 可能已失效，请升级程序后重试: %w", err)
 }
 
-// shouldRetryMediaError 判断下载失败的推文是否进入失败队列等待重试。只有永久失效
-// （404/410/DMCA）不重试：X 对过期的 video.twimg.com 签名例行返回裸 403，那是瞬时
-// 状态。403 若不入队，这条推文既不会被重试，又会让增量游标永远停在旧位置。
+// shouldRetryMediaError 判断下载失败的推文是否进入失败队列等待重试。永久失效
+// （404/410/DMCA）、超限和未知媒体类型不重试；X 对过期的 video.twimg.com 签名例行
+// 返回裸 403，那是瞬时状态，仍需要入队，否则增量游标会永远停在旧位置。
 func shouldRetryMediaError(err error) bool {
 	// 无法确定媒体类型（未知 Content-Type 且 URL/hint 都没有允许扩展名）是永久失败：
 	// downloader 已改为直接报错而不是产出 .bin，重试同一 URL 结果不变。注意它**不**写入
@@ -3129,7 +3243,51 @@ func shouldRetryMediaError(err error) bool {
 	if errors.Is(err, downloader.ErrUnknownMediaType) {
 		return false
 	}
+	// 超过下载器硬上限是确定性失败：重试只会反复拿到同一个 Content-Length。
+	// 这类媒体按“超限跳过”统计，不进入失败重试队列。
+	if errors.Is(err, httpx.ErrBodyTooLarge) {
+		return false
+	}
 	return !isPermanentlyUnavailableMediaError(err)
+}
+
+// isPersistentMediaSkipReason 判断 unavailable_media 里的原因是否来自自动重试耗尽。
+// 自动归档跳过这类媒体的回源请求，手动重试可以重新验证。
+func isPersistentMediaSkipReason(reason string) bool {
+	return strings.HasPrefix(reason, persistentSkipReasonPrefix+" ")
+}
+
+// 调用方持有媒体锁。旧失败队列只记录整条推文的重试次数；必须从失败日志核实
+// 当前 URL 的次数。缺少历史的附件（包括刚刷新的签名 URL）继续尝试下载。
+func (m *Manager) exhaustedMediaRetryReason(ctx context.Context, mediaURL string, since time.Time) (string, error) {
+	messages, err := m.store.RecentAutomaticMediaRetryErrors(ctx, mediaURL, since, maxFailedTweetRetries)
+	if err != nil || len(messages) < maxFailedTweetRetries {
+		return "", err
+	}
+	for _, message := range messages {
+		if isOversizedMediaErrorMessage(message) {
+			return "", nil
+		}
+	}
+	return persistentMediaSkipReason(len(messages), messages[0]), nil
+}
+
+// 旧版本会记录超限下载的失败日志，这些记录应交给下载器重新检查大小。
+func isOversizedMediaErrorMessage(errText string) bool {
+	return strings.Contains(errText, "媒体文件过大") || strings.Contains(errText, "响应体超过大小上限")
+}
+
+// persistentMediaSkipReason 把可能很长的 503/403 响应体压缩成可读的一行原因。
+func persistentMediaSkipReason(retryCount int, errText string) string {
+	errText = strings.Join(strings.Fields(strings.TrimSpace(errText)), " ")
+	const maxErrTextRunes = 160
+	if runes := []rune(errText); len(runes) > maxErrTextRunes {
+		errText = string(runes[:maxErrTextRunes]) + "..."
+	}
+	if errText == "" {
+		return fmt.Sprintf("%s %d 次仍失败", persistentSkipReasonPrefix, retryCount)
+	}
+	return fmt.Sprintf("%s %d 次仍失败: %s", persistentSkipReasonPrefix, retryCount, errText)
 }
 
 func isPermanentlyUnavailableMediaError(err error) bool {
@@ -3879,6 +4037,15 @@ func completionMessage(stats archiveStats, retried int) string {
 	}
 	if total := stats.skipped(); total > 0 {
 		parts = append(parts, fmt.Sprintf("跳过 %d", total))
+	}
+	if stats.SkippedUnavailable > 0 {
+		parts = append(parts, fmt.Sprintf("永久不可用 %d", stats.SkippedUnavailable))
+	}
+	if stats.SkippedOversized > 0 {
+		parts = append(parts, fmt.Sprintf("超限跳过 %d", stats.SkippedOversized))
+	}
+	if stats.SkippedPersistent > 0 {
+		parts = append(parts, fmt.Sprintf("持续失败跳过 %d", stats.SkippedPersistent))
 	}
 	if stats.Failed > 0 {
 		parts = append(parts, fmt.Sprintf("失败 %d", stats.Failed))

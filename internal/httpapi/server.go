@@ -1460,6 +1460,7 @@ func (s *Server) serveDownloadPreview(w http.ResponseWriter, r *http.Request) {
 	if strings.TrimSpace(posterURL) == "" || isVideoURL(posterURL) {
 		posterURL = storage.VideoPreviewURL(record.MediaURL)
 	}
+	posterURL = smallPreviewURL(posterURL)
 	parsed, err := url.Parse(posterURL)
 	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || !isAllowedPreviewHost(parsed.Hostname()) {
 		writeError(w, http.StatusNotFound, fmt.Errorf("没有可用的视频预览图"))
@@ -1761,12 +1762,30 @@ func (s countingSemaphore) release() {
 }
 
 func isVideoURL(value string) bool {
-	parsed, err := url.Parse(value)
-	if err != nil {
-		return false
+	path := strings.TrimSpace(value)
+	if strings.Contains(path, "://") {
+		if parsed, err := url.Parse(path); err == nil && parsed.Path != "" {
+			path = parsed.Path
+		} else if index := strings.IndexAny(path, "?#"); index >= 0 {
+			path = path[:index]
+		}
 	}
-	ext := strings.ToLower(filepath.Ext(parsed.Path))
+	ext := strings.ToLower(filepath.Ext(path))
 	return ext == ".mp4" || ext == ".mov" || ext == ".m4v" || ext == ".webm" || ext == ".ogv"
+}
+
+// smallPreviewURL 为 pbs.twimg.com 的图片海报请求缩略图变体。视频文件名里可能
+// 带 "20% off" 这类字面百分号，必须先由 isVideoURL 判断类型，不能依赖 url.Parse
+// 的成功与否；这里只处理确定是图片的 pbs URL。
+func smallPreviewURL(raw string) string {
+	parsed, err := url.Parse(raw)
+	if err != nil || !strings.EqualFold(parsed.Hostname(), "pbs.twimg.com") || isVideoURL(raw) {
+		return raw
+	}
+	query := parsed.Query()
+	query.Set("name", "small")
+	parsed.RawQuery = query.Encode()
+	return parsed.String()
 }
 
 // resolveLocalLibraryPath resolves requested against the download directory,

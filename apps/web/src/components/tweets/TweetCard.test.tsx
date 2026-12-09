@@ -221,3 +221,69 @@ it("blocks unsafe media src protocols, sets no-referrer on remote thumbnails/ima
   const quoteBox = document.querySelector(".tweet-quote");
   expect(quoteBox?.querySelector(".tweet-media-count")?.textContent).toBe("+1");
 });
+
+it("supports X-style card click to open detail, clickable tag filtering, ALT popover, and thread connector lines", async () => {
+  const onOpenDetail = vi.fn();
+  const onOpenMedia = vi.fn();
+  const onFilterTag = vi.fn();
+  const tweet = makeTweet({
+    id: "x-1",
+    text: "Timeline post with alt text",
+    tags: [{ id: 7, name: "精选", color: "#1d9bf0", createdAt: "2026-11-01T00:00:00Z" }],
+    media: [{
+      id: "m-alt",
+      type: "photo",
+      url: "https://pbs.twimg.com/media/alt.jpg",
+      previewUrl: "https://pbs.twimg.com/media/alt.jpg",
+      bestUrl: "https://pbs.twimg.com/media/alt.jpg",
+      variants: [],
+      altText: "A sunlit mountain ridge",
+    }],
+    downloads: [{
+      id: 90,
+      jobId: 1,
+      tweetId: "x-1",
+      mediaUrl: "https://pbs.twimg.com/media/alt.jpg",
+      filePath: "/downloads/alt.jpg",
+      bytes: 1024,
+      createdAt: "2026-11-01T01:00:00Z",
+      fileUrl: "/api/library/downloads/90/file",
+    }],
+  });
+
+  const { container } = renderWithProviders(
+    <TweetCard
+      tweet={tweet}
+      compact={false}
+      highlight=""
+      connectTop
+      connectBottom
+      onFilterAuthor={vi.fn()}
+      onFilterTag={onFilterTag}
+      onOpenDetail={onOpenDetail}
+      onOpenMedia={onOpenMedia}
+      onMoreMedia={vi.fn()}
+      onRetry={vi.fn()}
+      retryPending={false}
+    />,
+  );
+
+  // Thread connector lines render
+  expect(container.querySelector(".tweet-thread-line-top")).not.toBeNull();
+  expect(container.querySelector(".tweet-thread-line-bottom")).not.toBeNull();
+
+  // Clicking tag filters by tagId without opening detail
+  screen.getByText("精选").click();
+  expect(onFilterTag).toHaveBeenCalledWith(7);
+  expect(onOpenDetail).not.toHaveBeenCalled();
+
+  // Clicking ALT button does not open media or detail
+  const altBtn = screen.getByRole("button", { name: "图片描述" });
+  altBtn.click();
+  expect(onOpenMedia).not.toHaveBeenCalled();
+  expect(onOpenDetail).not.toHaveBeenCalled();
+
+  // Clicking non-interactive card text opens detail
+  screen.getByText("Timeline post with alt text").click();
+  expect(onOpenDetail).toHaveBeenCalledWith("x-1");
+});

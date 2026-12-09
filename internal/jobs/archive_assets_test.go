@@ -327,6 +327,109 @@ func TestMediaRetryRefreshesURLsAndPreservesArchivedBody(t *testing.T) {
 	}
 }
 
+func TestManualMediaRetryRevalidatesOnlyExhaustedURLs(t *testing.T) {
+	for _, backend := range []string{"assets", "legacy"} {
+		t.Run(backend, func(t *testing.T) {
+			ctx := context.Background()
+			store, err := storage.Open(filepath.Join(t.TempDir(), "retry.db"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer store.Close()
+			const photoURL = "https://pbs.twimg.com/media/recovered.png"
+			const siblingURL = "https://pbs.twimg.com/media/sibling.png"
+			const goneURL = "https://pbs.twimg.com/media/gone.png"
+			png := archiveTestPNG(t)
+			var recovered atomic.Bool
+			var photoHits atomic.Int32
+			var siblingHits atomic.Int32
+			cfg := archiveMediaRefreshClient(t, store, config.AppConfig{DownloadDir: t.TempDir()}, func(w http.ResponseWriter, r *http.Request) {
+				if r.Host == "cdn.syndication.twimg.com" {
+					fmt.Fprint(w, `{"id_str":"123","text":"archived","user":{"id_str":"42","screen_name":"author"}}`)
+					return
+				}
+				if strings.Contains(r.URL.Path, "sibling") {
+					siblingHits.Add(1)
+					w.Header().Set("Content-Type", "image/png")
+					_, _ = w.Write(png)
+					return
+				}
+				if !strings.Contains(r.URL.Path, "recovered") {
+					t.Errorf("unexpected media request: %s", r.URL)
+					http.NotFound(w, r)
+					return
+				}
+				photoHits.Add(1)
+				if !recovered.Load() {
+					http.Error(w, "still offline", http.StatusForbidden)
+					return
+				}
+				w.Header().Set("Content-Type", "image/png")
+				_, _ = w.Write(png)
+			})
+			doc := config.DefaultStorage(cfg.DownloadDir)
+			doc.Enabled = backend == "assets"
+			if _, err := store.SaveStorageDocument(ctx, doc); err != nil {
+				t.Fatal(err)
+			}
+			original, err := store.CreateJob(ctx, storage.JobKindUser, "author", "archive")
+			if err != nil {
+				t.Fatal(err)
+			}
+			tweet := parser.TweetData{ID: "123", URL: "https://x.com/author/status/123", Media: []parser.Media{
+				{ID: "photo", Type: parser.MediaPhoto, URL: photoURL},
+				{ID: "sibling", Type: parser.MediaPhoto, URL: siblingURL},
+				{ID: "gone", Type: parser.MediaPhoto, URL: goneURL},
+			}}
+			if err := store.ArchiveTweet(ctx, original.ID, tweet, "failed"); err != nil {
+				t.Fatal(err)
+			}
+			original.Status = storage.JobCompletedWithErrors
+			if err := store.UpdateJob(ctx, original); err != nil {
+				t.Fatal(err)
+			}
+			exhausted := persistentMediaSkipReason(maxFailedTweetRetries, "HTTP 503")
+			const permanent = "HTTP 410: gone"
+			for url, reason := range map[string]string{photoURL: exhausted, siblingURL: exhausted, goneURL: permanent} {
+				if err := store.UpsertUnavailableMedia(ctx, storage.UnavailableMedia{MediaURL: url, TweetID: tweet.ID, Error: reason}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			manager := NewManager(store, parser.NewService(), NewEventBus())
+			retry := func() {
+				t.Helper()
+				job, err := store.RetryTweetMedia(ctx, tweet.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				manager.processTweetLink(ctx, ctx, job)
+			}
+			retry()
+			firstHits := photoHits.Load()
+			if marker, err := store.GetUnavailableMedia(ctx, photoURL); firstHits == 0 || err != nil || marker == nil || marker.Error != exhausted {
+				t.Fatalf("failed manual attempt: hits=%d marker=%+v err=%v", firstHits, marker, err)
+			}
+			if archived, err := store.GetTweet(ctx, tweet.ID); err != nil || archived.MediaStatus != "partial" || len(archived.Downloads) != 1 || archived.Downloads[0].MediaURL != siblingURL {
+				t.Fatalf("first attachment blocked its healthy sibling: %+v, %v", archived, err)
+			}
+			if marker, err := store.GetUnavailableMedia(ctx, siblingURL); err != nil || marker != nil {
+				t.Fatalf("recovered sibling is still marked unavailable: %+v, %v", marker, err)
+			}
+			recovered.Store(true)
+			retry()
+			if marker, err := store.GetUnavailableMedia(ctx, photoURL); photoHits.Load() != firstHits+1 || err != nil || marker != nil {
+				t.Fatalf("recovered manual attempt: hits=%d marker=%+v err=%v", photoHits.Load(), marker, err)
+			}
+			if marker, err := store.GetUnavailableMedia(ctx, goneURL); err != nil || marker == nil || marker.Error != permanent {
+				t.Fatalf("permanent skip changed: %+v, %v", marker, err)
+			}
+			if archived, err := store.GetTweet(ctx, tweet.ID); err != nil || archived.MediaStatus != "partial" || len(archived.Downloads) != 2 || siblingHits.Load() != 1 {
+				t.Fatalf("manual retry did not restore the recovered attachment: %+v, %v", archived, err)
+			}
+		})
+	}
+}
+
 func TestMediaOnlyArchiveKeepsMediaStatusAndSupportsRetry(t *testing.T) {
 	ctx := context.Background()
 	store, err := storage.Open(filepath.Join(t.TempDir(), "media-only.db"))

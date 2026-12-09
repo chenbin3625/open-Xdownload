@@ -4015,6 +4015,20 @@ ORDER BY job_id DESC, created_at DESC, id DESC`, jobIDs)
 	return items, err
 }
 
+func (s *Store) RecentAutomaticMediaRetryErrors(ctx context.Context, mediaURL string, since time.Time, limit int) ([]string, error) {
+	var messages []string
+	err := s.db.SelectContext(ctx, &messages, `
+SELECT f.error FROM failed_media f JOIN jobs j ON j.id = f.job_id
+WHERE f.media_url = ? AND f.created_at >= ? AND j.kind = ? AND j.input = ?
+ORDER BY f.id DESC LIMIT ?`, mediaURL, since.UTC(), JobKindFailedRetry, AutomaticFailedRetryInput, limit)
+	return messages, err
+}
+
+func (s *Store) DeleteUnavailableMediaIfReason(ctx context.Context, mediaURL, reason string) error {
+	_, err := s.db.ExecContext(ctx, `DELETE FROM unavailable_media WHERE media_url = ? AND error = ?`, mediaURL, reason)
+	return err
+}
+
 func (s *Store) GetUnavailableMedia(ctx context.Context, mediaURL string) (*UnavailableMedia, error) {
 	item := UnavailableMedia{}
 	err := s.db.GetContext(ctx, &item, `SELECT * FROM unavailable_media WHERE media_url = ?`, mediaURL)

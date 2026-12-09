@@ -1074,5 +1074,19 @@
   "已置顶": "Pinned",
   "当前有 {{value0}} 条失败推文待重试": "{{value0}} failed tweets waiting to retry",
   "查看失败队列": "View failed queue",
-  "全选本页": "Select all on page"
+  "全选本页": "Select all on page",
+  "返回全部时间线": "Back to timeline",
+  "在 X 上查看": "View on X",
+  "图片描述": "Image description",
+  "快捷键": "Shortcuts",
+  "上下切换": "Navigate",
+  "打开详情": "Open detail",
+  "收藏": "Bookmark",
+  "查看对话": "View thread",
+  "聚焦搜索": "Focus search",
+  "筛选条件": "Filters",
+  "当前推文": "Focal post",
+  "本地归档文件": "Archived files",
+  "按标签 {{value0}} 筛选": "Filter by tag {{value0}}",
+  "时间线操作": "Timeline actions"
 }

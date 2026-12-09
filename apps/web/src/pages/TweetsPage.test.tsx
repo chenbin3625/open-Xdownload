@@ -5,11 +5,11 @@ import { act, fireEvent, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, expect, it, vi } from "vitest";
 import { renderWithProviders, screen } from "../test/render";
-import { getTweetAuthors, getTweetProgress, getTweets, retryTweetMedia, tweetsQueryKey, type ArchivedTweet } from "../lib/archive";
+import { getTweetAuthors, getTweetProgress, getTweets, getTweetThread, retryTweetMedia, setTweetStar, tweetsQueryKey, type ArchivedTweet } from "../lib/archive";
 import { api, type Job } from "../lib/api";
 import { TweetsPage } from "./TweetsPage";
 
-vi.mock("../lib/archive", async original => ({ ...await original<typeof import("../lib/archive")>(), getTweetAuthors: vi.fn(), getTweets: vi.fn(), getTweetProgress: vi.fn(), retryTweetMedia: vi.fn() }));
+vi.mock("../lib/archive", async original => ({ ...await original<typeof import("../lib/archive")>(), getTweetAuthors: vi.fn(), getTweets: vi.fn(), getTweetProgress: vi.fn(), getTweetThread: vi.fn(), retryTweetMedia: vi.fn(), setTweetStar: vi.fn() }));
 vi.mock("../lib/api", async original => ({ ...await original<typeof import("../lib/api")>(), api: vi.fn() }));
 
 const tweet: ArchivedTweet = {
@@ -468,4 +468,94 @@ it("caps author datalist DOM options to 100 and filters dynamically on large aut
   await waitFor(() => {
     expect(document.querySelector('#archive-author-options option[value="z_special_target"]')).not.toBeNull();
   });
+});
+
+it("shows X-style author profile header when filtering by author, connects reply chains, and supports J/K/Enter// keyboard navigation", async () => {
+  const parentTweet: ArchivedTweet = { ...tweet, id: "t1", text: "First tweet in thread", related: [], downloads: [] };
+  const replyTweet: ArchivedTweet = { ...tweet, id: "t2", replyToId: "t1", conversationId: "t1", text: "Second tweet replying to first", related: [], downloads: [] };
+  vi.mocked(getTweets).mockResolvedValue({
+    items: [parentTweet, replyTweet],
+    pagination: { page: 1, pageSize: 20, total: 2, totalPages: 1 },
+  });
+
+  const user = userEvent.setup();
+  const { container } = renderArchive();
+  await screen.findByText("First tweet in thread");
+
+  // Adjacent parent/reply tweets connect via thread lines
+  const entries = container.querySelectorAll(".tweet-entry");
+  expect(entries[0].classList.contains("tweet-entry-connect-bottom")).toBe(true);
+  expect(entries[1].classList.contains("tweet-entry-connect-top")).toBe(true);
+
+  // Keyboard navigation: j selects first, j selects second, k returns to first, Enter opens detail
+  fireEvent.keyDown(window, { key: "j" });
+  expect(entries[0].classList.contains("tweet-entry-active")).toBe(true);
+  fireEvent.keyDown(window, { key: "j" });
+  expect(entries[1].classList.contains("tweet-entry-active")).toBe(true);
+  fireEvent.keyDown(window, { key: "k" });
+  expect(entries[0].classList.contains("tweet-entry-active")).toBe(true);
+
+  fireEvent.keyDown(window, { key: "Enter" });
+  expect(await screen.findByRole("dialog")).toBeTruthy();
+  fireEvent.keyDown(document, { key: "Escape", keyCode: 27 });
+
+  // "/" focuses search input
+  fireEvent.keyDown(window, { key: "/" });
+  expect(document.activeElement?.id).toBe("archive-search");
+  (document.activeElement as HTMLElement).blur();
+
+  // Clicking author name filters author and displays X-style author profile banner
+  await user.click(screen.getAllByRole("button", { name: "@alice" })[0]);
+  await waitFor(() => expect(new URLSearchParams(window.location.search).get("author")).toBe("alice"));
+  expect(screen.getByRole("link", { name: /在 X 上查看/ }).getAttribute("href")).toBe("https://x.com/alice");
+  await user.click(screen.getByRole("button", { name: "返回全部时间线" }));
+  await waitFor(() => expect(new URLSearchParams(window.location.search).get("author")).toBeNull());
+});
+
+it("keeps Enter on a focused bookmark button after navigating with J", async () => {
+  const user = userEvent.setup();
+  vi.mocked(setTweetStar).mockResolvedValue({ starred: true });
+  renderArchive();
+  const bookmark = await screen.findByRole("button", { name: "收藏推文" });
+  await user.keyboard("j");
+  bookmark.focus();
+  await user.keyboard("{Enter}");
+  await waitFor(() => expect(setTweetStar).toHaveBeenCalledWith(tweet.id, true));
+  expect(screen.queryByRole("dialog")).toBeNull();
+});
+
+it("can star again from the open detail after removing a tweet from starred-only results", async () => {
+  const user = userEvent.setup();
+  window.history.replaceState(null, "", "/tweets?starred=1");
+  let starred = true;
+  vi.mocked(getTweets).mockImplementation(async () => ({
+    items: starred ? [{ ...tweet, starred }] : [],
+    pagination: { page: 1, pageSize: 20, total: starred ? 1 : 0, totalPages: 1 },
+  }));
+  vi.mocked(setTweetStar).mockImplementation(async (_, next) => {
+    starred = next;
+    return { starred };
+  });
+  renderArchive();
+  await user.click(await screen.findByRole("button", { name: "查看归档详情" }));
+  const dialog = within(screen.getByRole("dialog"));
+  await user.click(dialog.getByRole("button", { name: "取消收藏" }));
+  await screen.findByText("没有匹配的推文");
+  await user.click(await dialog.findByRole("button", { name: "收藏推文" }));
+  await waitFor(() => expect(setTweetStar).toHaveBeenLastCalledWith(tweet.id, true));
+});
+
+it.each(["查看长串对话", "查看归档详情"])("shows quoted text once and opens its local image in %s", async (action) => {
+  const user = userEvent.setup();
+  const quote = { ...tweet.related![0], media: tweet.media };
+  const item = { ...tweet, conversationId: tweet.id, media: [], related: [quote] };
+  vi.mocked(getTweets).mockResolvedValue({ items: [item], pagination: { page: 1, pageSize: 20, total: 1, totalPages: 1 } });
+  vi.mocked(getTweetThread).mockResolvedValue({ items: [item] });
+  renderArchive();
+  await user.click(await screen.findByRole("button", { name: action }));
+  const drawer = within(screen.getByRole("dialog"));
+  const openImage = await drawer.findByRole("button", { name: /查看图片.*bob/ });
+  expect(drawer.getAllByText(quote.text)).toHaveLength(1);
+  await user.click(openImage);
+  expect((await screen.findByRole("img", { name: "@alice · 123" })).getAttribute("src")).toBe(tweet.downloads[0].fileUrl);
 });

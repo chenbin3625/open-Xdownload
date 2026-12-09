@@ -386,6 +386,9 @@ func (m *Manager) runTimelineStreamJob(
 			stats.Tweets += part.Tweets
 			stats.Downloaded += part.Downloaded
 			stats.SkippedMedia += part.SkippedMedia
+			stats.SkippedUnavailable += part.SkippedUnavailable
+			stats.SkippedOversized += part.SkippedOversized
+			stats.SkippedPersistent += part.SkippedPersistent
 			stats.Failed += part.Failed
 			stats.Issues = append(stats.Issues, part.Issues...)
 		}
