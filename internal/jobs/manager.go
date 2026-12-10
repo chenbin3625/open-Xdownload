@@ -28,6 +28,7 @@ import (
 	"github.com/chenbin3625/open-Xdownload/internal/downloader"
 	"github.com/chenbin3625/open-Xdownload/internal/filestore"
 	"github.com/chenbin3625/open-Xdownload/internal/httpx"
+	"github.com/chenbin3625/open-Xdownload/internal/notify"
 	"github.com/chenbin3625/open-Xdownload/internal/parser"
 	"github.com/chenbin3625/open-Xdownload/internal/storage"
 	"github.com/chenbin3625/open-Xdownload/internal/xapi"
@@ -71,6 +72,7 @@ type Manager struct {
 	// 缓存命中时每次进度写入不必重新序列化整张表。
 	checkpointTasksMu    sync.Mutex
 	checkpointTasksCache checkpointTasksSnapshot
+	notifier             *notify.Dispatcher
 }
 
 // checkpointTasksSnapshot 记录已写入检查点的任务快照身份（切片首元素指针 + 长度）。
@@ -111,6 +113,12 @@ const (
 	// 任务行（自动重试任务行随失败条目膨胀），恢复为 200 同时修正手动"全部重试"
 	// 每次只处理 20 条的行为。
 	retryBatchLimit = 200
+	// 单个媒体 URL 自动重试失败达到上限后，后续归档跳过该 URL 的回源请求。
+	// 手动"全部重试"（force）不受该上限影响。
+	maxFailedTweetRetries = 12
+	// persistentSkipReasonPrefix 是写入 unavailable_media 的"重试耗尽"原因前缀；
+	// 归档时据此把这类跳过与 X 侧永久失效区分开。
+	persistentSkipReasonPrefix = "连续重试"
 )
 
 var (
@@ -494,6 +502,13 @@ func (m *Manager) enqueueDueArchiveSchedules(ctx context.Context) {
 		createdAny = true
 		m.publishJobsCreated(ctx, jobs)
 		m.publish(Event{Type: "archive_schedule.ran", Payload: map[string]any{"id": schedule.ID, "jobCount": len(jobs)}})
+		m.emitNotification(notify.Event{
+			Type:     "schedule.ran",
+			Title:    fmt.Sprintf("定时计划已触发：%s", schedule.Name),
+			Message:  fmt.Sprintf("已入队 %d 个归档任务", len(jobs)),
+			Severity: "info",
+			Data:     map[string]any{"scheduleId": schedule.ID, "jobCount": len(jobs)},
+		})
 	}
 	if createdAny {
 		m.Notify()
@@ -547,6 +562,12 @@ func (m *Manager) maybeMaintain(ctx context.Context) {
 		log.Printf("prune automatic retry jobs: %v", err)
 	} else if pruned > 0 {
 		log.Printf("pruned %d stale automatic retry job rows", pruned)
+	}
+	// 定期清理超过 180 天的账号每日统计记录，防止 x_account_stats 表无限累积。
+	if pruned, err := m.store.PruneXAccountStats(ctx, now.UTC().AddDate(0, 0, -180).Format("2006-01-02")); err != nil {
+		log.Printf("prune x account stats: %v", err)
+	} else if pruned > 0 {
+		log.Printf("pruned %d stale x account stat rows", pruned)
 	}
 	// 进程在下载/海报写入中途被杀时 .part 临时文件会永久残留（大视频可达数百 MB）。
 	roots := make(map[string]struct{})
@@ -636,6 +657,14 @@ func (m *Manager) process(ctx context.Context, saveCtx context.Context, job stor
 		m.processList(ctx, saveCtx, job)
 	case storage.JobKindFollowing:
 		m.processFollowing(ctx, saveCtx, job)
+	case storage.JobKindBookmarks:
+		m.processBookmarks(ctx, saveCtx, job)
+	case storage.JobKindLikes:
+		m.processLikes(ctx, saveCtx, job)
+	case storage.JobKindThread:
+		m.processThread(ctx, saveCtx, job)
+	case storage.JobKindSearch:
+		m.processSearch(ctx, saveCtx, job)
 	case storage.JobKindFailedRetry:
 		m.processFailedRetry(ctx, saveCtx, job)
 	case storage.JobKindAssetMigration:
@@ -655,16 +684,30 @@ func (m *Manager) processTweetLink(ctx context.Context, saveCtx context.Context,
 		m.fail(saveCtx, job, "", err)
 		return
 	}
+	job.ArchiveMode = job.ArchiveMode.Normalized()
+	parseOpts := parserOptionsFromConfig(cfg)
 	var tweet parser.TweetData
 	_, tweetID, _ := parser.ExtractTweetURL(job.Input)
 	archived, archiveErr := m.store.GetTweet(saveCtx, tweetID)
 	if job.ArchiveMode == storage.ArchiveMedia {
 		// Signed video URLs expire. Refresh the payload for every media retry;
-		// retain the archived copy only when the refresh endpoint is unavailable.
-		tweet, err = m.parser.ParseTweetLinkWithClient(ctx, job.Input, httpx.Client(cfg.ProxyURL, 20*time.Second), parserOptionsFromConfig(cfg))
+		// fall back to authenticated GraphQL when public syndication fails or returns
+		// no downloadable media (e.g. protected/NSFW tweets), and retain the archived
+		// copy only when both refresh paths are unavailable.
+		tweet, err = m.parser.ParseTweetLinkWithClient(ctx, job.Input, httpx.Client(cfg.ProxyURL, 20*time.Second), parseOpts)
 		if isCancellation(ctx, err) {
 			m.handleInterrupt(ctx, saveCtx, job)
 			return
+		}
+		if (err != nil || downloadableMediaCount(tweet) == 0) && tweetID != "" {
+			if fallback, fbErr := m.FetchTweetWithAuth(ctx, cfg, tweetID, parseOpts); fbErr == nil {
+				if err != nil || downloadableMediaCount(fallback) > downloadableMediaCount(tweet) {
+					tweet, err = fallback, nil
+				}
+			} else if isCancellation(ctx, fbErr) {
+				m.handleInterrupt(ctx, saveCtx, job)
+				return
+			}
 		}
 		if archiveErr == nil {
 			if err == nil && downloadableMediaCount(tweet) > 0 {
@@ -674,7 +717,7 @@ func (m *Manager) processTweetLink(ctx context.Context, saveCtx context.Context,
 		}
 	} else {
 		if job.ArchiveMode.IncludesTweets() {
-			options := parserOptionsFromConfig(cfg)
+			options := parseOpts
 			options.RequireRelated = true
 			if source, sourceErr := m.XSource(ctx, cfg); sourceErr != nil {
 				err = sourceErr
@@ -682,7 +725,7 @@ func (m *Manager) processTweetLink(ctx context.Context, saveCtx context.Context,
 				tweet, err = source.FetchTweet(ctx, tweetID, options)
 			}
 		} else {
-			tweet, err = m.parser.ParseTweetLinkWithClient(ctx, job.Input, httpx.Client(cfg.ProxyURL, 20*time.Second), parserOptionsFromConfig(cfg))
+			tweet, err = m.parser.ParseTweetLinkWithClient(ctx, job.Input, httpx.Client(cfg.ProxyURL, 20*time.Second), parseOpts)
 		}
 	}
 	if err != nil {
@@ -738,6 +781,8 @@ func (m *Manager) processTweetLink(ctx context.Context, saveCtx context.Context,
 		return
 	}
 	downloaded, unavailable, unresolved := 0, 0, 0
+	manualRetry := archiveErr == nil && isManualMediaRetry(job)
+	var retryErrors []error
 	lastProgressSave := time.Time{}
 	for index, media := range tweet.Media {
 		if ctx.Err() != nil {
@@ -762,6 +807,15 @@ func (m *Manager) processTweetLink(ctx context.Context, saveCtx context.Context,
 			if isCancellation(ctx, err) {
 				m.handleInterrupt(ctx, saveCtx, job)
 				return
+			}
+			var databaseError interface{ Code() int }
+			if manualRetry && !isDiskFatalError(err) && !errors.As(err, &databaseError) {
+				if _, recordErr := m.store.CreateFailedMedia(saveCtx, storage.FailedMedia{JobID: job.ID, MediaURL: mediaURL, Error: err.Error()}); recordErr != nil {
+					m.fail(saveCtx, job, "", recordErr)
+					return
+				}
+				retryErrors = append(retryErrors, fmt.Errorf("媒体 %d: %w", index+1, err))
+				continue
 			}
 			failStatus := "failed"
 			if downloaded > 0 {
@@ -792,13 +846,18 @@ func (m *Manager) processTweetLink(ctx context.Context, saveCtx context.Context,
 		job.Message = fmt.Sprintf("下载完成：永久不可用 %d 个，已跳过", unavailable)
 	}
 	job.Error = ""
+	failedDownloads := len(retryErrors)
 	if unresolved > 0 {
+		retryErrors = append(retryErrors, fmt.Errorf("%d 个媒体未解析到下载地址", unresolved))
+	}
+	mediaErr := errors.Join(retryErrors...)
+	if mediaErr != nil {
 		job.Status = storage.JobCompletedWithErrors
-		job.Error = fmt.Sprintf("%d 个媒体未解析到下载地址", unresolved)
+		job.Error = mediaErr.Error()
 		job.Message = "下载部分完成：" + job.Error
 	}
 	mediaStatus := "completed"
-	if unresolved > 0 || unavailable > 0 {
+	if mediaErr != nil || unavailable > 0 {
 		mediaStatus = "partial"
 		if downloaded == 0 {
 			mediaStatus = "failed"
@@ -806,6 +865,10 @@ func (m *Manager) processTweetLink(ctx context.Context, saveCtx context.Context,
 	}
 	if err := m.store.SetTweetMediaResult(saveCtx, job.ID, tweet.ID, mediaStatus, job.Error); err != nil {
 		m.fail(saveCtx, job, "", err)
+		return
+	}
+	if failedDownloads > 0 && downloaded == 0 {
+		m.fail(saveCtx, job, "", mediaErr)
 		return
 	}
 	if mediaStatus == "completed" {
@@ -1111,19 +1174,53 @@ func (m *Manager) download(ctx context.Context, saveCtx context.Context, job sto
 type mediaDownloadResult struct {
 	skipped     bool
 	unavailable bool
+	// skipReason 是 unavailable_media 中记录的原因，用于区分永久失效和自动重试
+	// 耗尽的持续失败。为空表示未知原因，按永久不可用统计。
+	skipReason string
+}
+
+// FetchTweetWithAuth 在账号池存在可用 X 账号时通过已认证 GraphQL 拉取单条推文，
+// 用作公开 syndication 接口失败（私密推文/年龄限制/视频签名过期）时的回退路径。
+func (m *Manager) FetchTweetWithAuth(ctx context.Context, cfg config.AppConfig, tweetID string, options parser.ParseOptions) (parser.TweetData, error) {
+	if strings.TrimSpace(tweetID) == "" {
+		return parser.TweetData{}, errors.New("推文 ID 不能为空")
+	}
+	source, err := m.XSource(ctx, cfg)
+	if err != nil {
+		return parser.TweetData{}, err
+	}
+	if source == nil || source.Diagnostics().Available <= 0 {
+		return parser.TweetData{}, errors.New("没有可用 X Cookie")
+	}
+	return source.FetchTweet(ctx, tweetID, options)
 }
 
 func (m *Manager) downloadMedia(ctx context.Context, saveCtx context.Context, job storage.Job, cfg config.AppConfig, mediaURL string, tweetID string, dir string, filenameHint string, largePhoto bool, modTime time.Time, previewURLs ...string) (mediaDownloadResult, error) {
-	document, err := m.store.FreezeJobStorage(saveCtx, job.ID)
-	if err != nil {
-		return mediaDownloadResult{}, err
-	}
-	if document.Enabled {
-		return m.downloadAssetMedia(ctx, saveCtx, job, cfg, document, mediaURL, tweetID, largePhoto, modTime, previewURLs...)
-	}
-	previewURL := ""
-	if len(previewURLs) > 0 {
-		previewURL = previewURLs[0]
+	return m.downloadMediaWithContext(ctx, saveCtx, job, cfg, mediaDownloadOptions{}, mediaURL, tweetID, dir, filenameHint, largePhoto, modTime, previewURLs...)
+}
+
+type mediaDownloadOptions struct {
+	document   *config.StorageDocument
+	tweet      *parser.TweetData
+	forceRetry bool
+	// 非零时核对该条目入队以来、当前 URL 的实际自动重试记录。
+	checkRetriesSince time.Time
+}
+
+func isManualMediaRetry(job storage.Job) bool {
+	return job.Kind == storage.JobKindTweetLink && job.ArchiveMode == storage.ArchiveMedia && job.Source.Normalized() == storage.JobSourceManual
+}
+
+func (m *Manager) downloadMediaWithContext(ctx context.Context, saveCtx context.Context, job storage.Job, cfg config.AppConfig, opts mediaDownloadOptions, mediaURL string, tweetID string, dir string, filenameHint string, largePhoto bool, modTime time.Time, previewURLs ...string) (mediaDownloadResult, error) {
+	var document config.StorageDocument
+	if opts.document != nil {
+		document = *opts.document
+	} else {
+		var err error
+		document, err = m.store.FreezeJobStorage(saveCtx, job.ID)
+		if err != nil {
+			return mediaDownloadResult{}, err
+		}
 	}
 	// 媒体锁按媒体身份（而不是 URL 字符串）串行化：同一份媒体的不同 URL 写法、以及
 	// tweet_id 为空的直接媒体 URL 任务都落到同一把锁上，避免并发各自下载同一媒体、
@@ -1140,9 +1237,56 @@ func (m *Manager) downloadMedia(ctx context.Context, saveCtx context.Context, jo
 	if err != nil {
 		return mediaDownloadResult{}, err
 	}
+	var retryMarker *storage.UnavailableMedia
+	var skipRemoteReason string
 	if unavailable {
-		return mediaDownloadResult{skipped: true, unavailable: true}, nil
+		retryMarker, err = m.store.GetUnavailableMedia(saveCtx, mediaURL)
+		if err != nil {
+			return mediaDownloadResult{}, err
+		}
+		if retryMarker != nil {
+			if !isPersistentMediaSkipReason(retryMarker.Error) {
+				return mediaDownloadResult{skipped: true, unavailable: true, skipReason: retryMarker.Error}, nil
+			}
+			if !opts.forceRetry && !isManualMediaRetry(job) {
+				skipRemoteReason = retryMarker.Error
+			}
+		}
 	}
+	if retryMarker == nil && !opts.checkRetriesSince.IsZero() {
+		skipRemoteReason, err = m.exhaustedMediaRetryReason(saveCtx, mediaURL, opts.checkRetriesSince)
+		if err != nil {
+			return mediaDownloadResult{}, err
+		}
+	}
+	// 两条存储路径都先验证已有文件或资产，再决定是否跳过回源。仅有下载记录
+	// 不能证明文件仍在，转推或引用也可能已经保存了可复用的副本。
+	var skipRemote mediaDownloadResult
+	if skipRemoteReason != "" {
+		skipRemote = mediaDownloadResult{skipped: true, unavailable: true, skipReason: skipRemoteReason}
+	}
+	var result mediaDownloadResult
+	if document.Enabled {
+		result, err = m.downloadAssetMediaWithTweet(ctx, saveCtx, job, cfg, document, opts.tweet, existing, skipRemote, mediaKey, mediaURL, tweetID, largePhoto, modTime, previewURLs...)
+	} else {
+		previewURL := ""
+		if len(previewURLs) > 0 {
+			previewURL = previewURLs[0]
+		}
+		result, err = m.downloadLegacyMedia(ctx, saveCtx, job, cfg, existing, skipRemote, mediaKey, mediaURL, tweetID, dir, filenameHint, largePhoto, modTime, previewURL)
+	}
+	if err != nil {
+		return result, err
+	}
+	if retryMarker == nil && skipRemote.unavailable && result.unavailable {
+		err = m.store.UpsertUnavailableMedia(saveCtx, storage.UnavailableMedia{MediaURL: mediaURL, TweetID: tweetID, Error: skipRemoteReason})
+	} else if retryMarker != nil && !result.unavailable {
+		err = m.store.DeleteUnavailableMediaIfReason(saveCtx, mediaURL, retryMarker.Error)
+	}
+	return result, err
+}
+
+func (m *Manager) downloadLegacyMedia(ctx, saveCtx context.Context, job storage.Job, cfg config.AppConfig, existing *storage.DownloadRecord, skipRemote mediaDownloadResult, mediaKey, mediaURL, tweetID, dir, filenameHint string, largePhoto bool, modTime time.Time, previewURL string) (mediaDownloadResult, error) {
 	target, err := filestore.New(cfg)
 	if err != nil {
 		return mediaDownloadResult{}, err
@@ -1157,6 +1301,9 @@ func (m *Manager) downloadMedia(ctx context.Context, saveCtx context.Context, jo
 	}
 	if skipped {
 		return mediaDownloadResult{skipped: true}, nil
+	}
+	if skipRemote.unavailable {
+		return skipRemote, nil
 	}
 	options := downloader.Options{
 		ModTime:           modTime,
@@ -1201,7 +1348,7 @@ func (m *Manager) downloadMedia(ctx context.Context, saveCtx context.Context, jo
 					return mediaDownloadResult{}, fmt.Errorf("记录永久不可用媒体失败: %v: %w", markErr, err)
 				}
 				_, _ = m.store.CreateFailedMedia(saveCtx, storage.FailedMedia{JobID: job.ID, MediaURL: mediaURL, Error: err.Error()})
-				return mediaDownloadResult{skipped: true, unavailable: true}, nil
+				return mediaDownloadResult{skipped: true, unavailable: true, skipReason: err.Error()}, nil
 			}
 			// 首次观察：走正常失败流程，不标记 unavailable_media。
 		}
@@ -1457,8 +1604,14 @@ type archiveStats struct {
 	// 保持 Job.Message 的 "跳过 N" 形状不变，避免破坏前端展示契约。
 	SkippedUsers int
 	SkippedMedia int
-	Failed       int
-	Issues       []string
+	// 以下三类是"已知不可下载"的媒体：永久不可用（404/410/DMCA）、超过大小上限、
+	// 以及自动重试达到上限的持续失败。它们不计入 Failed，避免任务永久停留在
+	// completed_with_errors；对外文案单独展示数量。
+	SkippedUnavailable int
+	SkippedOversized   int
+	SkippedPersistent  int
+	Failed             int
+	Issues             []string
 }
 
 // jobMetrics 汇总单个任务从入队到终态的接口/翻页/让出与耗时指标。任务分段或限流
@@ -1514,6 +1667,9 @@ func (s *archiveStats) merge(delta archiveStats) {
 	s.Downloaded += delta.Downloaded
 	s.SkippedUsers += delta.SkippedUsers
 	s.SkippedMedia += delta.SkippedMedia
+	s.SkippedUnavailable += delta.SkippedUnavailable
+	s.SkippedOversized += delta.SkippedOversized
+	s.SkippedPersistent += delta.SkippedPersistent
 	s.Failed += delta.Failed
 	s.Issues = append(s.Issues, delta.Issues...)
 }
@@ -1896,6 +2052,9 @@ func (m *Manager) archiveUsers(ctx context.Context, saveCtx context.Context, job
 		stats.Downloaded += delta.Downloaded
 		stats.SkippedUsers += delta.SkippedUsers
 		stats.SkippedMedia += delta.SkippedMedia
+		stats.SkippedUnavailable += delta.SkippedUnavailable
+		stats.SkippedOversized += delta.SkippedOversized
+		stats.SkippedPersistent += delta.SkippedPersistent
 		stats.Failed += delta.Failed
 		stats.Issues = append(stats.Issues, delta.Issues...)
 	}
@@ -1928,6 +2087,35 @@ func (m *Manager) archiveUsers(ctx context.Context, saveCtx context.Context, job
 		return m.saveArchiveCheckpoint(saveCtx, job.ID, tasks, done, stats)
 	}
 
+	deferredPrimary := map[string]bool{}
+	canDeferPrimaryRateLimit := func(idx int, task archiveUserTask) bool {
+		if (!task.primaryOnly && !task.user.Protected) || deferredPrimary[task.user.ID] || pool == nil {
+			return false
+		}
+		hasPublicRemaining := false
+		for j := idx + 1; j < len(tasks); j++ {
+			if !tasks[j].primaryOnly && !tasks[j].user.Protected {
+				hasPublicRemaining = true
+				break
+			}
+		}
+		if !hasPublicRemaining {
+			return false
+		}
+		return pool.Diagnostics().Available > 1
+	}
+	deferPrimaryTask := func(idx int) error {
+		moved := tasks[idx]
+		deferredPrimary[moved.user.ID] = true
+		copy(tasks[idx:], tasks[idx+1:])
+		tasks[len(tasks)-1] = moved
+		for i := idx; i < len(tasks); i++ {
+			tasks[i].order = i
+		}
+		m.clearCheckpointTasksCache(job.ID)
+		return m.saveArchiveCheckpoint(saveCtx, job.ID, tasks, idx, stats)
+	}
+
 	sliceStart := time.Now()
 	sliceStartIndex := completed
 	for index := completed; index < len(tasks); index++ {
@@ -1954,6 +2142,13 @@ func (m *Manager) archiveUsers(ctx context.Context, saveCtx context.Context, job
 			refreshed, err := pool.GetUserByIDAsPrimary(ctx, task.user.ID)
 			if err != nil {
 				_, limited := xapi.RateLimitRetryAt(err)
+				if limited && canDeferPrimaryRateLimit(index, task) {
+					if cpErr := deferPrimaryTask(index); cpErr != nil {
+						return stats, cpErr
+					}
+					index--
+					continue
+				}
 				if limited || isCancellation(ctx, err) || shouldAbortArchiveUsers(err) {
 					_ = m.saveArchiveCheckpoint(saveCtx, job.ID, tasks, index, stats)
 					return stats, err
@@ -1991,6 +2186,13 @@ func (m *Manager) archiveUsers(ctx context.Context, saveCtx context.Context, job
 		}, func() bool { return time.Since(sliceStart) >= archiveSliceBudget })
 		addStats(delta)
 		if err != nil {
+			if _, limited := xapi.RateLimitRetryAt(err); limited && canDeferPrimaryRateLimit(index, task) {
+				if cpErr := deferPrimaryTask(index); cpErr != nil {
+					return stats, cpErr
+				}
+				index--
+				continue
+			}
 			var pathError *os.PathError
 			var linkError *os.LinkError
 			// 单个用户的时间线 401（私密/深翻页）而 Cookie 仍通过 /home 校验：只算该用户失败。
@@ -2190,8 +2392,11 @@ func (m *Manager) archiveUserWithBudget(ctx context.Context, saveCtx context.Con
 			}
 			opts.StopAtTweetID = entity.LastSeenTweetID
 		}
+	} else if cfg.IncrementalArchive && !job.Backfill && entity.LastSeenTweetID != "" {
+		// 手动运行开启增量归档（且非回溯任务）时使用上次成功水位线早停。
+		fullScan = false
+		opts.StopAtTweetID = entity.LastSeenTweetID
 	}
-	// 手动运行始终全量（opts.StopAtTweetID 保持为空）。
 
 	downloaded, err := m.archiveMediaTimeline(ctx, saveCtx, job, cfg, pool, user, entity, dir, opts, updateDownloading, shouldYield)
 	stats.merge(downloaded)
@@ -2369,21 +2574,23 @@ func (m *Manager) archiveMediaTimeline(ctx context.Context, saveCtx context.Cont
 			_ = m.store.SaveMediaSync(saveCtx, state)
 			return stats, walkErr
 		}
-		staleCursor := xapi.IsInvalidTimelineCursor(walkErr) ||
-			(xapi.IsUnauthorized(walkErr) && pool.RecheckDisabledClients(ctx))
-		if attempt == 0 && startCursor != "" && pagesSaved == 0 && staleCursor {
-			// 保存的游标在首页即失效：清空后从第 0 页重翻。已下载的媒体会被去重跳过。
-			state.Cursor = ""
-			state.StopID = stopID
-			state.LastSeenTweetID = ""
-			state.Count = 0
-			state.Status = "running"
-			state.Error = ""
-			if saveErr := m.store.SaveMediaSync(saveCtx, state); saveErr != nil {
-				return stats, saveErr
+		if attempt == 0 && startCursor != "" && pagesSaved == 0 {
+			staleCursor := xapi.IsInvalidTimelineCursor(walkErr) ||
+				(xapi.IsUnauthorized(walkErr) && pool.RecheckDisabledClients(ctx))
+			if staleCursor {
+				// 保存的游标在首页即失效：清空后从第 0 页重翻。已下载的媒体会被去重跳过。
+				state.Cursor = ""
+				state.StopID = stopID
+				state.LastSeenTweetID = ""
+				state.Count = 0
+				state.Status = "running"
+				state.Error = ""
+				if saveErr := m.store.SaveMediaSync(saveCtx, state); saveErr != nil {
+					return stats, saveErr
+				}
+				startCursor = ""
+				continue
 			}
-			startCursor = ""
-			continue
 		}
 		state.Status = "interrupted"
 		state.Error = walkErr.Error()
@@ -2429,11 +2636,59 @@ func (m *Manager) archiveTweetsWithSeen(ctx context.Context, saveCtx context.Con
 	return stats, m.advanceUserCursor(saveCtx, entity.ID, cursor)
 }
 
+// pageMediaDownloadConcurrency 限制单页时间线内媒体 CDN 并发下载数。
+// 仅并发 twimg CDN 文件拉取，不改变单任务串行调度与结果按原顺序提交语义。
+var pageMediaDownloadConcurrency = 4
+
 // archiveTweetsBatch 处理一批时间线推文的正文/媒体，但不推进增量游标。媒体时间线
 // 按页调用它：每页的失败已写入失败队列后再保存分页游标，整轮结束后才统一前移游标。
 func (m *Manager) archiveTweetsBatch(ctx context.Context, saveCtx context.Context, job storage.Job, cfg config.AppConfig, user xapi.User, entity storage.UserEntity, dir string, tweets []parser.TweetData, updateDownloading func(message string)) (archiveStats, error) {
 	stats := archiveStats{Tweets: len(tweets)}
+	if len(tweets) == 0 {
+		return stats, nil
+	}
+	frozenDoc, err := m.store.FreezeJobStorage(saveCtx, job.ID)
+	if err != nil {
+		return stats, err
+	}
+
+	type mediaDownloadWork struct {
+		tweetIdx     int
+		mediaIdx     int
+		media        parser.Media
+		mediaURL     string
+		filenameHint string
+	}
+	type mediaDownloadOutcome struct {
+		result mediaDownloadResult
+		err    error
+	}
+
+	filter := effectiveFilter(cfg, job)
+	if filter != nil && !filter.IsEmpty() {
+		filtered := make([]parser.TweetData, 0, len(tweets))
+		for _, tweet := range tweets {
+			if kept, ok := filterTweetByRules(tweet, filter); ok {
+				filtered = append(filtered, kept)
+			}
+		}
+		tweets = filtered
+		stats.Tweets = len(tweets)
+		if len(tweets) == 0 {
+			return stats, nil
+		}
+	}
+	cachedAvatars := map[string]bool{}
 	for _, tweet := range tweets {
+		if tweet.Author.AvatarURL != "" && tweet.Author.ScreenName != "" && !cachedAvatars[strings.ToLower(tweet.Author.ScreenName)] {
+			cachedAvatars[strings.ToLower(tweet.Author.ScreenName)] = true
+			m.cacheAuthorAvatar(saveCtx, cfg, tweet.Author.ID, tweet.Author.ScreenName, tweet.Author.AvatarURL)
+		}
+	}
+
+	var works []mediaDownloadWork
+	workIndexByPos := make([][]int, len(tweets))
+	for tweetIdx, tweet := range tweets {
 		if ctx.Err() != nil {
 			return stats, context.Canceled
 		}
@@ -2460,14 +2715,110 @@ func (m *Manager) archiveTweetsBatch(ctx context.Context, saveCtx context.Contex
 				return stats, err
 			}
 		}
+		if len(tweet.Media) == 0 {
+			continue
+		}
+		workIndexByPos[tweetIdx] = make([]int, len(tweet.Media))
+		for mediaIndex, media := range tweet.Media {
+			mediaURL := bestMediaURL(media)
+			if mediaURL == "" {
+				workIndexByPos[tweetIdx][mediaIndex] = -1
+				continue
+			}
+			workIndexByPos[tweetIdx][mediaIndex] = len(works)
+			works = append(works, mediaDownloadWork{
+				tweetIdx:     tweetIdx,
+				mediaIdx:     mediaIndex,
+				media:        media,
+				mediaURL:     mediaURL,
+				filenameHint: tweetFilename(cfg, tweet, mediaIndex),
+			})
+		}
+	}
+
+	outcomes := make([]mediaDownloadOutcome, len(works))
+	var batchFatalErr error
+	if len(works) > 0 {
+		if updateDownloading != nil {
+			updateDownloading(fmt.Sprintf("下载 @%s 的媒体", fallbackUserName(user)))
+		}
+		workers := pageMediaDownloadConcurrency
+		if workers < 1 {
+			workers = 1
+		}
+		if len(works) == 1 || workers == 1 {
+			for i, work := range works {
+				if ctx.Err() != nil {
+					outcomes[i].err = context.Canceled
+					break
+				}
+				tweet := tweets[work.tweetIdx]
+				res, dlErr := m.downloadMediaWithContext(ctx, saveCtx, job, cfg, mediaDownloadOptions{document: &frozenDoc, tweet: &tweet}, work.mediaURL, tweet.ID, dir, work.filenameHint, work.media.Type == parser.MediaPhoto, tweet.CreatedAt, work.media.PreviewURL)
+				outcomes[i] = mediaDownloadOutcome{result: res, err: dlErr}
+				if dlErr != nil {
+					var databaseError interface{ Code() int }
+					if isCancellation(ctx, dlErr) || errors.As(dlErr, &databaseError) || isDiskFatalError(dlErr) {
+						batchFatalErr = dlErr
+						break
+					}
+				}
+			}
+		} else {
+			batchCtx, cancelBatch := context.WithCancel(ctx)
+			defer cancelBatch()
+			var fatalMu sync.Mutex
+			setFatal := func(err error) {
+				fatalMu.Lock()
+				if batchFatalErr == nil {
+					batchFatalErr = err
+				}
+				fatalMu.Unlock()
+				cancelBatch()
+			}
+			workCh := make(chan int, len(works))
+			for i := range works {
+				workCh <- i
+			}
+			close(workCh)
+			var wg sync.WaitGroup
+			for w := 0; w < min(workers, len(works)); w++ {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					for i := range workCh {
+						if batchCtx.Err() != nil {
+							outcomes[i].err = batchCtx.Err()
+							continue
+						}
+						work := works[i]
+						tweet := tweets[work.tweetIdx]
+						res, dlErr := m.downloadMediaWithContext(batchCtx, saveCtx, job, cfg, mediaDownloadOptions{document: &frozenDoc, tweet: &tweet}, work.mediaURL, tweet.ID, dir, work.filenameHint, work.media.Type == parser.MediaPhoto, tweet.CreatedAt, work.media.PreviewURL)
+						outcomes[i] = mediaDownloadOutcome{result: res, err: dlErr}
+						if dlErr != nil {
+							var databaseError interface{ Code() int }
+							if isCancellation(ctx, dlErr) || errors.As(dlErr, &databaseError) || isDiskFatalError(dlErr) {
+								setFatal(dlErr)
+							}
+						}
+					}
+				}()
+			}
+			wg.Wait()
+		}
+	}
+
+	for tweetIdx, tweet := range tweets {
+		if job.ArchiveMode == storage.ArchiveTweets {
+			continue
+		}
+		if ctx.Err() != nil {
+			return stats, context.Canceled
+		}
 		succeeded := 0
 		tweetErrors := []string{}
 		for mediaIndex, media := range tweet.Media {
-			if ctx.Err() != nil {
-				return stats, context.Canceled
-			}
-			mediaURL := bestMediaURL(media)
-			if mediaURL == "" {
+			workIdx := workIndexByPos[tweetIdx][mediaIndex]
+			if workIdx < 0 {
 				// 结构上不可解析（例如只有缩略图、没有 mp4 变体的视频）：重试同一 payload
 				// 永远不会成功，因此只记失败与 Issue，不写失败队列（否则条目会按 24h
 				// 退避被反复重试而永不清理），也不阻塞增量游标（否则该用户会永久全量
@@ -2477,39 +2828,53 @@ func (m *Manager) archiveTweetsBatch(ctx context.Context, saveCtx context.Contex
 				stats.Issues = append(stats.Issues, fmt.Sprintf("推文 %s 的媒体 %d 未解析到下载地址", tweet.ID, mediaIndex+1))
 				continue
 			}
-			if updateDownloading != nil {
-				updateDownloading(fmt.Sprintf("下载 @%s 的媒体", fallbackUserName(user)))
-			}
-			result, err := m.downloadMedia(ctx, saveCtx, job, cfg, mediaURL, tweet.ID, dir, tweetFilename(cfg, tweet, mediaIndex), media.Type == parser.MediaPhoto, tweet.CreatedAt, media.PreviewURL)
-			if err != nil {
+			out := outcomes[workIdx]
+			if out.err != nil {
 				var databaseError interface{ Code() int }
-				if isCancellation(ctx, err) || errors.As(err, &databaseError) {
-					return stats, err
+				if isCancellation(ctx, out.err) || errors.As(out.err, &databaseError) {
+					return stats, out.err
 				}
 				// 磁盘/文件系统致命错误：继续下载只会持续失败并刷满失败记录。
-				if isDiskFatalError(err) {
-					return stats, fmt.Errorf("磁盘写入失败，中止归档: %w", err)
+				if isDiskFatalError(out.err) {
+					return stats, fmt.Errorf("磁盘写入失败，中止归档: %w", out.err)
+				}
+				// 同页其他并发下载触发了致命错误并取消了本页子上下文：立即返回该致命错误，
+				// 不把被连带取消的正常媒体记入失败队列。
+				if errors.Is(out.err, context.Canceled) && batchFatalErr != nil {
+					if isDiskFatalError(batchFatalErr) {
+						return stats, fmt.Errorf("磁盘写入失败，中止归档: %w", batchFatalErr)
+					}
+					return stats, batchFatalErr
+				}
+				if errors.Is(out.err, httpx.ErrBodyTooLarge) {
+					stats.SkippedOversized++
+					tweetErrors = append(tweetErrors, "媒体文件过大，已跳过")
+					continue
 				}
 				stats.Failed++
-				tweetErrors = append(tweetErrors, err.Error())
-				stats.Issues = append(stats.Issues, fmt.Sprintf("推文 %s 下载媒体 %d 失败: %v", tweet.ID, mediaIndex+1, err))
-				if _, recordErr := m.store.CreateFailedMedia(saveCtx, storage.FailedMedia{JobID: job.ID, MediaURL: mediaURL, Error: err.Error()}); recordErr != nil {
+				tweetErrors = append(tweetErrors, out.err.Error())
+				stats.Issues = append(stats.Issues, fmt.Sprintf("推文 %s 下载媒体 %d 失败: %v", tweet.ID, mediaIndex+1, out.err))
+				if _, recordErr := m.store.CreateFailedMedia(saveCtx, storage.FailedMedia{JobID: job.ID, MediaURL: works[workIdx].mediaURL, Error: out.err.Error()}); recordErr != nil {
 					return stats, recordErr
 				}
-				if shouldRetryMediaError(err) || isPermanentlyUnavailableMediaError(err) {
-					if rememberErr := m.rememberFailedTweet(saveCtx, job, entity, tweet, err); rememberErr != nil {
+				if shouldRetryMediaError(out.err) || isPermanentlyUnavailableMediaError(out.err) {
+					if rememberErr := m.rememberFailedTweet(saveCtx, job, entity, tweet, out.err); rememberErr != nil {
 						return stats, rememberErr
 					}
 				}
 				continue
 			}
-			if result.unavailable {
-				tweetErrors = append(tweetErrors, "媒体永久不可用")
-				stats.Failed++
-				stats.Issues = append(stats.Issues, fmt.Sprintf("推文 %s 的媒体 %d 永久不可用", tweet.ID, mediaIndex+1))
+			if out.result.unavailable {
+				if isPersistentMediaSkipReason(out.result.skipReason) {
+					tweetErrors = append(tweetErrors, "媒体持续失败，已跳过")
+					stats.SkippedPersistent++
+				} else {
+					tweetErrors = append(tweetErrors, "媒体永久不可用")
+					stats.SkippedUnavailable++
+				}
 			} else {
 				succeeded++
-				if result.skipped {
+				if out.result.skipped {
 					stats.SkippedMedia++
 				} else {
 					stats.Downloaded++
@@ -2705,13 +3070,43 @@ func (m *Manager) retryFailedTweets(ctx context.Context, saveCtx context.Context
 			}
 			continue
 		}
+		if filter := cfg.ArchiveFilter; filter != nil && !filter.IsEmpty() {
+			hadMedia := len(tweet.Media) > 0
+			kept, ok := filterTweetByRules(tweet, filter)
+			if !ok || (hadMedia && len(kept.Media) == 0) {
+				if err := m.store.DeleteFailedTweet(saveCtx, item.ID); err != nil {
+					return retried, err
+				}
+				continue
+			}
+			tweet = kept
+		}
+		refreshedMedia := false
+		parseOpts := parserOptionsFromConfig(cfg)
 		if m.parser != nil && strings.TrimSpace(tweet.URL) != "" {
-			if fresh, refreshErr := m.parser.ParseTweetLinkWithClient(ctx, tweet.URL, httpx.Client(cfg.ProxyURL, 20*time.Second), parserOptionsFromConfig(cfg)); refreshErr == nil && downloadableMediaCount(fresh) > 0 {
+			if fresh, refreshErr := m.parser.ParseTweetLinkWithClient(ctx, tweet.URL, httpx.Client(cfg.ProxyURL, 20*time.Second), parseOpts); refreshErr == nil && downloadableMediaCount(fresh) > 0 {
+				tweet.Media = mergeRefreshedMedia(tweet.Media, fresh.Media)
+				refreshedMedia = true
+			}
+		}
+		if !refreshedMedia && ctx.Err() == nil && strings.TrimSpace(tweet.ID) != "" {
+			if fresh, refreshErr := m.FetchTweetWithAuth(ctx, cfg, tweet.ID, parseOpts); refreshErr == nil && downloadableMediaCount(fresh) > 0 {
 				tweet.Media = mergeRefreshedMedia(tweet.Media, fresh.Media)
 			}
 		}
 		if ctx.Err() != nil {
 			return retried, ctx.Err()
+		}
+		if filter := cfg.ArchiveFilter; filter != nil && !filter.IsEmpty() {
+			hadMedia := len(tweet.Media) > 0
+			kept, ok := filterTweetByRules(tweet, filter)
+			if !ok || (hadMedia && len(kept.Media) == 0) {
+				if err := m.store.DeleteFailedTweet(saveCtx, item.ID); err != nil {
+					return retried, err
+				}
+				continue
+			}
+			tweet = kept
 		}
 		if err := m.store.RememberMediaContext(saveCtx, tweet); err != nil {
 			return retried, err
@@ -2724,7 +3119,10 @@ func (m *Manager) retryFailedTweets(ctx context.Context, saveCtx context.Context
 			continue
 		}
 		dir := retryEntityDir(target, entity, tweet)
-		failed := false
+		opts := mediaDownloadOptions{forceRetry: force}
+		if !force && item.RetryCount >= maxFailedTweetRetries {
+			opts.checkRetriesSince = item.CreatedAt
+		}
 		downloadable := false
 		succeeded := 0
 		var mediaErrors []string
@@ -2739,7 +3137,7 @@ func (m *Manager) retryFailedTweets(ctx context.Context, saveCtx context.Context
 			}
 			downloadable = true
 			// 跳过已下载的媒体，避免重试时把之前已成功的部分再下一遍。
-			result, err := m.downloadMedia(ctx, saveCtx, job, cfg, mediaURL, tweet.ID, dir, tweetFilename(cfg, tweet, index), media.Type == parser.MediaPhoto, tweet.CreatedAt, media.PreviewURL)
+			result, err := m.downloadMediaWithContext(ctx, saveCtx, job, cfg, opts, mediaURL, tweet.ID, dir, tweetFilename(cfg, tweet, index), media.Type == parser.MediaPhoto, tweet.CreatedAt, media.PreviewURL)
 			if err != nil {
 				var databaseError interface{ Code() int }
 				if isCancellation(ctx, err) || errors.As(err, &databaseError) {
@@ -2748,14 +3146,20 @@ func (m *Manager) retryFailedTweets(ctx context.Context, saveCtx context.Context
 				if isDiskFatalError(err) {
 					return retried, fmt.Errorf("磁盘写入失败，中止重试: %w", err)
 				}
+				if errors.Is(err, httpx.ErrBodyTooLarge) {
+					mediaErrors = append(mediaErrors, "媒体文件过大，已跳过")
+					continue
+				}
 				mediaErrors = append(mediaErrors, err.Error())
 				if _, recordErr := m.store.CreateFailedMedia(saveCtx, storage.FailedMedia{JobID: job.ID, MediaURL: mediaURL, Error: err.Error()}); recordErr != nil {
 					return retried, recordErr
 				}
-				failed, lastErr = true, err
-				break
+				lastErr = err
+				continue
 			}
-			if result.unavailable {
+			if isPersistentMediaSkipReason(result.skipReason) {
+				mediaErrors = append(mediaErrors, result.skipReason)
+			} else if result.unavailable {
 				mediaErrors = append(mediaErrors, "媒体永久不可用")
 			} else {
 				succeeded++
@@ -2788,7 +3192,7 @@ func (m *Manager) retryFailedTweets(ctx context.Context, saveCtx context.Context
 			}
 			continue
 		}
-		if !failed {
+		if lastErr == nil {
 			if err := m.store.DeleteFailedTweet(saveCtx, item.ID); err != nil {
 				return retried, err
 			}
@@ -2829,9 +3233,9 @@ func queryIDStaleHint(err error) error {
 	return fmt.Errorf("X 接口 queryId 可能已失效，请升级程序后重试: %w", err)
 }
 
-// shouldRetryMediaError 判断下载失败的推文是否进入失败队列等待重试。只有永久失效
-// （404/410/DMCA）不重试：X 对过期的 video.twimg.com 签名例行返回裸 403，那是瞬时
-// 状态。403 若不入队，这条推文既不会被重试，又会让增量游标永远停在旧位置。
+// shouldRetryMediaError 判断下载失败的推文是否进入失败队列等待重试。永久失效
+// （404/410/DMCA）、超限和未知媒体类型不重试；X 对过期的 video.twimg.com 签名例行
+// 返回裸 403，那是瞬时状态，仍需要入队，否则增量游标会永远停在旧位置。
 func shouldRetryMediaError(err error) bool {
 	// 无法确定媒体类型（未知 Content-Type 且 URL/hint 都没有允许扩展名）是永久失败：
 	// downloader 已改为直接报错而不是产出 .bin，重试同一 URL 结果不变。注意它**不**写入
@@ -2839,7 +3243,51 @@ func shouldRetryMediaError(err error) bool {
 	if errors.Is(err, downloader.ErrUnknownMediaType) {
 		return false
 	}
+	// 超过下载器硬上限是确定性失败：重试只会反复拿到同一个 Content-Length。
+	// 这类媒体按“超限跳过”统计，不进入失败重试队列。
+	if errors.Is(err, httpx.ErrBodyTooLarge) {
+		return false
+	}
 	return !isPermanentlyUnavailableMediaError(err)
+}
+
+// isPersistentMediaSkipReason 判断 unavailable_media 里的原因是否来自自动重试耗尽。
+// 自动归档跳过这类媒体的回源请求，手动重试可以重新验证。
+func isPersistentMediaSkipReason(reason string) bool {
+	return strings.HasPrefix(reason, persistentSkipReasonPrefix+" ")
+}
+
+// 调用方持有媒体锁。旧失败队列只记录整条推文的重试次数；必须从失败日志核实
+// 当前 URL 的次数。缺少历史的附件（包括刚刷新的签名 URL）继续尝试下载。
+func (m *Manager) exhaustedMediaRetryReason(ctx context.Context, mediaURL string, since time.Time) (string, error) {
+	messages, err := m.store.RecentAutomaticMediaRetryErrors(ctx, mediaURL, since, maxFailedTweetRetries)
+	if err != nil || len(messages) < maxFailedTweetRetries {
+		return "", err
+	}
+	for _, message := range messages {
+		if isOversizedMediaErrorMessage(message) {
+			return "", nil
+		}
+	}
+	return persistentMediaSkipReason(len(messages), messages[0]), nil
+}
+
+// 旧版本会记录超限下载的失败日志，这些记录应交给下载器重新检查大小。
+func isOversizedMediaErrorMessage(errText string) bool {
+	return strings.Contains(errText, "媒体文件过大") || strings.Contains(errText, "响应体超过大小上限")
+}
+
+// persistentMediaSkipReason 把可能很长的 503/403 响应体压缩成可读的一行原因。
+func persistentMediaSkipReason(retryCount int, errText string) string {
+	errText = strings.Join(strings.Fields(strings.TrimSpace(errText)), " ")
+	const maxErrTextRunes = 160
+	if runes := []rune(errText); len(runes) > maxErrTextRunes {
+		errText = string(runes[:maxErrTextRunes]) + "..."
+	}
+	if errText == "" {
+		return fmt.Sprintf("%s %d 次仍失败", persistentSkipReasonPrefix, retryCount)
+	}
+	return fmt.Sprintf("%s %d 次仍失败: %s", persistentSkipReasonPrefix, retryCount, errText)
 }
 
 func isPermanentlyUnavailableMediaError(err error) bool {
@@ -3192,6 +3640,23 @@ func (m *Manager) completeArchive(ctx context.Context, job storage.Job, stats ar
 	job.Message = completionMessage(stats, retried)
 	job.Error = archiveIssueSummary(stats.Issues)
 	m.save(ctx, job)
+	if job.Status == storage.JobCompletedWithErrors {
+		m.emitNotification(notify.Event{
+			Type:     "job.completed_with_errors",
+			Title:    fmt.Sprintf("任务部分失败 #%d · %s", job.ID, job.Title),
+			Message:  job.Message,
+			Severity: "warning",
+			Data:     map[string]any{"jobId": job.ID, "kind": job.Kind, "status": job.Status, "error": job.Error},
+		})
+	} else {
+		m.emitNotification(notify.Event{
+			Type:     "job.completed",
+			Title:    fmt.Sprintf("任务完成 #%d · %s", job.ID, job.Title),
+			Message:  job.Message,
+			Severity: "success",
+			Data:     map[string]any{"jobId": job.ID, "kind": job.Kind, "status": job.Status},
+		})
+	}
 }
 
 func (m *Manager) fail(ctx context.Context, job storage.Job, mediaURL string, err error) {
@@ -3201,6 +3666,15 @@ func (m *Manager) fail(ctx context.Context, job storage.Job, mediaURL string, er
 		pacing := xapi.IsPacingRateLimit(err)
 		if pacing || !m.rateLimitDeferExceeded(job, retryAt) {
 			if m.requeueForRateLimit(ctx, job, retryAt, pacing) {
+				if !pacing {
+					m.emitNotification(notify.Event{
+						Type:     "account.rate_limited",
+						Title:    fmt.Sprintf("账号池限流冷却 #%d", job.ID),
+						Message:  fmt.Sprintf("任务「%s」已延后至 %s 重试", job.Title, retryAt.UTC().Format(time.RFC3339)),
+						Severity: "warning",
+						Data:     map[string]any{"jobId": job.ID, "retryAt": retryAt.UTC().Format(time.RFC3339)},
+					})
+				}
 				return
 			}
 		} else {
@@ -3218,6 +3692,13 @@ func (m *Manager) fail(ctx context.Context, job storage.Job, mediaURL string, er
 	job.Message = failureMessage(job, err)
 	job.Error = enhanceErrorContext(job, mediaURL, err)
 	m.save(ctx, job)
+	m.emitNotification(notify.Event{
+		Type:     "job.failed",
+		Title:    fmt.Sprintf("任务失败 #%d · %s", job.ID, job.Title),
+		Message:  job.Error,
+		Severity: "error",
+		Data:     map[string]any{"jobId": job.ID, "kind": job.Kind, "error": job.Error},
+	})
 }
 
 // failureMessage 根据任务类型和错误类型生成用户友好的失败消息
@@ -3239,6 +3720,14 @@ func failureMessage(job storage.Job, err error) string {
 		return "用户归档失败"
 	case storage.JobKindList:
 		return "列表归档失败"
+	case storage.JobKindBookmarks:
+		return "书签归档失败"
+	case storage.JobKindLikes:
+		return "点赞归档失败"
+	case storage.JobKindThread:
+		return "长串归档失败"
+	case storage.JobKindSearch:
+		return "搜索归档失败"
 	case storage.JobKindFollowing:
 		return "关注归档失败"
 	case storage.JobKindFailedRetry:
@@ -3548,6 +4037,15 @@ func completionMessage(stats archiveStats, retried int) string {
 	}
 	if total := stats.skipped(); total > 0 {
 		parts = append(parts, fmt.Sprintf("跳过 %d", total))
+	}
+	if stats.SkippedUnavailable > 0 {
+		parts = append(parts, fmt.Sprintf("永久不可用 %d", stats.SkippedUnavailable))
+	}
+	if stats.SkippedOversized > 0 {
+		parts = append(parts, fmt.Sprintf("超限跳过 %d", stats.SkippedOversized))
+	}
+	if stats.SkippedPersistent > 0 {
+		parts = append(parts, fmt.Sprintf("持续失败跳过 %d", stats.SkippedPersistent))
 	}
 	if stats.Failed > 0 {
 		parts = append(parts, fmt.Sprintf("失败 %d", stats.Failed))

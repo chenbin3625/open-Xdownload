@@ -223,9 +223,19 @@ func tweetFromResultDepth(rawURL string, fallbackUsername string, fallbackID str
 		Author:           author,
 		Media:            parseTweetResultMedia(result, options),
 		ConversationID:   legacy.Get("conversation_id_str").String(),
-		ReplyToID:        legacy.Get("in_reply_to_status_id_str").String(),
+		ReplyToID:        firstString(legacy.Get("in_reply_to_status_id_str"), legacy.Get("in_reply_to_status_id")),
 		QuotedTweetID:    legacy.Get("quoted_status_id_str").String(),
 		RetweetedTweetID: legacy.Get("retweeted_status_id_str").String(),
+		Article:          parseTweetArticle(result),
+		Poll:             parseTweetPoll(result.Get("card")),
+		Metrics:          parseTweetMetrics(result, legacy),
+	}
+	if tweet.Article != nil && strings.TrimSpace(tweet.Text) == "" {
+		if tweet.Article.Title != "" {
+			tweet.Text = tweet.Article.Title
+		} else if tweet.Article.PreviewText != "" {
+			tweet.Text = tweet.Article.PreviewText
+		}
 	}
 	if tweet.ReplyToID == "" {
 		tweet.ReplyToID = result.Get("reply_to_results.rest_id").String()
@@ -268,10 +278,15 @@ func tweetFromResultDepth(rawURL string, fallbackUsername string, fallbackID str
 func parseAuthor(result gjson.Result, fallbackUsername string) Author {
 	// X 已把 screen_name / name 从 legacy 迁到 core；新字段优先，旧结构兜底。
 	legacy := result.Get("legacy")
+	avatarURL := firstString(result.Get("avatar.image_url"), legacy.Get("profile_image_url_https"))
+	if !isTwimgMediaURL(avatarURL) {
+		avatarURL = ""
+	}
 	author := Author{
 		ID:         result.Get("rest_id").String(),
 		Name:       firstString(result.Get("core.name"), legacy.Get("name")),
 		ScreenName: firstString(result.Get("core.screen_name"), legacy.Get("screen_name")),
+		AvatarURL:  avatarURL,
 	}
 	if author.ScreenName == "" {
 		author.ScreenName = validScreenNameFallback(fallbackUsername)
@@ -298,11 +313,35 @@ func parseTweetResultMedia(result gjson.Result, options ParseOptions) []Media {
 	return items
 }
 
+func isGraphQLRetweet(result gjson.Result) bool {
+	result = unwrapTweetResult(result)
+	legacy := result.Get("legacy")
+	if strings.TrimSpace(legacy.Get("retweeted_status_id_str").String()) != "" {
+		return true
+	}
+	for _, path := range []string{
+		"legacy.retweeted_status_results.result",
+		"retweeted_status_results.result",
+		"legacy.retweeted_status_result.result",
+		"retweeted_status_result.result",
+	} {
+		if nested := result.Get(path); nested.Exists() && !isEmptyResult(nested) {
+			return true
+		}
+	}
+	return false
+}
+
 func collectTweetResultMedia(result gjson.Result, items *[]Media, seen map[string]struct{}, options ParseOptions, depth int) {
 	if !result.Exists() || depth > 2 {
 		return
 	}
 	result = unwrapTweetResult(result)
+	// X 的 GraphQL 响应会把被转推原推的 extended_entities.media / entities.media 复制一份
+	// 到外层转推的 legacy 里；关闭"引用/转推媒体入库"时，纯转推本身没有原创媒体，必须直接跳过。
+	if depth == 0 && !options.IncludeNestedTweets && isGraphQLRetweet(result) {
+		return
+	}
 	legacy := result.Get("legacy")
 	appendUniqueMedia(items, seen, parseMedia(result.Get("media_entities2")))
 	if legacy.Exists() {
@@ -310,6 +349,9 @@ func collectTweetResultMedia(result gjson.Result, items *[]Media, seen map[strin
 		appendUniqueMedia(items, seen, parseMedia(legacy.Get("entities.media")))
 	}
 	appendUniqueMedia(items, seen, parseCardMedia(result.Get("card")))
+	if article := parseTweetArticle(result); article != nil {
+		appendUniqueMedia(items, seen, article.Media)
+	}
 
 	if !options.IncludeNestedTweets {
 		return
@@ -394,7 +436,7 @@ func (s *Service) parseSyndicationTweetWithClient(ctx context.Context, rawURL st
 			return origCheckRedirect(req, via)
 		}
 	}
-	if err := httpx.WaitXRequest(ctx); err != nil {
+	if err := httpx.WaitXRequestForScope(ctx, "syndication"); err != nil {
 		return TweetData{}, err
 	}
 	response, err := effectiveClient.Do(request)
@@ -404,7 +446,7 @@ func (s *Service) parseSyndicationTweetWithClient(ctx context.Context, rawURL st
 	defer response.Body.Close()
 	if response.StatusCode >= 400 {
 		if response.StatusCode == http.StatusTooManyRequests {
-			httpx.SlowXRequests()
+			httpx.SlowXRequestsForScope("syndication")
 		}
 		_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 64<<10))
 		return TweetData{}, fmt.Errorf("X 推文详情请求失败: HTTP %d", response.StatusCode)
@@ -441,10 +483,15 @@ func tweetFromSyndicationDepth(rawURL string, fallbackUsername string, fallbackI
 	if id == "" {
 		id = fallbackID
 	}
+	authorAvatar := result.Get("user.profile_image_url_https").String()
+	if !isTwimgMediaURL(authorAvatar) {
+		authorAvatar = ""
+	}
 	author := Author{
 		ID:         result.Get("user.id_str").String(),
 		Name:       result.Get("user.name").String(),
 		ScreenName: result.Get("user.screen_name").String(),
+		AvatarURL:  authorAvatar,
 	}
 	if author.ScreenName == "" {
 		author.ScreenName = validScreenNameFallback(fallbackUsername)
@@ -464,6 +511,9 @@ func tweetFromSyndicationDepth(rawURL string, fallbackUsername string, fallbackI
 		ReplyToID:        firstString(result.Get("in_reply_to_status_id_str"), result.Get("in_reply_to_status_id"), result.Get("reply_to_id")),
 		QuotedTweetID:    firstString(result.Get("quoted_status_id_str"), result.Get("quoted_status_id"), result.Get("quoted_tweet_id")),
 		RetweetedTweetID: firstString(result.Get("retweeted_status_id_str"), result.Get("retweeted_status_id"), result.Get("retweeted_tweet_id")),
+		Article:          parseTweetArticle(result),
+		Poll:             parseTweetPoll(result.Get("card")),
+		Metrics:          parseSyndicationMetrics(result),
 	}
 	if depth < 2 {
 		for _, relation := range []struct {
@@ -535,8 +585,25 @@ func parseSyndicationMedia(result gjson.Result, options ParseOptions) []Media {
 	return items
 }
 
+func isSyndicationRetweet(result gjson.Result) bool {
+	result = unwrapSyndicationResult(result)
+	if firstString(result.Get("retweeted_status_id_str"), result.Get("retweeted_status_id"), result.Get("retweeted_tweet_id")) != "" {
+		return true
+	}
+	for _, path := range []string{"retweeted_tweet", "retweeted_status", "retweeted_status_result", "retweeted_tweet_result"} {
+		if nested := result.Get(path); nested.Exists() && !isEmptyResult(nested) {
+			return true
+		}
+	}
+	return false
+}
+
 func collectSyndicationMedia(result gjson.Result, items *[]Media, seen map[string]struct{}, options ParseOptions, depth int) {
 	if !result.Exists() || depth > 2 {
+		return
+	}
+	result = unwrapSyndicationResult(result)
+	if depth == 0 && !options.IncludeNestedTweets && isSyndicationRetweet(result) {
 		return
 	}
 	for _, item := range result.Get("mediaDetails").Array() {
@@ -544,6 +611,9 @@ func collectSyndicationMedia(result gjson.Result, items *[]Media, seen map[strin
 		appendUniqueMedia(items, seen, []Media{media})
 	}
 	appendUniqueMedia(items, seen, parseCardMedia(result.Get("card")))
+	if article := parseTweetArticle(result); article != nil {
+		appendUniqueMedia(items, seen, article.Media)
+	}
 	for _, item := range result.Get("photos").Array() {
 		rawURL := item.Get("url").String()
 		if rawURL == "" {
@@ -592,6 +662,15 @@ func mediaFromDetail(item gjson.Result) Media {
 	if !isTwimgMediaURL(mediaURL) {
 		mediaURL = ""
 	}
+	width := int(item.Get("original_info.width").Int())
+	height := int(item.Get("original_info.height").Int())
+	if width <= 0 {
+		width = int(item.Get("sizes.large.w").Int())
+	}
+	if height <= 0 {
+		height = int(item.Get("sizes.large.h").Int())
+	}
+	altText := html.UnescapeString(strings.TrimSpace(firstString(item.Get("ext_alt_text"), item.Get("alt_text"))))
 	media := Media{
 		// Media.ID 语义：优先 Snowflake ID（id_str/id）；缺失时由 stableMediaID 从
 		// 归一化 URL 生成稳定 hash，下游可安全当去重/展示键使用。
@@ -599,6 +678,9 @@ func mediaFromDetail(item gjson.Result) Media {
 		Type:       kind,
 		URL:        mediaURL,
 		PreviewURL: mediaURL,
+		AltText:    altText,
+		Width:      width,
+		Height:     height,
 	}
 	if kind == MediaVideo || kind == MediaGIF {
 		media.Variants = parseVariantList(firstResult(item.Get("video_info.variants"), item.Get("videoInfo.variants")))

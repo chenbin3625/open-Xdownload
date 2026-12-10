@@ -1,9 +1,71 @@
 /* =========================================================
-   推文归档：筛选行、内容流与媒体
+   推文归档：X 时间线双栏布局、内容流、线程连接线与媒体
    ========================================================= */
+
+/* 默认（≥1100px）：X 风格双栏（左侧主时间线流 + 右侧粘性搜索/筛选栏） */
+.tweet-workspace-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 680px) 300px;
+  justify-content: center;
+  align-items: start;
+  gap: 20px;
+  min-width: 0;
+}
+
+.tweet-timeline-col {
+  order: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  min-width: 0;
+}
+
+.tweet-sidebar-col {
+  order: 2;
+  position: sticky;
+  top: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+
+.tweet-sidebar-col .archive-filters {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 10px;
+  padding: 14px;
+  border: 1px solid var(--line);
+  border-radius: var(--semi-border-radius-medium);
+  background: var(--surface);
+}
+
+.tweet-sidebar-col .archive-filters .toolbar-filters {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 10px;
+}
+
+.tweet-sidebar-col .archive-filters .toolbar-search,
+.tweet-sidebar-col .archive-filters .toolbar-select,
+.tweet-sidebar-col .archive-filters .archive-date {
+  width: 100%;
+  max-width: none;
+  flex: none;
+}
 
 .archive-filter-fields {
   display: contents;
+}
+
+.archive-quick-toggles {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.archive-quick-toggles .semi-button {
+  width: 100%;
 }
 
 .archive-filters .archive-date {
@@ -20,12 +82,21 @@
   width: 100%;
 }
 
-.archive-results-bar {
-  display: flex;
+.archive-kbd-hint {
+  display: inline-flex;
   align-items: center;
-  flex-wrap: wrap;
-  gap: 8px 16px;
-  min-width: 0;
+  justify-content: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 4px;
+  margin-right: 4px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  background: var(--surface-muted);
+  color: var(--fg-subtle);
+  font-family: inherit;
+  font-size: 11px;
+  line-height: 1;
 }
 
 .archive-layout-option {
@@ -41,30 +112,209 @@
   gap: 8px;
 }
 
-/* ---------------- 推文列表：X 时间线 ---------------- */
+.tweet-shortcuts-card {
+  display: block;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: var(--semi-border-radius-medium);
+  background: var(--surface);
+  color: var(--fg-muted);
+  font-size: 12px;
+  line-height: 18px;
+}
 
-.tweet-list {
+.tweet-shortcuts-title {
+  margin-bottom: 8px;
+  color: var(--fg);
+  font-weight: 600;
+}
+
+.tweet-shortcuts-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+}
+
+.tweet-shortcuts-list kbd {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 4px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  background: var(--surface-muted);
+  color: var(--fg);
+  font-family: inherit;
+  font-size: 11px;
+  line-height: 1;
+}
+
+/* ≤1099.98px：收窄为单栏（筛选栏置顶，时间线居中） */
+@media (max-width: 1099.98px) {
+  .tweet-workspace-grid {
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+  }
+
+  .tweet-sidebar-col {
+    order: 0;
+    position: static;
+  }
+
+  .tweet-timeline-col {
+    order: 1;
+  }
+
+  .tweet-sidebar-col .archive-filters {
+    flex-direction: row;
+    padding: 0;
+    border: 0;
+    background: transparent;
+  }
+
+  .tweet-sidebar-col .archive-filters .toolbar-filters {
+    flex-direction: row;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .tweet-sidebar-col .archive-filters .toolbar-search {
+    width: auto;
+    flex: 1 1 220px;
+  }
+
+  .tweet-sidebar-col .archive-filters .toolbar-select,
+  .tweet-sidebar-col .archive-filters .archive-date {
+    width: auto;
+    flex: 0 1 auto;
+  }
+
+  .archive-quick-toggles {
+    display: flex;
+    align-items: center;
+  }
+
+  .archive-quick-toggles .semi-button {
+    width: auto;
+  }
+
+  .tweet-shortcuts-card {
+    display: none;
+  }
+}
+
+/* ---------------- 时间线容器与吸顶栏 ---------------- */
+
+.tweet-timeline-shell {
   width: 100%;
   max-width: 760px;
   min-width: 0;
   margin-inline: auto;
-}
-
-.tweet-list:not(:empty) {
-  overflow: hidden;
+  overflow: clip;
   border: 1px solid var(--line);
   border-radius: var(--semi-border-radius-medium);
   background: var(--surface);
+}
+
+.tweet-timeline-header {
+  position: sticky;
+  top: 0;
+  z-index: 5;
+  background: var(--surface);
+  border-bottom: 1px solid var(--line);
+}
+
+.tweet-author-banner {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--line);
+  background: var(--surface-muted);
+}
+
+.tweet-author-banner-info {
+  min-width: 0;
+  flex: 1;
+}
+
+.tweet-author-banner-name {
+  color: var(--fg);
+  font-size: 15px;
+  font-weight: 600;
+  line-height: 20px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tweet-author-banner-handle {
+  color: var(--fg-muted);
+  font-size: 12px;
+  line-height: 16px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tweet-timeline-tabs {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  padding: 8px 14px;
+}
+
+.archive-result-count {
+  color: var(--fg-muted);
+  font-size: 12px;
+  line-height: 18px;
+  font-variant-numeric: tabular-nums;
+}
+
+/* X 风格"查看 N 条新推文"通栏条 */
+.archive-new-records-bar {
+  display: flex;
+  width: 100%;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 10px 16px;
+  border: 0;
+  border-bottom: 1px solid var(--line);
+  background: var(--surface);
+  color: var(--semi-color-primary);
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color 0.15s ease;
+}
+
+.archive-new-records-bar:hover {
+  background: var(--surface-muted);
+}
+
+/* ---------------- 推文列表：X 时间线 ---------------- */
+
+.tweet-list {
+  width: 100%;
+  min-width: 0;
 }
 
 .tweet-entry {
   display: flex;
   min-width: 0;
   flex-direction: column;
-  gap: 8px;
-  padding: 16px 18px;
+  gap: 6px;
+  padding: 14px 16px;
+  cursor: pointer;
   content-visibility: auto;
-  contain-intrinsic-size: 420px;
+  contain-intrinsic-size: 360px;
   transition: background-color 0.15s ease;
 }
 
@@ -72,8 +322,22 @@
   border-top: 1px solid var(--line);
 }
 
+.tweet-entry + .tweet-entry.tweet-entry-connect-top {
+  border-top: 0;
+  padding-top: 4px;
+}
+
+.tweet-entry.tweet-entry-connect-bottom {
+  padding-bottom: 6px;
+}
+
 .tweet-entry:hover {
   background: var(--surface-muted);
+}
+
+.tweet-entry-active {
+  background: var(--surface-muted);
+  box-shadow: inset 3px 0 0 var(--semi-color-primary);
 }
 
 .tweet-context {
@@ -100,12 +364,44 @@
   gap: 12px;
 }
 
-.tweet-avatar {
+.tweet-avatar-col {
+  display: flex;
+  width: 40px;
   flex: none;
+  flex-direction: column;
+  align-items: center;
 }
 
-.tweet-avatar .semi-avatar {
+.tweet-avatar-btn {
+  display: inline-flex;
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  background: none;
+  cursor: pointer;
+}
+
+.tweet-avatar-btn .semi-avatar {
   font-weight: 600;
+}
+
+.tweet-thread-line {
+  width: 2px;
+  border-radius: 999px;
+  background: var(--line);
+}
+
+.tweet-thread-line-top {
+  height: 10px;
+  margin-top: -10px;
+  margin-bottom: 4px;
+}
+
+.tweet-thread-line-bottom {
+  flex: 1;
+  min-height: 14px;
+  margin-top: 4px;
+  margin-bottom: -10px;
 }
 
 .tweet-main {
@@ -132,6 +428,18 @@
   overflow-wrap: anywhere;
 }
 
+.tweet-name-btn {
+  padding: 0;
+  border: 0;
+  background: none;
+  text-align: left;
+  cursor: pointer;
+}
+
+.tweet-name-btn:hover .tweet-name {
+  text-decoration: underline;
+}
+
 .tweet-name {
   color: var(--fg);
   font-size: 15px;
@@ -143,6 +451,8 @@
   min-width: 0;
   max-width: 100%;
   padding: 0;
+  border: 0;
+  background: none;
   color: var(--fg-muted);
   font-size: 14px;
   line-height: 20px;
@@ -262,13 +572,31 @@
   overflow-wrap: anywhere;
 }
 
-/* 主媒体：1 张全宽，2 张并排，3 张左大右小，4 张九宫格。 */
+.tweet-tag-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 2px;
+}
+
+.tweet-tag-btn {
+  padding: 0;
+  border: 0;
+  background: none;
+  cursor: pointer;
+}
+
+.tweet-tag-btn:hover .semi-tag {
+  filter: brightness(0.95);
+}
+
+/* 主媒体：1 张自适应比例，2 张并排，3 张左大右小，4 张九宫格。 */
 .tweet-media {
   position: relative;
   display: grid;
   width: 100%;
   max-width: 516px;
-  margin-top: 2px;
+  margin-top: 4px;
   gap: 2px;
   overflow: hidden;
   border: 1px solid var(--line);
@@ -296,7 +624,11 @@
   aspect-ratio: 1 / 1;
 }
 
-.tweet-media-count-1 .tweet-media-item,
+.tweet-media-count-1 .tweet-media-item {
+  aspect-ratio: 16 / 10;
+  max-height: 510px;
+}
+
 .tweet-media-count-2 .tweet-media-item {
   aspect-ratio: 16 / 10;
 }
@@ -306,12 +638,13 @@
 }
 
 .tweet-media-item {
+  position: relative;
   min-width: 0;
   overflow: hidden;
   background: var(--surface-muted);
 }
 
-.tweet-media-item button {
+.tweet-media-item > button:first-child {
   position: relative;
   display: block;
   width: 100%;
@@ -333,7 +666,7 @@
   transition: transform 0.2s ease;
 }
 
-.tweet-media-item button:hover img {
+.tweet-media-item > button:first-child:hover img {
   transform: scale(1.03);
 }
 
@@ -353,7 +686,7 @@
   transition: transform 0.15s ease, background-color 0.15s ease;
 }
 
-.tweet-media-item button:hover .tweet-play-icon {
+.tweet-media-item > button:first-child:hover .tweet-play-icon {
   transform: translate(-50%, -50%) scale(1.08);
 }
 
@@ -364,7 +697,7 @@
     transition: none;
   }
 
-  .tweet-media-item button:hover img {
+  .tweet-media-item > button:first-child:hover img {
     transform: none;
   }
 }
@@ -381,6 +714,27 @@
   font-weight: 600;
   line-height: 16px;
   letter-spacing: 0.04em;
+}
+
+.tweet-media-alt-btn {
+  position: absolute;
+  bottom: 8px;
+  left: 8px;
+  z-index: 2;
+  padding: 1px 6px;
+  border: 0;
+  border-radius: 4px;
+  background: var(--semi-color-overlay-bg, rgba(0, 0, 0, 0.72));
+  color: var(--semi-color-white);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 16px;
+  letter-spacing: 0.04em;
+  cursor: pointer;
+}
+
+.tweet-media-alt-btn:hover {
+  background: rgba(0, 0, 0, 0.88);
 }
 
 .tweet-media-count {
@@ -516,14 +870,51 @@
   margin-top: 4px;
 }
 
-/* 操作栏与归档元信息 */
+/* ---------------- X 风格底部互动栏与归档元信息 ---------------- */
+
 .tweet-toolbar {
   display: flex;
   min-width: 0;
   align-items: center;
+  justify-content: space-between;
   flex-wrap: wrap;
-  gap: 4px 6px;
-  margin-top: 8px;
+  gap: 4px 8px;
+  margin-top: 6px;
+}
+
+.tweet-engagement-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 2px 12px;
+  min-width: 0;
+}
+
+.tweet-metric-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--fg-muted);
+  font-size: 12px;
+  line-height: 20px;
+  font-variant-numeric: tabular-nums;
+}
+
+.tweet-metric-action.semi-button {
+  gap: 4px;
+  padding-inline: 6px;
+}
+
+.tweet-metric-count {
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.tweet-utility-actions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  margin-left: auto;
 }
 
 .tweet-action.semi-button,
@@ -535,6 +926,25 @@
 .tweet-toolbar .tweet-original:hover {
   background: var(--surface-hover);
   color: var(--semi-color-link);
+}
+
+.tweet-action-starred.semi-button {
+  color: var(--semi-color-warning);
+}
+
+.tweet-meta-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 10px;
+  margin-top: 4px;
+  padding-top: 4px;
+  border-top: 1px dashed var(--line);
+}
+
+.tweet-meta-row-compact {
+  border-top: 0;
+  padding-top: 0;
 }
 
 .tweet-relations {
@@ -569,7 +979,7 @@
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 4px 12px;
+  gap: 4px 10px;
   margin-left: auto;
   color: var(--fg-subtle);
   font-size: 12px;
@@ -584,10 +994,64 @@
   color: var(--semi-color-link);
 }
 
-/* 紧凑视图：媒体缩到正文右侧，保持一屏多条。 */
+/* ---------------- 详情抽屉与长串对话视图 ---------------- */
+
+.tweet-detail-author-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.tweet-detail-body .tweet-body {
+  font-size: 16px;
+  line-height: 24px;
+}
+
+.tweet-stats-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 18px;
+  padding: 10px 0;
+  border-top: 1px solid var(--line);
+  border-bottom: 1px solid var(--line);
+  font-size: 13px;
+  color: var(--fg-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.tweet-stat-item {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 4px;
+}
+
+.tweet-stat-item strong {
+  color: var(--fg);
+  font-weight: 600;
+}
+
+.tweet-thread-stream {
+  display: flex;
+  flex-direction: column;
+}
+
+.tweet-thread-node {
+  display: flex;
+  gap: 12px;
+  padding: 10px 12px 0;
+  border-radius: var(--semi-border-radius-medium);
+}
+
+.tweet-thread-node-focal {
+  background: var(--surface-muted);
+  box-shadow: inset 3px 0 0 var(--semi-color-primary);
+}
+
+/* ---------------- 紧凑视图：媒体缩到正文右侧，保持一屏多条 ---------------- */
+
 .tweet-archive-compact .tweet-entry {
-  gap: 6px;
-  padding-block: 12px;
+  gap: 4px;
+  padding-block: 10px;
 }
 
 .tweet-archive-compact .tweet-layout {
@@ -674,15 +1138,14 @@
 }
 
 .archive-query-status {
-  padding: 8px 12px;
+  padding: 8px 14px;
+  border-bottom: 1px solid var(--line);
+  color: var(--fg-muted);
+  font-size: 12px;
 }
 
 .archive-filters .archive-filter-toggle.semi-button {
   display: none;
-}
-
-.archive-new-records {
-  align-self: flex-start;
 }
 
 @media (max-width: 767.98px) {
@@ -695,12 +1158,20 @@
     flex: 1 1 0;
   }
 
+  .archive-kbd-hint {
+    display: none;
+  }
+
   .archive-filter-fields {
     display: flex;
     min-width: 0;
     flex: 1 1 100%;
     flex-wrap: wrap;
     gap: 8px;
+  }
+
+  .archive-quick-toggles {
+    flex-basis: 100%;
   }
 
   .archive-filters:not(.archive-filters-expanded) .archive-filter-fields {

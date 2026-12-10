@@ -24,6 +24,7 @@ import (
 	"github.com/chenbin3625/open-Xdownload/internal/config"
 	"github.com/chenbin3625/open-Xdownload/internal/httpx"
 	"github.com/chenbin3625/open-Xdownload/internal/jobs"
+	"github.com/chenbin3625/open-Xdownload/internal/notify"
 	"github.com/chenbin3625/open-Xdownload/internal/parser"
 	"github.com/chenbin3625/open-Xdownload/internal/storage"
 	"github.com/chenbin3625/open-Xdownload/internal/xapi"
@@ -46,6 +47,7 @@ type Server struct {
 	homeProber xapi.HomeProber
 	// xAccountMu 串行化账号代理还原更新与探测结果写回，避免并发 TOCTOU 覆写。
 	xAccountMu sync.Mutex
+	notifier   *notify.Dispatcher
 }
 
 const maxLoginAttempts = 10             // 窗口内最大尝试次数
@@ -164,6 +166,58 @@ func (s *Server) Routes() http.Handler {
 	r.Delete("/api/failed-tweets", s.clearFailedTweets)
 	read("/api/dashboard", s.dashboard)
 	read("/api/dashboard/meta", s.dashboardMeta)
+
+	// Personal API Tokens & Browser Userscript
+	read("/api/tokens", s.listAPITokens)
+	r.Post("/api/tokens", s.createAPIToken)
+	r.Delete("/api/tokens/{id}", s.deleteAPIToken)
+	read("/api/extensions/userscript.user.js", s.serveUserscript)
+
+	// Webhooks & Notifications
+	read("/api/webhooks", s.listWebhooks)
+	r.Post("/api/webhooks", s.createWebhook)
+	r.Put("/api/webhooks/{id}", s.updateWebhook)
+	r.Delete("/api/webhooks/{id}", s.deleteWebhook)
+	r.Post("/api/webhooks/{id}/test", s.testWebhook)
+
+	// Archive Organization: Thread, Star, Delete, Tags, Collections
+	read("/api/archive/tweets/{tweetID}/thread", s.getTweetThread)
+	r.Delete("/api/archive/tweets/{tweetID}", s.deleteTweet)
+	r.Post("/api/archive/tweets/batch-delete", s.batchDeleteTweets)
+	r.Post("/api/archive/tweets/{tweetID}/star", s.setTweetStar)
+	r.Put("/api/archive/tweets/{tweetID}/tags", s.setTweetTags)
+
+	r.Delete("/api/library/downloads/{id}", s.deleteDownload)
+	r.Post("/api/library/downloads/batch-delete", s.batchDeleteDownloads)
+	r.Post("/api/library/downloads/{id}/star", s.setDownloadStar)
+	r.Put("/api/library/downloads/{id}/tags", s.setDownloadTags)
+	read("/api/library/downloads/{id}/thumbnail", s.serveDownloadThumbnail)
+
+	read("/api/tags", s.listTags)
+	r.Post("/api/tags", s.createTag)
+	r.Put("/api/tags/{id}", s.updateTag)
+	r.Delete("/api/tags/{id}", s.deleteTag)
+
+	read("/api/collections", s.listCollections)
+	r.Post("/api/collections", s.createCollection)
+	r.Put("/api/collections/{id}", s.updateCollection)
+	r.Delete("/api/collections/{id}", s.deleteCollection)
+	r.Post("/api/collections/{id}/items", s.addCollectionItems)
+	r.Delete("/api/collections/{id}/items", s.removeCollectionItems)
+
+	// Export, RSS, Avatars & Maintenance
+	r.Post("/api/export/media-zip", s.exportMediaZIP)
+	read("/api/export/tweets", s.exportTweets)
+	read("/api/rss/tweets", s.serveTweetRSS)
+	read("/api/avatars/{screenName}", s.serveAvatar)
+
+	read("/api/maintenance/stats", s.getMaintenanceStats)
+	r.Post("/api/maintenance/scan", s.scanMaintenance)
+	r.Post("/api/maintenance/cleanup", s.cleanupMaintenance)
+	read("/api/maintenance/backup", s.downloadBackup)
+	read("/api/maintenance/export-config", s.exportConfigBundle)
+	r.Post("/api/maintenance/import-config", s.importConfigBundle)
+
 	// JSON 按 Accept-Encoding 协商 br/gzip；SSE 与过小 payload 保持 identity。
 	return compressJSON(r)
 }
@@ -207,6 +261,13 @@ func (s *Server) updateConfig(w http.ResponseWriter, r *http.Request) {
 	// 环境变量接管的字段：请求里回显的值不能参与校验（见下方 ProxyURL/DownloadDir），
 	// 落库值由 storage 的 ResolveSubmission 保证保留库内值，这里原样透传 patch。
 	cfg := stored
+	for key := range fields {
+		if strings.EqualFold(key, "archiveFilter") {
+			cfg.ArchiveFilter = nil
+			cfg.ArchiveFilterJSON = ""
+			break
+		}
+	}
 	payload, err := json.Marshal(fields)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, storage.ErrValidation("配置格式无效"))
@@ -590,7 +651,15 @@ func (s *Server) parseTweetLink(w http.ResponseWriter, r *http.Request) {
 	}
 	// 单推解析请求把配置的代理注入本次请求用客户端（M1），使解析链路与 timeline/下载
 	// 一致地走代理（httpx.Client 空代理时尊重环境变量）。
-	tweet, err := s.parser.ParseTweetLinkWithClient(r.Context(), req.URL, httpx.Client(cfg.ProxyURL, 20*time.Second), parserOptionsFromConfig(cfg))
+	parseOpts := parserOptionsFromConfig(cfg)
+	tweet, err := s.parser.ParseTweetLinkWithClient(r.Context(), req.URL, httpx.Client(cfg.ProxyURL, 20*time.Second), parseOpts)
+	if err != nil && r.Context().Err() == nil && s.manager != nil {
+		if _, tweetID, idErr := parser.ExtractTweetURL(req.URL); idErr == nil && tweetID != "" {
+			if fallback, fbErr := s.manager.FetchTweetWithAuth(r.Context(), cfg, tweetID, parseOpts); fbErr == nil {
+				tweet, err = fallback, nil
+			}
+		}
+	}
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err)
 		return
@@ -609,7 +678,7 @@ func (s *Server) createJob(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err)
 		return
 	}
-	job, err := s.store.CreateArchiveJob(r.Context(), storage.JobDraft{Kind: kind, Input: input, Title: title, ArchiveMode: req.ArchiveMode, Backfill: req.Backfill, BatchSize: req.BatchSize})
+	job, err := s.store.CreateArchiveJob(r.Context(), storage.JobDraft{Kind: kind, Input: input, Title: title, ArchiveMode: req.ArchiveMode, Backfill: req.Backfill, BatchSize: req.BatchSize, Filter: req.Filter})
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err)
 		return
@@ -647,7 +716,7 @@ func (s *Server) createJobsBatch(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		seen[key] = struct{}{}
-		prepared = append(prepared, storage.JobDraft{Kind: kind, Input: input, Title: title, ArchiveMode: item.ArchiveMode, Backfill: item.Backfill, BatchSize: item.BatchSize})
+		prepared = append(prepared, storage.JobDraft{Kind: kind, Input: input, Title: title, ArchiveMode: item.ArchiveMode, Backfill: item.Backfill, BatchSize: item.BatchSize, Filter: item.Filter})
 	}
 	if len(prepared) == 0 {
 		writeError(w, http.StatusBadRequest, fmt.Errorf("没有可创建的任务"))
@@ -763,12 +832,13 @@ func (s *Server) runArchiveSchedule(w http.ResponseWriter, r *http.Request) {
 }
 
 type jobRequest struct {
-	Kind        storage.JobKind     `json:"kind"`
-	Input       string              `json:"input"`
-	Title       string              `json:"title"`
-	ArchiveMode storage.ArchiveMode `json:"archiveMode"`
-	Backfill    bool                `json:"backfill"`
-	BatchSize   int                 `json:"batchSize"`
+	Kind        storage.JobKind       `json:"kind"`
+	Input       string                `json:"input"`
+	Title       string                `json:"title"`
+	ArchiveMode storage.ArchiveMode   `json:"archiveMode"`
+	Backfill    bool                  `json:"backfill"`
+	BatchSize   int                   `json:"batchSize"`
+	Filter      *config.ArchiveFilter `json:"filter,omitempty"`
 }
 
 type batchJobRequest struct {
@@ -779,6 +849,8 @@ type archiveScheduleRequest struct {
 	Name            string                        `json:"name"`
 	Enabled         bool                          `json:"enabled"`
 	IntervalMinutes int                           `json:"intervalMinutes"`
+	CronExpr        string                        `json:"cronExpr,omitempty"`
+	Timezone        string                        `json:"timezone,omitempty"`
 	Items           []storage.ArchiveScheduleItem `json:"items"`
 }
 
@@ -803,6 +875,8 @@ func archiveScheduleFromRequest(req archiveScheduleRequest) storage.ArchiveSched
 		Name:            strings.TrimSpace(req.Name),
 		Enabled:         req.Enabled,
 		IntervalMinutes: req.IntervalMinutes,
+		CronExpr:        strings.TrimSpace(req.CronExpr),
+		Timezone:        strings.TrimSpace(req.Timezone),
 		Items:           req.Items,
 	}
 }
@@ -838,10 +912,58 @@ func (s *Server) prepareJob(ctx context.Context, req jobRequest) (storage.JobKin
 	if req.Kind == "" {
 		req.Kind = storage.JobKindTweetLink
 	}
-	if strings.TrimSpace(req.Input) == "" {
-		return "", "", "", fmt.Errorf("任务输入不能为空")
-	}
 	req.Input = strings.TrimSpace(req.Input)
+	switch req.Kind {
+	case storage.JobKindBookmarks:
+		if req.Input == "" {
+			req.Input = "all"
+		}
+		if strings.TrimSpace(req.Title) == "" {
+			if req.Input == "all" {
+				req.Title = "书签归档"
+			} else {
+				req.Title = fmt.Sprintf("书签文件夹 %s", req.Input)
+			}
+		}
+	case storage.JobKindLikes:
+		if req.Input == "" {
+			req.Input = "self"
+		}
+		if strings.TrimSpace(req.Title) == "" {
+			if req.Input == "self" {
+				req.Title = "点赞归档"
+			} else {
+				req.Title = fmt.Sprintf("点赞 %s", displayUserInput(req.Input))
+			}
+		}
+	case storage.JobKindThread:
+		if req.Input == "" {
+			return "", "", "", fmt.Errorf("任务输入不能为空")
+		}
+		rawTarget := strings.TrimSpace(strings.TrimPrefix(req.Input, "replies:"))
+		_, tweetID, err := parser.ExtractTweetURL(rawTarget)
+		if err != nil {
+			if _, numErr := strconv.ParseUint(rawTarget, 10, 64); numErr == nil && rawTarget != "" {
+				tweetID = rawTarget
+			} else {
+				return "", "", "", err
+			}
+		}
+		if strings.TrimSpace(req.Title) == "" {
+			req.Title = fmt.Sprintf("长串 %s", tweetID)
+		}
+	case storage.JobKindSearch:
+		if req.Input == "" {
+			return "", "", "", fmt.Errorf("搜索关键词不能为空")
+		}
+		if strings.TrimSpace(req.Title) == "" {
+			req.Title = fmt.Sprintf("搜索 %s", req.Input)
+		}
+	default:
+		if req.Input == "" {
+			return "", "", "", fmt.Errorf("任务输入不能为空")
+		}
+	}
 	if req.Kind == storage.JobKindTweetLink {
 		_, tweetID, err := parser.ExtractTweetURL(req.Input)
 		if err != nil {
@@ -872,8 +994,14 @@ func (s *Server) prepareJob(ctx context.Context, req jobRequest) (storage.JobKin
 			req.Title = "媒体 URL"
 		}
 	}
+	if req.Filter != nil {
+		if _, err := req.Filter.NormalizeAndValidate(); err != nil {
+			return "", "", "", storage.ErrValidation(err.Error())
+		}
+	}
 	switch req.Kind {
-	case storage.JobKindTweetLink, storage.JobKindMediaURL, storage.JobKindUser, storage.JobKindList, storage.JobKindFollowing:
+	case storage.JobKindTweetLink, storage.JobKindMediaURL, storage.JobKindUser, storage.JobKindList, storage.JobKindFollowing,
+		storage.JobKindBookmarks, storage.JobKindLikes, storage.JobKindThread, storage.JobKindSearch:
 	default:
 		return "", "", "", fmt.Errorf("不支持的任务类型: %s", req.Kind)
 	}
@@ -906,7 +1034,9 @@ func (s *Server) listJobs(w http.ResponseWriter, r *http.Request) {
 	}
 	if kindValue != "" {
 		switch storage.JobKind(kindValue) {
-		case storage.JobKindTweetLink, storage.JobKindMediaURL, storage.JobKindUser, storage.JobKindList, storage.JobKindFollowing, storage.JobKindFailedRetry, storage.JobKindAssetMigration:
+		case storage.JobKindTweetLink, storage.JobKindMediaURL, storage.JobKindUser, storage.JobKindList, storage.JobKindFollowing,
+			storage.JobKindBookmarks, storage.JobKindLikes, storage.JobKindThread, storage.JobKindSearch,
+			storage.JobKindFailedRetry, storage.JobKindAssetMigration:
 		default:
 			writeError(w, http.StatusBadRequest, storage.ErrValidation("无效的任务类型筛选"))
 			return
@@ -1129,13 +1259,51 @@ func (s *Server) events(w http.ResponseWriter, r *http.Request) {
 }
 
 // listLibraryUsers 返回归档库按账号聚合的统计，用于用户卡片视图。
+// 支持可选分页与关键词搜索（page/pageSize/search），未传时保持旧契约返回全量 items。
 func (s *Server) listLibraryUsers(w http.ResponseWriter, r *http.Request) {
 	items, err := s.store.ListLibraryUsers(r.Context())
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"items": items})
+	q := r.URL.Query()
+	if !q.Has("page") && !q.Has("pageSize") && !q.Has("search") {
+		writeJSON(w, http.StatusOK, map[string]any{"items": items})
+		return
+	}
+	search := strings.ToLower(strings.TrimSpace(q.Get("search")))
+	if search != "" {
+		filtered := make([]storage.LibraryUserSummary, 0, len(items))
+		for _, item := range items {
+			if strings.Contains(strings.ToLower(item.ScreenName), search) ||
+				strings.Contains(strings.ToLower(item.DisplayName), search) {
+				filtered = append(filtered, item)
+			}
+		}
+		items = filtered
+	}
+	page := parsePositiveInt(r, "page", 1, 1, 1000000)
+	pageSize := parsePositiveInt(r, "pageSize", 48, 1, 200)
+	total := len(items)
+	totalPages := max(1, (total+pageSize-1)/pageSize)
+	if page > totalPages {
+		page = totalPages
+	}
+	start := (page - 1) * pageSize
+	end := min(start+pageSize, total)
+	pageItems := []storage.LibraryUserSummary{}
+	if start < total {
+		pageItems = items[start:end]
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"items": pageItems,
+		"pagination": storage.Pagination{
+			Page:       page,
+			PageSize:   pageSize,
+			Total:      total,
+			TotalPages: totalPages,
+		},
+	})
 }
 
 func (s *Server) listDownloads(w http.ResponseWriter, r *http.Request) {
@@ -1175,6 +1343,20 @@ func (s *Server) listDownloads(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	filter := storage.LibraryFilter{Kind: strings.TrimSpace(q.Get("kind")), User: strings.TrimSpace(q.Get("user")), Search: strings.TrimSpace(q.Get("search"))}
+	if rawStarred := q.Get("starred"); rawStarred != "" {
+		v := rawStarred == "1" || rawStarred == "true"
+		filter.Starred = &v
+	}
+	if rawTag := q.Get("tagId"); rawTag != "" {
+		if tagID, err := strconv.ParseInt(rawTag, 10, 64); err == nil && tagID > 0 {
+			filter.TagID = tagID
+		}
+	}
+	if rawCol := q.Get("collectionId"); rawCol != "" {
+		if colID, err := strconv.ParseInt(rawCol, 10, 64); err == nil && colID > 0 {
+			filter.CollectionID = colID
+		}
+	}
 	for key, target := range map[string]*time.Time{"from": &filter.From, "to": &filter.To} {
 		if value := q.Get(key); value != "" {
 			date, err := time.Parse("2006-01-02", value)
@@ -1206,11 +1388,13 @@ func (s *Server) listDownloads(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, storage.ErrValidation("最小体积不能大于最大体积"))
 		return
 	}
+	omitUsers := q.Get("omitUsers") == "1" || strings.EqualFold(q.Get("omitUsers"), "true")
 	result, err := s.store.ListLibraryDownloadsPage(r.Context(), storage.LibraryPageOptions{
-		Page:     page,
-		PageSize: pageSize,
-		Filter:   filter,
-		Sort:     order,
+		Page:      page,
+		PageSize:  pageSize,
+		Filter:    filter,
+		Sort:      order,
+		OmitUsers: omitUsers,
 	})
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err)
@@ -1276,6 +1460,7 @@ func (s *Server) serveDownloadPreview(w http.ResponseWriter, r *http.Request) {
 	if strings.TrimSpace(posterURL) == "" || isVideoURL(posterURL) {
 		posterURL = storage.VideoPreviewURL(record.MediaURL)
 	}
+	posterURL = smallPreviewURL(posterURL)
 	parsed, err := url.Parse(posterURL)
 	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || !isAllowedPreviewHost(parsed.Hostname()) {
 		writeError(w, http.StatusNotFound, fmt.Errorf("没有可用的视频预览图"))
@@ -1577,12 +1762,30 @@ func (s countingSemaphore) release() {
 }
 
 func isVideoURL(value string) bool {
-	parsed, err := url.Parse(value)
-	if err != nil {
-		return false
+	path := strings.TrimSpace(value)
+	if strings.Contains(path, "://") {
+		if parsed, err := url.Parse(path); err == nil && parsed.Path != "" {
+			path = parsed.Path
+		} else if index := strings.IndexAny(path, "?#"); index >= 0 {
+			path = path[:index]
+		}
 	}
-	ext := strings.ToLower(filepath.Ext(parsed.Path))
+	ext := strings.ToLower(filepath.Ext(path))
 	return ext == ".mp4" || ext == ".mov" || ext == ".m4v" || ext == ".webm" || ext == ".ogv"
+}
+
+// smallPreviewURL 为 pbs.twimg.com 的图片海报请求缩略图变体。视频文件名里可能
+// 带 "20% off" 这类字面百分号，必须先由 isVideoURL 判断类型，不能依赖 url.Parse
+// 的成功与否；这里只处理确定是图片的 pbs URL。
+func smallPreviewURL(raw string) string {
+	parsed, err := url.Parse(raw)
+	if err != nil || !strings.EqualFold(parsed.Hostname(), "pbs.twimg.com") || isVideoURL(raw) {
+		return raw
+	}
+	query := parsed.Query()
+	query.Set("name", "small")
+	parsed.RawQuery = query.Encode()
+	return parsed.String()
 }
 
 // resolveLocalLibraryPath resolves requested against the download directory,

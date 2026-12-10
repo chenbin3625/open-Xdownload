@@ -89,6 +89,29 @@ type Store struct {
 	// 归档期间每条下载记录都落一次，若在写路径上直接清缓存（持锁 + 丢大切片引用），
 	// 会在没有读者的情况下产生大量无意义的 GC 压力。
 	libraryStale atomic.Bool
+
+	// storageVerCache 缓存按版本号只追加不变的 storage_versions 文档，避免每张媒体/
+	// 预览请求重复查库和 JSON 反序列化。
+	storageVerMu    sync.RWMutex
+	storageVerCache map[int64]config.StorageDocument
+
+	// tweetAuthorsCache 缓存 /api/archive/authors 的归档作者列表，避免每次进入推文页
+	// 都对大表做全表窗口排序。
+	tweetAuthorsMu       sync.RWMutex
+	tweetAuthorsCache    []TweetAuthor
+	tweetAuthorsIndex    map[string]TweetAuthor
+	tweetAuthorsOK       bool
+	tweetAuthorsGen      atomic.Uint64
+	tweetAuthorsGenBuilt uint64
+	tweetAuthorsMaxRowID int64
+
+	// orphanCache 把下载目录的孤儿磁盘扫描与数据库写入解耦：仅在全量失效（删除、
+	// 配置变更、维护清理）或超过 TTL 时重扫磁盘，避免后台持续下载时每次翻页重走 HDD WalkDir。
+	orphanCacheMu    sync.RWMutex
+	orphanCacheRoot  string
+	orphanCacheFiles []orphanDiskFile
+	orphanCacheAt    time.Time
+	orphanCacheOK    bool
 }
 
 const libraryDownloadsCacheTTL = 5 * time.Minute
@@ -108,13 +131,140 @@ func formatSortableTime(t time.Time) string {
 	return t.UTC().Format(sortableTimestampLayout)
 }
 
+const legacyDownloadCreatedAtPredicate = `created_at <> '' AND (length(created_at) <> 30 OR substr(created_at, 11, 1) <> 'T' OR substr(created_at, 30, 1) <> 'Z')`
+
+func isSortableTimestamp(raw string) bool {
+	return len(raw) == len(sortableTimestampLayout) && raw[10] == 'T' && raw[len(raw)-1] == 'Z'
+}
+
+func parseStoredTimestamp(raw string) (time.Time, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return time.Time{}, false
+	}
+	if idx := strings.Index(s, " m="); idx >= 0 {
+		s = strings.TrimSpace(s[:idx])
+	}
+	for _, layout := range []string{
+		time.RFC3339Nano,
+		"2006-01-02 15:04:05.999999999 -0700 MST",
+		"2006-01-02 15:04:05.999999999-07:00",
+		"2006-01-02 15:04:05.999999999Z",
+		"2006-01-02 15:04:05.999999999",
+		"2006-01-02 15:04:05",
+		"2006-01-02",
+	} {
+		if parsed, err := time.Parse(layout, s); err == nil {
+			return parsed.UTC(), true
+		}
+	}
+	return time.Time{}, false
+}
+
+// normalizeSortableTimestamps 把历史库中混杂的时间戳格式（RFC3339、Go time.Time.String()
+// 等）统一改写为定宽 UTC sortableTimestampLayout，使列表排序、日期范围筛选与作者去重
+// 可以直接命中 B-tree 索引，无需再对每行调用 strftime() 导致全表扫描。
+func (s *Store) normalizeSortableTimestamps(exec migrationExecutor) error {
+	type downloadTSRow struct {
+		ID        int64  `db:"id"`
+		CreatedAt string `db:"created_at"`
+	}
+	var lastDownloadID int64
+	for {
+		var rows []downloadTSRow
+		if err := exec.Select(&rows, `
+SELECT id, '' || created_at AS created_at
+FROM downloads
+WHERE id > ? AND `+legacyDownloadCreatedAtPredicate+`
+ORDER BY id LIMIT 500`, lastDownloadID); err != nil {
+			return err
+		}
+		if len(rows) == 0 {
+			break
+		}
+		for _, row := range rows {
+			if parsed, ok := parseStoredTimestamp(row.CreatedAt); ok {
+				norm := formatSortableTime(parsed)
+				if norm != row.CreatedAt {
+					if _, err := exec.Exec(`UPDATE downloads SET created_at = ? WHERE id = ?`, norm, row.ID); err != nil {
+						return err
+					}
+				}
+			}
+		}
+		lastDownloadID = rows[len(rows)-1].ID
+	}
+
+	type tweetTSRow struct {
+		RowID       int64  `db:"rowid"`
+		PublishedAt string `db:"published_at"`
+		UpdatedAt   string `db:"updated_at"`
+	}
+	var lastTweetRowID int64
+	for {
+		var rows []tweetTSRow
+		if err := exec.Select(&rows, `
+SELECT rowid, '' || published_at AS published_at, '' || updated_at AS updated_at
+FROM tweets
+WHERE rowid > ?
+  AND (
+    (published_at <> '' AND (length(published_at) <> 30 OR substr(published_at, 11, 1) <> 'T' OR substr(published_at, 30, 1) <> 'Z'))
+    OR (updated_at <> '' AND (length(updated_at) <> 30 OR substr(updated_at, 11, 1) <> 'T' OR substr(updated_at, 30, 1) <> 'Z'))
+  )
+ORDER BY rowid LIMIT 500`, lastTweetRowID); err != nil {
+			return err
+		}
+		if len(rows) == 0 {
+			break
+		}
+		for _, row := range rows {
+			nextPub := row.PublishedAt
+			nextUpd := row.UpdatedAt
+			changed := false
+			if nextPub != "" && !isSortableTimestamp(nextPub) {
+				if parsed, ok := parseStoredTimestamp(nextPub); ok {
+					norm := formatSortableTime(parsed)
+					if norm != nextPub {
+						nextPub = norm
+						changed = true
+					}
+				}
+			}
+			if nextUpd != "" && !isSortableTimestamp(nextUpd) {
+				if parsed, ok := parseStoredTimestamp(nextUpd); ok {
+					norm := formatSortableTime(parsed)
+					if norm != nextUpd {
+						nextUpd = norm
+						changed = true
+					}
+				}
+			}
+			if changed {
+				if _, err := exec.Exec(`UPDATE tweets SET published_at = ?, updated_at = ? WHERE rowid = ?`, nextPub, nextUpd, row.RowID); err != nil {
+					return err
+				}
+			}
+		}
+		lastTweetRowID = rows[len(rows)-1].RowID
+	}
+	return nil
+}
+
+// hasLegacyDownloadCreatedAt 利用部分索引在微秒级判断 downloads 是否存在非定宽时间戳。
+// 返回 false 时查询可直接按 created_at 走索引排序；返回 true 时自动回退到 strftime 归一化。
+func (s *Store) hasLegacyDownloadCreatedAt(ctx context.Context) bool {
+	var exists bool
+	err := s.db.GetContext(ctx, &exists, `SELECT EXISTS(SELECT 1 FROM downloads WHERE `+legacyDownloadCreatedAtPredicate+`)`)
+	return err != nil || exists
+}
+
 // _txlock=immediate 让所有事务以 BEGIN IMMEDIATE 开始：事务里"先读后写"若用默认的
 // BEGIN DEFERRED，事务先以读者身份启动，写第一条语句时才尝试升级为写者，而
 // busy_timeout 对锁升级不生效，并发写者会立刻返回 SQLITE_BUSY(5)/SQLITE_BUSY_SNAPSHOT(517)
 // 而不是等待。开头就取写锁后，冲突走 busy_timeout 排队。
 // _texttotime 让 modernc 把 DATE/DATETIME/TIMESTAMP 文本列交给 time.Time
 // 扫描器解析；否则新版驱动会返回原始字符串，SELECT * 到模型时直接报 Scan 错误。
-const sqliteOpenOptions = "?_txlock=immediate&_texttotime=1&_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)&_pragma=synchronous(NORMAL)&_pragma=temp_store(MEMORY)&_pragma=cache_size(-16000)&_pragma=mmap_size(268435456)"
+const sqliteOpenOptions = "?_txlock=immediate&_texttotime=1&_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)&_pragma=synchronous(NORMAL)&_pragma=temp_store(MEMORY)&_pragma=cache_size(-64000)&_pragma=mmap_size(268435456)"
 
 // schemaVersion 是当前二进制认识的库结构版本，迁移完成后写入 PRAGMA user_version。
 // 向前迁移是可加、幂等的，但没有版本闸门时，回滚镜像会让旧二进制打开新库并正常启动，
@@ -139,7 +289,10 @@ const sqliteOpenOptions = "?_txlock=immediate&_texttotime=1&_pragma=busy_timeout
 // v11: jobs.batch_size（定时全文归档每轮最多用户数）。
 // v12: users.avatar_url（归档库按用户浏览时显示头像）。
 // v13: app_sessions adds absolute expiry, idle expiry and per-session logout.
-const schemaVersion = 14
+// v14: job_checkpoint_tasks separates per-job task snapshot from per-user progress.
+// v15: FTS5 tweets_fts, tweet metrics/star/conversation/alt_texts, downloads.starred,
+// archive filter rules, cron schedules, personal API tokens, webhooks, tags/collections, avatar cache.
+const schemaVersion = 15
 
 // ErrSchemaTooNew 表示库由更新版本写入，当前二进制不认识。
 var ErrSchemaTooNew = errors.New("数据库结构版本高于当前程序")
@@ -162,11 +315,10 @@ func Open(path string) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	// WAL 允许并发读者 + 单写者。保留少量连接，让 HTTP 读（任务列表/仪表盘）
-	// 与 worker 进度写入重叠；busy_timeout(5000) 在写锁冲突时等待而不是 SQLITE_BUSY。
-	// 连接数不宜过大：每条连接都会占一份 mmap 窗口。
-	db.SetMaxOpenConns(4)
-	db.SetMaxIdleConns(4)
+	// WAL 允许并发读者 + 单写者。保留 8 条连接，避免浏览器并发拉取一页媒体缩略图
+	// 与 API 请求时在后台写入期间排队；busy_timeout(5000) 在写锁冲突时等待而不是 SQLITE_BUSY。
+	db.SetMaxOpenConns(8)
+	db.SetMaxIdleConns(8)
 	if err := db.Ping(); err != nil {
 		_ = db.Close()
 		return nil, err
@@ -203,6 +355,8 @@ func Open(path string) (*Store, error) {
 		_ = db.Close()
 		return nil, err
 	}
+	// 启动时补齐新建索引的查询计划统计（仅分析缺少统计的表，开销极低）。
+	_, _ = db.Exec(`PRAGMA optimize`)
 	return store, nil
 }
 
@@ -580,6 +734,24 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
 	if err := s.runMigrationOnce("migrate_cookies_to_x_accounts", s.migrateCookiesToXAccounts); err != nil {
 		return err
 	}
+	if err := s.migrateAPITokens(); err != nil {
+		return err
+	}
+	if err := s.migrateWebhooks(); err != nil {
+		return err
+	}
+	if err := s.migrateOrganize(); err != nil {
+		return err
+	}
+	if err := s.migrateAvatarCache(); err != nil {
+		return err
+	}
+	if err := s.runMigrationOnce("backfill_tweets_fts", s.backfillTweetsFTS); err != nil {
+		return err
+	}
+	if err := s.runMigrationOnce("normalize_sortable_timestamps", s.normalizeSortableTimestamps); err != nil {
+		return err
+	}
 	return s.setSchemaVersion()
 }
 
@@ -677,6 +849,13 @@ func (s *Store) addMissingColumns() error {
 		{"app_config", "file_naming_mode", `ALTER TABLE app_config ADD COLUMN file_naming_mode TEXT NOT NULL DEFAULT 'tweet_text'`},
 		{"app_config", "max_filename_length", `ALTER TABLE app_config ADD COLUMN max_filename_length INTEGER NOT NULL DEFAULT 120`},
 		{"app_config", "storage_type", `ALTER TABLE app_config ADD COLUMN storage_type TEXT NOT NULL DEFAULT 'local'`},
+		{"app_config", "archive_filter_json", `ALTER TABLE app_config ADD COLUMN archive_filter_json TEXT NOT NULL DEFAULT ''`},
+		{"app_config", "write_metadata_sidecar", `ALTER TABLE app_config ADD COLUMN write_metadata_sidecar BOOLEAN NOT NULL DEFAULT 0`},
+		{"app_config", "offline_thumbnails", `ALTER TABLE app_config ADD COLUMN offline_thumbnails BOOLEAN NOT NULL DEFAULT 0`},
+		{"jobs", "filter_json", `ALTER TABLE jobs ADD COLUMN filter_json TEXT NOT NULL DEFAULT ''`},
+		{"archive_schedules", "cron_expr", `ALTER TABLE archive_schedules ADD COLUMN cron_expr TEXT NOT NULL DEFAULT ''`},
+		{"archive_schedules", "timezone", `ALTER TABLE archive_schedules ADD COLUMN timezone TEXT NOT NULL DEFAULT ''`},
+		{"downloads", "starred", `ALTER TABLE downloads ADD COLUMN starred BOOLEAN NOT NULL DEFAULT 0`},
 		// 归档库按用户分组展示时用来显示头像；旧库的历史用户为空，由前端回退成首字母。
 		{"users", "avatar_url", `ALTER TABLE users ADD COLUMN avatar_url TEXT NOT NULL DEFAULT ''`},
 	}
@@ -1352,6 +1531,14 @@ func (s *Store) addMissingIndexes() error {
 	ON failed_tweets (job_id);
 	CREATE INDEX IF NOT EXISTS idx_failed_media_media_url
 	ON failed_media (media_url);
+	-- 部分索引：归一化完成后保持 0 字节，使 hasLegacyDownloadCreatedAt 常量时间返回。
+	CREATE INDEX IF NOT EXISTS idx_downloads_legacy_created_at
+	ON downloads (id)
+	WHERE created_at <> '' AND (length(created_at) <> 30 OR substr(created_at, 11, 1) <> 'T' OR substr(created_at, 30, 1) <> 'Z');
+	-- 重复哈希统计（GetStorageStats）的覆盖索引。
+	CREATE INDEX IF NOT EXISTS idx_downloads_content_hash_path
+	ON downloads (content_hash, file_path)
+	WHERE content_hash <> '' AND file_path <> '';
 	`)
 	return err
 }
@@ -1406,7 +1593,8 @@ const storedConfigQuery = `
 SELECT download_dir, max_concurrency, proxy_url, auth_token, csrf_token,
 	additional_cookies, auto_retry_failed, auto_follow_protected,
 	include_nested_tweet_media, incremental_archive,
-	file_naming_mode, max_filename_length, storage_type
+	file_naming_mode, max_filename_length, storage_type,
+	archive_filter_json, write_metadata_sidecar, offline_thumbnails
 FROM app_config WHERE id = 1`
 
 // GetStoredConfig 返回数据库中的配置，不套用环境变量。供占位符合并与 UpdateConfig 写库使用。
@@ -1511,6 +1699,13 @@ func (s *Store) updateConfig(ctx context.Context, cfg config.AppConfig, fields m
 	current = current.Normalized()
 	if fields != nil {
 		cfg = current
+		for key := range fields {
+			if strings.EqualFold(key, "archiveFilter") {
+				cfg.ArchiveFilter = nil
+				cfg.ArchiveFilterJSON = ""
+				break
+			}
+		}
 		payload, err := json.Marshal(fields)
 		if err != nil {
 			return config.AppConfig{}, ErrValidation("配置格式无效")
@@ -1558,12 +1753,14 @@ ON CONFLICT(path) DO UPDATE SET last_seen_at = excluded.last_seen_at`, clean, ti
 		id, download_dir, max_concurrency, proxy_url, auth_token, csrf_token,
 		additional_cookies, auto_retry_failed, auto_follow_protected,
 		include_nested_tweet_media, incremental_archive,
-		file_naming_mode, max_filename_length, storage_type, updated_at
+		file_naming_mode, max_filename_length, storage_type,
+		archive_filter_json, write_metadata_sidecar, offline_thumbnails, updated_at
 	) VALUES (
 		1, :download_dir, :max_concurrency, :proxy_url, :auth_token, :csrf_token,
 		:additional_cookies, :auto_retry_failed, :auto_follow_protected,
 		:include_nested_tweet_media, :incremental_archive,
-		:file_naming_mode, :max_filename_length, :storage_type, :updated_at
+		:file_naming_mode, :max_filename_length, :storage_type,
+		:archive_filter_json, :write_metadata_sidecar, :offline_thumbnails, :updated_at
 	) ON CONFLICT(id) DO UPDATE SET
 		download_dir = excluded.download_dir,
 		max_concurrency = excluded.max_concurrency,
@@ -1578,6 +1775,9 @@ ON CONFLICT(path) DO UPDATE SET last_seen_at = excluded.last_seen_at`, clean, ti
 		file_naming_mode = excluded.file_naming_mode,
 		max_filename_length = excluded.max_filename_length,
 		storage_type = excluded.storage_type,
+		archive_filter_json = excluded.archive_filter_json,
+		write_metadata_sidecar = excluded.write_metadata_sidecar,
+		offline_thumbnails = excluded.offline_thumbnails,
 		updated_at = excluded.updated_at`, map[string]any{
 		"download_dir":               cfg.DownloadDir,
 		"max_concurrency":            cfg.MaxConcurrency,
@@ -1592,6 +1792,9 @@ ON CONFLICT(path) DO UPDATE SET last_seen_at = excluded.last_seen_at`, clean, ti
 		"file_naming_mode":           cfg.FileNamingMode,
 		"max_filename_length":        cfg.MaxFilenameLength,
 		"storage_type":               cfg.StorageType,
+		"archive_filter_json":        cfg.ArchiveFilterJSON,
+		"write_metadata_sidecar":     cfg.WriteMetadataSidecar,
+		"offline_thumbnails":         cfg.OfflineThumbnails,
 		"updated_at":                 time.Now().UTC(),
 	})
 	if err != nil {
@@ -1938,10 +2141,26 @@ func (s *Store) CreateJobFromSource(ctx context.Context, kind JobKind, input str
 	return jobs[0], nil
 }
 
+func hydrateJob(job Job) Job {
+	if job.Filter == nil && strings.TrimSpace(job.FilterJSON) != "" {
+		if parsed, err := config.ParseArchiveFilterJSON(job.FilterJSON); err == nil {
+			job.Filter = parsed
+		}
+	}
+	return job
+}
+
+func hydrateJobs(jobs []Job) []Job {
+	for i := range jobs {
+		jobs[i] = hydrateJob(jobs[i])
+	}
+	return jobs
+}
+
 func (s *Store) GetJob(ctx context.Context, id int64) (Job, error) {
 	job := Job{}
 	err := s.db.GetContext(ctx, &job, `SELECT * FROM jobs WHERE id = ?`, id)
-	return job, err
+	return hydrateJob(job), err
 }
 
 func (s *Store) ListJobs(ctx context.Context, limit int) ([]Job, error) {
@@ -1950,7 +2169,7 @@ func (s *Store) ListJobs(ctx context.Context, limit int) ([]Job, error) {
 	}
 	jobs := []Job{}
 	err := s.db.SelectContext(ctx, &jobs, `SELECT * FROM jobs ORDER BY created_at DESC, id DESC LIMIT ?`, limit)
-	return jobs, err
+	return hydrateJobs(jobs), err
 }
 
 func (s *Store) ListJobsPage(ctx context.Context, limit int, offset int) ([]Job, error) {
@@ -1965,7 +2184,7 @@ func (s *Store) ListJobsPage(ctx context.Context, limit int, offset int) ([]Job,
 SELECT * FROM jobs
 ORDER BY created_at DESC, id DESC
 LIMIT ? OFFSET ?`, limit, offset)
-	return jobs, err
+	return hydrateJobs(jobs), err
 }
 
 // ListJobsPageFiltered 返回服务端筛选后的任务页，以及同一类型/关键词条件下的全量状态计数。
@@ -2014,6 +2233,7 @@ ORDER BY created_at DESC, id DESC
 LIMIT ? OFFSET ?`, append(baseArgs, limit, offset)...); err != nil {
 		return JobListPage{}, err
 	}
+	result.Items = hydrateJobs(result.Items)
 	return result, nil
 }
 
@@ -2116,7 +2336,7 @@ func (s *Store) ClaimPendingJobs(ctx context.Context, limit int) ([]Job, error) 
 			return jobs[i].ID < jobs[j].ID
 		})
 	}
-	return jobs, nil
+	return hydrateJobs(jobs), nil
 }
 
 func jobSourcePriorityOffsetNS(source JobSource) int64 {
@@ -2488,9 +2708,9 @@ SELECT kind, input FROM jobs WHERE status IN (`+activeJobStatusesSQL+`)`); err !
 
 	var query strings.Builder
 	query.WriteString(`
-INSERT INTO jobs (kind, status, input, title, progress, message, created_at, updated_at, enqueued_at, enqueue_ns, source, archive_mode, backfill, batch_size)
+INSERT INTO jobs (kind, status, input, title, progress, message, created_at, updated_at, enqueued_at, enqueue_ns, source, archive_mode, backfill, batch_size, filter_json)
 VALUES `)
-	args := make([]any, 0, len(drafts)*11)
+	args := make([]any, 0, len(drafts)*12)
 	for index, draft := range drafts {
 		if index > 0 {
 			query.WriteString(",")
@@ -2501,8 +2721,12 @@ VALUES `)
 		if draft.BatchSize < 0 || draft.BatchSize > MaxArchiveBatchSize {
 			return nil, ErrValidation(fmt.Sprintf("每轮用户数必须在 0 到 %d 之间", MaxArchiveBatchSize))
 		}
-		query.WriteString("(?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
-		args = append(args, draft.Kind, JobPending, draft.Input, draft.Title, message, now, now, now, now.UnixNano(), draft.Source.Normalized(), draft.ArchiveMode.Normalized(), draft.Backfill, draft.BatchSize)
+		filterJSON, err := config.MarshalArchiveFilter(draft.Filter)
+		if err != nil {
+			return nil, ErrValidation(err.Error())
+		}
+		query.WriteString("(?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+		args = append(args, draft.Kind, JobPending, draft.Input, draft.Title, message, now, now, now, now.UnixNano(), draft.Source.Normalized(), draft.ArchiveMode.Normalized(), draft.Backfill, draft.BatchSize, filterJSON)
 	}
 	query.WriteString(" RETURNING *")
 
@@ -2511,7 +2735,7 @@ VALUES `)
 		return nil, err
 	}
 	sort.Slice(jobs, func(i, j int) bool { return jobs[i].ID < jobs[j].ID })
-	return jobs, nil
+	return hydrateJobs(jobs), nil
 }
 
 func (s *Store) CreateArchiveSchedule(ctx context.Context, schedule ArchiveSchedule) (ArchiveSchedule, error) {
@@ -2520,13 +2744,16 @@ func (s *Store) CreateArchiveSchedule(ctx context.Context, schedule ArchiveSched
 	if err != nil {
 		return ArchiveSchedule{}, err
 	}
-	schedule.NextRunAt = nextArchiveScheduleRun(now, schedule.IntervalMinutes)
+	schedule.NextRunAt, err = nextArchiveScheduleRunFor(now, schedule)
+	if err != nil {
+		return ArchiveSchedule{}, ErrValidation(err.Error())
+	}
 	err = s.db.GetContext(ctx, &schedule, `
 INSERT INTO archive_schedules (
-	name, enabled, interval_minutes, items_json, next_run_at, last_job_ids, created_at, updated_at
-	) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+	name, enabled, interval_minutes, cron_expr, timezone, items_json, next_run_at, last_job_ids, created_at, updated_at
+	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 RETURNING *`,
-		schedule.Name, schedule.Enabled, schedule.IntervalMinutes, schedule.ItemsJSON,
+		schedule.Name, schedule.Enabled, schedule.IntervalMinutes, schedule.CronExpr, schedule.Timezone, schedule.ItemsJSON,
 		schedule.NextRunAt, "[]", now, now)
 	if err != nil {
 		return ArchiveSchedule{}, err
@@ -2539,7 +2766,7 @@ func (s *Store) UpdateArchiveSchedule(ctx context.Context, schedule ArchiveSched
 	if err != nil {
 		return ArchiveSchedule{}, err
 	}
-	// 与 UpdateConfig 同理：next_run_at 是从当前的 enabled / interval_minutes 推算出来的，
+	// 与 UpdateConfig 同理：next_run_at 是从当前的 enabled / interval_minutes / cron_expr 推算出来的，
 	// "读当前值 → 推算 → 写回"必须在一个事务里，否则两个并发编辑会各自读到旧值，
 	// 后写入的一方按过期的开关/间隔重算 next_run_at。
 	tx, err := s.db.BeginTxx(ctx, nil)
@@ -2554,11 +2781,20 @@ func (s *Store) UpdateArchiveSchedule(ctx context.Context, schedule ArchiveSched
 	}
 	now := time.Now().UTC()
 	nextRunAt := current.NextRunAt
-	if schedule.Enabled && (!current.Enabled || current.IntervalMinutes != schedule.IntervalMinutes) {
-		nextRunAt = nextArchiveScheduleRun(now, schedule.IntervalMinutes)
+	scheduleTimingChanged := current.IntervalMinutes != schedule.IntervalMinutes ||
+		current.CronExpr != schedule.CronExpr ||
+		current.Timezone != schedule.Timezone
+	if schedule.Enabled && (!current.Enabled || scheduleTimingChanged) {
+		nextRunAt, err = nextArchiveScheduleRunFor(now, schedule)
+		if err != nil {
+			return ArchiveSchedule{}, ErrValidation(err.Error())
+		}
 	}
 	if nextRunAt.IsZero() {
-		nextRunAt = nextArchiveScheduleRun(now, schedule.IntervalMinutes)
+		nextRunAt, err = nextArchiveScheduleRunFor(now, schedule)
+		if err != nil {
+			return ArchiveSchedule{}, ErrValidation(err.Error())
+		}
 	}
 	// claim_version 只在 next_run_at 真的变化时递增：编辑目标清单（间隔不变）应让调度器
 	// 手里的快照继续有效，并按库里最新的清单执行（见 TestScheduleClaimUsesItemsFromClaimTransaction）；
@@ -2572,13 +2808,15 @@ UPDATE archive_schedules SET
 	name = ?,
 	enabled = ?,
 	interval_minutes = ?,
+	cron_expr = ?,
+	timezone = ?,
 	items_json = ?,
 	next_run_at = ?,
 	claim_version = ?,
 	updated_at = ?
 WHERE id = ?
 RETURNING *`,
-		schedule.Name, schedule.Enabled, schedule.IntervalMinutes, schedule.ItemsJSON,
+		schedule.Name, schedule.Enabled, schedule.IntervalMinutes, schedule.CronExpr, schedule.Timezone, schedule.ItemsJSON,
 		nextRunAt, claimVersion, now, schedule.ID); err != nil {
 		return ArchiveSchedule{}, err
 	}
@@ -2787,7 +3025,10 @@ func (s *Store) claimArchiveScheduleJobs(ctx context.Context, snapshot ArchiveSc
 	if err != nil {
 		return nil, err
 	}
-	nextRunAt := nextArchiveScheduleRun(runAt, schedule.IntervalMinutes)
+	nextRunAt, err := nextArchiveScheduleRunFor(runAt, schedule)
+	if err != nil {
+		return nil, err
+	}
 	// 事务开头已取写锁（_txlock=immediate），SELECT 与 UPDATE 之间不会有并发写入。
 	if _, err := tx.ExecContext(ctx, `
 UPDATE archive_schedules SET
@@ -2808,7 +3049,7 @@ WHERE id = ?`,
 	}
 	drafts := make([]JobDraft, 0, len(schedule.Items))
 	for _, item := range schedule.Items {
-		drafts = append(drafts, JobDraft{Kind: item.Kind, Input: item.Input, Title: item.Title, ArchiveMode: item.ArchiveMode, Backfill: item.Backfill, BatchSize: item.BatchSize, Source: source})
+		drafts = append(drafts, JobDraft{Kind: item.Kind, Input: item.Input, Title: item.Title, ArchiveMode: item.ArchiveMode, Backfill: item.Backfill, BatchSize: item.BatchSize, Filter: item.Filter, Source: source})
 	}
 	jobs, err := s.insertJobs(ctx, tx, drafts, "定时归档排队中", runAt, true)
 	if err != nil {
@@ -2889,7 +3130,11 @@ func (s *Store) ListDownloads(ctx context.Context, limit int) ([]DownloadRecord,
 		limit = 100
 	}
 	items := []DownloadRecord{}
-	err := s.db.SelectContext(ctx, &items, `SELECT * FROM downloads ORDER BY COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ', created_at), created_at) DESC, created_at DESC, id DESC LIMIT ?`, limit)
+	query := `SELECT * FROM downloads ORDER BY created_at DESC, id DESC LIMIT ?`
+	if s.hasLegacyDownloadCreatedAt(ctx) {
+		query = `SELECT * FROM downloads ORDER BY COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ', created_at), created_at) DESC, created_at DESC, id DESC LIMIT ?`
+	}
+	err := s.db.SelectContext(ctx, &items, query, limit)
 	return items, err
 }
 
@@ -2936,10 +3181,17 @@ func (s *Store) ListLibraryDownloadsWithStatus(ctx context.Context, limit int) (
 	generation := s.libraryCacheGen.Load()
 
 	items := []DownloadRecord{}
-	err := s.db.SelectContext(ctx, &items, `
+	listQuery := `
 SELECT d.*, COALESCE(t.screen_name, '') AS user_screen_name, COALESCE(t.author_name, '') AS user_name
 FROM downloads d LEFT JOIN tweets t ON t.id = d.tweet_id
-ORDER BY COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ', d.created_at), d.created_at) DESC, d.created_at DESC, d.id DESC LIMIT ?`, limit+1)
+ORDER BY d.created_at DESC, d.id DESC LIMIT ?`
+	if s.hasLegacyDownloadCreatedAt(ctx) {
+		listQuery = `
+SELECT d.*, COALESCE(t.screen_name, '') AS user_screen_name, COALESCE(t.author_name, '') AS user_name
+FROM downloads d LEFT JOIN tweets t ON t.id = d.tweet_id
+ORDER BY COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ', d.created_at), d.created_at) DESC, d.created_at DESC, d.id DESC LIMIT ?`
+	}
+	err := s.db.SelectContext(ctx, &items, listQuery, limit+1)
 	if err != nil {
 		return nil, false, err
 	}
@@ -3204,7 +3456,7 @@ func (s *Store) cacheLibraryDownloads(items []DownloadRecord, limit int, truncat
 	s.libraryCacheMu.Unlock()
 }
 
-func (s *Store) invalidateLibraryDownloadsCache() {
+func (s *Store) clearLibraryCachesOnly() {
 	s.libraryStale.Store(false)
 	s.libraryCacheGen.Add(1)
 	s.libraryCacheMu.Lock()
@@ -3224,6 +3476,16 @@ func (s *Store) invalidateLibraryDownloadsCache() {
 	s.librarySnapMu.Unlock()
 }
 
+func (s *Store) invalidateLibraryDownloadsCache() {
+	s.clearLibraryCachesOnly()
+	s.orphanCacheMu.Lock()
+	s.orphanCacheRoot = ""
+	s.orphanCacheFiles = nil
+	s.orphanCacheAt = time.Time{}
+	s.orphanCacheOK = false
+	s.orphanCacheMu.Unlock()
+}
+
 // markLibraryDownloadsCacheStale 标记缓存待失效并推进代数。真正的清理在读取路径上执行
 // （见 invalidateStaleLibraryDownloadsCache），因此并发构造的旧快照不会覆盖新写入，
 // 下一次读取也一定会看到新数据。
@@ -3233,9 +3495,10 @@ func (s *Store) markLibraryDownloadsCacheStale() {
 }
 
 // invalidateStaleLibraryDownloadsCache 在读取路径上执行写路径推迟的失效。
+// 保留磁盘孤儿文件缓存（由 TTL 或全量失效控制），避免后台持续写入时每次翻页重走 HDD WalkDir。
 func (s *Store) invalidateStaleLibraryDownloadsCache() {
 	if s.libraryStale.Swap(false) {
-		s.invalidateLibraryDownloadsCache()
+		s.clearLibraryCachesOnly()
 	}
 }
 
@@ -3424,6 +3687,10 @@ func (s *Store) JobFiles(ctx context.Context, jobID int64) ([]DownloadRecord, []
 		CreatedAt  sql.NullTime   `db:"created_at"`
 	}
 	rows := []jobFileRow{}
+	downloadOrder := `created_at DESC, id DESC`
+	if s.hasLegacyDownloadCreatedAt(ctx) {
+		downloadOrder = `COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ', created_at), created_at) DESC, created_at DESC, id DESC`
+	}
 	// 两个明细分支各自限流，而不是给整条 UNION ALL 加一个 LIMIT：后者在下载记录超额时
 	// 会把 failed_media 整段挤掉（排序键 sort_order 让 downloads 永远排在 failed 之前）。
 	err := s.db.SelectContext(ctx, &rows, `
@@ -3433,7 +3700,7 @@ SELECT * FROM (
 			tweet_id, media_url, preview_url, file_path, bytes, NULL AS error, created_at
 		FROM downloads
 		WHERE job_id = ?
-		ORDER BY COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ', created_at), created_at) DESC, created_at DESC, id DESC
+		ORDER BY `+downloadOrder+`
 		LIMIT ?
 	)
 	UNION ALL
@@ -3505,10 +3772,14 @@ func (s *Store) ListDownloadsForJobs(ctx context.Context, jobIDs []int64) ([]Dow
 	if len(jobIDs) == 0 {
 		return []DownloadRecord{}, nil
 	}
+	orderBy := `job_id DESC, created_at DESC, id DESC`
+	if s.hasLegacyDownloadCreatedAt(ctx) {
+		orderBy = `job_id DESC, COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ', created_at), created_at) DESC, created_at DESC, id DESC`
+	}
 	query, args, err := sqlx.In(`
 SELECT * FROM downloads
 WHERE job_id IN (?)
-ORDER BY job_id DESC, COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ', created_at), created_at) DESC, created_at DESC, id DESC`, jobIDs)
+ORDER BY `+orderBy, jobIDs)
 	if err != nil {
 		return nil, err
 	}
@@ -3744,6 +4015,20 @@ ORDER BY job_id DESC, created_at DESC, id DESC`, jobIDs)
 	return items, err
 }
 
+func (s *Store) RecentAutomaticMediaRetryErrors(ctx context.Context, mediaURL string, since time.Time, limit int) ([]string, error) {
+	var messages []string
+	err := s.db.SelectContext(ctx, &messages, `
+SELECT f.error FROM failed_media f JOIN jobs j ON j.id = f.job_id
+WHERE f.media_url = ? AND f.created_at >= ? AND j.kind = ? AND j.input = ?
+ORDER BY f.id DESC LIMIT ?`, mediaURL, since.UTC(), JobKindFailedRetry, AutomaticFailedRetryInput, limit)
+	return messages, err
+}
+
+func (s *Store) DeleteUnavailableMediaIfReason(ctx context.Context, mediaURL, reason string) error {
+	_, err := s.db.ExecContext(ctx, `DELETE FROM unavailable_media WHERE media_url = ? AND error = ?`, mediaURL, reason)
+	return err
+}
+
 func (s *Store) GetUnavailableMedia(ctx context.Context, mediaURL string) (*UnavailableMedia, error) {
 	item := UnavailableMedia{}
 	err := s.db.GetContext(ctx, &item, `SELECT * FROM unavailable_media WHERE media_url = ?`, mediaURL)
@@ -3770,6 +4055,12 @@ ON CONFLICT(media_url) DO UPDATE SET
 }
 
 func (s *Store) UpsertUser(ctx context.Context, user User) (User, error) {
+	var prev struct {
+		ScreenName string `db:"screen_name"`
+		Name       string `db:"name"`
+		AvatarURL  string `db:"avatar_url"`
+	}
+	prevErr := s.db.GetContext(ctx, &prev, `SELECT screen_name, name, avatar_url FROM users WHERE id = ?`, user.ID)
 	now := time.Now().UTC()
 	err := s.db.GetContext(ctx, &user, `
 INSERT INTO users (id, screen_name, name, avatar_url, protected, friends_count, media_count, updated_at)
@@ -3787,7 +4078,11 @@ RETURNING *`,
 	if err != nil {
 		return User{}, err
 	}
-	s.invalidateLibraryDownloadsCache()
+	// 仅在新增用户或媒体库展示字段（screen_name / name / avatar_url）真正变化时才失效快照，
+	// 避免后台 following 轮询每个账号刷新计数时反复打穿媒体库缓存。
+	if prevErr != nil || prev.ScreenName != user.ScreenName || prev.Name != user.Name || prev.AvatarURL != user.AvatarURL {
+		s.markLibraryDownloadsCacheStale()
+	}
 	return user, nil
 }
 
@@ -3921,6 +4216,8 @@ func (s *Store) EnsureUserEntity(ctx context.Context, userID string, parentDir s
 	if err != nil {
 		return UserEntity{}, err
 	}
+	var prevName string
+	prevErr := s.db.GetContext(ctx, &prevName, `SELECT name FROM user_entities WHERE user_id = ? AND parent_dir = ?`, userID, parentDir)
 	now := time.Now().UTC()
 	entity := UserEntity{}
 	err = s.db.GetContext(ctx, &entity, `
@@ -3930,8 +4227,8 @@ ON CONFLICT(user_id, parent_dir) DO UPDATE SET
 	name = excluded.name,
 	updated_at = excluded.updated_at
 RETURNING *`, userID, name, parentDir, now)
-	if err == nil {
-		s.invalidateLibraryDownloadsCache()
+	if err == nil && (prevErr != nil || prevName != entity.Name) {
+		s.markLibraryDownloadsCacheStale()
 	}
 	return entity, err
 }
@@ -4396,11 +4693,22 @@ func prepareArchiveScheduleForSave(schedule ArchiveSchedule) (ArchiveSchedule, e
 	if schedule.Name == "" {
 		schedule.Name = "批量归档计划"
 	}
-	if schedule.IntervalMinutes < MinArchiveScheduleIntervalMinutes {
-		return ArchiveSchedule{}, ErrValidation(fmt.Sprintf("定时任务间隔不能小于 %d 分钟", MinArchiveScheduleIntervalMinutes))
-	}
-	if schedule.IntervalMinutes > MaxArchiveScheduleIntervalMinutes {
-		return ArchiveSchedule{}, ErrValidation(fmt.Sprintf("定时任务间隔不能超过 %d 分钟", MaxArchiveScheduleIntervalMinutes))
+	schedule.CronExpr = strings.TrimSpace(schedule.CronExpr)
+	schedule.Timezone = strings.TrimSpace(schedule.Timezone)
+	if schedule.CronExpr != "" {
+		if err := config.ValidateCron(schedule.CronExpr, schedule.Timezone); err != nil {
+			return ArchiveSchedule{}, ErrValidation(err.Error())
+		}
+		if schedule.IntervalMinutes <= 0 {
+			schedule.IntervalMinutes = 60
+		}
+	} else {
+		if schedule.IntervalMinutes < MinArchiveScheduleIntervalMinutes {
+			return ArchiveSchedule{}, ErrValidation(fmt.Sprintf("定时任务间隔不能小于 %d 分钟", MinArchiveScheduleIntervalMinutes))
+		}
+		if schedule.IntervalMinutes > MaxArchiveScheduleIntervalMinutes {
+			return ArchiveSchedule{}, ErrValidation(fmt.Sprintf("定时任务间隔不能超过 %d 分钟", MaxArchiveScheduleIntervalMinutes))
+		}
 	}
 	if len(schedule.Items) == 0 {
 		return ArchiveSchedule{}, ErrValidation("定时任务目标不能为空")
@@ -4418,13 +4726,28 @@ func prepareArchiveScheduleForSave(schedule ArchiveSchedule) (ArchiveSchedule, e
 		if item.BatchSize < 0 || item.BatchSize > MaxArchiveBatchSize {
 			return ArchiveSchedule{}, ErrValidation(fmt.Sprintf("每轮用户数必须在 0 到 %d 之间", MaxArchiveBatchSize))
 		}
+		if item.Filter != nil {
+			norm, err := item.Filter.NormalizeAndValidate()
+			if err != nil {
+				return ArchiveSchedule{}, ErrValidation(err.Error())
+			}
+			item.Filter = norm
+		}
 		item.Input = strings.TrimSpace(item.Input)
 		item.Title = strings.TrimSpace(item.Title)
-		if item.Input == "" {
-			return ArchiveSchedule{}, ErrValidation("定时任务目标不能为空")
-		}
 		switch item.Kind {
-		case JobKindUser, JobKindList, JobKindFollowing:
+		case JobKindUser, JobKindList, JobKindFollowing, JobKindSearch:
+			if item.Input == "" {
+				return ArchiveSchedule{}, ErrValidation("定时任务目标不能为空")
+			}
+		case JobKindBookmarks:
+			if item.Input == "" {
+				item.Input = "all"
+			}
+		case JobKindLikes:
+			if item.Input == "" {
+				item.Input = "self"
+			}
 		default:
 			return ArchiveSchedule{}, ErrValidation(fmt.Sprintf("定时任务不支持的目标类型: %s", item.Kind))
 		}
@@ -4491,6 +4814,18 @@ func defaultArchiveScheduleItemTitle(item ArchiveScheduleItem) string {
 		return fmt.Sprintf("列表 %s", item.Input)
 	case JobKindFollowing:
 		return fmt.Sprintf("关注 %s", displayArchiveScheduleUserInput(item.Input))
+	case JobKindBookmarks:
+		if item.Input == "" || item.Input == "all" {
+			return "书签归档"
+		}
+		return fmt.Sprintf("书签文件夹 %s", item.Input)
+	case JobKindLikes:
+		if item.Input == "" || item.Input == "self" {
+			return "点赞归档"
+		}
+		return fmt.Sprintf("点赞 %s", displayArchiveScheduleUserInput(item.Input))
+	case JobKindSearch:
+		return fmt.Sprintf("搜索 %s", item.Input)
 	default:
 		return item.Input
 	}
@@ -4509,6 +4844,13 @@ func displayArchiveScheduleUserInput(input string) string {
 
 func nextArchiveScheduleRun(now time.Time, intervalMinutes int) time.Time {
 	return now.UTC().Add(time.Duration(intervalMinutes) * time.Minute)
+}
+
+func nextArchiveScheduleRunFor(now time.Time, schedule ArchiveSchedule) (time.Time, error) {
+	if strings.TrimSpace(schedule.CronExpr) != "" {
+		return config.NextCronRun(schedule.CronExpr, schedule.Timezone, now)
+	}
+	return nextArchiveScheduleRun(now, schedule.IntervalMinutes), nil
 }
 
 func normalizeParentDir(parentDir string) (string, error) {

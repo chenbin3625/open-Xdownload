@@ -1050,6 +1050,54 @@ func TestServeDownloadPreviewServesLocalPoster(t *testing.T) {
 	}
 }
 
+func TestServeDownloadPreviewDoesNotServeVideoWithPercentAndHashInPath(t *testing.T) {
+	db, handler, root := newLibraryTestServer(t)
+	ctx := context.Background()
+
+	videoPath := filepath.Join(root, "20% off #周末.mp4")
+	if err := os.WriteFile(videoPath, []byte("video-bytes"), 0o600); err != nil {
+		t.Fatalf("write video: %v", err)
+	}
+	job, err := db.CreateJob(ctx, storage.JobKindMediaURL, "https://video.twimg.com/clip.mp4", "clip")
+	if err != nil {
+		t.Fatalf("create job: %v", err)
+	}
+	record, err := db.CreateDownload(ctx, storage.DownloadRecord{
+		JobID: job.ID, MediaURL: "https://video.twimg.com/clip.mp4", FilePath: videoPath, PreviewURL: "not-a-url",
+	})
+	if err != nil {
+		t.Fatalf("create download: %v", err)
+	}
+
+	request := newLoopbackRequest(http.MethodGet, "/api/library/downloads/"+strconv.FormatInt(record.ID, 10)+"/preview", nil)
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	if response.Code != http.StatusNotFound || strings.Contains(response.Body.String(), "video-bytes") {
+		t.Fatalf("preview for %q: status=%d body=%q", videoPath, response.Code, response.Body.String())
+	}
+}
+
+func TestIsVideoURLHandlesLocalFilenames(t *testing.T) {
+	for _, test := range []struct {
+		value string
+		want  bool
+	}{
+		{"video/20% off.mp4", true},
+		{"video/旅行 #周末.mp4", true},
+		{"video/question?answer.MP4", true},
+		{"video/not-video.mp4#poster.jpg", false},
+		{"video/plain clip.MP4", true},
+		{"video/poster.jpg", false},
+		{"https://video.twimg.com/a/b.mp4?tag=12", true},
+		{"https://pbs.twimg.com/media/a.jpg?name=small", false},
+		{"https://pbs.twimg.com/media/a.jpg#clip.mp4", false},
+	} {
+		if got := isVideoURL(test.value); got != test.want {
+			t.Fatalf("isVideoURL(%q) = %t, want %t", test.value, got, test.want)
+		}
+	}
+}
+
 func TestServeDownloadPreviewRejectsPosterSymlinkOutsideDownloadRoot(t *testing.T) {
 	store, err := storage.Open(filepath.Join(t.TempDir(), "test.db"))
 	if err != nil {

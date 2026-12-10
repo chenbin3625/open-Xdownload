@@ -604,6 +604,11 @@
   min-width: 0;
 }
 
+.settings-filter-panel {
+  grid-column: 1 / -1;
+  min-width: 0;
+}
+
 .settings-download-grid .settings-toggle-list {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));

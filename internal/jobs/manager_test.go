@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -19,6 +20,7 @@ import (
 	"github.com/chenbin3625/open-Xdownload/internal/config"
 	"github.com/chenbin3625/open-Xdownload/internal/downloader"
 	"github.com/chenbin3625/open-Xdownload/internal/filestore"
+	"github.com/chenbin3625/open-Xdownload/internal/httpx"
 	"github.com/chenbin3625/open-Xdownload/internal/parser"
 	"github.com/chenbin3625/open-Xdownload/internal/storage"
 	"github.com/chenbin3625/open-Xdownload/internal/xclient"
@@ -659,6 +661,7 @@ func TestShouldRetryMediaErrorQueuesTransientForbidden(t *testing.T) {
 		{name: "not found", err: &downloader.HTTPStatusError{StatusCode: http.StatusNotFound}, want: false},
 		{name: "gone", err: &downloader.HTTPStatusError{StatusCode: http.StatusGone}, want: false},
 		{name: "too many requests", err: &downloader.HTTPStatusError{StatusCode: http.StatusTooManyRequests}, want: true},
+		{name: "oversized media", err: fmt.Errorf("媒体文件过大: %w", httpx.ErrBodyTooLarge), want: false},
 		{name: "plain error", err: context.DeadlineExceeded, want: true},
 	}
 
@@ -2336,6 +2339,326 @@ func TestArchiveTweetsAdvancesCursorWhenFailuresAreQueued(t *testing.T) {
 	// 失败已由失败队列负责补齐，游标必须前进；否则开了增量归档也会每次全量扫描。
 	if got.LastSeenTweetID != "200" {
 		t.Fatalf("last_seen_tweet_id = %q, want 200", got.LastSeenTweetID)
+	}
+}
+
+func TestArchiveTweetsCountsPermanentlyUnavailableAsSkipped(t *testing.T) {
+	store, err := storage.Open(filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer store.Close()
+	ctx := context.Background()
+	cfg := config.AppConfig{DownloadDir: t.TempDir(), MaxFilenameLength: config.DefaultMaxFilenameLength, FileNamingMode: config.FileNamingTweetText, StorageType: config.StorageLocal}
+	job, err := store.CreateJob(ctx, storage.JobKindUser, "alice", "alice")
+	if err != nil {
+		t.Fatalf("create job: %v", err)
+	}
+	manager := NewManager(store, parser.NewService(), NewEventBus())
+	useLegacyTestDownloader(t, manager)
+	user := xclient.User{ID: "u1", Name: "Alice", ScreenName: "alice"}
+	if _, err := store.UpsertUser(ctx, storageUser(user)); err != nil {
+		t.Fatalf("upsert user: %v", err)
+	}
+	entity, dir, err := manager.ensureUserEntity(ctx, cfg, user)
+	if err != nil {
+		t.Fatalf("ensure entity: %v", err)
+	}
+	const mediaURL = "https://pbs.twimg.com/media/permanently-unavailable.jpg"
+	if err := store.UpsertUnavailableMedia(ctx, storage.UnavailableMedia{MediaURL: mediaURL, TweetID: "1", Error: "download failed: HTTP 404"}); err != nil {
+		t.Fatalf("seed unavailable media: %v", err)
+	}
+	tweets := []parser.TweetData{{ID: "1", Text: "gone", Media: []parser.Media{{Type: parser.MediaPhoto, BestURL: mediaURL}}}}
+
+	stats, err := manager.archiveTweets(ctx, ctx, job, cfg, user, entity, dir, tweets, nil)
+	if err != nil {
+		t.Fatalf("archive tweets: %v", err)
+	}
+	if stats.Failed != 0 {
+		t.Fatalf("stats.Failed = %d, want 0 for known-unavailable media", stats.Failed)
+	}
+	if stats.SkippedUnavailable != 1 {
+		t.Fatalf("stats.SkippedUnavailable = %d, want 1", stats.SkippedUnavailable)
+	}
+	queued, err := store.ListFailedTweets(ctx, 10)
+	if err != nil {
+		t.Fatalf("list failed tweets: %v", err)
+	}
+	if len(queued) != 0 {
+		t.Fatalf("failed queue = %+v, want empty", queued)
+	}
+}
+
+func TestArchiveTweetsCountsOversizedMediaAsSkipped(t *testing.T) {
+	var hits atomic.Int64
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.Header().Set("Content-Type", "video/mp4")
+		w.Header().Set("Content-Length", fmt.Sprintf("%d", int64(4<<30)+1))
+	}))
+	defer server.Close()
+
+	store, err := storage.Open(filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer store.Close()
+	ctx := context.Background()
+	cfg := config.AppConfig{DownloadDir: t.TempDir(), MaxFilenameLength: config.DefaultMaxFilenameLength, FileNamingMode: config.FileNamingTweetText, StorageType: config.StorageLocal}
+	job, err := store.CreateJob(ctx, storage.JobKindUser, "alice", "alice")
+	if err != nil {
+		t.Fatalf("create job: %v", err)
+	}
+	manager := NewManager(store, parser.NewService(), NewEventBus())
+	useLegacyTestDownloader(t, manager)
+	user := xclient.User{ID: "u1", Name: "Alice", ScreenName: "alice"}
+	if _, err := store.UpsertUser(ctx, storageUser(user)); err != nil {
+		t.Fatalf("upsert user: %v", err)
+	}
+	entity, dir, err := manager.ensureUserEntity(ctx, cfg, user)
+	if err != nil {
+		t.Fatalf("ensure entity: %v", err)
+	}
+	tweets := []parser.TweetData{{ID: "1", Text: "huge", Media: []parser.Media{{Type: parser.MediaVideo, BestURL: server.URL + "/huge.mp4"}}}}
+
+	stats, err := manager.archiveTweets(ctx, ctx, job, cfg, user, entity, dir, tweets, nil)
+	if err != nil {
+		t.Fatalf("archive tweets: %v", err)
+	}
+	if stats.Failed != 0 {
+		t.Fatalf("stats.Failed = %d, want 0 for oversized media", stats.Failed)
+	}
+	if stats.SkippedOversized != 1 {
+		t.Fatalf("stats.SkippedOversized = %d, want 1", stats.SkippedOversized)
+	}
+	if hits.Load() != 1 {
+		t.Fatalf("HTTP hits = %d, want 1", hits.Load())
+	}
+	failedMedia, err := store.ListFailedMediaForJobs(ctx, []int64{job.ID})
+	if err != nil {
+		t.Fatalf("list failed media: %v", err)
+	}
+	if len(failedMedia) != 0 {
+		t.Fatalf("failed media = %+v, want none for oversized media", failedMedia)
+	}
+	queued, err := store.ListFailedTweets(ctx, 10)
+	if err != nil {
+		t.Fatalf("list failed tweets: %v", err)
+	}
+	if len(queued) != 0 {
+		t.Fatalf("failed queue = %+v, want empty", queued)
+	}
+}
+
+func TestRetryFailedTweetsSkipsOnlyExhaustedURLsAndPreservesPartialStatus(t *testing.T) {
+	var stuckHits, recoveringHits atomic.Int64
+	var recovered atomic.Bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/stuck.mp4":
+			stuckHits.Add(1)
+			http.Error(w, "expired", http.StatusForbidden)
+		case "/recovering.png":
+			recoveringHits.Add(1)
+			if !recovered.Load() {
+				http.Error(w, "offline", http.StatusForbidden)
+				return
+			}
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = w.Write([]byte("recovered"))
+		default:
+			t.Errorf("unexpected request for %s", r.URL.Path)
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	dbPath := filepath.Join(t.TempDir(), "test.db")
+	store, err := storage.Open(dbPath)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer store.Close()
+	ctx := context.Background()
+	cfg := config.AppConfig{DownloadDir: t.TempDir(), AutoRetryFailed: true}
+	job, err := store.CreateJob(ctx, storage.JobKindFailedRetry, "automatic-failed-tweets", "retry")
+	if err != nil {
+		t.Fatalf("create job: %v", err)
+	}
+	if _, err := store.UpsertUser(ctx, storage.User{ID: "u1", ScreenName: "alice", Name: "Alice"}); err != nil {
+		t.Fatalf("upsert user: %v", err)
+	}
+	entity, err := store.EnsureUserEntity(ctx, "u1", cfg.DownloadDir, "Alice(alice)")
+	if err != nil {
+		t.Fatalf("ensure entity: %v", err)
+	}
+	mediaURL := server.URL + "/stuck.mp4"
+	recoveringURL := server.URL + "/recovering.png"
+	savedURL := server.URL + "/saved.png"
+	tweet := parser.TweetData{ID: "1", Media: []parser.Media{
+		{ID: "stuck", Type: parser.MediaVideo, BestURL: mediaURL},
+		{ID: "recovering", Type: parser.MediaPhoto, URL: recoveringURL},
+		{ID: "saved", Type: parser.MediaPhoto, URL: savedURL},
+	}}
+	if err := store.ArchiveTweet(ctx, job.ID, tweet, "partial"); err != nil {
+		t.Fatal(err)
+	}
+	savedPath := filepath.Join(cfg.DownloadDir, "saved.png")
+	if err := os.WriteFile(savedPath, []byte("saved"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.CreateDownload(ctx, storage.DownloadRecord{JobID: job.ID, TweetID: tweet.ID, MediaURL: savedURL, FilePath: savedPath, Bytes: 5}); err != nil {
+		t.Fatal(err)
+	}
+	payload, err := json.Marshal(tweet)
+	if err != nil {
+		t.Fatal(err)
+	}
+	item, err := store.CreateFailedTweet(ctx, storage.FailedTweet{JobID: job.ID, EntityID: entity.ID, TweetID: tweet.ID, Payload: string(payload), Error: "download failed: HTTP 403"})
+	if err != nil {
+		t.Fatalf("create failed tweet: %v", err)
+	}
+	db, err := sql.Open("sqlite", dbPath+"?_pragma=busy_timeout(5000)")
+	if err != nil {
+		t.Fatalf("open raw db: %v", err)
+	}
+	defer db.Close()
+	for i := 0; i < maxFailedTweetRetries-1; i++ {
+		if _, err := store.CreateFailedMedia(ctx, storage.FailedMedia{JobID: job.ID, MediaURL: mediaURL, Error: item.Error}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := db.Exec(`UPDATE failed_tweets SET retry_count = ?, next_retry_at = NULL WHERE id = ?`, maxFailedTweetRetries-1, item.ID); err != nil {
+		t.Fatalf("seed retry count: %v", err)
+	}
+
+	manager := NewManager(store, parser.NewService(), NewEventBus())
+	useLegacyTestDownloader(t, manager)
+	if retried, err := manager.retryFailedTweets(ctx, ctx, job, cfg, false); err != nil || retried != 0 {
+		t.Fatalf("retried = %d, %v; want 0, nil", retried, err)
+	}
+	if stuckHits.Load() != 1 || recoveringHits.Load() != 1 {
+		t.Fatalf("first pass requests: stuck=%d recovering=%d, want one each", stuckHits.Load(), recoveringHits.Load())
+	}
+	if archived, err := store.GetTweet(ctx, tweet.ID); err != nil || archived.MediaStatus != "partial" || len(archived.Downloads) != 1 {
+		t.Fatalf("existing download lost after first pass: %+v, %v", archived, err)
+	}
+	recovered.Store(true)
+	// 另一条推文留有同一 URL 的下载记录，但文件已被移除，不能冒充可用副本。
+	if _, err := store.CreateDownload(ctx, storage.DownloadRecord{
+		JobID: job.ID, TweetID: "older-copy", MediaURL: mediaURL, FilePath: filepath.Join(cfg.DownloadDir, "removed.mp4"),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`UPDATE failed_tweets SET next_retry_at = NULL WHERE id = ?`, item.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := manager.retryFailedTweets(ctx, ctx, job, cfg, false); err != nil {
+		t.Fatal(err)
+	}
+	if stuckHits.Load() != 1 || recoveringHits.Load() != 2 {
+		t.Fatalf("after cap: stuck=%d recovering=%d, want only recovering retried", stuckHits.Load(), recoveringHits.Load())
+	}
+	if archived, err := store.GetTweet(ctx, tweet.ID); err != nil || archived.MediaStatus != "partial" || len(archived.Downloads) != 2 {
+		t.Fatalf("after cap: %+v, %v", archived, err)
+	}
+	for _, url := range []string{recoveringURL, savedURL} {
+		if marker, err := store.GetUnavailableMedia(ctx, url); err != nil || marker != nil {
+			t.Fatalf("unexpected unavailable marker for %s: %+v, %v", url, marker, err)
+		}
+	}
+	remaining, err := store.ListFailedTweetsForRetry(ctx, 10, true)
+	if err != nil {
+		t.Fatalf("list remaining: %v", err)
+	}
+	if len(remaining) != 0 {
+		t.Fatalf("remaining failed tweets = %+v, want none", remaining)
+	}
+	unavailable, err := store.GetUnavailableMedia(ctx, mediaURL)
+	if err != nil {
+		t.Fatalf("get unavailable media: %v", err)
+	}
+	if unavailable == nil || !strings.Contains(unavailable.Error, "连续重试") {
+		t.Fatalf("unavailable media = %+v, want persistent-skip marker", unavailable)
+	}
+}
+
+func TestRetryFailedTweetsOversizedBypassesMaxAttempts(t *testing.T) {
+	var hits atomic.Int64
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.Header().Set("Content-Type", "video/mp4")
+		w.Header().Set("Content-Length", fmt.Sprintf("%d", int64(4<<30)+1))
+	}))
+	defer server.Close()
+
+	dbPath := filepath.Join(t.TempDir(), "test.db")
+	store, err := storage.Open(dbPath)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer store.Close()
+	ctx := context.Background()
+	cfg := config.AppConfig{DownloadDir: t.TempDir(), AutoRetryFailed: true}
+	job, err := store.CreateJob(ctx, storage.JobKindFailedRetry, "automatic-failed-tweets", "retry")
+	if err != nil {
+		t.Fatalf("create job: %v", err)
+	}
+	if _, err := store.UpsertUser(ctx, storage.User{ID: "u1", ScreenName: "alice", Name: "Alice"}); err != nil {
+		t.Fatalf("upsert user: %v", err)
+	}
+	entity, err := store.EnsureUserEntity(ctx, "u1", cfg.DownloadDir, "Alice(alice)")
+	if err != nil {
+		t.Fatalf("ensure entity: %v", err)
+	}
+	mediaURL := server.URL + "/huge.mp4"
+	payload := `{"id":"1","media":[{"type":"video","bestUrl":"` + mediaURL + `"}]}`
+	item, err := store.CreateFailedTweet(ctx, storage.FailedTweet{JobID: job.ID, EntityID: entity.ID, TweetID: "1", Payload: payload, Error: "媒体文件过大: 响应体超过大小上限"})
+	if err != nil {
+		t.Fatalf("create failed tweet: %v", err)
+	}
+	db, err := sql.Open("sqlite", dbPath+"?_pragma=busy_timeout(5000)")
+	if err != nil {
+		t.Fatalf("open raw db: %v", err)
+	}
+	defer db.Close()
+	if _, err := db.Exec(`UPDATE failed_tweets SET retry_count = ?, next_retry_at = NULL WHERE id = ?`, maxFailedTweetRetries+5, item.ID); err != nil {
+		t.Fatalf("seed retry count: %v", err)
+	}
+	for i := 0; i < maxFailedTweetRetries; i++ {
+		if _, err := store.CreateFailedMedia(ctx, storage.FailedMedia{JobID: job.ID, MediaURL: mediaURL, Error: item.Error}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	manager := NewManager(store, parser.NewService(), NewEventBus())
+	useLegacyTestDownloader(t, manager)
+	if retried, err := manager.retryFailedTweets(ctx, ctx, job, cfg, false); err != nil || retried != 0 {
+		t.Fatalf("retried = %d, %v; want 0, nil", retried, err)
+	}
+	if hits.Load() != 1 {
+		t.Fatalf("HTTP hits = %d, want 1", hits.Load())
+	}
+	remaining, err := store.ListFailedTweetsForRetry(ctx, 10, true)
+	if err != nil {
+		t.Fatalf("list remaining: %v", err)
+	}
+	if len(remaining) != 0 {
+		t.Fatalf("remaining failed tweets = %+v, want none", remaining)
+	}
+	unavailable, err := store.GetUnavailableMedia(ctx, mediaURL)
+	if err != nil {
+		t.Fatalf("get unavailable media: %v", err)
+	}
+	if unavailable != nil {
+		t.Fatalf("oversized media should not be blacklisted, got %+v", unavailable)
+	}
+	failedMedia, err := store.ListFailedMediaForJobs(ctx, []int64{job.ID})
+	if err != nil {
+		t.Fatalf("list failed media: %v", err)
+	}
+	if len(failedMedia) != maxFailedTweetRetries {
+		t.Fatalf("failed media count = %d, want the %d historical entries only", len(failedMedia), maxFailedTweetRetries)
 	}
 }
 
