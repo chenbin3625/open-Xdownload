@@ -15,6 +15,7 @@ import {
   List,
   Image as ImageIcon,
   PictureInPicture,
+  ScanSearch,
   Search,
   Star,
   Tag as TagIcon,
@@ -68,6 +69,7 @@ import { Pagination, Tag } from "../components/semi/data";
 import { Checkbox as ControlCheckbox, Field, SearchSelect, Select as ControlSelect } from "../components/semi/controls";
 import { toast } from "../components/semi/toast";
 import { OrganizeManagerModal, safeCollectionList, safeTagList } from "../components/organize/OrganizeManagerModal";
+import { DuplicatesDrawer } from "../components/drawers/DuplicatesDrawer";
 
 const VIDEO_EXTENSIONS = [".mp4", ".mov", ".m4v", ".webm", ".ogv"];
 const IMAGE_EXTENSIONS = [".jpg", ".jpeg", ".png", ".webp", ".avif"];
@@ -423,6 +425,7 @@ const UserCard = React.memo(function UserCard({
 });
 
 export function GalleryPage({ filter: controlledFilter, onFilterChange }: GalleryPageProps) {
+  const [duplicatesOpen, setDuplicatesOpen] = useState(false);
   useTranslation();
   const queryClient = useQueryClient();
   const [localFilter, setLocalFilter] = useState<GalleryRouteState>(defaultGalleryFilter);
@@ -908,6 +911,7 @@ export function GalleryPage({ filter: controlledFilter, onFilterChange }: Galler
           />
           {viewMode === "media" && <>
             <Button type="tertiary" icon={<FolderPlus size={16} />} onClick={() => { setOrganizeLoaded(true); setOrganizeOpen(true); }}>{t("标签与合集")}</Button>
+            <Button type="tertiary" icon={<ScanSearch size={16} />} onClick={() => setDuplicatesOpen(true)}>{t("重复媒体")}</Button>
             <RadioGroup type="button" buttonSize="middle" aria-label={t("媒体视图")} value={view} onChange={event => setView(event.target.value)} options={[{ value: "grid", label: <span title={t("网格视图")} aria-label={t("网格视图")}><LayoutGrid size={16} /></span> }, { value: "list", label: <span title={t("列表视图")} aria-label={t("列表视图")}><List size={16} /></span> }]} />
             {view === "grid" && <><label id="gallery-density-label" className="sr-only">{t("缩略图大小")}</label><Select value={density} aria-labelledby="gallery-density-label" onChange={value => setDensity(String(value))} optionList={[{ value: "standard", label: t("标准缩略图") }, { value: "compact", label: t("紧凑缩略图") }]} /><label id="gallery-fit-label" className="sr-only">{t("缩略图显示方式")}</label><Select value={thumbnailFit} aria-labelledby="gallery-fit-label" onChange={value => setThumbnailFit(value as "contain" | "cover")} optionList={[{ value: "contain", label: t("完整显示") }, { value: "cover", label: t("填充裁剪") }]} /></>}
           </>}
@@ -1434,7 +1438,6 @@ export function GalleryPage({ filter: controlledFilter, onFilterChange }: Galler
           );
         })()}
       </MediaModal>
-
       {/* 删除媒体确认弹窗 */}
       <Modal
         open={Boolean(deletingIds && deletingIds.length > 0)}
@@ -1532,6 +1535,7 @@ export function GalleryPage({ filter: controlledFilter, onFilterChange }: Galler
       </Modal>
 
       <OrganizeManagerModal open={organizeOpen} onClose={() => setOrganizeOpen(false)} />
+      <DuplicatesDrawer open={duplicatesOpen} onClose={() => setDuplicatesOpen(false)} />
     </div>
   );
 }

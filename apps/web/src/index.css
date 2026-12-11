@@ -7,6 +7,7 @@
 @import "./styles/layout.css";
 @import "./styles/tasks.css";
 @import "./styles/gallery.css";
+@import "./styles/dedup.css";
 @import "./styles/tweets.css";
 @import "./styles/settings.css";
 @import "./styles/responsive.css";

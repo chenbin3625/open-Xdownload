@@ -65,7 +65,7 @@ export const defaultJobPageSize = 10;
 export const defaultJobStatus: StatusFilterType = "all";
 export const defaultJobKind = "all";
 export const defaultJobSearch = "";
-const jobKindValues = ["all", "tweet_link", "media_url", "user", "list", "following", "bookmarks", "likes", "thread", "search", "failed_retry", "asset_migration"];
+const jobKindValues = ["all", "tweet_link", "media_url", "user", "list", "following", "bookmarks", "likes", "thread", "search", "failed_retry", "asset_migration", "media_dedup"];
 
 export const sectionRoutes: Record<SectionKey, string> = {
   overview: "/overview",

@@ -494,7 +494,7 @@ func TestMediaOnlyArchiveKeepsMediaStatusAndSupportsRetry(t *testing.T) {
 	}
 }
 
-func TestNewPolicyRelocatesExistingMediaAsset(t *testing.T) {
+func TestNewPolicyReusesExistingMediaAsset(t *testing.T) {
 	ctx := context.Background()
 	store, err := storage.Open(filepath.Join(t.TempDir(), "policy.db"))
 	if err != nil {
@@ -560,8 +560,8 @@ func TestNewPolicyRelocatesExistingMediaAsset(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if result.skipped {
-		t.Fatal("relocating an old-policy asset should create a current-policy asset")
+	if !result.skipped {
+		t.Fatal("an existing readable asset should be reused instead of relocated")
 	}
 	records, err := store.FindDownloadsByMediaKey(ctx, mediaKey, 10)
 	if err != nil {
@@ -574,19 +574,29 @@ func TestNewPolicyRelocatesExistingMediaAsset(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	newID := links[config.AssetImage]
-	if newID == "" || newID == oldAsset.ID {
-		t.Fatalf("download linked old asset: %+v", links)
+	if got := links[config.AssetImage]; got != oldAsset.ID {
+		t.Fatalf("download linked asset %q, want reused %q", got, oldAsset.ID)
 	}
-	newAsset, err := store.GetAsset(ctx, newID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if newAsset.PolicyVersion != current.Version || newAsset.TargetID != "local" {
-		t.Fatalf("new asset policy = %+v, want version %d on local", newAsset, current.Version)
+	if got, want := records[0].FilePath, filepath.Join(legacyTarget.Root, filepath.FromSlash(legacyKey)); got != want {
+		t.Fatalf("download path = %q, want reused %q", got, want)
 	}
 	if _, _, err := filestore.OpenAsset(ctx, legacyTarget, legacyKey); err != nil {
 		t.Fatalf("historical asset was lost: %v", err)
+	}
+	var currentFiles int
+	if err := filepath.WalkDir(currentRoot, func(path string, entry os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if !entry.IsDir() {
+			currentFiles++
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if currentFiles != 0 {
+		t.Fatalf("policy change created %d duplicate files, want 0", currentFiles)
 	}
 }
 
@@ -912,4 +922,149 @@ func TestMigrationCheckpointResumesAndReportsMissingSources(t *testing.T) {
 	if err != nil || len(failures) != 1 || !strings.Contains(failures[0].Error, "没有资产位置") {
 		t.Fatalf("missing source not reported or checkpoint repeated: %+v %v", failures, err)
 	}
+}
+
+func TestAssetModeReusesLegacyLocalFile(t *testing.T) {
+	ctx := context.Background()
+	store, err := storage.Open(filepath.Join(t.TempDir(), "legacy-reuse.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	legacyRoot, assetRoot := t.TempDir(), t.TempDir()
+	cfg, err := store.UpdateConfig(ctx, config.AppConfig{DownloadDir: legacyRoot, MaxConcurrency: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	document := config.DefaultStorage(assetRoot)
+	document.Enabled = true
+	document, err = store.SaveStorageDocument(ctx, document)
+	if err != nil {
+		t.Fatal(err)
+	}
+	job, err := store.CreateArchiveJob(ctx, storage.JobDraft{Kind: storage.JobKindUser, Input: "author", ArchiveMode: storage.ArchiveBoth})
+	if err != nil {
+		t.Fatal(err)
+	}
+	data := archiveTestPNG(t)
+	legacyPath := filepath.Join(legacyRoot, "author", "legacy.png")
+	if err := os.MkdirAll(filepath.Dir(legacyPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(legacyPath, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	mediaURL := "https://pbs.twimg.com/media/legacy-media.png"
+	if _, err := store.CreateDownload(ctx, storage.DownloadRecord{JobID: job.ID, TweetID: "tweet-legacy", MediaURL: mediaURL, FilePath: legacyPath, Bytes: int64(len(data))}); err != nil {
+		t.Fatal(err)
+	}
+	manager := NewManager(store, parser.NewService(), NewEventBus())
+	// 复用已有本地文件时不允许访问网络：任何下载尝试都会失败。
+	manager.downloader = downloader.NewWithAllowedHostForTest(func(string) bool { return false })
+	result, err := manager.downloadAssetMedia(ctx, ctx, job, cfg, document, mediaURL, "tweet-retweet", true, time.Now().UTC())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !result.skipped {
+		t.Fatal("legacy local file should be reused without downloading")
+	}
+	record, err := store.GetDownloadByTweetMedia(ctx, "tweet-retweet", mediaURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if record == nil || filepath.Clean(record.FilePath) != filepath.Clean(legacyPath) {
+		t.Fatalf("new record path = %+v, want %q", record, legacyPath)
+	}
+	if record.Bytes != int64(len(data)) {
+		t.Fatalf("record bytes = %d, want %d", record.Bytes, len(data))
+	}
+	if files := countRegularFiles(t, assetRoot); files != 0 {
+		t.Fatalf("asset storage contains %d files, want 0", files)
+	}
+}
+
+func TestAssetModeReusesIdenticalLegacyContent(t *testing.T) {
+	ctx := context.Background()
+	store, err := storage.Open(filepath.Join(t.TempDir(), "content-reuse.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	legacyRoot, assetRoot := t.TempDir(), t.TempDir()
+	cfg, err := store.UpdateConfig(ctx, config.AppConfig{DownloadDir: legacyRoot, MaxConcurrency: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	document := config.DefaultStorage(assetRoot)
+	document.Enabled = true
+	document, err = store.SaveStorageDocument(ctx, document)
+	if err != nil {
+		t.Fatal(err)
+	}
+	job, err := store.CreateArchiveJob(ctx, storage.JobDraft{Kind: storage.JobKindUser, Input: "author", ArchiveMode: storage.ArchiveBoth})
+	if err != nil {
+		t.Fatal(err)
+	}
+	data := archiveTestPNG(t)
+	legacyPath := filepath.Join(legacyRoot, "author", "same-content.png")
+	if err := os.MkdirAll(filepath.Dir(legacyPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(legacyPath, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	hash, err := hashDedupFile(ctx, legacyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 历史记录用另一个媒体 URL，但内容完全相同：下载后应按 content_hash 复用文件。
+	if _, err := store.CreateDownload(ctx, storage.DownloadRecord{JobID: job.ID, TweetID: "tweet-old", MediaURL: "https://pbs.twimg.com/media/other.png", FilePath: legacyPath, Bytes: int64(len(data)), ContentHash: hash}); err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "image/png")
+		_, _ = w.Write(data)
+	}))
+	defer server.Close()
+	manager := NewManager(store, parser.NewService(), NewEventBus())
+	useTestDownloader(t, manager)
+	mediaURL := server.URL + "/photo.png"
+	result, err := manager.downloadAssetMedia(ctx, ctx, job, cfg, document, mediaURL, "tweet-new", true, time.Now().UTC())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.skipped {
+		t.Fatal("new media should be downloaded once before content-hash reuse")
+	}
+	record, err := store.GetDownloadByTweetMedia(ctx, "tweet-new", mediaURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if record == nil || filepath.Clean(record.FilePath) != filepath.Clean(legacyPath) {
+		t.Fatalf("record path = %+v, want reused %q", record, legacyPath)
+	}
+	if record.ContentHash != hash {
+		t.Fatalf("record hash = %q, want %q", record.ContentHash, hash)
+	}
+	if files := countRegularFiles(t, assetRoot); files != 0 {
+		t.Fatalf("asset storage contains %d files, want 0", files)
+	}
+}
+
+func countRegularFiles(t *testing.T, root string) int {
+	t.Helper()
+	count := 0
+	err := filepath.WalkDir(root, func(path string, entry os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if !entry.IsDir() {
+			count++
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return count
 }

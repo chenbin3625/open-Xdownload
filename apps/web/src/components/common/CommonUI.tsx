@@ -1,5 +1,5 @@
 import i18n, { t, useTranslation } from "../../lib/i18n";
-import { Bookmark, Check, Copy, FolderSync, Heart, HelpCircle, Image as ImageIcon, Link as LinkIcon, List as ListIcon, MessageSquareText, RotateCcw, Search, User, UserPlus, type LucideIcon } from "lucide-react";
+import { Bookmark, Check, Copy, FolderSync, Heart, HelpCircle, Image as ImageIcon, Link as LinkIcon, List as ListIcon, MessageSquareText, RotateCcw, ScanSearch, Search, User, UserPlus, type LucideIcon } from "lucide-react";
 import React, { useEffect, useRef, useState } from "react";
 import type { JobKind } from "../../lib/api";
 import { cn } from "../../lib/cn";
@@ -311,6 +311,7 @@ const jobKindIcons: Record<string, LucideIcon> = {
   search: Search,
   failed_retry: RotateCcw,
   asset_migration: FolderSync,
+  media_dedup: ScanSearch,
 };
 
 /** 任务类型图标：与「新建任务」各归档入口保持同一套视觉语言。 */
@@ -332,6 +333,7 @@ export function kindLabel(kind: JobKind) {
     search: t("搜索归档"),
     failed_retry: t("失败重试"),
     asset_migration: t("storage.migrationJob"),
+    media_dedup: t("媒体去重"),
   };
   return labels[kind] ?? t("未知类型");
 }

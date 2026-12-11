@@ -818,7 +818,7 @@ func init() {
 		";job_checkpoints(", ";job_checkpoint_tasks(job_id,payload,updated_at);job_checkpoints(", 1)
 
 	// v15 新增 FTS5、互动指标与星标、过滤规则、Cron 定时、个人 API Token、Webhook、标签/合集与头像缓存。
-	schemaColumnsForVersion[15] = "api_tokens(created_at,expires_at,id,last_used_at,name,scopes,token_hash,token_prefix);" +
+	v15 := "api_tokens(created_at,expires_at,id,last_used_at,name,scopes,token_hash,token_prefix);" +
 		"app_account(id,password_hash,session_key,username);" +
 		"app_config(additional_cookies,archive_filter_json,auth_token,auto_follow_protected,auto_retry_failed,csrf_token,download_dir,file_naming_mode,id,include_nested_tweet_media,incremental_archive,max_concurrency,max_filename_length,offline_thumbnails,proxy_url,storage_type,updated_at,write_metadata_sidecar);" +
 		"app_sessions(created_at,expires_at,last_seen_at,token_hash);" +
@@ -868,6 +868,17 @@ func init() {
 		"x_account_locks(account_id,queue,reason,until);" +
 		"x_account_stats(account_id,day,queue,requests);" +
 		"x_accounts(active,auth_token,created_at,ct0,error_msg,extra_cookies,id,is_primary,last_used,proxy,screen_name,source,updated_at,user_agent,verified_at)"
+	schemaColumnsForVersion[15] = v15
+
+	// v16 在 v15 基础上新增媒体库去重的扫描、候选、分组、成员与哈希缓存表。
+	schemaColumnsForVersion[16] = strings.Replace(v15,
+		"media_context(media_key,payload,position,tweet_id);",
+		"media_context(media_key,payload,position,tweet_id);"+
+			"media_dedup_candidates(hash,job_id,mod_ns,path,size);"+
+			"media_dedup_files(aliases,asset_refs,download_refs,group_id,id,mod_ns,path,sample_download_id,sample_tweet_id,sample_username,size,spellings,status);"+
+			"media_dedup_groups(created_at,error,file_count,freed_bytes,hash,id,job_id,keep_path,kind,reclaimable_bytes,size,status);"+
+			"media_dedup_scans(candidates,duplicate_files,error,files,finished_at,freed_bytes,groups,job_id,phase,reclaimable_bytes,roots,started_at,status);"+
+			"media_file_hashes(checked_at,hash,mod_ns,path,size);", 1)
 }
 
 func TestSchemaVersionMatchesTableColumns(t *testing.T) {

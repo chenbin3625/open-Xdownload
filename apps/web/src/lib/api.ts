@@ -21,7 +21,8 @@ export type JobKind =
   | "thread"
   | "search"
   | "failed_retry"
-  | "asset_migration";
+  | "asset_migration"
+  | "media_dedup";
 
 export type ArchiveMode = "tweets" | "media" | "both";
 export type AssetKind = "image" | "video" | "thumbnail" | "video_cover";
@@ -551,6 +552,72 @@ export interface LibraryDownloadsPage {
   truncated: boolean;
 }
 
+export type DedupStrategy = "referenced" | "oldest" | "newest" | "shortest" | "manual";
+export type DedupGroupStatus = "pending" | "planned" | "resolved" | "skipped" | "failed";
+export type DedupFileStatus = "present" | "kept" | "deleted" | "skipped" | "delete_failed";
+
+export interface DuplicateFile {
+  id: number;
+  path: string;
+  size: number;
+  modNs: number;
+  downloadRefs: number;
+  assetRefs: number;
+  sampleDownloadId?: number;
+  sampleTweetId?: string;
+  sampleUsername?: string;
+  status: DedupFileStatus;
+  fileUrl: string;
+  previewUrl: string;
+}
+
+export interface DuplicateGroup {
+  id: number;
+  scanId: number;
+  hash: string;
+  size: number;
+  kind: "image" | "video" | "gif";
+  fileCount: number;
+  reclaimableBytes: number;
+  status: DedupGroupStatus;
+  keepPath: string;
+  freedBytes: number;
+  error: string;
+  files: DuplicateFile[];
+}
+
+export interface DedupScan {
+  jobId: number;
+  status: "running" | "completed" | "failed" | "canceled";
+  phase: "listing" | "hashing" | "grouping" | "done";
+  roots: string[];
+  files: number;
+  candidates: number;
+  groups: number;
+  duplicateFiles: number;
+  reclaimableBytes: number;
+  freedBytes: number;
+  startedAt: string;
+  finishedAt?: string;
+  error: string;
+}
+
+export interface DuplicateList {
+  scan: DedupScan | null;
+  groups: DuplicateGroup[];
+  total: number;
+  page: number;
+  pageSize: number;
+  counts: Partial<Record<DedupGroupStatus, number>>;
+}
+
+export interface DedupCleanupResult {
+  job: Job;
+  groups: number;
+  reclaimableBytes: number;
+}
+
+export const duplicateListQueryRoot = ["library-duplicates"] as const;
 export const jobFilesQueryRoot = ["job-files"] as const;
 export const jobsQueryRoot = ["jobs"] as const;
 export const dashboardMetaQueryRoot = ["dashboard-meta"] as const;
@@ -818,6 +885,34 @@ export const getLibraryDownloadsPage = (
   });
 };
 
+
+export const getDuplicates = (
+  options: { page: number; pageSize: number; scanId?: number; status?: "open" | "all" },
+  signal?: AbortSignal,
+) => {
+  const params = new URLSearchParams({
+    page: String(options.page),
+    pageSize: String(options.pageSize),
+  });
+  if (options.scanId) params.set("scanId", String(options.scanId));
+  if (options.status === "all") params.set("status", "all");
+  return api<DuplicateList>(`/api/library/duplicates?${params}`, { signal, timeoutMs: LONG_TIMEOUT_MS });
+};
+
+export const startDuplicateScan = () =>
+  api<Job>("/api/library/duplicates/scan", { method: "POST", body: "{}", timeoutMs: LONG_TIMEOUT_MS });
+
+export const cleanDuplicates = (payload: {
+  scanId: number;
+  strategy: DedupStrategy;
+  groupIds: number[];
+  keep?: Record<string, string>;
+}) =>
+  api<DedupCleanupResult>("/api/library/duplicates/clean", {
+    method: "POST",
+    body: JSON.stringify(payload),
+    timeoutMs: LONG_TIMEOUT_MS,
+  });
 
 export const getDashboardMeta = (signal?: AbortSignal) => api<DashboardMeta>("/api/dashboard/meta", { signal });
 

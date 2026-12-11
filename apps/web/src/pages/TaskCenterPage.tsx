@@ -85,6 +85,7 @@ const jobKindFilterValues = [
   "failed_retry",
   "media_url",
   "asset_migration",
+  "media_dedup",
 ] as const;
 
 function jobKindAvatarColor(kind: Job["kind"]) {

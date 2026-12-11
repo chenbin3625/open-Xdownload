@@ -33,6 +33,7 @@ const (
 	JobKindSearch         JobKind = "search"
 	JobKindFailedRetry    JobKind = "failed_retry"
 	JobKindAssetMigration JobKind = "asset_migration"
+	JobKindMediaDedup     JobKind = "media_dedup"
 )
 
 // JobSource 标记任务的来源，用于排队公平性：手动任务更快响应，后台任务仍通过

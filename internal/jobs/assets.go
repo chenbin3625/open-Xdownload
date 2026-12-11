@@ -213,6 +213,181 @@ func (m *Manager) saveAsset(ctx, saveCtx context.Context, document config.Storag
 	return created, nil
 }
 
+// reusableMedia 表示一个已经存在于磁盘（或对象存储）上的副本。新的下载记录可以直接
+// 指向它，不再下载、也不再写入第二份文件。
+type reusableMedia struct {
+	asset *storage.Asset
+	path  string
+	size  int64
+	hash  string
+}
+
+// assetAvailable 检查资产指向的字节仍然可读。资产可能因为手工删除文件、目标下线而失效，
+// 此时必须重新下载，而不是把记录指向空位置。
+func (m *Manager) assetAvailable(ctx context.Context, asset storage.Asset) bool {
+	document, err := m.store.GetStorageVersion(ctx, asset.PolicyVersion)
+	if err != nil {
+		return false
+	}
+	for _, target := range document.Targets {
+		if target.ID == asset.TargetID && target.Version == asset.TargetVersion {
+			file, _, err := filestore.OpenAsset(ctx, target, asset.Key)
+			if err != nil {
+				return false
+			}
+			file.Close()
+			return true
+		}
+	}
+	return false
+}
+
+// findReusableMedia 按媒体身份查找已有副本。它覆盖两类历史数据：
+//   - 资产模式下已下载、但 media_assets 映射丢失的记录（download_assets 仍在）；
+//   - 启用资产存储之前用本地模式下载的文件（没有资产行，只有 downloads.file_path）。
+func (m *Manager) findReusableMedia(ctx, saveCtx context.Context, key string, kind config.AssetKind) (*reusableMedia, error) {
+	key = strings.TrimSpace(key)
+	if key == "" {
+		return nil, nil
+	}
+	for offset := 0; ; offset += storage.MaxMediaCopyLookup {
+		copies, err := m.store.FindDownloadsByMediaKeyPage(saveCtx, key, storage.MaxMediaCopyLookup, offset)
+		if err != nil {
+			return nil, err
+		}
+		for _, copy := range copies {
+			links, err := m.store.DownloadAssets(saveCtx, copy.ID)
+			if err != nil {
+				return nil, err
+			}
+			if id := links[kind]; id != "" {
+				asset, err := m.store.GetAsset(saveCtx, id)
+				if err == nil && m.assetAvailable(ctx, asset) {
+					return &reusableMedia{asset: &asset, size: asset.Size, hash: asset.ContentHash}, nil
+				}
+			}
+			path := strings.TrimSpace(copy.FilePath)
+			if id := assetIDFromPath(path); id != "" {
+				asset, err := m.store.GetAsset(saveCtx, id)
+				if err == nil && m.assetAvailable(ctx, asset) {
+					return &reusableMedia{asset: &asset, size: asset.Size, hash: asset.ContentHash}, nil
+				}
+				continue
+			}
+			archived, size, err := archivedFileState(path)
+			if err != nil {
+				return nil, err
+			}
+			if !archived {
+				continue
+			}
+			return &reusableMedia{path: filepath.Clean(path), size: size, hash: copy.ContentHash}, nil
+		}
+		if len(copies) < storage.MaxMediaCopyLookup {
+			return nil, nil
+		}
+	}
+}
+
+// assetIDFromPath 解析 "asset:<id>/<filename>" 形式的记录路径。
+func assetIDFromPath(path string) string {
+	rest, ok := strings.CutPrefix(strings.TrimSpace(path), "asset:")
+	if !ok {
+		return ""
+	}
+	if slash := strings.IndexByte(rest, '/'); slash >= 0 {
+		rest = rest[:slash]
+	}
+	return rest
+}
+
+// findReusableAssetByHash 查找内容相同且仍可读的资产，不限制存储策略版本与目标。
+// 同一张图片以不同媒体 ID 再次出现时，复用已有资产即可，不必再落盘第二份。
+func (m *Manager) findReusableAssetByHash(ctx, saveCtx context.Context, hash string, kind config.AssetKind) (*storage.Asset, error) {
+	hash = strings.TrimSpace(hash)
+	if hash == "" {
+		return nil, nil
+	}
+	assets, err := m.store.FindAssetsByHash(saveCtx, hash, kind)
+	if err != nil {
+		return nil, err
+	}
+	for i := range assets {
+		if m.assetAvailable(ctx, assets[i]) {
+			return &assets[i], nil
+		}
+	}
+	return nil, nil
+}
+
+// findReusableFileByHash 查找内容相同的历史本地文件。资产存储启用前的下载记录没有
+// 资产行，只能按 downloads.file_path 复用；返回空路径表示没有可用副本。
+func (m *Manager) findReusableFileByHash(ctx, saveCtx context.Context, hash, source string) (string, int64, error) {
+	hash = strings.TrimSpace(hash)
+	if hash == "" {
+		return "", 0, nil
+	}
+	source = filepath.Clean(source)
+	for offset := 0; ; offset += storage.MaxMediaCopyLookup {
+		copies, err := m.store.FindDownloadsByContentHashPage(saveCtx, hash, storage.MaxMediaCopyLookup, offset)
+		if err != nil {
+			return "", 0, err
+		}
+		for _, copy := range copies {
+			path := strings.TrimSpace(copy.FilePath)
+			if path == "" || assetIDFromPath(path) != "" || filepath.Clean(path) == source {
+				continue
+			}
+			archived, size, err := archivedFileState(path)
+			if err != nil {
+				return "", 0, err
+			}
+			if !archived {
+				continue
+			}
+			return filepath.Clean(path), size, nil
+		}
+		if len(copies) < storage.MaxMediaCopyLookup {
+			return "", 0, nil
+		}
+	}
+}
+
+// recordReusedPath 让新的下载记录直接指向已有的本地文件，避免下载或再存一份。
+// 已有记录的文件仍在时保持原记录不变，避免重复记录打乱媒体库的展示顺序。
+func (m *Manager) recordReusedPath(ctx, saveCtx context.Context, job storage.Job, cfg config.AppConfig, existing *storage.DownloadRecord, filePath string, size int64, contentHash, mediaURL, tweetID, preview string, photo, skipped bool) (mediaDownloadResult, error) {
+	if existing != nil {
+		if archived, _, err := archivedFileState(existing.FilePath); err != nil {
+			return mediaDownloadResult{}, err
+		} else if archived {
+			if !photo {
+				if localStore, storeErr := filestore.New(cfg); storeErr == nil {
+					m.ensureVideoPoster(ctx, cfg, localStore, existing, preview)
+				}
+			}
+			return mediaDownloadResult{skipped: true}, nil
+		}
+	}
+	record, err := m.store.CreateDownload(saveCtx, storage.DownloadRecord{
+		JobID:       job.ID,
+		TweetID:     tweetID,
+		MediaURL:    mediaURL,
+		ContentHash: contentHash,
+		PreviewURL:  preview,
+		FilePath:    filepath.Clean(filePath),
+		Bytes:       size,
+	})
+	if err != nil {
+		return mediaDownloadResult{}, err
+	}
+	if !photo {
+		if localStore, storeErr := filestore.New(cfg); storeErr == nil {
+			m.ensureVideoPoster(ctx, cfg, localStore, &record, preview)
+		}
+	}
+	return mediaDownloadResult{skipped: skipped}, nil
+}
+
 func (m *Manager) downloadAssetMedia(ctx, saveCtx context.Context, job storage.Job, cfg config.AppConfig, document config.StorageDocument, mediaURL, tweetID string, photo bool, published time.Time, previewURLs ...string) (mediaDownloadResult, error) {
 	return m.downloadMediaWithContext(ctx, saveCtx, job, cfg, mediaDownloadOptions{document: &document}, mediaURL, tweetID, "", "", photo, published, previewURLs...)
 }
@@ -250,11 +425,32 @@ func (m *Manager) downloadAssetMediaWithTweet(ctx, saveCtx context.Context, job 
 	if media.ID == "" {
 		media.ID = key
 	}
-	asset, err := m.store.GetMediaAsset(saveCtx, key, kind)
+	// 先按媒体身份找现有副本，再按 media_assets 找资产。这样无论记录来自资产模式
+	// 还是升级前的本地模式，只要字节还在，就不会重复下载或重复存储。
+	reuse, err := m.findReusableMedia(ctx, saveCtx, key, kind)
 	if err != nil {
 		return mediaDownloadResult{}, err
 	}
+	if reuse == nil {
+		if found, err := m.store.GetMediaAsset(saveCtx, key, kind); err != nil {
+			return mediaDownloadResult{}, err
+		} else if found != nil && m.assetAvailable(ctx, *found) {
+			reuse = &reusableMedia{asset: found, size: found.Size, hash: found.ContentHash}
+		}
+	}
+	preview := ""
+	if len(previewURLs) > 0 {
+		preview = previewURLs[0]
+	}
+	// 旧本地模式文件没有资产行：直接复用文件路径登记下载记录。
+	if reuse != nil && reuse.asset == nil {
+		return m.recordReusedPath(ctx, saveCtx, job, cfg, existing, reuse.path, reuse.size, reuse.hash, mediaURL, tweetID, preview, photo, true)
+	}
 
+	var asset *storage.Asset
+	if reuse != nil {
+		asset = reuse.asset
+	}
 	var tempDir string
 	defer func() {
 		if tempDir != "" {
@@ -306,41 +502,16 @@ func (m *Manager) downloadAssetMediaWithTweet(ctx, saveCtx context.Context, job 
 		if !found {
 			asset = nil
 			skipped = false
-		} else if asset.PolicyVersion != document.Version {
-			// A new job freezes the current policy. Reuse the old bytes as
-			// the source, but create a policy-versioned asset at the new
-			// target/key instead of linking the historical asset directly.
-			skipped = false
-			dir, dirErr := ensureTempDir()
-			if dirErr != nil {
-				return mediaDownloadResult{}, dirErr
-			}
-			source, err = m.copyAssetToTemp(ctx, *asset, dir)
-			if err != nil {
-				if ctx.Err() != nil {
-					return mediaDownloadResult{}, ctx.Err()
-				}
-				if !isAssetNotExistError(err) && !errors.Is(err, errStorageTargetNotFound) {
-					return mediaDownloadResult{}, err
-				}
-				source = assetInput{}
-			} else {
-				source.tempOwned = true
+		} else if file, _, openErr := filestore.OpenAsset(ctx, target, asset.Key); openErr != nil {
+			if !isAssetNotExistError(openErr) {
+				return mediaDownloadResult{}, openErr
 			}
 			asset = nil
+			skipped = false
 		} else {
-			file, _, openErr := filestore.OpenAsset(ctx, target, asset.Key)
-			if openErr != nil {
-				if !isAssetNotExistError(openErr) {
-					return mediaDownloadResult{}, openErr
-				}
-				asset = nil
-				skipped = false
-			} else {
-				file.Close()
-				resolvedDoc = prior
-				hasResolvedDoc = true
-			}
+			file.Close()
+			resolvedDoc = prior
+			hasResolvedDoc = true
 		}
 	}
 	if asset == nil {
@@ -379,18 +550,34 @@ func (m *Manager) downloadAssetMediaWithTweet(ctx, saveCtx context.Context, job 
 				return mediaDownloadResult{skipped: true}, nil
 			}
 		}
-		created, err := m.saveAsset(ctx, saveCtx, document, kind, tweet, media, index, source)
-		if err != nil {
-			return mediaDownloadResult{}, err
+		// 同一内容已存在（跨存储策略版本的资产或旧本地文件）时不再落盘第二份。
+		reusedAsset, reuseErr := m.findReusableAssetByHash(ctx, saveCtx, source.hash, kind)
+		if reuseErr != nil {
+			return mediaDownloadResult{}, reuseErr
 		}
-		asset = &created
-		if err := m.store.SetMediaAsset(saveCtx, storage.MediaAsset{MediaKey: key, Kind: kind, AssetID: asset.ID, Status: "ready", JobID: job.ID}); err != nil {
-			return mediaDownloadResult{}, err
+		if reusedAsset != nil {
+			asset = reusedAsset
+			skipped = true
+		} else if source.path != "" {
+			path, size, fileErr := m.findReusableFileByHash(ctx, saveCtx, source.hash, source.path)
+			if fileErr != nil {
+				return mediaDownloadResult{}, fileErr
+			}
+			if path != "" {
+				return m.recordReusedPath(ctx, saveCtx, job, cfg, existing, path, size, source.hash, mediaURL, tweetID, preview, photo, false)
+			}
+		}
+		if asset == nil {
+			created, err := m.saveAsset(ctx, saveCtx, document, kind, tweet, media, index, source)
+			if err != nil {
+				return mediaDownloadResult{}, err
+			}
+			asset = &created
 		}
 	}
-	var preview string
-	if len(previewURLs) > 0 {
-		preview = previewURLs[0]
+	// 补写 media_assets 映射：一次性覆盖媒体身份查找的旧路径，后续归档直接命中。
+	if err := m.store.SetMediaAsset(saveCtx, storage.MediaAsset{MediaKey: key, Kind: kind, AssetID: asset.ID, Status: "ready", JobID: job.ID}); err != nil {
+		return mediaDownloadResult{}, err
 	}
 	filePath := "asset:" + asset.ID + "/" + path.Base(asset.Key)
 	isLocalTarget := false

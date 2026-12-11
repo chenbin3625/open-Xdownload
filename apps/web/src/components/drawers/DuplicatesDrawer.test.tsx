@@ -1,0 +1,137 @@
+// @vitest-environment jsdom
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { cleanup, render, screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import React from "react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import * as api from "../../lib/api";
+import { TooltipProvider } from "../semi";
+import { DuplicatesDrawer } from "./DuplicatesDrawer";
+
+vi.mock("../../lib/api", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../../lib/api")>();
+  return {
+    ...actual,
+    getDuplicates: vi.fn(),
+    startDuplicateScan: vi.fn(),
+    cleanDuplicates: vi.fn(),
+  };
+});
+
+const list: api.DuplicateList = {
+  scan: {
+    jobId: 7,
+    status: "completed",
+    phase: "done",
+    roots: ["/media"],
+    files: 3,
+    candidates: 2,
+    groups: 1,
+    duplicateFiles: 2,
+    reclaimableBytes: 1024,
+    freedBytes: 0,
+    startedAt: "2026-11-17T10:00:00Z",
+    error: "",
+  },
+  groups: [{
+    id: 11,
+    scanId: 7,
+    hash: "hash",
+    size: 1024,
+    kind: "image",
+    fileCount: 2,
+    reclaimableBytes: 1024,
+    status: "pending",
+    keepPath: "",
+    freedBytes: 0,
+    error: "",
+    files: [
+      {
+        id: 1,
+        path: "/media/a.png",
+        size: 1024,
+        modNs: 1,
+        downloadRefs: 2,
+        assetRefs: 1,
+        sampleDownloadId: 1,
+        sampleTweetId: "tweet-1",
+        sampleUsername: "alice",
+        status: "present",
+        fileUrl: "/file?a",
+        previewUrl: "/file?a",
+      },
+      {
+        id: 2,
+        path: "/media/b.png",
+        size: 1024,
+        modNs: 2,
+        downloadRefs: 0,
+        assetRefs: 0,
+        status: "present",
+        fileUrl: "/file?b",
+        previewUrl: "/file?b",
+      },
+    ],
+  }],
+  total: 1,
+  page: 1,
+  pageSize: 20,
+  counts: { pending: 1 },
+};
+
+function renderDrawer() {
+  const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } });
+  return render(
+    <QueryClientProvider client={queryClient}>
+      <TooltipProvider>
+        <DuplicatesDrawer open onClose={() => {}} />
+      </TooltipProvider>
+    </QueryClientProvider>,
+  );
+}
+
+describe("DuplicatesDrawer", () => {
+  beforeEach(() => {
+    vi.mocked(api.getDuplicates).mockResolvedValue(list);
+    vi.mocked(api.startDuplicateScan).mockResolvedValue({ id: 8 } as api.Job);
+    vi.mocked(api.cleanDuplicates).mockResolvedValue({ job: { id: 9 } as api.Job, groups: 1, reclaimableBytes: 1024 });
+  });
+
+  afterEach(() => {
+    cleanup();
+    vi.clearAllMocks();
+  });
+
+  it("lists duplicate groups and predicts the kept file", async () => {
+    renderDrawer();
+    expect(await screen.findByText("/media/a.png")).toBeTruthy();
+    expect(screen.getByText("/media/b.png")).toBeTruthy();
+    expect(screen.getByText("2 个相同文件")).toBeTruthy();
+    expect(screen.getByText("@alice")).toBeTruthy();
+    // 引用数更多的 a.png 是默认保留项。
+    const keepLabels = screen.getAllByText("将保留");
+    expect(keepLabels).toHaveLength(1);
+    expect(keepLabels[0].closest("li")?.textContent).toContain("/media/a.png");
+    expect(screen.getByText("已选 1 组，可释放 1.0 KB")).toBeTruthy();
+  });
+
+  it("starts a scan from the toolbar", async () => {
+    renderDrawer();
+    await screen.findByText("/media/a.png");
+    await userEvent.click(screen.getByRole("button", { name: "重新扫描" }));
+    await waitFor(() => expect(api.startDuplicateScan).toHaveBeenCalledTimes(1));
+  });
+
+  it("submits selected groups for cleanup", async () => {
+    renderDrawer();
+    await screen.findByText("/media/a.png");
+    await userEvent.click(screen.getByRole("button", { name: "清理选中分组" }));
+    const confirm = await screen.findByRole("button", { name: "确认清理" });
+    await userEvent.click(confirm);
+    await waitFor(() => expect(api.cleanDuplicates).toHaveBeenCalledWith(expect.objectContaining({
+      scanId: 7,
+      strategy: "referenced",
+      groupIds: [11],
+    })));
+  });
+});

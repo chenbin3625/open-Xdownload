@@ -159,6 +159,9 @@ func (s *Server) Routes() http.Handler {
 	read("/api/library/downloads/{id}/file", s.serveDownloadFile)
 	read("/api/library/downloads/{id}/preview", s.serveDownloadPreview)
 	read("/api/library/file", s.serveLibraryFile)
+	read("/api/library/duplicates", s.listDuplicates)
+	r.Post("/api/library/duplicates/scan", s.scanDuplicates)
+	r.Post("/api/library/duplicates/clean", s.cleanDuplicates)
 	read("/api/logs", s.listFailedMedia)
 	read("/api/failed-tweets", s.listFailedTweets)
 	r.Post("/api/failed-tweets/retry", s.retryFailedTweets)
@@ -1036,7 +1039,7 @@ func (s *Server) listJobs(w http.ResponseWriter, r *http.Request) {
 		switch storage.JobKind(kindValue) {
 		case storage.JobKindTweetLink, storage.JobKindMediaURL, storage.JobKindUser, storage.JobKindList, storage.JobKindFollowing,
 			storage.JobKindBookmarks, storage.JobKindLikes, storage.JobKindThread, storage.JobKindSearch,
-			storage.JobKindFailedRetry, storage.JobKindAssetMigration:
+			storage.JobKindFailedRetry, storage.JobKindAssetMigration, storage.JobKindMediaDedup:
 		default:
 			writeError(w, http.StatusBadRequest, storage.ErrValidation("无效的任务类型筛选"))
 			return

@@ -292,7 +292,8 @@ const sqliteOpenOptions = "?_txlock=immediate&_texttotime=1&_pragma=busy_timeout
 // v14: job_checkpoint_tasks separates per-job task snapshot from per-user progress.
 // v15: FTS5 tweets_fts, tweet metrics/star/conversation/alt_texts, downloads.starred,
 // archive filter rules, cron schedules, personal API tokens, webhooks, tags/collections, avatar cache.
-const schemaVersion = 15
+// v16: 媒体库去重（扫描/分组/哈希缓存表）。
+const schemaVersion = 16
 
 // ErrSchemaTooNew 表示库由更新版本写入，当前二进制不认识。
 var ErrSchemaTooNew = errors.New("数据库结构版本高于当前程序")
@@ -725,6 +726,9 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
 	// <root>/video/<handle>），旧库里的 <root>/users 行需要改写到新目录并保留游标。
 	// 必须在 migrateAssets() 之后执行，确保 pre-v7 升级时 storage_versions 表已存在。
 	if err := s.runMigrationOnce("user_entities_kind_dirs", s.migrateUserEntitiesToKindDirs); err != nil {
+		return err
+	}
+	if err := s.migrateDedup(); err != nil {
 		return err
 	}
 	if err := s.migrateXAccounts(); err != nil {

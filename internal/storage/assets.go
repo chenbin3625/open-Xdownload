@@ -269,6 +269,14 @@ ORDER BY (policy_version = ?) DESC, COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ', crea
 	}
 	return &a, err
 }
+
+// FindAssetsByHash 查找同一内容哈希的资产，不限制存储策略版本与目标。
+// 下载路径用它避免"同一个媒体在不同策略版本下各存一份"。
+func (s *Store) FindAssetsByHash(ctx context.Context, hash string, kind config.AssetKind) ([]Asset, error) {
+	items := []Asset{}
+	err := s.db.SelectContext(ctx, &items, `SELECT * FROM assets WHERE content_hash=? AND kind=? ORDER BY created_at ASC, id ASC LIMIT 32`, hash, kind)
+	return items, err
+}
 func (s *Store) GetMediaAsset(ctx context.Context, key string, kind config.AssetKind) (*Asset, error) {
 	var a Asset
 	err := s.db.GetContext(ctx, &a, `SELECT a.* FROM assets a JOIN media_assets m ON m.asset_id=a.id WHERE m.media_key=? AND m.kind=? AND m.status='ready'`, key, kind)
