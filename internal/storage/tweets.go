@@ -1,8 +1,11 @@
 package storage
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -54,10 +57,18 @@ type TweetFilter struct {
 	TagID                                                   int64
 	CollectionID                                            int64
 	Page, PageSize                                          int
+	// CursorMode 开启游标（keyset）分页：忽略 Page/OFFSET，按 Cursor 指向的
+	// 最后一条排序键继续取下一页。Cursor 为空表示游标模式的第一页（照常 COUNT），
+	// 非空时跳过 COUNT，Pagination.Total/TotalPages 返回 0。
+	CursorMode bool
+	Cursor     string
 }
 type TweetPage struct {
 	Items      []ArchivedTweet `json:"items"`
 	Pagination Pagination      `json:"pagination"`
+	// 仅游标模式填充；由 HTTP 层按需输出，避免改变旧分页接口的 JSON 形状。
+	NextCursor string `json:"-"`
+	HasMore    bool   `json:"-"`
 }
 type TweetAuthor struct {
 	Value string `json:"value"`
@@ -968,13 +979,171 @@ func normalizeTweetFilterTime(raw string, legacy bool) (string, bool) {
 	return raw, false
 }
 
-func (s *Store) ListTweets(ctx context.Context, f TweetFilter) (TweetPage, error) {
-	if f.Page < 1 {
-		f.Page = 1
+const legacyTweetPublishedAtSortExpr = `COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ', t.published_at), t.published_at)`
+
+// tweetSortKey 是 ListTweets 排序键元组中的一列。where 用于 ORDER BY 与游标比较，
+// selectExpr 用于取回最后一行的键值写入游标。
+type tweetSortKey struct {
+	where string
+	asc   bool
+	// rawText 表示该键是时间文本：DSN 开启了 _texttotime，驱动会把 DATETIME 列
+	// 乃至无声明类型的表达式解析成 time.Time，丢失原始字节。游标需要原样回传，
+	// 因此用 hex() 取值再在 Go 侧解码（绑定回去时列的 NUMERIC 亲和性保证比较一致）。
+	rawText bool
+	// integer 表示该键是计数列（INTEGER），游标里的值必须是整数。
+	integer bool
+}
+
+func (k tweetSortKey) dir() string {
+	if k.asc {
+		return "ASC"
 	}
-	if f.PageSize < 1 || f.PageSize > 100 {
-		f.PageSize = 20
+	return "DESC"
+}
+
+func (k tweetSortKey) selectExpr() string {
+	if k.rawText {
+		return "hex(CAST(" + k.where + " AS TEXT))"
 	}
+	return k.where
+}
+
+// tweetSortKeys 返回排序方式对应的键元组；每种排序内所有键方向一致，
+// 因此游标条件可以直接写成 SQLite 行值比较。
+func tweetSortKeys(sort string, legacyTS bool) []tweetSortKey {
+	publishedAt := tweetSortKey{where: "t.published_at", rawText: true}
+	id := tweetSortKey{where: "t.id"}
+	if legacyTS {
+		legacy := tweetSortKey{where: legacyTweetPublishedAtSortExpr, rawText: true}
+		switch sort {
+		case "asc":
+			legacy.asc, publishedAt.asc, id.asc = true, true, true
+			return []tweetSortKey{legacy, publishedAt, id}
+		case "likes_desc":
+			return []tweetSortKey{{where: "t.like_count", integer: true}, legacy, id}
+		case "retweets_desc":
+			return []tweetSortKey{{where: "t.retweet_count", integer: true}, legacy, id}
+		case "views_desc":
+			return []tweetSortKey{{where: "t.view_count", integer: true}, legacy, id}
+		}
+		return []tweetSortKey{legacy, publishedAt, id}
+	}
+	switch sort {
+	case "asc":
+		publishedAt.asc, id.asc = true, true
+		return []tweetSortKey{publishedAt, id}
+	case "likes_desc":
+		return []tweetSortKey{{where: "t.like_count", integer: true}, publishedAt, id}
+	case "retweets_desc":
+		return []tweetSortKey{{where: "t.retweet_count", integer: true}, publishedAt, id}
+	case "views_desc":
+		return []tweetSortKey{{where: "t.view_count", integer: true}, publishedAt, id}
+	}
+	return []tweetSortKey{publishedAt, id}
+}
+
+// tweetCursor 是推文列表游标的载荷，对外以 base64url(JSON) 呈现。
+type tweetCursor struct {
+	Version int    `json:"v"`
+	Sort    string `json:"s"`
+	Legacy  bool   `json:"l,omitempty"`
+	Keys    []any  `json:"k"`
+}
+
+func normalizeTweetSort(sort string) string {
+	if sort == "" {
+		return "desc"
+	}
+	return sort
+}
+
+func encodeTweetCursor(sort string, legacyTS bool, keys []tweetSortKey, values []any) (string, error) {
+	payload := tweetCursor{Version: 1, Sort: normalizeTweetSort(sort), Legacy: legacyTS, Keys: make([]any, len(keys))}
+	for i, key := range keys {
+		if key.rawText {
+			encoded, ok := values[i].(string)
+			if !ok {
+				return "", fmt.Errorf("tweet cursor: unexpected hex sort key type %T", values[i])
+			}
+			text, err := hex.DecodeString(encoded)
+			if err != nil {
+				return "", fmt.Errorf("tweet cursor: decode sort key: %w", err)
+			}
+			payload.Keys[i] = string(text)
+			continue
+		}
+		switch v := values[i].(type) {
+		case []byte:
+			payload.Keys[i] = string(v)
+		case int64, string:
+			payload.Keys[i] = v
+		default:
+			return "", fmt.Errorf("tweet cursor: unsupported sort key type %T", values[i])
+		}
+	}
+	data, err := json.Marshal(payload)
+	if err != nil {
+		return "", err
+	}
+	return base64.RawURLEncoding.EncodeToString(data), nil
+}
+
+func decodeTweetCursor(raw, sort string, legacyTS bool, keys []tweetSortKey) ([]any, error) {
+	invalid := ErrValidation("无效的分页游标")
+	data, err := base64.RawURLEncoding.DecodeString(strings.TrimRight(raw, "="))
+	if err != nil {
+		return nil, invalid
+	}
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.UseNumber()
+	var payload tweetCursor
+	if err := decoder.Decode(&payload); err != nil || payload.Version != 1 || len(payload.Keys) != len(keys) {
+		return nil, invalid
+	}
+	if payload.Sort != normalizeTweetSort(sort) {
+		return nil, ErrValidation("分页游标与排序方式不符")
+	}
+	if payload.Legacy != legacyTS {
+		// 时间戳格式在翻页期间被迁移，旧游标的键值不再可比，需要从第一页重新加载。
+		return nil, ErrValidation("分页游标已失效，请刷新列表")
+	}
+	values := make([]any, len(keys))
+	for i, value := range payload.Keys {
+		switch v := value.(type) {
+		case string:
+			if keys[i].integer {
+				return nil, invalid
+			}
+			values[i] = v
+		case json.Number:
+			if n, err := v.Int64(); err == nil && keys[i].integer {
+				values[i] = n
+			} else {
+				return nil, invalid
+			}
+		default:
+			return nil, invalid
+		}
+	}
+	return values, nil
+}
+
+func (f TweetFilter) HasAnyFilter() bool {
+	return strings.TrimSpace(f.Search) != "" ||
+		strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(f.Author), "@")) != "" ||
+		strings.TrimSpace(f.From) != "" ||
+		strings.TrimSpace(f.To) != "" ||
+		strings.TrimSpace(f.MediaType) != "" ||
+		strings.TrimSpace(f.ID) != "" ||
+		strings.TrimSpace(f.ConversationID) != "" ||
+		f.JobID > 0 ||
+		f.Starred != nil ||
+		f.TagID > 0 ||
+		f.CollectionID > 0 ||
+		strings.TrimSpace(f.Retweets) != ""
+}
+
+func (s *Store) buildTweetWhere(ctx context.Context, f TweetFilter) (string, []any, bool) {
 	legacyTS := s.hasLegacyTweetPublishedAt(ctx)
 	where := []string{"1=1"}
 	args := []any{}
@@ -989,9 +1158,9 @@ func (s *Store) ListTweets(ctx context.Context, f TweetFilter) (TweetPage, error
 		}
 	}
 	for _, condition := range []struct{ value, sql string }{
-		{strings.TrimPrefix(f.Author, "@"), `(t.author_id=? OR lower(t.screen_name)=lower(?))`},
-		{f.ID, `t.id=?`},
-		{f.ConversationID, `(t.conversation_id=? OR t.id=?)`},
+		{strings.TrimPrefix(strings.TrimSpace(f.Author), "@"), `(t.author_id=? OR lower(t.screen_name)=lower(?))`},
+		{strings.TrimSpace(f.ID), `t.id=?`},
+		{strings.TrimSpace(f.ConversationID), `(t.conversation_id=? OR t.id=?)`},
 	} {
 		if condition.value != "" {
 			where = append(where, condition.sql)
@@ -1060,44 +1229,95 @@ func (s *Store) ListTweets(ctx context.Context, f TweetFilter) (TweetPage, error
 	case "only":
 		where = append(where, `EXISTS(SELECT 1 FROM tweet_relations tr WHERE tr.tweet_id=t.id AND tr.relation='retweet')`)
 	}
-	clause := strings.Join(where, " AND ")
-	result := TweetPage{Items: []ArchivedTweet{}, Pagination: Pagination{Page: f.Page, PageSize: f.PageSize}}
-	if err := s.db.GetContext(ctx, &result.Pagination.Total, `SELECT COUNT(*) FROM tweets t WHERE `+clause, args...); err != nil {
-		return result, err
+	return strings.Join(where, " AND "), args, legacyTS
+}
+
+func (s *Store) ListTweets(ctx context.Context, f TweetFilter) (TweetPage, error) {
+	if f.Page < 1 {
+		f.Page = 1
 	}
-	result.Pagination.TotalPages = max(1, (result.Pagination.Total+f.PageSize-1)/f.PageSize)
-	result.Pagination.Page = min(f.Page, result.Pagination.TotalPages)
-	args = append(args, f.PageSize, (result.Pagination.Page-1)*f.PageSize)
-	var orderClause string
-	if legacyTS {
-		orderClause = `COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ', t.published_at), t.published_at) DESC, t.published_at DESC, t.id DESC`
-		switch f.Sort {
-		case "asc":
-			orderClause = `COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ', t.published_at), t.published_at) ASC, t.published_at ASC, t.id ASC`
-		case "likes_desc":
-			orderClause = `t.like_count DESC, COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ', t.published_at), t.published_at) DESC, t.id DESC`
-		case "retweets_desc":
-			orderClause = `t.retweet_count DESC, COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ', t.published_at), t.published_at) DESC, t.id DESC`
-		case "views_desc":
-			orderClause = `t.view_count DESC, COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ', t.published_at), t.published_at) DESC, t.id DESC`
+	if f.PageSize < 1 || f.PageSize > 100 {
+		f.PageSize = 20
+	}
+	clause, args, legacyTS := s.buildTweetWhere(ctx, f)
+	sortKeys := tweetSortKeys(f.Sort, legacyTS)
+	var after []any
+	if f.CursorMode && f.Cursor != "" {
+		decoded, err := decodeTweetCursor(f.Cursor, f.Sort, legacyTS, sortKeys)
+		if err != nil {
+			return TweetPage{Items: []ArchivedTweet{}, Pagination: Pagination{PageSize: f.PageSize}}, err
+		}
+		after = decoded
+	}
+	result := TweetPage{Items: []ArchivedTweet{}, Pagination: Pagination{Page: f.Page, PageSize: f.PageSize}}
+	if !f.CursorMode || after == nil {
+		if err := s.db.GetContext(ctx, &result.Pagination.Total, `SELECT COUNT(*) FROM tweets t WHERE `+clause, args...); err != nil {
+			return result, err
+		}
+		result.Pagination.TotalPages = max(1, (result.Pagination.Total+f.PageSize-1)/f.PageSize)
+		result.Pagination.Page = min(f.Page, result.Pagination.TotalPages)
+	}
+	orderParts := make([]string, len(sortKeys))
+	for i, key := range sortKeys {
+		orderParts[i] = key.where + " " + key.dir()
+	}
+	orderClause := strings.Join(orderParts, ", ")
+	var rows []tweetRow
+	if f.CursorMode {
+		result.Pagination.Page = 1
+		if after != nil {
+			// 后续页跳过 COUNT，前端只使用第一页的 total。
+			result.Pagination.Total, result.Pagination.TotalPages = 0, 0
+			lhs := make([]string, len(sortKeys))
+			for i, key := range sortKeys {
+				lhs[i] = key.where
+			}
+			op := "<"
+			if sortKeys[0].asc {
+				op = ">"
+			}
+			// 行值比较：所有排序键方向一致，可直接用 (a,b,c) op (?,?,?)，
+			// 非 legacy 时能沿 idx_tweets_date / idx_tweets_*_date 做索引范围扫描。
+			clause += ` AND (` + strings.Join(lhs, ",") + `) ` + op + ` (` + sqlPlaceholders(len(after)) + `)`
+			args = append(args, after...)
+		}
+		type cursorRow struct {
+			tweetRow
+			K0 any `db:"k0"`
+			K1 any `db:"k1"`
+			K2 any `db:"k2"`
+		}
+		selectKeys := []string{"NULL", "NULL", "NULL"}
+		for i, key := range sortKeys {
+			selectKeys[i] = key.selectExpr()
+		}
+		args = append(args, f.PageSize+1)
+		var keyed []cursorRow
+		if err := s.db.SelectContext(ctx, &keyed, `SELECT t.id,t.author_id,t.screen_name,t.author_name,t.body,t.published_at,t.payload,t.archived_at,t.starred,`+
+			selectKeys[0]+` AS k0,`+selectKeys[1]+` AS k1,`+selectKeys[2]+` AS k2 FROM tweets t WHERE `+clause+
+			` ORDER BY `+orderClause+` LIMIT ?`, args...); err != nil {
+			return result, err
+		}
+		if len(keyed) > f.PageSize {
+			keyed = keyed[:f.PageSize]
+			result.HasMore = true
+			last := keyed[len(keyed)-1]
+			cursor, err := encodeTweetCursor(f.Sort, legacyTS, sortKeys, []any{last.K0, last.K1, last.K2})
+			if err != nil {
+				return result, err
+			}
+			result.NextCursor = cursor
+		}
+		rows = make([]tweetRow, len(keyed))
+		for i := range keyed {
+			rows[i] = keyed[i].tweetRow
 		}
 	} else {
-		orderClause = `t.published_at DESC, t.id DESC`
-		switch f.Sort {
-		case "asc":
-			orderClause = `t.published_at ASC, t.id ASC`
-		case "likes_desc":
-			orderClause = `t.like_count DESC, t.published_at DESC, t.id DESC`
-		case "retweets_desc":
-			orderClause = `t.retweet_count DESC, t.published_at DESC, t.id DESC`
-		case "views_desc":
-			orderClause = `t.view_count DESC, t.published_at DESC, t.id DESC`
+		args = append(args, f.PageSize, (result.Pagination.Page-1)*f.PageSize)
+		if err := s.db.SelectContext(ctx, &rows, `SELECT t.id,t.author_id,t.screen_name,t.author_name,t.body,t.published_at,t.payload,t.archived_at,t.starred FROM tweets t WHERE `+clause+
+			` ORDER BY `+orderClause+` LIMIT ? OFFSET ?`, args...); err != nil {
+			return result, err
 		}
-	}
-	var rows []tweetRow
-	if err := s.db.SelectContext(ctx, &rows, `SELECT t.id,t.author_id,t.screen_name,t.author_name,t.body,t.published_at,t.payload,t.archived_at,t.starred FROM tweets t WHERE `+clause+
-		` ORDER BY `+orderClause+` LIMIT ? OFFSET ?`, args...); err != nil {
-		return result, err
 	}
 	if len(rows) == 0 {
 		return result, nil

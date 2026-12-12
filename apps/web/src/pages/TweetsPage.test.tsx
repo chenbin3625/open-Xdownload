@@ -3,13 +3,13 @@ import React from "react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, fireEvent, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { beforeEach, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { renderWithProviders, screen } from "../test/render";
-import { getTweetAuthors, getTweetProgress, getTweets, getTweetThread, retryTweetMedia, setTweetStar, tweetsQueryKey, type ArchivedTweet } from "../lib/archive";
+import { batchDeleteTweets, batchDeleteTweetsByFilter, deleteTweet, getTweetAuthors, getTweetProgress, getTweets, getTweetThread, retryTweetMedia, setTweetStar, tweetsQueryKey, type ArchivedTweet } from "../lib/archive";
 import { api, type Job } from "../lib/api";
 import { TweetsPage } from "./TweetsPage";
 
-vi.mock("../lib/archive", async original => ({ ...await original<typeof import("../lib/archive")>(), getTweetAuthors: vi.fn(), getTweets: vi.fn(), getTweetProgress: vi.fn(), getTweetThread: vi.fn(), retryTweetMedia: vi.fn(), setTweetStar: vi.fn() }));
+vi.mock("../lib/archive", async original => ({ ...await original<typeof import("../lib/archive")>(), batchDeleteTweets: vi.fn(), batchDeleteTweetsByFilter: vi.fn(), deleteTweet: vi.fn(), getTweetAuthors: vi.fn(), getTweets: vi.fn(), getTweetProgress: vi.fn(), getTweetThread: vi.fn(), retryTweetMedia: vi.fn(), setTweetStar: vi.fn() }));
 vi.mock("../lib/api", async original => ({ ...await original<typeof import("../lib/api")>(), api: vi.fn() }));
 
 const tweet: ArchivedTweet = {
@@ -23,17 +23,53 @@ const tweet: ArchivedTweet = {
 };
 const job: Job = { id: 9, kind: "tweet_link", status: "completed_with_errors", input: tweet.url, title: "Alice archive", archiveMode: "both", progress: 1, message: "One media failed", createdAt: "2026-11-11T00:00:00Z", updatedAt: "2026-11-11T00:00:00Z" };
 
+// jsdom 没有布局：clientHeight/offsetHeight 恒为 0，虚拟列表会认为视口为空而一条都不渲染。
+// 这里给文档滚动容器一个 800px 视口、每张卡片 200px 高，并让 scrollTo 真正改写 scrollTop、派发 scroll 事件。
+const VIEWPORT_HEIGHT = 800;
+const ROW_HEIGHT = 200;
+const layoutSpies: Array<{ mockRestore: () => void }> = [];
+function stubLayout() {
+  const clientHeight = Object.getOwnPropertyDescriptor(Element.prototype, "clientHeight")!;
+  const offsetHeight = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "offsetHeight")!;
+  layoutSpies.push(
+    vi.spyOn(Element.prototype, "clientHeight", "get").mockImplementation(function (this: Element) {
+      return this === document.documentElement ? VIEWPORT_HEIGHT : clientHeight.get!.call(this);
+    }),
+    vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockImplementation(function (this: HTMLElement) {
+      return this.classList.contains("tweet-virtual-row") ? ROW_HEIGHT : offsetHeight.get!.call(this);
+    }),
+  );
+  Element.prototype.scrollTo = function (this: Element, options?: ScrollToOptions | number) {
+    const top = typeof options === "number" ? options : options?.top ?? this.scrollTop;
+    this.scrollTop = top;
+    // 与浏览器一致：文档滚动的 scroll 事件派发在 document 上并冒泡到 window。
+    (this === document.documentElement ? document : this).dispatchEvent(new Event("scroll", { bubbles: this === document.documentElement }));
+  } as Element["scrollTo"];
+}
+function scrollTimeline(top: number) {
+  act(() => { document.documentElement.scrollTo({ top }); });
+}
+
 function renderArchive() {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   return renderWithProviders(<QueryClientProvider client={client}><TweetsPage /></QueryClientProvider>);
 }
 
+afterEach(() => {
+  while (layoutSpies.length) layoutSpies.pop()!.mockRestore();
+  document.documentElement.scrollTop = 0;
+});
+
 beforeEach(() => {
   vi.clearAllMocks(); window.history.replaceState(null, "", "/tweets");
+  stubLayout();
   vi.mocked(getTweets).mockImplementation(async query => ({ items: [tweet], pagination: { page: Number(query.get("page") ?? 1), pageSize: 20, total: 40, totalPages: 2 } }));
   vi.mocked(getTweetAuthors).mockResolvedValue([{ value: "alice", label: "Alice" }, { value: "bob", label: "Bob" }]);
   vi.mocked(getTweetProgress).mockResolvedValue({ items: [{ userId: "42", lastId: "123", headId: "123", cursor: "resume", status: "interrupted", error: "", count: 12, updatedAt: "2026-11-11T00:00:00Z" }] });
   vi.mocked(retryTweetMedia).mockResolvedValue(job);
+  vi.mocked(deleteTweet).mockResolvedValue({ deletedRecords: 1, deletedFiles: 0, skippedFiles: 0 });
+  vi.mocked(batchDeleteTweets).mockResolvedValue({ deletedRecords: 2, deletedFiles: 1, skippedFiles: 0 });
+  vi.mocked(batchDeleteTweetsByFilter).mockResolvedValue({ deletedRecords: 40, deletedFiles: 5, skippedFiles: 0 });
   vi.mocked(api).mockResolvedValue(job);
 });
 
@@ -100,16 +136,19 @@ it("显示全量作者候选，搜索正文时高亮命中并切换预览媒体"
   expect(screen.getByRole("link", { name: "定位媒体库" }).getAttribute("href")).toContain("second.jpg");
 });
 
-it("persists search, author and pagination in the URL and restores browser navigation", async () => {
-  window.history.replaceState(null, "", "/tweets?author=alice&from=2026-11-01&mediaType=text");
+it("persists search and author in the URL, drops legacy page params and restores browser navigation", async () => {
+  window.history.replaceState(null, "", "/tweets?author=alice&from=2026-11-01&mediaType=text&page=2&pageSize=50");
   const user = userEvent.setup(); renderArchive();
   await screen.findByText("Quoted text available offline");
   const initial = vi.mocked(getTweets).mock.calls[0][0];
   expect(initial.get("author")).toBe("alice"); expect(initial.get("from")).toBe("2026-11-01"); expect(initial.get("mediaType")).toBe("text");
+  // 游标模式：第一页发空 cursor，固定 30 条一页，不再带页码。
+  expect(initial.get("cursor")).toBe(""); expect(initial.get("pageSize")).toBe("30"); expect(initial.get("page")).toBeNull();
+  expect(screen.queryByRole("button", { name: "第 2 页" })).toBeNull();
   await user.type(screen.getByRole("textbox", { name: "搜索正文" }), "offline");
   await waitFor(() => expect(new URLSearchParams(window.location.search).get("search")).toBe("offline"));
-  await user.click(await screen.findByRole("button", { name: "第 2 页" }));
-  await waitFor(() => expect(new URLSearchParams(window.location.search).get("page")).toBe("2"));
+  expect(new URLSearchParams(window.location.search).get("page")).toBeNull();
+  expect(new URLSearchParams(window.location.search).get("pageSize")).toBeNull();
   act(() => { window.history.replaceState(null, "", "/tweets?author=bob&search=restored"); window.dispatchEvent(new PopStateEvent("popstate")); });
   await waitFor(() => expect((screen.getByRole("textbox", { name: "搜索正文" }) as HTMLInputElement).value).toBe("restored"));
   expect((screen.getByRole("combobox", { name: "作者" }) as HTMLInputElement).value).toBe("bob");
@@ -130,7 +169,7 @@ it("filters a chosen date range using API-compatible calendar dates and clears i
   await waitFor(() => expect(vi.mocked(getTweets).mock.calls.at(-1)?.[0].get("from")).toBeNull());
 });
 
-it("filters reposts before pagination and restores and clears the filter through the URL", async () => {
+it("filters reposts and restores and clears the filter through the URL", async () => {
   window.history.replaceState(null, "", "/tweets?page=2");
   const user = userEvent.setup(); renderArchive();
   await screen.findByText("Quoted text available offline");
@@ -142,7 +181,10 @@ it("filters reposts before pagination and restores and clears the filter through
   act(() => { window.history.replaceState(null, "", "/tweets?retweets=exclude"); window.dispatchEvent(new PopStateEvent("popstate")); });
   await waitFor(() => expect((screen.getByRole("radio", { name: "隐藏转推" }) as HTMLInputElement).checked).toBe(true));
   await user.click(screen.getByRole("button", { name: "清除筛选" }));
-  await waitFor(() => expect(vi.mocked(getTweets).mock.calls.at(-1)?.[0].get("retweets")).toBeNull());
+  // 回到首次加载过的"全部推文"：命中已缓存的时间线，不必再请求。
+  await waitFor(() => expect((screen.getByRole("radio", { name: "全部推文" }) as HTMLInputElement).checked).toBe(true));
+  expect(new URLSearchParams(window.location.search).get("retweets")).toBeNull();
+  expect(screen.getByText("Quoted text available offline")).toBeTruthy();
 });
 
 it("shows reposted text once while preserving the source and other related tweets", async () => {
@@ -152,11 +194,10 @@ it("shows reposted text once while preserving the source and other related tweet
   expect(await screen.findByText("Original reposted text")).toBeTruthy();
   expect(screen.queryByText("RT @bob: Original reposted text")).toBeNull();
   expect(screen.getByText("Additional quoted context")).toBeTruthy();
-  expect(screen.getByRole("link", { name: /转推来源.*122/ }).getAttribute("href")).toBe("/tweets?id=122");
-  expect(screen.getByText("@alice 转推了")).toBeTruthy();
+  expect(screen.getByText("@alice 转推了").closest("a")?.getAttribute("href")).toBe("/tweets?id=122");
 });
 
-it("expands clipped text and keeps the chosen layout and page in the URL", async () => {
+it("expands clipped text, keeps the chosen layout in the URL and drops the legacy page param", async () => {
   const scrollHeight = vi.spyOn(HTMLElement.prototype, "scrollHeight", "get").mockReturnValue(200);
   const clientHeight = vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(80);
   try {
@@ -170,7 +211,7 @@ it("expands clipped text and keeps the chosen layout and page in the URL", async
     expect(screen.getByText(tweet.text, { collapseWhitespace: false, trim: false }).textContent).toBe(tweet.text);
     await user.click(screen.getByRole("radio", { name: "舒适" }));
     expect(new URLSearchParams(window.location.search).get("view")).toBe("comfortable");
-    expect(new URLSearchParams(window.location.search).get("page")).toBe("2");
+    expect(new URLSearchParams(window.location.search).get("page")).toBeNull();
     expect((screen.getByRole("radio", { name: "全部推文" }) as HTMLInputElement).checked).toBe(true);
     expect(screen.queryByRole("button", { name: "收起全文" })).toBeNull();
   } finally {
@@ -382,48 +423,155 @@ it("recursively normalizes related tweets with null media without crashing", asy
   expect(await screen.findByText("Quoted text available offline")).toBeTruthy();
 });
 
-it("drops deleted tweets during snapshot merge even when new tweets arrive and clamps page to totalPages", async () => {
-  const tweetA: ArchivedTweet = { ...tweet, id: "a", text: "Tweet Alpha", related: [] };
-  const tweetB: ArchivedTweet = { ...tweet, id: "b", text: "Tweet Beta", related: [] };
-  const tweetC: ArchivedTweet = { ...tweet, id: "c", text: "Tweet Gamma", related: [] };
-  const tweetD: ArchivedTweet = { ...tweet, id: "d", text: "Tweet Delta", related: [] };
+it("merges head refreshes into the feed: drops deleted tweets, shows a new-records banner and resets on click", async () => {
+  const tweetA: ArchivedTweet = { ...tweet, id: "a", text: "Tweet Alpha", related: [], createdAt: "2026-11-10T12:00:00Z" };
+  const tweetB: ArchivedTweet = { ...tweet, id: "b", text: "Tweet Beta", related: [], createdAt: "2026-11-09T12:00:00Z" };
+  const tweetC: ArchivedTweet = { ...tweet, id: "c", text: "Tweet Gamma", related: [], createdAt: "2026-11-12T12:00:00Z" };
+  const tweetD: ArchivedTweet = { ...tweet, id: "d", text: "Tweet Delta", related: [], createdAt: "2026-11-11T12:00:00Z" };
 
   let step = 0;
-  vi.mocked(getTweets).mockImplementation(async (query) => {
-    const requested = Number(query.get("page") ?? 1);
-    if (requested > 1 && step >= 2) {
-      return { items: [], pagination: { page: requested, pageSize: 20, total: 1, totalPages: 1 } };
-    }
-    if (step === 0) {
-      return { items: [tweetA, tweetB], pagination: { page: 1, pageSize: 20, total: 2, totalPages: 1 } };
-    }
-    if (step === 1) {
-      // Tweet Beta deleted while Gamma + Delta added -> total rises from 2 to 3, but Beta is gone
-      return { items: [tweetC, tweetD, tweetA], pagination: { page: 1, pageSize: 20, total: 3, totalPages: 1 } };
-    }
-    return { items: [tweetA], pagination: { page: 1, pageSize: 20, total: 1, totalPages: 1 } };
-  });
+  vi.mocked(getTweets).mockImplementation(async () => step === 0
+    ? { items: [tweetA, tweetB], pagination: { page: 1, pageSize: 30, total: 2, totalPages: 1 }, hasMore: false }
+    // Beta 被删除，同时新归档了 Gamma 和 Delta。
+    : { items: [tweetC, tweetD, tweetA], pagination: { page: 1, pageSize: 30, total: 3, totalPages: 1 }, hasMore: false });
 
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   renderWithProviders(<QueryClientProvider client={client}><TweetsPage /></QueryClientProvider>);
   await screen.findByText("Tweet Alpha");
   expect(screen.getByText("Tweet Beta")).toBeTruthy();
+  // 头部查询以时间线首页作初始数据，首屏只发一次请求。
+  expect(getTweets).toHaveBeenCalledTimes(1);
 
   step = 1;
+  scrollTimeline(150);
+  // SSE 事件只会命中 tweetsQueryKey 前缀（头部查询），时间线本身不重拉。
   await act(async () => {
     await client.invalidateQueries({ queryKey: tweetsQueryKey });
   });
   await waitFor(() => expect(screen.queryByText("Tweet Beta")).toBeNull());
   expect(screen.getByText("Tweet Alpha")).toBeTruthy();
-  expect(screen.getByText("有 2 条新记录")).toBeTruthy();
+  expect(screen.queryByText("Tweet Gamma")).toBeNull();
+  expect(getTweets).toHaveBeenCalledTimes(2);
+  const banner = screen.getByRole("button", { name: "有 2 条新记录" });
 
-  // Navigate to page 3 when totalPages is 1 -> should clamp back to page 1
-  step = 2;
-  act(() => {
-    window.history.replaceState(null, "", "/tweets?page=3");
-    window.dispatchEvent(new PopStateEvent("popstate"));
+  await userEvent.setup().click(banner);
+  await screen.findByText("Tweet Gamma");
+  expect(screen.getByText("Tweet Delta")).toBeTruthy();
+  expect(screen.queryByRole("button", { name: /条新记录/ })).toBeNull();
+  expect(document.documentElement.scrollTop).toBe(0);
+  const ids = Array.from(document.querySelectorAll(".tweet-entry")).map(el => el.getAttribute("data-tweet-id"));
+  expect(ids).toEqual(["c", "d", "a"]);
+});
+
+it("loads the next page with the cursor once the timeline is scrolled near the end and shows the end marker", async () => {
+  const pageOne = Array.from({ length: 30 }, (_, index) => ({ ...tweet, id: `p1-${index}`, text: `Page one tweet ${index}`, related: [], downloads: [], media: [] }));
+  const pageTwo = Array.from({ length: 5 }, (_, index) => ({ ...tweet, id: `p2-${index}`, text: `Page two tweet ${index}`, related: [], downloads: [], media: [] }));
+  vi.mocked(getTweets).mockImplementation(async query => query.get("cursor") === "next-1"
+    ? { items: pageTwo, pagination: { page: 0, pageSize: 30, total: 0, totalPages: 0 }, hasMore: false }
+    : { items: pageOne, pagination: { page: 1, pageSize: 30, total: 35, totalPages: 2 }, nextCursor: "next-1", hasMore: true });
+
+  renderArchive();
+  await screen.findByText("Page one tweet 0");
+  // 只渲染可视区附近的卡片，而不是整页 30 条。
+  expect(document.querySelectorAll(".tweet-entry").length).toBeLessThan(30);
+  expect(vi.mocked(getTweets).mock.calls.every(([query]) => query.get("cursor") === "")).toBe(true);
+  expect(screen.getByText("共 35 条推文")).toBeTruthy();
+
+  scrollTimeline(30 * ROW_HEIGHT);
+  await waitFor(() => expect(vi.mocked(getTweets).mock.calls.some(([query]) => query.get("cursor") === "next-1")).toBe(true));
+  const nextQuery = vi.mocked(getTweets).mock.calls.find(([query]) => query.get("cursor") === "next-1")![0];
+  expect(nextQuery.get("pageSize")).toBe("30");
+  expect(nextQuery.get("sort")).toBe("desc");
+
+  scrollTimeline(35 * ROW_HEIGHT);
+  await screen.findByText("Page two tweet 4");
+  expect(await screen.findByText("已经到底了")).toBeTruthy();
+  // 后续页 total 为 0，总数仍取第一页。
+  expect(screen.getByText("共 35 条推文")).toBeTruthy();
+  expect(vi.mocked(getTweets).mock.calls.filter(([query]) => query.get("cursor") === "next-1")).toHaveLength(1);
+});
+
+it("shows a retry action when loading the next page fails", async () => {
+  const pageOne = Array.from({ length: 3 }, (_, index) => ({ ...tweet, id: `r-${index}`, text: `Retry tweet ${index}`, related: [], downloads: [], media: [] }));
+  let failNext = true;
+  vi.mocked(getTweets).mockImplementation(async query => {
+    if (query.get("cursor") === "more") {
+      if (failNext) throw new Error("network down");
+      return { items: [{ ...pageOne[0], id: "r-9", text: "Recovered tweet" }], pagination: { page: 0, pageSize: 30, total: 0, totalPages: 0 }, hasMore: false };
+    }
+    return { items: pageOne, pagination: { page: 1, pageSize: 30, total: 4, totalPages: 1 }, nextCursor: "more", hasMore: true };
   });
-  await waitFor(() => expect(new URLSearchParams(window.location.search).get("page")).toBeNull());
+  const user = userEvent.setup();
+  renderArchive();
+  const alert = await screen.findByRole("alert");
+  expect(alert.textContent).toContain("加载更多失败");
+  failNext = false;
+  await user.click(within(alert).getByRole("button", { name: "重试" }));
+  expect(await screen.findByText("Recovered tweet")).toBeTruthy();
+});
+
+it("de-duplicates tweets that appear on two consecutive cursor pages", async () => {
+  const tweetA: ArchivedTweet = { ...tweet, id: "a", text: "Dedup Alpha", related: [], downloads: [], media: [] };
+  const tweetB: ArchivedTweet = { ...tweet, id: "b", text: "Dedup Beta", related: [], downloads: [], media: [] };
+  const tweetC: ArchivedTweet = { ...tweet, id: "c", text: "Dedup Gamma", related: [], downloads: [], media: [] };
+  vi.mocked(getTweets).mockImplementation(async query => query.get("cursor") === "after-b"
+    ? { items: [tweetB, tweetC], pagination: { page: 0, pageSize: 30, total: 0, totalPages: 0 }, hasMore: false }
+    : { items: [tweetA, tweetB], pagination: { page: 1, pageSize: 30, total: 3, totalPages: 1 }, nextCursor: "after-b", hasMore: true });
+  renderArchive();
+  // 列表很短，最后一项本来就在预取阈值内，会立即加载第二页。
+  await screen.findByText("Dedup Gamma");
+  expect(screen.getAllByText("Dedup Beta")).toHaveLength(1);
+  const ids = Array.from(document.querySelectorAll(".tweet-entry")).map(el => el.getAttribute("data-tweet-id"));
+  expect(ids).toEqual(["a", "b", "c"]);
+});
+
+it("updates the starred state in the loaded feed in place without refetching the timeline", async () => {
+  const user = userEvent.setup();
+  vi.mocked(setTweetStar).mockResolvedValue({ starred: true });
+  renderArchive();
+  const bookmark = await screen.findByRole("button", { name: "收藏推文" });
+  // 之后的任何请求都挂起：界面上的变化只能来自缓存原地改写。
+  vi.mocked(getTweets).mockImplementation(() => new Promise(() => {}));
+  const callsBefore = vi.mocked(getTweets).mock.calls.length;
+  await user.click(bookmark);
+  await waitFor(() => expect(setTweetStar).toHaveBeenCalledWith(tweet.id, true));
+  expect(await screen.findByRole("button", { name: "取消收藏" })).toBeTruthy();
+  expect(screen.getByText(tweet.text, { collapseWhitespace: false, trim: false })).toBeTruthy();
+  // 收藏后只会让头部查询（tweetsQueryKey 前缀）失效重拉，不会重建时间线。
+  expect(vi.mocked(getTweets).mock.calls.length - callsBefore).toBeLessThanOrEqual(1);
+});
+
+it("refresh button resets the feed to its first page and scrolls back to the top", async () => {
+  const pageOne = Array.from({ length: 3 }, (_, index) => ({ ...tweet, id: `f-${index}`, text: `Fresh tweet ${index}`, related: [], downloads: [], media: [] }));
+  let firstPageText = "Fresh tweet 0";
+  vi.mocked(getTweets).mockImplementation(async query => query.get("cursor") === "f-more"
+    ? { items: [{ ...pageOne[0], id: "f-9", text: "Second page tweet" }], pagination: { page: 0, pageSize: 30, total: 0, totalPages: 0 }, hasMore: false }
+    : { items: [{ ...pageOne[0], text: firstPageText }, ...pageOne.slice(1)], pagination: { page: 1, pageSize: 30, total: 4, totalPages: 1 }, nextCursor: "f-more", hasMore: true });
+  const user = userEvent.setup();
+  renderArchive();
+  await screen.findByText("Second page tweet");
+  scrollTimeline(300);
+  firstPageText = "Refreshed first tweet";
+  const before = vi.mocked(getTweets).mock.calls.length;
+  await user.click(screen.getByRole("button", { name: "刷新数据" }));
+  await screen.findByText("Refreshed first tweet");
+  expect(document.documentElement.scrollTop).toBe(0);
+  const refreshCalls = vi.mocked(getTweets).mock.calls.slice(before).map(([query]) => query.get("cursor"));
+  expect(refreshCalls[0]).toBe("");
+});
+
+it("shows a back-to-top button after scrolling past 1.5 screens", async () => {
+  const many = Array.from({ length: 20 }, (_, index) => ({ ...tweet, id: `s-${index}`, text: `Scroll tweet ${index}`, related: [], downloads: [], media: [] }));
+  vi.mocked(getTweets).mockResolvedValue({ items: many, pagination: { page: 1, pageSize: 30, total: 20, totalPages: 1 }, hasMore: false });
+  const user = userEvent.setup();
+  renderArchive();
+  await screen.findByText("Scroll tweet 0");
+  expect(screen.queryByRole("button", { name: "回到顶部" })).toBeNull();
+  scrollTimeline(VIEWPORT_HEIGHT * 2);
+  const backToTop = await screen.findByRole("button", { name: "回到顶部" });
+  await user.click(backToTop);
+  expect(document.documentElement.scrollTop).toBe(0);
+  await waitFor(() => expect(screen.queryByRole("button", { name: "回到顶部" })).toBeNull());
 });
 
 it("navigates archived tweet media lightbox with ArrowRight and ArrowLeft keys", async () => {
@@ -558,4 +706,91 @@ it.each(["查看长串对话", "查看归档详情"])("shows quoted text once an
   expect(drawer.getAllByText(quote.text)).toHaveLength(1);
   await user.click(openImage);
   expect((await screen.findByRole("img", { name: "@alice · 123" })).getAttribute("src")).toBe(tweet.downloads[0].fileUrl);
+});
+
+it("supports multi-selecting tweets on the page and batch deleting with optional local file removal", async () => {
+  const user = userEvent.setup();
+  const secondTweet: ArchivedTweet = { ...tweet, id: "124", url: "https://x.com/alice/status/124", text: "Second archived tweet" };
+  vi.mocked(getTweets).mockResolvedValue({
+    items: [tweet, secondTweet],
+    pagination: { page: 1, pageSize: 20, total: 2, totalPages: 1 },
+  });
+  renderArchive();
+  await screen.findByText("Second archived tweet");
+
+  await user.click(screen.getByRole("checkbox", { name: "选择推文 123" }));
+  await user.click(screen.getByRole("checkbox", { name: "选择推文 124" }));
+  expect(screen.getByText("已选 2 条")).toBeTruthy();
+
+  await user.click(screen.getByRole("button", { name: "批量删除" }));
+  const dialog = within(screen.getByRole("dialog"));
+  expect(dialog.getByText("确定删除已选中的 2 条归档推文？")).toBeTruthy();
+  await user.click(dialog.getByRole("checkbox", { name: "同时删除不再被其他推文引用的本地磁盘媒体文件" }));
+  await user.click(dialog.getByRole("button", { name: "确认删除" }));
+
+  await waitFor(() => expect(batchDeleteTweets).toHaveBeenCalledWith(["123", "124"], true));
+});
+
+it("supports selecting all matching tweets across pages and deleting by author filter", async () => {
+  const user = userEvent.setup();
+  window.history.replaceState(null, "", "/tweets?author=alice");
+  renderArchive();
+  await screen.findByText("Quoted text available offline");
+
+  // Select current page then expand selection to all matching tweets across pages
+  await user.click(screen.getByRole("checkbox", { name: "选择本页" }));
+  await user.click(screen.getByRole("button", { name: "全选当前筛选的全部 40 条" }));
+  expect(screen.getByText("已全选当前筛选的全部 40 条")).toBeTruthy();
+
+  await user.click(screen.getByRole("button", { name: "批量删除" }));
+  const dialog = within(screen.getByRole("dialog"));
+  expect(dialog.getByText("确定删除 @alice 在当前筛选条件下的全部 40 条归档推文？")).toBeTruthy();
+  await user.click(dialog.getByRole("button", { name: "确认删除" }));
+
+  await waitFor(() =>
+    expect(batchDeleteTweetsByFilter).toHaveBeenCalledWith(
+      { author: "alice" },
+      { deleteFiles: false, deleteAll: false },
+    ),
+  );
+});
+
+it("allows deleting all tweets of a filtered author directly from the author banner", async () => {
+  const user = userEvent.setup();
+  window.history.replaceState(null, "", "/tweets?author=alice");
+  renderArchive();
+  await screen.findByText("Quoted text available offline");
+
+  await user.click(screen.getByRole("button", { name: "删除该用户全部" }));
+  const dialog = within(screen.getByRole("dialog"));
+  expect(dialog.getByText("确定删除 @alice 在当前筛选条件下的全部 40 条归档推文？")).toBeTruthy();
+  await user.click(dialog.getByRole("button", { name: "确认删除" }));
+
+  await waitFor(() =>
+    expect(batchDeleteTweetsByFilter).toHaveBeenCalledWith(
+      { author: "alice" },
+      { deleteFiles: false, deleteAll: false },
+    ),
+  );
+});
+
+it("requires explicit confirmation warning when selecting all archived tweets without filters", async () => {
+  const user = userEvent.setup();
+  renderArchive();
+  await screen.findByText("Quoted text available offline");
+
+  await user.click(screen.getByRole("checkbox", { name: "选择本页" }));
+  await user.click(screen.getByRole("button", { name: "全选全部 40 条" }));
+  await user.click(screen.getByRole("button", { name: "批量删除" }));
+
+  const dialog = within(screen.getByRole("dialog"));
+  expect(dialog.getByText("当前未设置筛选条件，此操作将清空全部 40 条归档推文且无法恢复。")).toBeTruthy();
+  await user.click(dialog.getByRole("button", { name: "确认删除" }));
+
+  await waitFor(() =>
+    expect(batchDeleteTweetsByFilter).toHaveBeenCalledWith(
+      {},
+      { deleteFiles: false, deleteAll: true },
+    ),
+  );
 });

@@ -287,3 +287,135 @@ it("supports X-style card click to open detail, clickable tag filtering, ALT pop
   screen.getByText("Timeline post with alt text").click();
   expect(onOpenDetail).toHaveBeenCalledWith("x-1");
 });
+
+function photoFixtures(tweetId: string, count: number) {
+  const media = Array.from({ length: count }, (_, index) => ({
+    id: `pm${index}`,
+    type: "photo" as const,
+    url: `https://pbs.twimg.com/media/p${index}.jpg`,
+    previewUrl: `https://pbs.twimg.com/media/p${index}.jpg`,
+    bestUrl: `https://pbs.twimg.com/media/p${index}.jpg`,
+    variants: [],
+  }));
+  const downloads = Array.from({ length: count }, (_, index) => ({
+    id: 300 + index,
+    jobId: 1,
+    tweetId,
+    mediaUrl: `https://pbs.twimg.com/media/p${index}.jpg`,
+    filePath: `/downloads/p${index}.jpg`,
+    bytes: 256,
+    createdAt: "2026-11-01T01:00:00Z",
+    fileUrl: `/api/library/downloads/${300 + index}/file`,
+    previewUrl: `https://pbs.twimg.com/media/p${index}.jpg`,
+  }));
+  return { media, downloads };
+}
+
+it("compact mode shows at most 4 media tiles and a +N overlay button that opens the detail", () => {
+  const onMoreMedia = vi.fn();
+  const onOpenDetail = vi.fn();
+  const onOpenMedia = vi.fn();
+  const { media, downloads } = photoFixtures("many-1", 6);
+  const tweet = makeTweet({ id: "many-1", media, downloads, mediaStatus: "completed" });
+
+  const { container } = renderWithProviders(
+    <TweetCard
+      tweet={tweet}
+      compact
+      highlight=""
+      onFilterAuthor={vi.fn()}
+      onOpenDetail={onOpenDetail}
+      onOpenMedia={onOpenMedia}
+      onMoreMedia={onMoreMedia}
+      onRetry={vi.fn()}
+      retryPending={false}
+    />,
+  );
+
+  const grid = container.querySelector(".tweet-media");
+  expect(grid?.classList.contains("tweet-media-count-4")).toBe(true);
+  expect(grid?.querySelectorAll(".tweet-media-item")).toHaveLength(4);
+  expect(container.querySelector(".tweet-more-media")).toBeNull();
+
+  const more = screen.getByRole("button", { name: "另有 2 个媒体" });
+  expect(more.textContent).toBe("+2");
+  // 叠层位于最后一格
+  expect(more.closest(".tweet-media-item")).toBe(grid?.querySelectorAll(".tweet-media-item")[3]);
+  more.click();
+  expect(onMoreMedia).toHaveBeenCalledWith("many-1");
+  expect(onOpenMedia).not.toHaveBeenCalled();
+  expect(onOpenDetail).not.toHaveBeenCalled();
+});
+
+it("non-compact mode keeps the +N badge as a decoration of the last tile", () => {
+  const { media, downloads } = photoFixtures("many-2", 5);
+  renderCard(makeTweet({ id: "many-2", media, downloads, mediaStatus: "completed" }), false);
+  const grid = document.querySelector(".tweet-media");
+  expect(grid?.querySelectorAll(".tweet-media-item")).toHaveLength(4);
+  expect(grid?.querySelector("span.tweet-media-count")?.textContent).toBe("+1");
+  expect(screen.queryByRole("button", { name: "另有 1 个媒体" })).toBeNull();
+});
+
+it("puts retry in the toolbar, drops the meta row, and moves archive info into the timestamp title", () => {
+  const onRetry = vi.fn();
+  const { media, downloads } = photoFixtures("meta-1", 1);
+  const tweet = makeTweet({
+    id: "meta-1",
+    media: [...media, { ...media[0], id: "pm-missing" }],
+    downloads,
+    jobIds: [42, 43],
+    replyToId: "parent-1",
+    mediaStatus: "partial",
+  });
+
+  const { container, rerender } = renderWithProviders(
+    <TweetCard
+      tweet={tweet}
+      compact
+      highlight=""
+      onFilterAuthor={vi.fn()}
+      onOpenDetail={vi.fn()}
+      onOpenMedia={vi.fn()}
+      onMoreMedia={vi.fn()}
+      onRetry={onRetry}
+      retryPending={false}
+    />,
+  );
+
+  expect(container.querySelector(".tweet-meta-row")).toBeNull();
+  expect(container.querySelector(".tweet-relations")).toBeNull();
+  expect(container.querySelector(".tweet-archive-meta")).toBeNull();
+
+  const retry = screen.getByRole("button", { name: "重试媒体" });
+  const toolbar = container.querySelector(".tweet-toolbar");
+  expect(toolbar?.contains(retry)).toBe(true);
+  // 重试按钮不在 hover 才显示的工具组里
+  expect(retry.closest(".tweet-utility-actions")).toBeNull();
+  retry.click();
+  expect(onRetry).toHaveBeenCalledWith("meta-1");
+
+  const time = container.querySelector(".tweet-header time");
+  const lines = (time?.getAttribute("title") ?? "").split("\n");
+  expect(lines).toHaveLength(4);
+  expect(lines[0]).toMatch(/^发布于: /);
+  expect(lines[1]).toMatch(/^归档于 /);
+  expect(lines[2]).toBe("1 个文件");
+  expect(lines[3]).toBe("来源任务 #42, #43");
+
+  rerender(
+    <TweetCard
+      tweet={tweet}
+      compact
+      highlight=""
+      onFilterAuthor={vi.fn()}
+      onOpenDetail={vi.fn()}
+      onOpenMedia={vi.fn()}
+      onMoreMedia={vi.fn()}
+      onRetry={onRetry}
+      retryPending
+    />,
+  );
+  const pending = container.querySelector(".tweet-retry");
+  expect(pending?.getAttribute("aria-busy")).toBe("true");
+  expect(pending?.hasAttribute("disabled")).toBe(true);
+});

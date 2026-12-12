@@ -24,6 +24,7 @@ import type { ArchivedTweet } from "../../lib/archive";
 import { t, useTranslation } from "../../lib/i18n";
 import { copyToClipboard, formatDateTime } from "../common/CommonUI";
 import Button from "@douyinfe/semi-ui/lib/es/button";
+import Checkbox from "@douyinfe/semi-ui/lib/es/checkbox";
 import Popover from "@douyinfe/semi-ui/lib/es/popover";
 import { Avatar, Tag } from "../semi/data";
 import { Tooltip } from "../semi/overlays";
@@ -239,7 +240,7 @@ function recordType(tweet: TweetData, record: DownloadRecord): Media["type"] {
   return mediaOfRecord(tweet, record)?.type ?? (videoFile.test(record.filePath) ? "video" : "photo");
 }
 
-function MediaTile({ tweet, owner, record, overflow = 0, offlineThumbnails = false, naturalRatio, onOpen }: {
+function MediaTile({ tweet, owner, record, overflow = 0, offlineThumbnails = false, naturalRatio, onOpen, onMore }: {
   tweet: TweetData;
   owner: { screenName: string; id: string };
   record: DownloadRecord;
@@ -247,6 +248,8 @@ function MediaTile({ tweet, owner, record, overflow = 0, offlineThumbnails = fal
   offlineThumbnails?: boolean;
   naturalRatio?: number;
   onOpen: (record: DownloadRecord) => void;
+  /** 提供时，“+N”叠层成为独立按钮，点击打开详情而不是当前这张媒体。 */
+  onMore?: () => void;
 }) {
   const mediaMeta = mediaOfRecord(tweet, record);
   const type = mediaMeta?.type ?? (videoFile.test(record.filePath) ? "video" : "photo");
@@ -319,8 +322,9 @@ function MediaTile({ tweet, owner, record, overflow = 0, offlineThumbnails = fal
       )}
       {video && <span className="tweet-play-icon" aria-hidden="true"><Play size={20} fill="currentColor" /></span>}
       {type === "animated_gif" && <span className="tweet-media-badge" aria-hidden="true">GIF</span>}
-      {overflow > 0 && <span className="tweet-media-count" aria-hidden="true">+{overflow}</span>}
+      {overflow > 0 && !onMore && <span className="tweet-media-count" aria-hidden="true">+{overflow}</span>}
     </button>
+    {overflow > 0 && onMore && <button type="button" className="tweet-media-count" aria-label={t("archive.moreMedia", { count: overflow })} onClick={onMore}>+{overflow}</button>}
     {altText && (
       <Popover
         trigger="click"
@@ -356,21 +360,23 @@ export function MediaGrid({ tweet, owner, records, compact, offlineThumbnails, o
   onOpen: (record: DownloadRecord) => void;
   onMore: () => void;
 }) {
-  const limit = compact ? 2 : 4;
-  const shown = records.slice(0, limit);
+  // 两种视图都按 X 时间线最多铺 4 格，多出的数量叠在最后一格上；
+  // 紧凑视图的“+N”是独立按钮（打开详情），宽松视图/详情里仍是点开当前媒体。
+  const shown = records.slice(0, 4);
   const hidden = records.length - shown.length;
-  const count = Math.min(shown.length, 4);
+  const count = shown.length;
   const singleRatio = useMemo(() => {
-    if (compact || count !== 1) return undefined;
+    if (count !== 1) return undefined;
     const meta = mediaOfRecord(tweet, shown[0]);
     if (meta?.width && meta?.height && meta.width > 0 && meta.height > 0) {
       return Math.min(1.85, Math.max(0.75, meta.width / meta.height));
     }
     return undefined;
-  }, [compact, count, shown, tweet]);
-  return <div className={`tweet-media tweet-media-count-${count}${shown.length > 1 ? " tweet-media-multiple" : ""}`}>
-    {shown.map((record, index) => <MediaTile key={record.id} tweet={tweet} owner={owner} record={record} overflow={!compact && index === shown.length - 1 ? hidden : 0} offlineThumbnails={offlineThumbnails} naturalRatio={singleRatio} onOpen={onOpen} />)}
-    {compact && hidden > 0 && <button type="button" className="tweet-more-media" aria-label={t("archive.moreMedia", { count: hidden })} onClick={onMore}>+{hidden}</button>}
+  }, [count, shown, tweet]);
+  // 单图原始比例交给 CSS 变量，紧凑视图据此把宽度收窄到 280px 高度以内。
+  const gridStyle = singleRatio ? ({ "--tweet-media-ratio": String(singleRatio) } as React.CSSProperties) : undefined;
+  return <div className={`tweet-media tweet-media-count-${count}${count > 1 ? " tweet-media-multiple" : ""}`} style={gridStyle}>
+    {shown.map((record, index) => <MediaTile key={record.id} tweet={tweet} owner={owner} record={record} overflow={index === shown.length - 1 ? hidden : 0} offlineThumbnails={offlineThumbnails} naturalRatio={singleRatio} onOpen={onOpen} onMore={compact ? onMore : undefined} />)}
   </div>;
 }
 
@@ -402,7 +408,7 @@ export function QuoteCard({ quote, quoteDownloads, compact, highlight, offlineTh
 
 function isInteractiveClickTarget(target: EventTarget | null): boolean {
   if (!(target instanceof Element)) return false;
-  return Boolean(target.closest('a, button, input, textarea, select, video, audio, [role="button"], .semi-popover, .tweet-media-item'));
+  return Boolean(target.closest('a, button, input, textarea, select, label, video, audio, [role="button"], .semi-popover, .semi-checkbox, .tweet-select-wrap, .tweet-media-item'));
 }
 
 export const TweetCard = React.memo(function TweetCard({
@@ -411,6 +417,8 @@ export const TweetCard = React.memo(function TweetCard({
   highlight,
   offlineThumbnails = false,
   active = false,
+  selected = false,
+  selectionMode = false,
   connectTop = false,
   connectBottom = false,
   onFilterAuthor,
@@ -423,6 +431,7 @@ export const TweetCard = React.memo(function TweetCard({
   onOpenOrganize,
   onOpenThread,
   onRequestDelete,
+  onToggleSelect,
   retryPending,
 }: {
   tweet: ArchivedTweet;
@@ -430,6 +439,8 @@ export const TweetCard = React.memo(function TweetCard({
   highlight: string;
   offlineThumbnails?: boolean;
   active?: boolean;
+  selected?: boolean;
+  selectionMode?: boolean;
   connectTop?: boolean;
   connectBottom?: boolean;
   onFilterAuthor: (screenName: string) => void;
@@ -442,6 +453,7 @@ export const TweetCard = React.memo(function TweetCard({
   onOpenOrganize?: (tweetId: string) => void;
   onOpenThread?: (tweetId: string) => void;
   onRequestDelete?: (tweetId: string) => void;
+  onToggleSelect?: (tweetId: string) => void;
   retryPending: boolean;
 }) {
   useTranslation();
@@ -459,7 +471,13 @@ export const TweetCard = React.memo(function TweetCard({
   const safeOriginalUrl = /^https?:\/\//i.test(shown.url ?? "") ? shown.url : undefined;
   const hasThread = Boolean(onOpenThread && (tweet.conversationId || tweet.replyToId));
   const metrics = shown.metrics;
-  const hasMetrics = Boolean(metrics && (metrics.replies || metrics.retweets || metrics.likes || metrics.views || metrics.bookmarks));
+  // 归档元信息收进时间戳 title，详情抽屉里有完整信息。
+  const timeTitle = [
+    `${t("发布于: ")}${formatDateTime(shown.createdAt)}`,
+    tweet.archivedAt ? `${t("归档于")} ${formatDateTime(tweet.archivedAt)}` : "",
+    `${tweet.downloads.length} ${t("个文件")}`,
+    tweet.jobIds.length > 0 ? `${t("来源任务")} ${tweet.jobIds.map(id => `#${id}`).join(", ")}` : "",
+  ].filter(Boolean).join("\n");
   const handleCopyText = () => {
     void copyToClipboard(shown.text, t("正文")).then(() => {
       setCopiedText(true);
@@ -478,6 +496,7 @@ export const TweetCard = React.memo(function TweetCard({
   const entryClass = [
     "tweet-entry",
     active ? "tweet-entry-active" : "",
+    selected ? "tweet-entry-selected" : "",
     connectTop ? "tweet-entry-connect-top" : "",
     connectBottom ? "tweet-entry-connect-bottom" : "",
   ].filter(Boolean).join(" ");
@@ -509,8 +528,18 @@ export const TweetCard = React.memo(function TweetCard({
             </button>
             <button type="button" className="tweet-author" title={t("筛选此作者")} onClick={() => onFilterAuthor(shown.author.screenName)}>@{shown.author.screenName}</button>
             <span className="tweet-separator" aria-hidden="true">·</span>
-            <time dateTime={shown.createdAt} title={formatDateTime(shown.createdAt)}>{formatTweetTime(shown.createdAt)}</time>
+            <time dateTime={shown.createdAt} title={timeTitle}>{formatTweetTime(shown.createdAt)}</time>
           </div>
+          {onToggleSelect && (
+            <span className={`tweet-select-wrap${selected || selectionMode ? " tweet-select-wrap-visible" : ""}`}>
+              <Checkbox
+                className="tweet-select-checkbox"
+                checked={Boolean(selected)}
+                aria-label={t("选择推文 {{value0}}", { value0: tweet.id })}
+                onChange={() => onToggleSelect(tweet.id)}
+              />
+            </span>
+          )}
         </header>
         {display.replyTo ? <a className="tweet-reply-context" href={`/tweets?id=${encodeURIComponent(display.replyTo.id)}`}><CornerUpLeft size={14} aria-hidden="true" /><span>{t("archive.replyingTo", { author: display.replyTo.author.screenName })}</span></a>
           : display.replyToId ? <a className="tweet-reply-context" href={`/tweets?id=${encodeURIComponent(display.replyToId)}`}><CornerUpLeft size={14} aria-hidden="true" /><span>{t("archive.replyingToUnknown")}</span></a> : null}
@@ -612,43 +641,40 @@ export const TweetCard = React.memo(function TweetCard({
             ) : null}
           </div>
 
-          <div className="tweet-utility-actions">
-            {onOpenOrganize && (
-              <Tooltip content={t("标签与合集")}>
-                <Button
-                  className="tweet-action"
-                  size="small"
-                  theme="borderless"
-                  type="tertiary"
-                  icon={<TagIcon size={15} />}
-                  aria-label={t("设置标签与合集")}
-                  onClick={() => onOpenOrganize(tweet.id)}
-                />
-              </Tooltip>
-            )}
-            <Tooltip content={t("查看归档详情")}><Button className="tweet-action" size="small" theme="borderless" type="tertiary" icon={<FileText size={15} />} aria-label={t("查看归档详情")} onClick={() => onOpenDetail(tweet.id)} /></Tooltip>
-            <Tooltip content={t("复制正文")}><Button className="tweet-action" size="small" theme="borderless" type="tertiary" icon={copiedText ? <Check size={15} className="text-success" /> : <Copy size={15} />} aria-label={t("复制正文")} onClick={handleCopyText} /></Tooltip>
-            {safeOriginalUrl ? <Tooltip content={t("archive.original")}><a className="tweet-action tweet-original semi-button semi-button-size-small semi-button-borderless semi-button-tertiary semi-button-with-icon-only" aria-label={t("archive.original")} href={safeOriginalUrl} target="_blank" rel="noreferrer"><ExternalLink size={15} /></a></Tooltip> : <Button className="tweet-action tweet-original" size="small" theme="borderless" type="tertiary" icon={<ExternalLink size={15} />} aria-label={t("archive.original")} disabled />}
-            {onRequestDelete && (
-              <Tooltip content={t("删除归档推文")}>
-                <Button
-                  className="tweet-action"
-                  size="small"
-                  theme="borderless"
-                  type="danger"
-                  icon={<Trash2 size={15} />}
-                  aria-label={t("删除归档推文")}
-                  onClick={() => onRequestDelete(tweet.id)}
-                />
-              </Tooltip>
-            )}
+          <div className="tweet-toolbar-actions">
+            {retryable && <Button className="tweet-retry" size="small" theme="borderless" type="tertiary" icon={<RefreshCw size={13} />} loading={retryPending} disabled={retryPending} aria-busy={retryPending} onClick={() => onRetry(tweet.id)}>{t("archive.retryMedia")}</Button>}
+            <div className="tweet-utility-actions">
+              {onOpenOrganize && (
+                <Tooltip content={t("标签与合集")}>
+                  <Button
+                    className="tweet-action"
+                    size="small"
+                    theme="borderless"
+                    type="tertiary"
+                    icon={<TagIcon size={15} />}
+                    aria-label={t("设置标签与合集")}
+                    onClick={() => onOpenOrganize(tweet.id)}
+                  />
+                </Tooltip>
+              )}
+              <Tooltip content={t("查看归档详情")}><Button className="tweet-action" size="small" theme="borderless" type="tertiary" icon={<FileText size={15} />} aria-label={t("查看归档详情")} onClick={() => onOpenDetail(tweet.id)} /></Tooltip>
+              <Tooltip content={t("复制正文")}><Button className="tweet-action" size="small" theme="borderless" type="tertiary" icon={copiedText ? <Check size={15} className="text-success" /> : <Copy size={15} />} aria-label={t("复制正文")} onClick={handleCopyText} /></Tooltip>
+              {safeOriginalUrl ? <Tooltip content={t("archive.original")}><a className="tweet-action tweet-original semi-button semi-button-size-small semi-button-borderless semi-button-tertiary semi-button-with-icon-only" aria-label={t("archive.original")} href={safeOriginalUrl} target="_blank" rel="noreferrer"><ExternalLink size={15} /></a></Tooltip> : <Button className="tweet-action tweet-original" size="small" theme="borderless" type="tertiary" icon={<ExternalLink size={15} />} aria-label={t("archive.original")} disabled />}
+              {onRequestDelete && (
+                <Tooltip content={t("删除归档推文")}>
+                  <Button
+                    className="tweet-action"
+                    size="small"
+                    theme="borderless"
+                    type="danger"
+                    icon={<Trash2 size={15} />}
+                    aria-label={t("删除归档推文")}
+                    onClick={() => onRequestDelete(tweet.id)}
+                  />
+                </Tooltip>
+              )}
+            </div>
           </div>
-        </div>
-
-        <div className={`tweet-meta-row${hasMetrics ? "" : " tweet-meta-row-compact"}`}>
-          {retryable && <Button className="tweet-retry" size="small" theme="borderless" type="tertiary" icon={<RefreshCw size={13} />} loading={retryPending} disabled={retryPending} aria-busy={retryPending} onClick={() => onRetry(tweet.id)}>{t("archive.retryMedia")}</Button>}
-          <div className="tweet-relations">{[["replyToId", "archive.reply"], ["quotedTweetId", "archive.quote"], ["retweetedTweetId", "archive.retweet"]].map(([key, label]) => tweet[key as "replyToId" | "quotedTweetId" | "retweetedTweetId"] ? <a key={key} href={`/tweets?id=${encodeURIComponent(tweet[key as "replyToId"]!)}`}>{t(label)} {tweet[key as "replyToId"]}</a> : null)}</div>
-          <div className="tweet-archive-meta"><time dateTime={tweet.archivedAt}>{t("归档于")} {formatDateTime(tweet.archivedAt)}</time><span>{tweet.downloads.length} {t("个文件")}</span>{tweet.jobIds.length > 0 && <a href={`/tasks?q=${tweet.jobIds[0]}`}>{t("来源任务")} #{tweet.jobIds[0]}</a>}</div>
         </div>
       </div>
     </div>

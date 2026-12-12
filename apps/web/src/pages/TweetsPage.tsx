@@ -1,8 +1,10 @@
-import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { replaceEqualDeep, useInfiniteQuery, useMutation, useQuery, useQueryClient, type InfiniteData, type QueryKey } from "@tanstack/react-query";
+import { useVirtualizer, type Virtualizer } from "@tanstack/react-virtual";
 import {
   AlignJustify,
   ArrowLeft,
+  ArrowUp,
   CalendarDays,
   ChevronLeft,
   ChevronRight,
@@ -19,9 +21,11 @@ import {
   SlidersHorizontal,
   Star,
   Tag as TagIcon,
+  Trash2,
   X,
 } from "lucide-react";
 import Button from "@douyinfe/semi-ui/lib/es/button";
+import SemiCheckbox from "@douyinfe/semi-ui/lib/es/checkbox";
 import Input from "@douyinfe/semi-ui/lib/es/input";
 import RadioGroup from "@douyinfe/semi-ui/lib/es/radio/radioGroup";
 import Select from "@douyinfe/semi-ui/lib/es/select";
@@ -31,11 +35,14 @@ import {
   configQueryRoot,
   getCollections,
   getTags,
+  libraryDownloadsQueryRoot,
   tagsQueryRoot,
   type AppConfig,
   type TweetData,
 } from "../lib/api";
 import {
+  batchDeleteTweets,
+  batchDeleteTweetsByFilter,
   deleteTweet,
   getTweetAuthors,
   getTweets,
@@ -44,8 +51,10 @@ import {
   setTweetStar,
   setTweetTags,
   tweetAuthorsQueryKey,
+  tweetsFeedQueryRoot,
   tweetsQueryKey,
   type ArchivedTweet,
+  type TweetBatchDeleteFilter,
   type TweetPage,
 } from "../lib/archive";
 import { t, useTranslation } from "../lib/i18n";
@@ -54,7 +63,7 @@ import { copyToClipboard, formatDateTime, notifyError } from "../components/comm
 import { Checkbox, Field, Select as ControlSelect } from "../components/semi/controls";
 import { Alert, Empty, ListSkeleton } from "../components/semi/feedback";
 import { Drawer, MediaModal, Modal, SimplePopover } from "../components/semi/overlays";
-import { Pagination, Tag } from "../components/semi/data";
+import { Tag } from "../components/semi/data";
 import { toast } from "../components/semi/toast";
 import { ArticleCard, MediaGrid, PollCard, QuoteCard, TweetAvatar, TweetCard, TweetStatsBar, TweetText } from "../components/tweets/TweetCard";
 import { mediaOfRecord, resolveTweetDisplay, splitRelatedDownloads } from "../lib/tweetDisplay";
@@ -65,6 +74,79 @@ const ArchiveDatePicker = lazy(() => import("../components/tweets/ArchiveDatePic
 const VALID_SORTS = new Set(["desc", "asc", "likes_desc", "retweets_desc", "views_desc"]);
 // 限制原生 <datalist> 挂载的 <option> 数量，避免数千归档作者撑爆 DOM。
 const MAX_AUTHOR_DATALIST_OPTIONS = 100;
+// 无限时间线：每页 30 条；最后一个已渲染项距末尾不足 8 条时预取下一页。
+const FEED_PAGE_SIZE = 30;
+const FEED_PREFETCH_THRESHOLD = 8;
+const FEED_ESTIMATED_ROW_HEIGHT = 160;
+const FEED_OVERSCAN = 6;
+// 滚动超过约 1.5 屏后显示"回到顶部"。
+const BACK_TO_TOP_SCREENS = 1.5;
+
+type FeedData = InfiniteData<TweetPage, string>;
+
+function cursorQuery(base: URLSearchParams, cursor: string) {
+  const q = new URLSearchParams(base);
+  q.set("pageSize", String(FEED_PAGE_SIZE));
+  q.set("cursor", cursor);
+  return q;
+}
+
+function isDocumentScroller(element: Element) {
+  return element === element.ownerDocument.scrollingElement || element === element.ownerDocument.documentElement;
+}
+
+// 文档根节点滚动时 scroll 事件派发在 window 上；偏移统一读滚动容器自身的 scrollTop。
+function scrollEventTarget(element: Element): EventTarget {
+  return isDocumentScroller(element) ? element.ownerDocument.defaultView ?? element : element;
+}
+
+const observeTimelineOffset = (instance: Virtualizer<HTMLElement, HTMLDivElement>, cb: (offset: number, isScrolling: boolean) => void) => {
+  const element = instance.scrollElement;
+  if (!element) return;
+  const target = scrollEventTarget(element);
+  let idleTimer: ReturnType<typeof setTimeout> | undefined;
+  const handleScroll = () => {
+    cb(element.scrollTop, true);
+    clearTimeout(idleTimer);
+    idleTimer = setTimeout(() => cb(element.scrollTop, false), instance.options.isScrollingResetDelay);
+  };
+  target.addEventListener("scroll", handleScroll, { passive: true });
+  return () => {
+    target.removeEventListener("scroll", handleScroll);
+    clearTimeout(idleTimer);
+  };
+};
+
+function scrollContainerTo(element: HTMLElement | null, top: number, behavior: ScrollBehavior = "auto") {
+  if (!element) return;
+  if (typeof element.scrollTo === "function") element.scrollTo({ top, behavior });
+  else element.scrollTop = top;
+}
+
+// 在无限时间线缓存里原地改写条目；返回 null 表示删除该条。
+function patchFeedItems(data: FeedData | undefined, patch: (item: ArchivedTweet) => ArchivedTweet | null): FeedData | undefined {
+  if (!data) return data;
+  let changed = false;
+  let removed = 0;
+  const pages = data.pages.map(page => {
+    let pageChanged = false;
+    const items: ArchivedTweet[] = [];
+    for (const item of page.items) {
+      const next = patch(item);
+      if (next !== item) pageChanged = true;
+      if (next === null) removed += 1;
+      else items.push(next);
+    }
+    if (!pageChanged) return page;
+    changed = true;
+    return { ...page, items };
+  });
+  if (!changed) return data;
+  if (removed > 0 && pages[0]) {
+    pages[0] = { ...pages[0], pagination: { ...pages[0].pagination, total: Math.max(0, pages[0].pagination.total - removed) } };
+  }
+  return { ...data, pages };
+}
 
 function readFilters() { return new URLSearchParams(window.location.search); }
 
@@ -121,8 +203,8 @@ function normalizeArchivedTweet(tweet: ArchivedTweet): ArchivedTweet {
   };
 }
 
-function normalizeTweetPage(page: TweetPage | undefined): TweetPage | undefined {
-  return page && { ...page, items: (Array.isArray(page.items) ? page.items : []).map(normalizeArchivedTweet) };
+function normalizeTweetPage(page: TweetPage): TweetPage {
+  return { ...page, items: (Array.isArray(page.items) ? page.items : []).map(normalizeArchivedTweet) };
 }
 
 export function TweetsPage({ realtimeConnected = true }: { realtimeConnected?: boolean }) {
@@ -140,9 +222,15 @@ export function TweetsPage({ realtimeConnected = true }: { realtimeConnected?: b
   const [organizingTweet, setOrganizingTweet] = useState<ArchivedTweet | null>(null);
   const [selectedTagIds, setSelectedTagIds] = useState<number[]>([]);
   const [selectedCollectionId, setSelectedCollectionId] = useState("");
-  const [deletingTweetId, setDeletingTweetId] = useState<string | null>(null);
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
+  const [selectAllMatching, setSelectAllMatching] = useState(false);
+  const [deleteTarget, setDeleteTarget] = useState<
+    | { kind: "single"; tweetId: string }
+    | { kind: "ids"; ids: string[] }
+    | { kind: "filter"; filter: TweetBatchDeleteFilter; total: number; deleteAll: boolean; authorLabel?: string }
+    | null
+  >(null);
   const [deleteLocalFiles, setDeleteLocalFiles] = useState(false);
-  const [snapshot, setSnapshot] = useState<{ key: string; page: TweetPage } | null>(null);
   const [preview, setPreview] = useState<{ tweet: ArchivedTweet; index: number } | null>(null);
   const [activeTweetId, setActiveTweetId] = useState<string | null>(null);
   const debounced = useDebouncedValue(search, 300);
@@ -152,7 +240,8 @@ export function TweetsPage({ realtimeConnected = true }: { realtimeConnected?: b
   useEffect(() => { function restore() { const next = readFilters(); setFilters(next); setSearch(next.get("search") ?? ""); setAuthor(next.get("author") ?? ""); } window.addEventListener("popstate", restore); return () => window.removeEventListener("popstate", restore); }, []);
   const change = useCallback((patch: Record<string, string>, replace = false) => {
     const next = readFilters(); for (const [key, value] of Object.entries(patch)) { if (value) next.set(key, value); else next.delete(key); }
-    if (!("page" in patch)) next.delete("page");
+    // 时间线改为无限滚动后不再有页码；旧链接里的 page/pageSize 在下一次改动时清掉。
+    next.delete("page"); next.delete("pageSize");
     const qs = next.toString();
     window.history[replace ? "replaceState" : "pushState"](null, "", `/tweets${qs ? `?${qs}` : ""}`); setFilters(next);
   }, []);
@@ -187,7 +276,6 @@ export function TweetsPage({ realtimeConnected = true }: { realtimeConnected?: b
   const tagIdFilter = filters.get("tagId") ?? "";
   const collectionIdFilter = filters.get("collectionId") ?? "";
   const sortValue = VALID_SORTS.has(filters.get("sort") ?? "") ? filters.get("sort")! : "desc";
-  const requestedPage = Math.max(1, Number.parseInt(filters.get("page") ?? "1", 10) || 1);
   const hasActiveFilters = Boolean(
     filters.get("id") ||
     filters.get("jobId") ||
@@ -204,13 +292,47 @@ export function TweetsPage({ realtimeConnected = true }: { realtimeConnected?: b
   const query = useMemo(() => {
     const q = new URLSearchParams(filters);
     q.delete("view");
+    q.delete("page");
+    q.delete("pageSize");
+    q.delete("cursor");
     if (retweets) q.set("retweets", retweets); else q.delete("retweets");
     if (fromDate) q.set("from", fromDate); else q.delete("from");
     if (toDate) q.set("to", toDate); else q.delete("to");
-    q.set("pageSize", ["10", "20", "50", "100"].includes(filters.get("pageSize") ?? "") ? filters.get("pageSize")! : "20");
     q.set("sort", sortValue);
     return q;
   }, [filters, retweets, fromDate, toDate, sortValue]);
+
+  const currentDeleteFilter = useMemo<TweetBatchDeleteFilter>(() => {
+    const f: TweetBatchDeleteFilter = {};
+    const searchVal = filters.get("search")?.trim();
+    if (searchVal) f.search = searchVal;
+    const authorVal = filters.get("author")?.trim();
+    if (authorVal) f.author = authorVal;
+    const mediaVal = filters.get("mediaType")?.trim();
+    if (mediaVal) f.mediaType = mediaVal;
+    const idVal = filters.get("id")?.trim();
+    if (idVal) f.id = idVal;
+    const convVal = filters.get("conversationId")?.trim();
+    if (convVal) f.conversationId = convVal;
+    if (retweets) f.retweets = retweets;
+    if (fromDate) f.from = fromDate;
+    if (toDate) f.to = toDate;
+    const jobIdRaw = filters.get("jobId");
+    if (jobIdRaw) {
+      const parsed = Number.parseInt(jobIdRaw, 10);
+      if (Number.isFinite(parsed) && parsed > 0) f.jobId = parsed;
+    }
+    if (starredOnly) f.starred = true;
+    if (tagIdFilter) {
+      const parsed = Number.parseInt(tagIdFilter, 10);
+      if (Number.isFinite(parsed) && parsed > 0) f.tagId = parsed;
+    }
+    if (collectionIdFilter) {
+      const parsed = Number.parseInt(collectionIdFilter, 10);
+      if (Number.isFinite(parsed) && parsed > 0) f.collectionId = parsed;
+    }
+    return f;
+  }, [filters, retweets, fromDate, toDate, starredOnly, tagIdFilter, collectionIdFilter]);
 
   const shouldLoadOrganize = organizeLoaded || organizeOpen || Boolean(organizingTweet) || Boolean(tagIdFilter) || Boolean(collectionIdFilter);
   const tagsQuery = useQuery({ queryKey: tagsQueryRoot, queryFn: ({ signal }) => getTags(signal), enabled: shouldLoadOrganize, staleTime: 60_000 });
@@ -218,8 +340,32 @@ export function TweetsPage({ realtimeConnected = true }: { realtimeConnected?: b
   const tagsList = safeTagList(tagsQuery.data);
   const collectionsList = safeCollectionList(collectionsQuery.data);
 
+  // 筛选身份：不含 page/pageSize/view/cursor，决定时间线缓存与头部查询的键。
+  const queryIdentity = query.toString();
+  const feedKey = useMemo<QueryKey>(() => [...tweetsFeedQueryRoot, queryIdentity], [queryIdentity]);
+  const headKey = useMemo<QueryKey>(() => [...tweetsQueryKey, "head", queryIdentity], [queryIdentity]);
+  // 无限时间线：只在首次进入/手动刷新/点击新记录横幅时重建，SSE 与轮询都只驱动下面的头部查询。
+  const feed = useInfiniteQuery({
+    queryKey: feedKey,
+    queryFn: ({ pageParam, signal }) => getTweets(cursorQuery(query, pageParam), signal).then(normalizeTweetPage),
+    initialPageParam: "",
+    getNextPageParam: last => (last.hasMore && last.nextCursor ? last.nextCursor : undefined),
+    staleTime: Infinity,
+    placeholderData: previous => previous,
+  });
+  const feedReady = feed.isSuccess && !feed.isPlaceholderData;
+  // 头部查询：在 tweetsQueryKey 前缀下，承接 SSE 失效与轮询，只拉第一页用来发现新记录、原地刷新已加载条目。
   // SSE 连接正常时归档事件会推送刷新；轮询降级为低频兜底，断线时再缩短到 30s。
-  const tweets = useQuery({ queryKey: [...tweetsQueryKey, query.toString()], queryFn: ({ signal }) => getTweets(query, signal), placeholderData: previous => previous, refetchInterval: realtimeConnected ? 60_000 : 30_000 });
+  const head = useQuery({
+    queryKey: headKey,
+    queryFn: ({ signal }) => getTweets(cursorQuery(query, ""), signal).then(normalizeTweetPage),
+    enabled: feedReady,
+    initialData: () => client.getQueryData<FeedData>(feedKey)?.pages[0],
+    initialDataUpdatedAt: () => client.getQueryState(feedKey)?.dataUpdatedAt,
+    // 以时间线首页作初始数据时不立即重拉；失效（SSE）与 refetchInterval 不受 staleTime 影响。
+    staleTime: 30_000,
+    refetchInterval: realtimeConnected ? 60_000 : 30_000,
+  });
   const authors = useQuery({ queryKey: tweetAuthorsQueryKey, queryFn: ({ signal }) => getTweetAuthors(signal), staleTime: 5 * 60_000 });
   const threadQuery = useQuery({
     queryKey: ["tweet-thread", threadId],
@@ -227,24 +373,39 @@ export function TweetsPage({ realtimeConnected = true }: { realtimeConnected?: b
     enabled: Boolean(threadId),
   });
 
+  // 收藏/标签/删除成功后原地改写所有已缓存的时间线与头部页，不触发整条时间线重拉。
+  const patchTweetCaches = useCallback((patch: (item: ArchivedTweet) => ArchivedTweet | null) => {
+    client.setQueriesData<FeedData>({ queryKey: tweetsFeedQueryRoot }, data => patchFeedItems(data, patch));
+    client.setQueriesData<TweetPage>({ queryKey: [...tweetsQueryKey, "head"] }, page => {
+      if (!page) return page;
+      return patchFeedItems({ pages: [page], pageParams: [""] }, patch)?.pages[0] ?? page;
+    });
+  }, [client]);
   const retry = useMutation({ mutationFn: retryTweetMedia, onSuccess: () => { toast.success({ message: t("archive.retryQueued") }); void client.invalidateQueries({ queryKey: tweetsQueryKey }); }, onError: error => toast.error({ message: t(error.message, { defaultValue: error.message }) }) });
   const toggleStarMutation = useMutation({
     mutationFn: ({ id, starred }: { id: string; starred: boolean }) => setTweetStar(id, starred),
     onSuccess: (_, { id, starred }) => {
       setDetailSnapshot(current => current?.id === id ? { ...current, starred } : current);
+      patchTweetCaches(item => (item.id === id && item.starred !== starred ? { ...item, starred } : item));
       void client.invalidateQueries({ queryKey: tweetsQueryKey });
     },
     onError: notifyError(t("操作失败")),
   });
   const saveOrganizeMutation = useMutation({
     mutationFn: async () => {
-      if (!organizingTweet) return;
-      await setTweetTags(organizingTweet.id, selectedTagIds);
+      if (!organizingTweet) return null;
+      const saved = await setTweetTags(organizingTweet.id, selectedTagIds);
       if (selectedCollectionId) {
         await addCollectionItems(Number(selectedCollectionId), "tweet", [organizingTweet.id]);
       }
+      return { id: organizingTweet.id, tags: Array.isArray(saved?.tags) ? saved.tags : null };
     },
-    onSuccess: () => {
+    onSuccess: result => {
+      if (result?.tags) {
+        const { id, tags } = result;
+        patchTweetCaches(item => (item.id === id ? { ...item, tags } : item));
+        setDetailSnapshot(current => current?.id === id ? { ...current, tags } : current);
+      }
       setOrganizingTweet(null);
       setSelectedCollectionId("");
       void client.invalidateQueries({ queryKey: tweetsQueryKey });
@@ -254,60 +415,118 @@ export function TweetsPage({ realtimeConnected = true }: { realtimeConnected?: b
     onError: notifyError(t("保存失败")),
   });
   const deleteMutation = useMutation({
-    mutationFn: ({ id, removeFiles }: { id: string; removeFiles: boolean }) => deleteTweet(id, removeFiles),
-    onSuccess: (res) => {
-      setDeletingTweetId(null);
+    mutationFn: ({ target, removeFiles }: {
+      target: NonNullable<typeof deleteTarget>;
+      removeFiles: boolean;
+    }) => {
+      if (target.kind === "single") {
+        return deleteTweet(target.tweetId, removeFiles);
+      }
+      if (target.kind === "ids") {
+        return target.ids.length === 1
+          ? deleteTweet(target.ids[0], removeFiles)
+          : batchDeleteTweets(target.ids, removeFiles);
+      }
+      return batchDeleteTweetsByFilter(target.filter, { deleteFiles: removeFiles, deleteAll: target.deleteAll });
+    },
+    onSuccess: (res, { target, removeFiles }) => {
+      setDeleteTarget(null);
       setDeleteLocalFiles(false);
+      setSelectedIds(new Set());
+      setSelectAllMatching(false);
+      if (detailId) {
+        if (target.kind === "filter" || (target.kind === "single" && target.tweetId === detailId) || (target.kind === "ids" && target.ids.includes(detailId))) {
+          setDetailId(null);
+        }
+      }
+      if (target.kind === "filter") {
+        // 按筛选批量删除影响范围未知，直接让所有时间线从第一页重建。
+        void client.resetQueries({ queryKey: tweetsFeedQueryRoot });
+      } else {
+        const removed = new Set(target.kind === "single" ? [target.tweetId] : target.ids);
+        patchTweetCaches(item => (removed.has(item.id) ? null : item));
+      }
       void client.invalidateQueries({ queryKey: tweetsQueryKey });
+      void client.invalidateQueries({ queryKey: tweetAuthorsQueryKey });
+      void client.invalidateQueries({ queryKey: collectionsQueryRoot });
+      if (removeFiles || res.deletedFiles > 0) {
+        void client.invalidateQueries({ queryKey: libraryDownloadsQueryRoot });
+      }
       toast.success({
-        message: t("推文已删除"),
+        message: target.kind === "single"
+          ? t("推文已删除")
+          : t("已删除 {{count}} 条归档推文", { count: res.deletedRecords }),
         description: res.deletedFiles > 0 ? t("同时移除了 {{value0}} 个本地文件", { value0: res.deletedFiles }) : undefined,
       });
     },
     onError: notifyError(t("删除失败")),
   });
 
-  const queryIdentity = query.toString();
-  const queryIdentityRef = useRef(queryIdentity);
-  queryIdentityRef.current = queryIdentity;
   useEffect(() => {
-    if (!tweets.data || tweets.isPlaceholderData) return;
-    const incoming = tweets.data;
-    setSnapshot(current => {
-      if (current?.key === queryIdentity && current.page.items.length > 0 && incoming.items.length > 0) {
-        const currentIds = new Set(current.page.items.map(item => item.id));
-        const addedCount = incoming.items.filter(item => !currentIds.has(item.id)).length;
-        // 仅当有新增记录且总数上升时才暂存当前视口以展示"有 N 条新记录"横幅，
-        // 且仅保留最新响应中仍然存在的条目，绝不滞留已删除推文。
-        if (addedCount > 0 && incoming.pagination.total > current.page.pagination.total) {
-          const incomingByID = new Map(incoming.items.map(item => [item.id, item]));
-          const merged: ArchivedTweet[] = [];
-          for (const item of current.page.items) {
-            const fresh = incomingByID.get(item.id);
-            if (fresh) merged.push(fresh);
-          }
-          if (merged.length > 0) {
-            return { key: queryIdentity, page: { ...incoming, items: merged } };
-          }
+    setSelectedIds(new Set());
+    setSelectAllMatching(false);
+  }, [queryIdentity]);
+  // 拼接所有已加载页并按 id 去重（游标翻页期间有新归档插入时，保险起见不重复展示）。
+  const feedItems = useMemo(() => {
+    const seen = new Set<string>();
+    const items: ArchivedTweet[] = [];
+    for (const pageData of feed.data?.pages ?? []) {
+      for (const item of pageData.items) {
+        if (seen.has(item.id)) continue;
+        seen.add(item.id);
+        items.push(item);
+      }
+    }
+    return items;
+  }, [feed.data]);
+  const feedFirstPage = feed.data?.pages[0];
+  // 只有第一页的 total 有效（后续游标页为 0）；头部查询更新更及时，优先用它。
+  const totalMatching = (feedReady ? head.data?.pagination.total : undefined) ?? feedFirstPage?.pagination.total ?? 0;
+
+  // 头部数据变化：同 id 条目原地替换为新版本（媒体状态、收藏、标签等）；头部覆盖范围内已消失的条目移除。
+  // 时间线为空时直接采用头部数据，不需要横幅。
+  const timeSorted = sortValue === "desc" || sortValue === "asc";
+  useEffect(() => {
+    const headPage = head.data;
+    if (!headPage || !feedReady) return;
+    const current = client.getQueryData<FeedData>(feedKey);
+    if (!current) return;
+    let next: FeedData | undefined;
+    if (!current.pages.some(pageData => pageData.items.length > 0)) {
+      next = headPage.items.length > 0 ? { pages: [headPage], pageParams: [""] } : current;
+    } else {
+      const headById = new Map(headPage.items.map(item => [item.id, item]));
+      let lastShared = -1;
+      let position = 0;
+      for (const pageData of current.pages) {
+        for (const item of pageData.items) {
+          if (headById.has(item.id)) lastShared = position;
+          position += 1;
         }
       }
-      return { key: queryIdentity, page: incoming };
-    });
-  }, [tweets.data, tweets.isPlaceholderData, queryIdentity]);
-  // 总页数缩小时收敛页码，避免删除/筛选后停在空页。
-  useEffect(() => {
-    if (!tweets.data || tweets.isPlaceholderData) return;
-    if (search !== debounced || author !== debouncedAuthor) return;
-    const totalPages = Math.max(
-      1,
-      tweets.data.pagination.totalPages ||
-        (tweets.data.pagination.pageSize > 0 ? Math.ceil(tweets.data.pagination.total / tweets.data.pagination.pageSize) : 1),
-    );
-    if (requestedPage > totalPages) {
-      change({ page: totalPages > 1 ? String(totalPages) : "" }, true);
+      // 头部已是全部结果时，不在其中的条目都已删除或不再匹配。按时间排序时顺序稳定，
+      // 夹在两条共有条目之间却不在头部里的也已删除；按点赞等指标排序时名次会变，不据此删除。
+      const complete = headPage.hasMore === false || (headPage.hasMore === undefined && !headPage.nextCursor);
+      let index = 0;
+      next = patchFeedItems(current, item => {
+        const at = index++;
+        const fresh = headById.get(item.id);
+        if (fresh) return replaceEqualDeep(item, fresh);
+        return complete || (timeSorted && at < lastShared) ? null : item;
+      });
     }
-  }, [tweets.data, tweets.isPlaceholderData, search, debounced, author, debouncedAuthor, requestedPage, change]);
-  const page = normalizeTweetPage(snapshot?.key === queryIdentity ? snapshot.page : tweets.data);
+    if (next && next !== current) client.setQueryData<FeedData>(feedKey, next);
+  }, [head.data, feedReady, feedKey, client, timeSorted]);
+  const newRecords = useMemo(() => {
+    if (!feedReady || !head.data || feedItems.length === 0) return 0;
+    const known = new Set(feedItems.map(item => item.id));
+    const newestTime = Date.parse(feedItems[0].createdAt);
+    return head.data.items.filter(item => {
+      if (known.has(item.id)) return false;
+      const time = Date.parse(item.createdAt);
+      return !Number.isFinite(newestTime) || !Number.isFinite(time) || time >= newestTime;
+    }).length;
+  }, [feedReady, head.data, feedItems]);
   const authorOptions = useMemo(() => {
     const options = authors.data ?? [];
     const needle = author.trim().replace(/^@/, "").toLowerCase();
@@ -323,8 +542,7 @@ export function TweetsPage({ realtimeConnected = true }: { realtimeConnected?: b
     }
     return limited;
   }, [author, authors.data]);
-  const newRecords = !tweets.isPlaceholderData && snapshot?.key === queryIdentity ? (tweets.data?.items ?? []).filter(item => !snapshot.page.items.some(previous => previous.id === item.id)).length : 0;
-  const detail = detailId ? page?.items.find(tweet => tweet.id === detailId) ?? detailSnapshot : null;
+  const detail = detailId ? feedItems.find(tweet => tweet.id === detailId) ?? detailSnapshot : null;
   const detailDisplay = useMemo(() => (detail ? resolveTweetDisplay(detail) : null), [detail]);
   const detailShown = detailDisplay?.tweet ?? null;
   const detailMediaSplit = useMemo(
@@ -337,7 +555,7 @@ export function TweetsPage({ realtimeConnected = true }: { realtimeConnected?: b
   const activeAuthorProfile = useMemo(() => {
     if (!activeAuthorFilter) return null;
     const lower = activeAuthorFilter.toLowerCase();
-    for (const item of page?.items ?? []) {
+    for (const item of feedItems) {
       const display = resolveTweetDisplay(item);
       if (display.tweet.author?.screenName?.toLowerCase() === lower) {
         return display.tweet.author;
@@ -353,11 +571,122 @@ export function TweetsPage({ realtimeConnected = true }: { realtimeConnected?: b
       name: matchedOption?.label || activeAuthorFilter,
       avatarUrl: undefined as string | undefined,
     };
-  }, [activeAuthorFilter, authors.data, page?.items]);
+  }, [activeAuthorFilter, authors.data, feedItems]);
+
+  // ---------------- 虚拟时间线 ----------------
+  // 滚动容器是 App 外壳的 <main className="app-main">；单独渲染（测试、嵌入）时回退到文档滚动。
+  const rootRef = useRef<HTMLDivElement>(null);
+  const headerRef = useRef<HTMLDivElement>(null);
+  const listRef = useRef<HTMLDivElement>(null);
+  const [scrollElement, setScrollElement] = useState<HTMLElement | null>(null);
+  useLayoutEffect(() => {
+    const list = listRef.current;
+    if (!list) return;
+    setScrollElement(list.closest<HTMLElement>(".app-main") ?? (document.scrollingElement as HTMLElement | null) ?? document.documentElement);
+  }, []);
+  // scrollMargin：列表顶部相对滚动容器内容顶部的偏移（页头、作者横幅、批量栏等都在列表上方）。
+  // scrollPaddingStart：吸顶时间线头部的高度，J/K 定位时不让卡片被它挡住。
+  const [listOffsets, setListOffsets] = useState({ margin: 0, stickyHeader: 0 });
+  const measureListOffsets = useCallback(() => {
+    const list = listRef.current;
+    if (!list || !scrollElement) return;
+    const listTop = list.getBoundingClientRect().top;
+    const containerTop = isDocumentScroller(scrollElement) ? 0 : scrollElement.getBoundingClientRect().top + scrollElement.clientTop;
+    const margin = Math.max(0, Math.round(listTop - containerTop + scrollElement.scrollTop));
+    const stickyHeader = Math.round(headerRef.current?.getBoundingClientRect().height ?? 0);
+    setListOffsets(current => (current.margin === margin && current.stickyHeader === stickyHeader ? current : { margin, stickyHeader }));
+  }, [scrollElement]);
+  // 列表上方这些块出现/消失时立即重算偏移；尺寸变化再由下面的 ResizeObserver 兜底。
+  const headerShapeKey = [newRecords > 0, feed.isPlaceholderData, feed.isError && !feed.isFetchNextPageError, !feed.data, feedItems.length === 0, compact, Boolean(activeAuthorFilter), filtersOpen, hasActiveFilters].join("|");
+  useLayoutEffect(() => { measureListOffsets(); }, [measureListOffsets, headerShapeKey]);
+  useEffect(() => {
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(() => measureListOffsets());
+    if (headerRef.current) observer.observe(headerRef.current);
+    // 页头，以及移动端折叠在时间线上方的筛选栏。
+    for (const selector of [".page-heading", ".tweet-sidebar-col"]) {
+      const element = rootRef.current?.querySelector(selector);
+      if (element) observer.observe(element);
+    }
+    if (scrollElement && !isDocumentScroller(scrollElement)) observer.observe(scrollElement);
+    return () => observer.disconnect();
+  }, [measureListOffsets, scrollElement]);
+
+  // 键函数保持稳定引用：虚拟器的测量缓存按它失效，每次渲染换新函数会让几千条全部重算。
+  const feedItemKey = useCallback((index: number) => feedItems[index]?.id ?? index, [feedItems]);
+  const virtualizer = useVirtualizer<HTMLElement, HTMLDivElement>({
+    count: feedItems.length,
+    getScrollElement: () => scrollElement,
+    estimateSize: () => FEED_ESTIMATED_ROW_HEIGHT,
+    overscan: FEED_OVERSCAN,
+    scrollMargin: listOffsets.margin,
+    scrollPaddingStart: listOffsets.stickyHeader,
+    getItemKey: feedItemKey,
+    observeElementOffset: observeTimelineOffset,
+    initialOffset: () => scrollElement?.scrollTop ?? 0,
+  });
+  const virtualizerRef = useRef(virtualizer);
+  virtualizerRef.current = virtualizer;
+  const virtualRows = virtualizer.getVirtualItems();
+  const totalVirtualSize = virtualizer.getTotalSize();
+  // spacer 写法：只渲染可视区附近的行，上下 padding 撑出完整高度，相邻行之间保持普通文档流。
+  const listPaddingTop = virtualRows.length > 0 ? Math.max(0, virtualRows[0].start - listOffsets.margin) : 0;
+  const listPaddingBottom = virtualRows.length > 0 ? Math.max(0, totalVirtualSize - (virtualRows[virtualRows.length - 1].end - listOffsets.margin)) : 0;
+  const lastVirtualIndex = virtualRows.length > 0 ? virtualRows[virtualRows.length - 1].index : -1;
+
+  // 渲染到距末尾 FEED_PREFETCH_THRESHOLD 条以内时加载下一页；整条刷新进行中不追加，避免取消刷新。
+  const { hasNextPage, isFetchingNextPage, isFetchNextPageError, isFetching: feedFetching, fetchNextPage } = feed;
+  useEffect(() => {
+    if (!feedReady || !hasNextPage || feedFetching || isFetchingNextPage || isFetchNextPageError) return;
+    if (lastVirtualIndex < 0 || lastVirtualIndex < feedItems.length - FEED_PREFETCH_THRESHOLD) return;
+    void fetchNextPage();
+  }, [feedReady, hasNextPage, feedFetching, isFetchingNextPage, isFetchNextPageError, lastVirtualIndex, feedItems.length, fetchNextPage]);
+
+  // "回到顶部"：只在跨过阈值时更新状态，不随每次滚动重渲染。
+  const [showBackToTop, setShowBackToTop] = useState(false);
+  useEffect(() => {
+    if (!scrollElement) return;
+    const target = scrollEventTarget(scrollElement);
+    const update = () => {
+      const viewport = scrollElement.clientHeight || window.innerHeight || 0;
+      setShowBackToTop(viewport > 0 && scrollElement.scrollTop > viewport * BACK_TO_TOP_SCREENS);
+    };
+    update();
+    target.addEventListener("scroll", update, { passive: true });
+    return () => target.removeEventListener("scroll", update);
+  }, [scrollElement]);
+
+  // 筛选条件变化时回到顶部。
+  const scrolledIdentityRef = useRef(queryIdentity);
+  useEffect(() => {
+    if (scrolledIdentityRef.current === queryIdentity) return;
+    scrolledIdentityRef.current = queryIdentity;
+    scrollContainerTo(scrollElement, 0);
+  }, [queryIdentity, scrollElement]);
+
+  // 手动刷新：时间线收敛为第一页再重拉（不清空，避免闪骨架屏），完成后同步给头部查询。
+  const refreshFeed = useCallback(() => {
+    const key = feedKey;
+    const head = headKey;
+    scrollContainerTo(scrollElement, 0);
+    client.setQueryData<FeedData>(key, current => current && current.pages.length > 1 ? { pages: current.pages.slice(0, 1), pageParams: current.pageParams.slice(0, 1) } : current);
+    void client.refetchQueries({ queryKey: key, exact: true }).then(() => {
+      const first = client.getQueryData<FeedData>(key)?.pages[0];
+      if (first) client.setQueryData<TweetPage>(head, first);
+    });
+  }, [client, feedKey, headKey, scrollElement]);
+  // 点击"有 N 条新记录"：头部数据就是最新第一页，直接用它重置时间线并回到顶部。
+  const showNewRecords = useCallback(() => {
+    const headPage = client.getQueryData<TweetPage>(headKey);
+    if (headPage) client.setQueryData<FeedData>(feedKey, { pages: [headPage], pageParams: [""] });
+    else void client.resetQueries({ queryKey: feedKey, exact: true });
+    scrollContainerTo(scrollElement, 0);
+  }, [client, feedKey, headKey, scrollElement]);
+  const feedRefreshing = feed.isFetching && !feed.isFetchingNextPage;
 
   // 卡片用稳定回调 + id 传参，配合 TweetCard 的 React.memo：未变化的卡片不会重渲染。
   const pageItemsRef = useRef<ArchivedTweet[]>([]);
-  pageItemsRef.current = page?.items ?? [];
+  pageItemsRef.current = feedItems;
   const openTweetMedia = useCallback((tweetId: string, record: ArchivedTweet["downloads"][number]) => {
     const tweet = pageItemsRef.current.find(item => item.id === tweetId);
     if (!tweet) return;
@@ -389,11 +718,26 @@ export function TweetsPage({ realtimeConnected = true }: { realtimeConnected?: b
   const handleOpenThread = useCallback((tweetId: string) => setThreadId(tweetId), []);
   const handleRequestDelete = useCallback((tweetId: string) => {
     setDeleteLocalFiles(false);
-    setDeletingTweetId(tweetId);
+    setDeleteTarget({ kind: "single", tweetId });
+  }, []);
+  const selectAllMatchingRef = useRef(selectAllMatching);
+  selectAllMatchingRef.current = selectAllMatching;
+  const handleToggleSelect = useCallback((tweetId: string) => {
+    if (selectAllMatchingRef.current) {
+      setSelectAllMatching(false);
+      setSelectedIds(new Set(pageItemsRef.current.map(item => item.id).filter(id => id !== tweetId)));
+      return;
+    }
+    setSelectedIds(current => {
+      const next = new Set(current);
+      if (next.has(tweetId)) next.delete(tweetId);
+      else next.add(tweetId);
+      return next;
+    });
   }, []);
 
   // X 风格时间线快捷键：J/K 切换、Enter/O 打开详情、S 收藏、T 查看对话、/ 聚焦搜索
-  const hasOpenOverlay = Boolean(preview || detailId || threadId || organizeOpen || organizingTweet || deletingTweetId);
+  const hasOpenOverlay = Boolean(preview || detailId || threadId || organizeOpen || organizingTweet || deleteTarget);
   useEffect(() => {
     if (hasOpenOverlay) return;
     const handleTimelineKeyDown = (event: KeyboardEvent) => {
@@ -416,12 +760,8 @@ export function TweetsPage({ realtimeConnected = true }: { realtimeConnected?: b
             ? (currentIndex < items.length - 1 ? currentIndex + 1 : items.length - 1)
             : (currentIndex > 0 ? currentIndex - 1 : 0);
           const targetId = items[nextIndex]?.id ?? null;
-          if (targetId) {
-            const el = document.querySelector(`[data-tweet-id="${CSS.escape ? CSS.escape(targetId) : targetId}"]`);
-            if (el && typeof el.scrollIntoView === "function") {
-              el.scrollIntoView({ block: "nearest", behavior: "smooth" });
-            }
-          }
+          // 目标卡片可能尚未渲染（虚拟列表），由虚拟器按索引滚动到可视区。
+          if (targetId) virtualizerRef.current?.scrollToIndex(nextIndex, { align: "auto" });
           return targetId;
         });
         return;
@@ -469,13 +809,22 @@ export function TweetsPage({ realtimeConnected = true }: { realtimeConnected?: b
   const previewVideo = previewRecord ? /\.(mp4|webm|mov|m4v|ogv)$/i.test(previewRecord.filePath) : false;
   const previewAltText = preview && previewRecord ? mediaOfRecord(preview.tweet, previewRecord)?.altText?.trim() || "" : "";
   const threadItems = useMemo(() => (threadQuery.data?.items ?? []).map(normalizeArchivedTweet), [threadQuery.data]);
-  const pageItems = page?.items ?? [];
+  const pageItems = feedItems;
+  const visibleSelectedIds = useMemo(
+    () => (selectAllMatching ? pageItems.map(item => item.id) : pageItems.filter(item => selectedIds.has(item.id)).map(item => item.id)),
+    [pageItems, selectAllMatching, selectedIds],
+  );
+  const allPageSelected = pageItems.length > 0 && (selectAllMatching || visibleSelectedIds.length === pageItems.length);
+  const somePageSelected = !allPageSelected && visibleSelectedIds.length > 0;
+  const selectionMode = selectAllMatching || visibleSelectedIds.length > 0;
+  const selectionDisabled = feed.isPlaceholderData || deleteMutation.isPending || search !== debounced || author !== debouncedAuthor;
+  const canSelectAllMatching = allPageSelected && !selectAllMatching && totalMatching > pageItems.length;
 
-  return <div className={`workspace-page tweet-archive${compact ? " tweet-archive-compact" : ""}`}>
+  return <div ref={rootRef} className={`workspace-page tweet-archive${compact ? " tweet-archive-compact" : ""}`}>
     <div className="page-heading">
       <h1 className="page-title">{t("archive.title")}</h1>
       <div className="page-actions">
-        <div className="archive-layout" role="radiogroup" aria-label={t("archive.layout")}><RadioGroup name="archive-layout" type="button" buttonSize="middle" value={compact ? "compact" : "comfortable"} onChange={event => change({ view: event.target.value === "comfortable" ? "comfortable" : "", page: filters.get("page") ?? "" })} options={[{ value: "compact", label: <span className="archive-layout-option"><AlignJustify size={14} />{t("archive.compact")}</span> }, { value: "comfortable", label: <span className="archive-layout-option"><Rows3 size={14} />{t("archive.comfortable")}</span> }]} /></div>
+        <div className="archive-layout" role="radiogroup" aria-label={t("archive.layout")}><RadioGroup name="archive-layout" type="button" buttonSize="middle" value={compact ? "compact" : "comfortable"} onChange={event => change({ view: event.target.value === "comfortable" ? "comfortable" : "" })} options={[{ value: "compact", label: <span className="archive-layout-option"><AlignJustify size={14} />{t("archive.compact")}</span> }, { value: "comfortable", label: <span className="archive-layout-option"><Rows3 size={14} />{t("archive.comfortable")}</span> }]} /></div>
         <Button type="tertiary" icon={<FolderPlus size={16} />} onClick={() => { setOrganizeLoaded(true); setOrganizeOpen(true); }}>{t("标签与合集")}</Button>
         <SimplePopover
           trigger={<Button type="tertiary" icon={<Download size={16} />}>{t("导出与订阅")}</Button>}
@@ -490,7 +839,7 @@ export function TweetsPage({ realtimeConnected = true }: { realtimeConnected?: b
             </Button>
           </div>
         </SimplePopover>
-        <Button type="tertiary" icon={<RefreshCw size={16} />} loading={tweets.isFetching} disabled={tweets.isFetching} aria-busy={tweets.isFetching} onClick={() => { const requestIdentity = queryIdentity; void tweets.refetch().then(result => { if (result.data && queryIdentityRef.current === requestIdentity) setSnapshot({ key: requestIdentity, page: result.data }); }); }}>{t("刷新数据")}</Button>
+        <Button type="tertiary" icon={<RefreshCw size={16} />} loading={feedRefreshing} disabled={feedRefreshing} aria-busy={feedRefreshing} onClick={refreshFeed}>{t("刷新数据")}</Button>
       </div>
     </div>
 
@@ -584,7 +933,7 @@ export function TweetsPage({ realtimeConnected = true }: { realtimeConnected?: b
       {/* 主时间线列 */}
       <div className="tweet-timeline-col">
         <div className="tweet-timeline-shell">
-          <div className="tweet-timeline-header">
+          <div ref={headerRef} className="tweet-timeline-header">
             {activeAuthorProfile && (
               <div className="tweet-author-banner">
                 <Button
@@ -597,74 +946,235 @@ export function TweetsPage({ realtimeConnected = true }: { realtimeConnected?: b
                 <TweetAvatar name={activeAuthorProfile.name} screenName={activeAuthorProfile.screenName} avatarUrl={activeAuthorProfile.avatarUrl} />
                 <div className="tweet-author-banner-info">
                   <div className="tweet-author-banner-name">{activeAuthorProfile.name || activeAuthorProfile.screenName}</div>
-                  <div className="tweet-author-banner-handle">@{activeAuthorProfile.screenName}{page ? ` · ${t("archive.total", { count: page.pagination.total })}` : ""}</div>
+                  <div className="tweet-author-banner-handle">@{activeAuthorProfile.screenName}{feedFirstPage ? ` · ${t("archive.total", { count: totalMatching })}` : ""}</div>
                 </div>
-                <a
-                  className="semi-button semi-button-size-small semi-button-light semi-button-tertiary"
-                  href={`https://x.com/${encodeURIComponent(activeAuthorProfile.screenName)}`}
-                  target="_blank"
-                  rel="noreferrer"
-                >
-                  <ExternalLink size={13} />
-                  <span>{t("在 X 上查看")}</span>
-                </a>
+                <div className="tweet-author-banner-actions">
+                  {totalMatching > 0 && (
+                    <Button
+                      size="small"
+                      type="danger"
+                      icon={<Trash2 size={13} />}
+                      disabled={selectionDisabled}
+                      onClick={() => {
+                        setDeleteLocalFiles(false);
+                        setDeleteTarget({
+                          kind: "filter",
+                          filter: currentDeleteFilter,
+                          total: totalMatching,
+                          deleteAll: false,
+                          authorLabel: activeAuthorProfile.screenName,
+                        });
+                      }}
+                    >
+                      {t("删除该用户全部")}
+                    </Button>
+                  )}
+                  <a
+                    className="semi-button semi-button-size-small semi-button-light semi-button-tertiary"
+                    href={`https://x.com/${encodeURIComponent(activeAuthorProfile.screenName)}`}
+                    target="_blank"
+                    rel="noreferrer"
+                  >
+                    <ExternalLink size={13} />
+                    <span>{t("在 X 上查看")}</span>
+                  </a>
+                </div>
               </div>
             )}
             <div className="tweet-timeline-tabs">
               <div className="toolbar-status archive-retweets" role="radiogroup" aria-label={t("archive.retweetFilter")}><RadioGroup name="archive-retweets" type="button" buttonSize="middle" value={retweets} onChange={event => change({ retweets: String(event.target.value) })} options={[{ value: "", label: t("archive.allTweets") }, { value: "exclude", label: t("archive.hideRetweets") }, { value: "only", label: t("archive.onlyRetweets") }]} /></div>
-              {page && <span className="archive-result-count" aria-live="polite">{t("archive.total", { count: page.pagination.total })}</span>}
+              {feedFirstPage && <span className="archive-result-count" aria-live="polite">{t("archive.total", { count: totalMatching })}</span>}
             </div>
+            {pageItems.length > 0 && (
+              <div className={`tweet-batch-bar${selectionMode ? " tweet-batch-bar-active" : ""}`}>
+                <SemiCheckbox
+                  checked={allPageSelected}
+                  indeterminate={somePageSelected}
+                  disabled={selectionDisabled}
+                  onChange={event => {
+                    if (event.target.checked) {
+                      setSelectAllMatching(false);
+                      setSelectedIds(new Set(pageItems.map(item => item.id)));
+                    } else {
+                      setSelectAllMatching(false);
+                      setSelectedIds(new Set());
+                    }
+                  }}
+                >
+                  {t("选择本页")}
+                </SemiCheckbox>
+                {selectionMode ? (
+                  <div className="tweet-batch-actions">
+                    <span className="tweet-batch-count">
+                      {selectAllMatching
+                        ? (hasActiveFilters
+                            ? t("已全选当前筛选的全部 {{count}} 条", { count: totalMatching })
+                            : t("已全选全部 {{count}} 条归档推文", { count: totalMatching }))
+                        : t("已选 {{count}} 条", { count: visibleSelectedIds.length })}
+                    </span>
+                    {canSelectAllMatching && (
+                      <Button
+                        size="small"
+                        theme="borderless"
+                        type="primary"
+                        disabled={selectionDisabled}
+                        onClick={() => setSelectAllMatching(true)}
+                      >
+                        {hasActiveFilters
+                          ? t("全选当前筛选的全部 {{count}} 条", { count: totalMatching })
+                          : t("全选全部 {{count}} 条", { count: totalMatching })}
+                      </Button>
+                    )}
+                    <Button
+                      size="small"
+                      type="danger"
+                      icon={<Trash2 size={14} />}
+                      disabled={selectionDisabled}
+                      onClick={() => {
+                        setDeleteLocalFiles(false);
+                        if (selectAllMatching) {
+                          setDeleteTarget({
+                            kind: "filter",
+                            filter: currentDeleteFilter,
+                            total: totalMatching,
+                            deleteAll: !hasActiveFilters,
+                            authorLabel: activeAuthorProfile?.screenName,
+                          });
+                        } else if (visibleSelectedIds.length > 0) {
+                          setDeleteTarget({ kind: "ids", ids: visibleSelectedIds });
+                        }
+                      }}
+                    >
+                      {t("批量删除")}
+                    </Button>
+                    <Button
+                      size="small"
+                      theme="borderless"
+                      type="tertiary"
+                      icon={<X size={14} />}
+                      aria-label={t("取消选择")}
+                      onClick={() => {
+                        setSelectedIds(new Set());
+                        setSelectAllMatching(false);
+                      }}
+                    />
+                  </div>
+                ) : (
+                  hasActiveFilters && totalMatching > 0 && (
+                    <div className="tweet-batch-actions">
+                      <Button
+                        size="small"
+                        type="danger"
+                        theme="light"
+                        icon={<Trash2 size={14} />}
+                        disabled={selectionDisabled}
+                        onClick={() => {
+                          setDeleteLocalFiles(false);
+                          setDeleteTarget({
+                            kind: "filter",
+                            filter: currentDeleteFilter,
+                            total: totalMatching,
+                            deleteAll: false,
+                            authorLabel: activeAuthorProfile?.screenName,
+                          });
+                        }}
+                      >
+                        {t("删除当前筛选全部 ({{count}})", { count: totalMatching })}
+                      </Button>
+                    </div>
+                  )
+                )}
+              </div>
+            )}
           </div>
 
-          {(tweets.isPlaceholderData || search !== debounced || author !== debouncedAuthor) && <div role="status" className="archive-query-status">{t("正在应用筛选...")}</div>}
+          {(feed.isPlaceholderData || search !== debounced || author !== debouncedAuthor) && <div role="status" className="archive-query-status">{t("正在应用筛选...")}</div>}
           {newRecords > 0 && (
             <button
               type="button"
               className="archive-new-records-bar"
-              onClick={() => { if (tweets.data) setSnapshot({ key: queryIdentity, page: tweets.data }); }}
+              onClick={showNewRecords}
             >
               <RefreshCw size={14} aria-hidden="true" />
               <span>{t("有 {{count}} 条新记录", { count: newRecords })}</span>
             </button>
           )}
-          {tweets.isError && <div className="p-3"><Alert type="error" message={tweets.error.message} action={<Button onClick={() => void tweets.refetch()}>{t("重试")}</Button>} /></div>}
-          {!page && tweets.isLoading && <div className="p-4"><ListSkeleton /></div>}
-          {page?.items.length === 0 && <div className="p-6"><Empty description={hasActiveFilters ? t("没有匹配的推文") : t("archive.empty")}>{hasActiveFilters && <Button type="tertiary" onClick={clearAllFilters}>{t("archive.clearFilters")}</Button>}</Empty></div>}
+          {feed.isError && !feed.isFetchNextPageError && <div className="p-3"><Alert type="error" message={feed.error.message} action={<Button onClick={() => void feed.refetch()}>{t("重试")}</Button>} /></div>}
+          {!feed.data && feed.isLoading && <div className="p-4"><ListSkeleton /></div>}
+          {feed.isSuccess && feedItems.length === 0 && <div className="p-6"><Empty description={hasActiveFilters ? t("没有匹配的推文") : t("archive.empty")}>{hasActiveFilters && <Button type="tertiary" onClick={clearAllFilters}>{t("archive.clearFilters")}</Button>}</Empty></div>}
 
-          <div className="tweet-list">{pageItems.map((tweet, index) => {
-            const prev = index > 0 ? pageItems[index - 1] : undefined;
-            const next = index < pageItems.length - 1 ? pageItems[index + 1] : undefined;
+          {/* 虚拟时间线：只挂载可视区附近的卡片，上下用 padding 占位撑出完整滚动高度。 */}
+          <div ref={listRef} className="tweet-list tweet-virtual-list" style={{ paddingTop: listPaddingTop, paddingBottom: listPaddingBottom }}>{virtualRows.map(row => {
+            const index = row.index;
+            const tweet = feedItems[index];
+            if (!tweet) return null;
+            const prev = index > 0 ? feedItems[index - 1] : undefined;
+            const next = index < feedItems.length - 1 ? feedItems[index + 1] : undefined;
             const connectTop = Boolean(prev && (tweet.replyToId === prev.id || prev.replyToId === tweet.id));
             const connectBottom = Boolean(next && (next.replyToId === tweet.id || tweet.replyToId === next.id));
             return (
-              <TweetCard
+              <div
                 key={tweet.id}
-                tweet={tweet}
-                compact={compact}
-                highlight={debounced}
-                offlineThumbnails={offlineThumbnails}
-                active={activeTweetId === tweet.id}
-                connectTop={connectTop}
-                connectBottom={connectBottom}
-                onFilterAuthor={handleFilterAuthor}
-                onFilterTag={handleFilterTag}
-                onOpenDetail={openTweetDetail}
-                onOpenMedia={openTweetMedia}
-                onMoreMedia={openTweetDetail}
-                onRetry={handleRetryTweet}
-                onToggleStar={handleToggleStar}
-                onOpenOrganize={handleOpenOrganize}
-                onOpenThread={handleOpenThread}
-                onRequestDelete={handleRequestDelete}
-                retryPending={retry.isPending && retry.variables === tweet.id}
-              />
+                ref={virtualizer.measureElement}
+                data-index={index}
+                className={`tweet-virtual-row${index > 0 ? (connectTop ? " tweet-virtual-row-connect-top" : " tweet-virtual-row-divider") : ""}`}
+              >
+                <TweetCard
+                  tweet={tweet}
+                  compact={compact}
+                  highlight={debounced}
+                  offlineThumbnails={offlineThumbnails}
+                  active={activeTweetId === tweet.id}
+                  selected={selectAllMatching || selectedIds.has(tweet.id)}
+                  selectionMode={selectionMode}
+                  connectTop={connectTop}
+                  connectBottom={connectBottom}
+                  onFilterAuthor={handleFilterAuthor}
+                  onFilterTag={handleFilterTag}
+                  onOpenDetail={openTweetDetail}
+                  onOpenMedia={openTweetMedia}
+                  onMoreMedia={openTweetDetail}
+                  onRetry={handleRetryTweet}
+                  onToggleStar={handleToggleStar}
+                  onOpenOrganize={handleOpenOrganize}
+                  onOpenThread={handleOpenThread}
+                  onRequestDelete={handleRequestDelete}
+                  onToggleSelect={handleToggleSelect}
+                  retryPending={retry.isPending && retry.variables === tweet.id}
+                />
+              </div>
             );
           })}</div>
-        </div>
 
-        {page && <Pagination page={page.pagination.page} pageSize={page.pagination.pageSize} total={page.pagination.total} onPageChange={value => change({ page: String(value) })} onPageSizeChange={value => change({ pageSize: String(value) })} />}
+          {feedItems.length > 0 && (
+            <div className="tweet-feed-footer">
+              {feed.isFetchingNextPage ? (
+                <ListSkeleton rows={2} />
+              ) : feed.isFetchNextPageError ? (
+                <div className="tweet-feed-footer-error" role="alert">
+                  <span>{t("加载更多失败")}{feed.error?.message ? `：${feed.error.message}` : ""}</span>
+                  <Button size="small" type="tertiary" onClick={() => void feed.fetchNextPage()}>{t("重试")}</Button>
+                </div>
+              ) : !feed.hasNextPage && feedReady ? (
+                <div className="tweet-feed-footer-end">{t("已经到底了")}</div>
+              ) : null}
+            </div>
+          )}
+        </div>
       </div>
     </div>
+
+    {showBackToTop && (
+      <Button
+        className="tweet-back-to-top"
+        theme="solid"
+        type="primary"
+        icon={<ArrowUp size={18} />}
+        aria-label={t("回到顶部")}
+        title={t("回到顶部")}
+        onClick={() => scrollContainerTo(scrollElement, 0, "smooth")}
+      />
+    )}
 
     {/* 归档详情抽屉（X 推文详情视图风格） */}
     <Drawer open={Boolean(detail)} onClose={() => setDetailId(null)} title={detail ? `@${detail.author?.screenName ?? ""}` : t("归档详情")} width="44rem">
@@ -901,19 +1411,19 @@ export function TweetsPage({ realtimeConnected = true }: { realtimeConnected?: b
       </div>
     </Modal>
 
-    {/* 删除推文确认弹窗 */}
+    {/* 删除推文确认弹窗（支持单条、批量多选、按筛选条件删除） */}
     <Modal
-      open={Boolean(deletingTweetId)}
-      onClose={() => setDeletingTweetId(null)}
-      title={t("删除归档推文")}
+      open={Boolean(deleteTarget)}
+      onClose={() => setDeleteTarget(null)}
+      title={deleteTarget?.kind === "single" ? t("删除归档推文") : t("批量删除归档推文")}
       footer={
         <div className="flex justify-end gap-2">
-          <Button type="tertiary" onClick={() => setDeletingTweetId(null)}>{t("取消")}</Button>
+          <Button type="tertiary" onClick={() => setDeleteTarget(null)}>{t("取消")}</Button>
           <Button
             theme="solid"
             type="danger"
             loading={deleteMutation.isPending}
-            onClick={() => deletingTweetId && deleteMutation.mutate({ id: deletingTweetId, removeFiles: deleteLocalFiles })}
+            onClick={() => deleteTarget && deleteMutation.mutate({ target: deleteTarget, removeFiles: deleteLocalFiles })}
           >
             {t("确认删除")}
           </Button>
@@ -921,7 +1431,31 @@ export function TweetsPage({ realtimeConnected = true }: { realtimeConnected?: b
       }
     >
       <div className="space-y-3 text-sm">
-        <p>{t("确定删除推文 #{{value0}} 的归档记录？", { value0: deletingTweetId ?? "" })}</p>
+        {deleteTarget?.kind === "single" && (
+          <p>{t("确定删除推文 #{{value0}} 的归档记录？", { value0: deleteTarget.tweetId })}</p>
+        )}
+        {deleteTarget?.kind === "ids" && (
+          <p>{t("确定删除已选中的 {{count}} 条归档推文？", { count: deleteTarget.ids.length })}</p>
+        )}
+        {deleteTarget?.kind === "filter" && (
+          <>
+            {deleteTarget.deleteAll ? (
+              <Alert
+                type="warning"
+                message={t("当前未设置筛选条件，此操作将清空全部 {{count}} 条归档推文且无法恢复。", { count: deleteTarget.total })}
+              />
+            ) : deleteTarget.authorLabel ? (
+              <p>
+                {t("确定删除 @{{author}} 在当前筛选条件下的全部 {{count}} 条归档推文？", {
+                  author: deleteTarget.authorLabel,
+                  count: deleteTarget.total,
+                })}
+              </p>
+            ) : (
+              <p>{t("确定删除当前筛选条件下的全部 {{count}} 条归档推文？", { count: deleteTarget.total })}</p>
+            )}
+          </>
+        )}
         <Checkbox
           checked={deleteLocalFiles}
           onChange={setDeleteLocalFiles}

@@ -1,7 +1,7 @@
 {
   "name": "open-xdownload-web",
   "private": true,
-  "version": "0.28.0",
+  "version": "0.29.0",
   "type": "module",
   "scripts": {
     "dev": "vite --host 127.0.0.1",
@@ -17,6 +17,7 @@
   "dependencies": {
     "@douyinfe/semi-ui": "~2.104.0",
     "@tanstack/react-query": "^5.102.8",
+    "@tanstack/react-virtual": "^3.14.34",
     "clsx": "^2.1.1",
     "i18next": "^26.5.12",
     "lucide-react": "^1.46.0",

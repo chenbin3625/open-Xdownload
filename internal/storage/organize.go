@@ -412,6 +412,8 @@ func (s *Store) RemoveCollectionItems(ctx context.Context, collectionID int64, i
 	return err
 }
 
+const deleteChunkSize = 500
+
 // DeleteDownloads 删除指定的下载记录，并在 deleteFiles=true 时安全清理不再被其他记录引用的本地文件。
 func (s *Store) DeleteDownloads(ctx context.Context, ids []int64, deleteFiles bool) (DeleteResult, error) {
 	result := DeleteResult{}
@@ -424,37 +426,46 @@ func (s *Store) DeleteDownloads(ctx context.Context, ids []int64, deleteFiles bo
 	}
 	defer tx.Rollback()
 
-	idArgs := make([]any, len(ids))
-	for i, id := range ids {
-		idArgs[i] = id
-	}
-	ph := sqlPlaceholders(len(ids))
-
+	pathSet := map[string]bool{}
 	var paths []string
-	if deleteFiles {
-		if err := tx.SelectContext(ctx, &paths, `SELECT DISTINCT file_path FROM downloads WHERE id IN (`+ph+`) AND file_path <> ''`, idArgs...); err != nil {
+	for start := 0; start < len(ids); start += deleteChunkSize {
+		chunk := ids[start:min(start+deleteChunkSize, len(ids))]
+		idArgs := make([]any, len(chunk))
+		strArgs := make([]any, len(chunk))
+		for i, id := range chunk {
+			idArgs[i] = id
+			strArgs[i] = formatInt64(id)
+		}
+		ph := sqlPlaceholders(len(chunk))
+
+		if deleteFiles {
+			var chunkPaths []string
+			if err := tx.SelectContext(ctx, &chunkPaths, `SELECT DISTINCT file_path FROM downloads WHERE id IN (`+ph+`) AND file_path <> ''`, idArgs...); err != nil {
+				return result, err
+			}
+			for _, p := range chunkPaths {
+				if !pathSet[p] {
+					pathSet[p] = true
+					paths = append(paths, p)
+				}
+			}
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM download_assets WHERE download_id IN (`+ph+`)`, idArgs...); err != nil {
 			return result, err
 		}
-	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM download_assets WHERE download_id IN (`+ph+`)`, idArgs...); err != nil {
-		return result, err
-	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM download_tags WHERE download_id IN (`+ph+`)`, idArgs...); err != nil {
-		return result, err
-	}
-	strArgs := make([]any, len(ids))
-	for i, id := range ids {
-		strArgs[i] = formatInt64(id)
-	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM collection_items WHERE item_type = 'download' AND item_id IN (`+ph+`)`, strArgs...); err != nil {
-		return result, err
-	}
-	res, err := tx.ExecContext(ctx, `DELETE FROM downloads WHERE id IN (`+ph+`)`, idArgs...)
-	if err != nil {
-		return result, err
-	}
-	if n, err := res.RowsAffected(); err == nil {
-		result.DeletedRecords = int(n)
+		if _, err := tx.ExecContext(ctx, `DELETE FROM download_tags WHERE download_id IN (`+ph+`)`, idArgs...); err != nil {
+			return result, err
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM collection_items WHERE item_type = 'download' AND item_id IN (`+ph+`)`, strArgs...); err != nil {
+			return result, err
+		}
+		res, err := tx.ExecContext(ctx, `DELETE FROM downloads WHERE id IN (`+ph+`)`, idArgs...)
+		if err != nil {
+			return result, err
+		}
+		if n, err := res.RowsAffected(); err == nil {
+			result.DeletedRecords += int(n)
+		}
 	}
 
 	// 只删除已无任何其他下载记录引用的本地文件，避免误删跨推文去重共享的实体文件。
@@ -507,16 +518,21 @@ func (s *Store) DeleteTweets(ctx context.Context, tweetIDs []string, deleteFiles
 	if len(clean) == 0 {
 		return result, nil
 	}
-	args := make([]any, len(clean))
-	for i, id := range clean {
-		args[i] = id
-	}
-	ph := sqlPlaceholders(len(clean))
 
 	if deleteFiles {
 		var downloadIDs []int64
-		if err := s.db.SelectContext(ctx, &downloadIDs, `SELECT id FROM downloads WHERE tweet_id IN (`+ph+`) AND tweet_id <> ''`, args...); err != nil {
-			return result, err
+		for start := 0; start < len(clean); start += deleteChunkSize {
+			chunk := clean[start:min(start+deleteChunkSize, len(clean))]
+			args := make([]any, len(chunk))
+			for i, id := range chunk {
+				args[i] = id
+			}
+			ph := sqlPlaceholders(len(chunk))
+			var chunkDownloadIDs []int64
+			if err := s.db.SelectContext(ctx, &chunkDownloadIDs, `SELECT id FROM downloads WHERE tweet_id IN (`+ph+`) AND tweet_id <> ''`, args...); err != nil {
+				return result, err
+			}
+			downloadIDs = append(downloadIDs, chunkDownloadIDs...)
 		}
 		if len(downloadIDs) > 0 {
 			dlRes, err := s.DeleteDownloads(ctx, downloadIDs, true)
@@ -533,24 +549,32 @@ func (s *Store) DeleteTweets(ctx context.Context, tweetIDs []string, deleteFiles
 		return result, err
 	}
 	defer tx.Rollback()
-	for _, stmt := range []string{
-		`DELETE FROM tweet_relations WHERE tweet_id IN (` + ph + `)`,
-		`DELETE FROM tweet_jobs WHERE tweet_id IN (` + ph + `)`,
-		`DELETE FROM tweet_media WHERE tweet_id IN (` + ph + `)`,
-		`DELETE FROM tweet_tags WHERE tweet_id IN (` + ph + `)`,
-		`DELETE FROM collection_items WHERE item_type = 'tweet' AND item_id IN (` + ph + `)`,
-		`DELETE FROM tweets_fts WHERE tweet_id IN (` + ph + `)`,
-	} {
-		if _, err := tx.ExecContext(ctx, stmt, args...); err != nil {
+	for start := 0; start < len(clean); start += deleteChunkSize {
+		chunk := clean[start:min(start+deleteChunkSize, len(clean))]
+		args := make([]any, len(chunk))
+		for i, id := range chunk {
+			args[i] = id
+		}
+		ph := sqlPlaceholders(len(chunk))
+		for _, stmt := range []string{
+			`DELETE FROM tweet_relations WHERE tweet_id IN (` + ph + `)`,
+			`DELETE FROM tweet_jobs WHERE tweet_id IN (` + ph + `)`,
+			`DELETE FROM tweet_media WHERE tweet_id IN (` + ph + `)`,
+			`DELETE FROM tweet_tags WHERE tweet_id IN (` + ph + `)`,
+			`DELETE FROM collection_items WHERE item_type = 'tweet' AND item_id IN (` + ph + `)`,
+			`DELETE FROM tweets_fts WHERE tweet_id IN (` + ph + `)`,
+		} {
+			if _, err := tx.ExecContext(ctx, stmt, args...); err != nil {
+				return result, err
+			}
+		}
+		res, err := tx.ExecContext(ctx, `DELETE FROM tweets WHERE id IN (`+ph+`)`, args...)
+		if err != nil {
 			return result, err
 		}
-	}
-	res, err := tx.ExecContext(ctx, `DELETE FROM tweets WHERE id IN (`+ph+`)`, args...)
-	if err != nil {
-		return result, err
-	}
-	if n, err := res.RowsAffected(); err == nil {
-		result.DeletedRecords = int(n)
+		if n, err := res.RowsAffected(); err == nil {
+			result.DeletedRecords += int(n)
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		return result, err
@@ -558,6 +582,19 @@ func (s *Store) DeleteTweets(ctx context.Context, tweetIDs []string, deleteFiles
 	s.invalidateTweetAuthorsCache()
 	s.invalidateLibraryDownloadsCache()
 	return result, nil
+}
+
+// DeleteTweetsByFilter 删除所有命中筛选条件的归档推文；deleteFiles=true 时同步删除关联下载记录与无共享引用的本地文件。
+func (s *Store) DeleteTweetsByFilter(ctx context.Context, filter TweetFilter, deleteFiles bool) (DeleteResult, error) {
+	clause, args, _ := s.buildTweetWhere(ctx, filter)
+	var ids []string
+	if err := s.db.SelectContext(ctx, &ids, `SELECT t.id FROM tweets t WHERE `+clause, args...); err != nil {
+		return DeleteResult{}, err
+	}
+	if len(ids) == 0 {
+		return DeleteResult{}, nil
+	}
+	return s.DeleteTweets(ctx, ids, deleteFiles)
 }
 
 func formatInt64(v int64) string {

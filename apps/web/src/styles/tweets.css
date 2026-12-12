@@ -261,6 +261,14 @@
   white-space: nowrap;
 }
 
+.tweet-author-banner-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
 .tweet-timeline-tabs {
   display: flex;
   align-items: center;
@@ -268,6 +276,35 @@
   flex-wrap: wrap;
   gap: 8px 12px;
   padding: 8px 14px;
+}
+
+.tweet-batch-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  padding: 7px 14px;
+  border-top: 1px solid var(--line);
+  background: var(--surface);
+  font-size: 12px;
+}
+
+.tweet-batch-bar-active {
+  background: var(--surface-muted);
+}
+
+.tweet-batch-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+}
+
+.tweet-batch-count {
+  color: var(--fg-muted);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
 }
 
 .archive-result-count {
@@ -313,8 +350,6 @@
   gap: 6px;
   padding: 14px 16px;
   cursor: pointer;
-  content-visibility: auto;
-  contain-intrinsic-size: 360px;
   transition: background-color 0.15s ease;
 }
 
@@ -338,6 +373,25 @@
 .tweet-entry-active {
   background: var(--surface-muted);
   box-shadow: inset 3px 0 0 var(--semi-color-primary);
+}
+
+.tweet-entry-selected {
+  background: var(--surface-muted);
+  box-shadow: inset 3px 0 0 var(--semi-color-primary);
+}
+
+.tweet-select-wrap {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+  opacity: 0.45;
+  transition: opacity 0.15s ease;
+}
+
+.tweet-entry:hover .tweet-select-wrap,
+.tweet-entry:focus-within .tweet-select-wrap,
+.tweet-select-wrap-visible {
+  opacity: 1;
 }
 
 .tweet-context {
@@ -525,7 +579,7 @@
 .tweet-body-clamped {
   display: -webkit-box;
   -webkit-box-orient: vertical;
-  -webkit-line-clamp: 4;
+  -webkit-line-clamp: 6;
   overflow: hidden;
 }
 
@@ -743,6 +797,8 @@
   display: flex;
   align-items: center;
   justify-content: center;
+  padding: 0;
+  border: 0;
   background: rgba(0, 0, 0, 0.45);
   color: var(--semi-color-white);
   font-size: 20px;
@@ -750,21 +806,15 @@
   line-height: 28px;
 }
 
-.tweet-more-media {
-  position: absolute;
-  right: 8px;
-  bottom: 8px;
-  z-index: 2;
-  min-width: 30px;
-  height: 24px;
-  padding: 0 8px;
-  border: 0;
-  border-radius: 999px;
-  background: var(--semi-color-overlay-bg, rgba(0, 0, 0, 0.7));
-  color: var(--semi-color-white);
-  font-size: 12px;
-  line-height: 16px;
+/* 紧凑视图里“+N”叠层是独立按钮：点击打开详情。 */
+button.tweet-media-count {
+  z-index: 1;
   cursor: pointer;
+}
+
+button.tweet-media-count:focus-visible {
+  outline: 2px solid var(--semi-color-primary);
+  outline-offset: -2px;
 }
 
 /* 引用推文卡片 */
@@ -870,7 +920,7 @@
   margin-top: 4px;
 }
 
-/* ---------------- X 风格底部互动栏与归档元信息 ---------------- */
+/* ---------------- X 风格底部互动栏 ---------------- */
 
 .tweet-toolbar {
   display: flex;
@@ -910,11 +960,19 @@
   font-variant-numeric: tabular-nums;
 }
 
+/* 右侧：重试媒体（常显）+ 工具按钮组 */
+.tweet-toolbar-actions {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 4px;
+  margin-left: auto;
+}
+
 .tweet-utility-actions {
   display: flex;
   align-items: center;
   gap: 2px;
-  margin-left: auto;
 }
 
 .tweet-action.semi-button,
@@ -932,47 +990,14 @@
   color: var(--semi-color-warning);
 }
 
-.tweet-meta-row {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 4px 10px;
-  margin-top: 4px;
-  padding-top: 4px;
-  border-top: 1px dashed var(--line);
-}
-
-.tweet-meta-row-compact {
-  border-top: 0;
-  padding-top: 0;
-}
-
-.tweet-relations {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 2px 10px;
-  color: var(--fg-muted);
-  font-size: 12px;
-  line-height: 16px;
-  overflow-wrap: anywhere;
-}
-
-.tweet-relations:empty {
-  display: none;
-}
-
-.tweet-relations a {
-  color: var(--fg-muted);
-  text-decoration: none;
-}
-
-.tweet-relations a:hover {
-  color: var(--semi-color-link);
-  text-decoration: underline;
-}
-
 .tweet-retry.semi-button {
   color: var(--fg-muted);
+  font-size: 12px;
+}
+
+.tweet-retry.semi-button:hover {
+  background: var(--surface-hover);
+  color: var(--semi-color-link);
 }
 
 .tweet-archive-meta {
@@ -1047,11 +1072,30 @@
   box-shadow: inset 3px 0 0 var(--semi-color-primary);
 }
 
-/* ---------------- 紧凑视图：媒体缩到正文右侧，保持一屏多条 ---------------- */
+/* ---------------- 紧凑视图：X 时间线式卡片（媒体在正文下方） ---------------- */
 
 .tweet-archive-compact .tweet-entry {
-  gap: 4px;
-  padding-block: 10px;
+  gap: 2px;
+  padding: 10px 14px;
+}
+
+/* 回复串：连接线正好铺满上下内边距，不越出卡片（虚拟列表包裹层不会截断）。 */
+.tweet-archive-compact .tweet-entry.tweet-entry-connect-top {
+  padding-top: 4px;
+}
+
+.tweet-archive-compact .tweet-entry.tweet-entry-connect-bottom {
+  padding-bottom: 4px;
+}
+
+.tweet-archive-compact .tweet-thread-line-top {
+  height: 4px;
+  margin-top: -4px;
+  margin-bottom: 4px;
+}
+
+.tweet-archive-compact .tweet-thread-line-bottom {
+  margin-bottom: -4px;
 }
 
 .tweet-archive-compact .tweet-layout {
@@ -1062,37 +1106,194 @@
   margin-left: 50px;
 }
 
-.tweet-archive-compact .tweet-body {
-  font-size: 14px;
-  line-height: 20px;
+.tweet-archive-compact .tweet-main {
+  gap: 4px;
+}
+
+/* 头部单行：名字、@handle 过长时省略，时间始终可见。 */
+.tweet-archive-compact .tweet-identity {
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: 4px;
+  overflow: hidden;
+  overflow-wrap: normal;
+}
+
+.tweet-archive-compact .tweet-name-btn {
+  display: block;
+  min-width: 0;
+  flex: 0 1 auto;
+  overflow: hidden;
+}
+
+.tweet-archive-compact .tweet-name {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tweet-archive-compact .tweet-author {
+  flex: 0 2 auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  overflow-wrap: normal;
+}
+
+.tweet-archive-compact .tweet-separator,
+.tweet-archive-compact .tweet-identity time {
+  flex: none;
+}
+
+.tweet-archive-compact .tweet-reply-context {
+  margin-top: 0;
+}
+
+.tweet-archive-compact .tweet-content {
+  margin-top: 0;
 }
 
 .tweet-archive-compact .tweet-has-media {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) 196px;
-  align-items: start;
-  gap: 16px;
+  display: block;
 }
 
+.tweet-archive-compact .tweet-copy {
+  gap: 6px;
+}
+
+.tweet-archive-compact .tweet-body {
+  font-size: 15px;
+  line-height: 20px;
+}
+
+/* 主媒体：圆角 16px 边框容器；单图按原始比例、最高 280px，多图固定 240px 高。 */
 .tweet-archive-compact .tweet-has-media > .tweet-media {
+  width: 100%;
   max-width: none;
-  margin-top: 0;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  border: 0;
-  border-radius: var(--semi-border-radius-small);
-  background: transparent;
+  margin-top: 8px;
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  background: var(--surface-muted);
 }
 
-.tweet-archive-compact .tweet-has-media > .tweet-media-count-1 {
-  grid-template-columns: minmax(0, 1fr);
-}
-
-.tweet-archive-compact .tweet-has-media > .tweet-media .tweet-media-item {
-  aspect-ratio: 1 / 1;
+.tweet-archive-compact .tweet-has-media > .tweet-media.tweet-media-count-1 {
+  width: min(100%, calc(280px * var(--tweet-media-ratio, 1.6)));
 }
 
 .tweet-archive-compact .tweet-has-media > .tweet-media.tweet-media-count-1 .tweet-media-item {
-  aspect-ratio: 16 / 10;
+  max-height: 280px;
+}
+
+.tweet-archive-compact .tweet-has-media > .tweet-media.tweet-media-multiple {
+  height: 240px;
+  aspect-ratio: auto;
+  grid-template-rows: minmax(0, 1fr);
+}
+
+.tweet-archive-compact .tweet-has-media > .tweet-media.tweet-media-count-3,
+.tweet-archive-compact .tweet-has-media > .tweet-media.tweet-media-count-4 {
+  grid-template-rows: repeat(2, minmax(0, 1fr));
+}
+
+.tweet-archive-compact .tweet-has-media > .tweet-media.tweet-media-multiple .tweet-media-item {
+  height: 100%;
+  aspect-ratio: auto;
+}
+
+/* 引用卡 */
+.tweet-archive-compact .tweet-quote {
+  gap: 4px;
+  padding: 10px 12px;
+  border-radius: 16px;
+}
+
+.tweet-archive-compact .tweet-quote-media {
+  margin-top: 4px;
+  border-radius: 12px;
+}
+
+/* 单图 16:10、高 160px：容器收窄到同宽，避免 max-height 压缩宽度后留出空白。 */
+.tweet-archive-compact .tweet-quote-media.tweet-media-count-1 {
+  width: min(100%, 256px);
+}
+
+.tweet-archive-compact .tweet-quote-media.tweet-media-count-1 .tweet-media-item {
+  max-height: 160px;
+}
+
+.tweet-archive-compact .tweet-quote-media.tweet-media-count-2,
+.tweet-archive-compact .tweet-quote-media.tweet-media-count-3 {
+  height: 160px;
+  grid-template-rows: minmax(0, 1fr);
+}
+
+.tweet-archive-compact .tweet-quote-media.tweet-media-count-3 {
+  grid-template-rows: repeat(2, minmax(0, 1fr));
+}
+
+.tweet-archive-compact .tweet-quote-media.tweet-media-count-2 .tweet-media-item,
+.tweet-archive-compact .tweet-quote-media.tweet-media-count-3 .tweet-media-item {
+  height: 100%;
+  aspect-ratio: auto;
+}
+
+/* 互动栏：28px 高，与正文左对齐，指标等距分布。 */
+.tweet-archive-compact .tweet-toolbar {
+  min-height: 28px;
+  margin-top: 0;
+  gap: 0 8px;
+}
+
+.tweet-archive-compact .tweet-engagement-bar {
+  flex: 1 1 240px;
+  max-width: 420px;
+  flex-wrap: nowrap;
+  justify-content: space-between;
+  gap: 4px;
+}
+
+.tweet-archive-compact .tweet-engagement-bar > .tweet-metric-action.semi-button:first-child {
+  margin-left: -6px;
+}
+
+.tweet-archive-compact .tweet-toolbar .semi-button-size-small {
+  height: 28px;
+}
+
+.tweet-archive-compact .tweet-toolbar svg {
+  width: 15px;
+  height: 15px;
+}
+
+.tweet-archive-compact .tweet-retry.semi-button {
+  padding-inline: 6px;
+}
+
+.tweet-archive-compact .tweet-retry.semi-button svg {
+  width: 13px;
+  height: 13px;
+}
+
+/* 工具按钮（标签/详情/复制/原文/删除）在精确指针设备上悬停/聚焦才显示；
+   用 opacity 不改布局，键盘 Tab 仍可聚焦并通过 :focus-within 显示。触屏常显。 */
+@media (hover: hover) and (pointer: fine) {
+  .tweet-archive-compact .tweet-utility-actions {
+    opacity: 0;
+    transition: opacity 0.15s ease;
+  }
+
+  .tweet-archive-compact .tweet-entry:hover .tweet-utility-actions,
+  .tweet-archive-compact .tweet-entry:focus-within .tweet-utility-actions,
+  .tweet-archive-compact .tweet-entry-active .tweet-utility-actions {
+    opacity: 1;
+  }
+}
+
+@media (hover: hover) and (pointer: fine) and (prefers-reduced-motion: reduce) {
+  .tweet-archive-compact .tweet-utility-actions {
+    transition: none;
+  }
 }
 
 .tweet-detail-files {

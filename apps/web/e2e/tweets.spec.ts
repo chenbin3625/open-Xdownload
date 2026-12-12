@@ -25,7 +25,9 @@ test("tweet density, long text and repost filters work with archived data", asyn
   await expect(entries.first()).toBeVisible();
   await expect(page.getByRole("radio", { name: en ? "Compact" : "紧凑", exact: true })).toBeChecked();
   await assertTweetLayout(page);
-  const compactHeight = await entries.first().evaluate(node => node.getBoundingClientRect().height);
+  // 媒体卡片按 X 时间线放在正文下方（单图最高 280px），密度只按纯文本卡片衡量。
+  const textOnly = page.locator(".tweet-entry:not(:has(.tweet-media))").first();
+  const compactHeight = await ((await textOnly.count()) ? textOnly : entries.first()).evaluate(node => node.getBoundingClientRect().height);
   if (info.project.name.startsWith("desktop")) {
     expect(compactHeight).toBeLessThan(300);
     const visible = await entries.evaluateAll(nodes => nodes.filter(node => {

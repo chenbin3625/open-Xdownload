@@ -73,11 +73,41 @@ func (s *Server) deleteTweet(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) batchDeleteTweets(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		IDs         []string `json:"ids"`
-		DeleteFiles bool     `json:"deleteFiles"`
+		IDs         []string            `json:"ids"`
+		Filter      *tweetFilterPayload `json:"filter"`
+		DeleteAll   bool                `json:"deleteAll"`
+		DeleteFiles bool                `json:"deleteFiles"`
 	}
 	if err := decodeJSON(w, r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	hasIDs := len(req.IDs) > 0
+	hasFilterMode := req.Filter != nil || req.DeleteAll
+	if hasIDs && hasFilterMode {
+		writeError(w, http.StatusBadRequest, storage.ErrValidation("不能同时指定推文 ID 列表和筛选条件"))
+		return
+	}
+	if hasFilterMode {
+		var filter storage.TweetFilter
+		if req.Filter != nil {
+			parsed, err := req.Filter.toStorageFilter()
+			if err != nil {
+				writeError(w, http.StatusBadRequest, err)
+				return
+			}
+			filter = parsed
+		}
+		if !filter.HasAnyFilter() && !req.DeleteAll {
+			writeError(w, http.StatusBadRequest, storage.ErrValidation("未指定筛选条件，如需清空全部归档推文请显式确认"))
+			return
+		}
+		res, err := s.store.DeleteTweetsByFilter(r.Context(), filter, req.DeleteFiles)
+		if err != nil {
+			writeStorageError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, res)
 		return
 	}
 	if len(req.IDs) == 0 || len(req.IDs) > 500 {

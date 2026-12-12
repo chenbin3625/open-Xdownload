@@ -13,6 +13,82 @@ import (
 	"github.com/go-chi/chi/v5"
 )
 
+func parseTweetDateRange(fromRaw, toRaw string) (string, string, error) {
+	var fromDate, toDate time.Time
+	if raw := strings.TrimSpace(fromRaw); raw != "" {
+		date, err := time.Parse("2006-01-02", raw)
+		if err != nil {
+			return "", "", storage.ErrValidation("无效的日期")
+		}
+		fromDate = date
+	}
+	if raw := strings.TrimSpace(toRaw); raw != "" {
+		date, err := time.Parse("2006-01-02", raw)
+		if err != nil {
+			return "", "", storage.ErrValidation("无效的日期")
+		}
+		toDate = date
+	}
+	if !fromDate.IsZero() && !toDate.IsZero() && fromDate.After(toDate) {
+		return "", "", storage.ErrValidation("开始日期不能晚于结束日期")
+	}
+	var fromOut, toOut string
+	if !fromDate.IsZero() {
+		fromOut = fromDate.Format(time.RFC3339)
+	}
+	if !toDate.IsZero() {
+		toOut = toDate.AddDate(0, 0, 1).Format(time.RFC3339)
+	}
+	return fromOut, toOut, nil
+}
+
+type tweetFilterPayload struct {
+	Search         string `json:"search"`
+	Author         string `json:"author"`
+	MediaType      string `json:"mediaType"`
+	ID             string `json:"id"`
+	ConversationID string `json:"conversationId"`
+	Retweets       string `json:"retweets"`
+	From           string `json:"from"`
+	To             string `json:"to"`
+	JobID          int64  `json:"jobId"`
+	Starred        *bool  `json:"starred"`
+	TagID          int64  `json:"tagId"`
+	CollectionID   int64  `json:"collectionId"`
+}
+
+func (p tweetFilterPayload) toStorageFilter() (storage.TweetFilter, error) {
+	filter := storage.TweetFilter{
+		Search:         strings.TrimSpace(p.Search),
+		Author:         strings.TrimSpace(p.Author),
+		MediaType:      strings.TrimSpace(p.MediaType),
+		ID:             strings.TrimSpace(p.ID),
+		ConversationID: strings.TrimSpace(p.ConversationID),
+		Retweets:       strings.TrimSpace(p.Retweets),
+		Starred:        p.Starred,
+	}
+	if filter.Retweets != "" && filter.Retweets != "exclude" && filter.Retweets != "only" {
+		return filter, storage.ErrValidation("无效的转推筛选")
+	}
+	fromOut, toOut, err := parseTweetDateRange(p.From, p.To)
+	if err != nil {
+		return filter, err
+	}
+	filter.From = fromOut
+	filter.To = toOut
+	if p.JobID < 0 {
+		return filter, storage.ErrValidation("无效的任务 ID")
+	}
+	filter.JobID = p.JobID
+	if p.TagID > 0 {
+		filter.TagID = p.TagID
+	}
+	if p.CollectionID > 0 {
+		filter.CollectionID = p.CollectionID
+	}
+	return filter, nil
+}
+
 func parseTweetFilterFromRequest(r *http.Request) (storage.TweetFilter, error) {
 	q := r.URL.Query()
 	filter := storage.TweetFilter{
@@ -34,25 +110,12 @@ func parseTweetFilterFromRequest(r *http.Request) (storage.TweetFilter, error) {
 	if filter.Retweets != "" && filter.Retweets != "exclude" && filter.Retweets != "only" {
 		return filter, storage.ErrValidation("无效的转推筛选")
 	}
-	var fromDate, toDate time.Time
-	for key, target := range map[string]*time.Time{"from": &fromDate, "to": &toDate} {
-		if value := q.Get(key); value != "" {
-			date, err := time.Parse("2006-01-02", value)
-			if err != nil {
-				return filter, storage.ErrValidation("无效的日期")
-			}
-			*target = date
-		}
+	fromOut, toOut, err := parseTweetDateRange(q.Get("from"), q.Get("to"))
+	if err != nil {
+		return filter, err
 	}
-	if !fromDate.IsZero() && !toDate.IsZero() && fromDate.After(toDate) {
-		return filter, storage.ErrValidation("开始日期不能晚于结束日期")
-	}
-	if !fromDate.IsZero() {
-		filter.From = fromDate.Format(time.RFC3339)
-	}
-	if !toDate.IsZero() {
-		filter.To = toDate.AddDate(0, 0, 1).Format(time.RFC3339)
-	}
+	filter.From = fromOut
+	filter.To = toOut
 	if rawJobID := q.Get("jobId"); rawJobID != "" {
 		jobID, err := strconv.ParseInt(rawJobID, 10, 64)
 		if err != nil || jobID <= 0 {
@@ -83,13 +146,34 @@ func (s *Server) listTweets(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err)
 		return
 	}
+	// 游标只在列表接口解析：导出、RSS 复用 parseTweetFilterFromRequest，但仍走页码分页。
+	if q := r.URL.Query(); q.Has("cursor") {
+		filter.CursorMode = true
+		filter.Cursor = q.Get("cursor")
+	}
 	page, err := s.store.ListTweets(r.Context(), filter)
 	if err != nil {
+		var uf *storage.UserFacingError
+		if errors.As(err, &uf) {
+			writeError(w, uf.Status, err)
+			return
+		}
 		writeError(w, 500, err)
 		return
 	}
 	s.enrichTweetsDownloads(r, page.Items)
+	if filter.CursorMode {
+		writeJSON(w, 200, cursorTweetPage{TweetPage: page, NextCursor: page.NextCursor, HasMore: page.HasMore})
+		return
+	}
 	writeJSON(w, 200, page)
+}
+
+// cursorTweetPage 是游标模式的响应：在 {items, pagination} 之上增加 nextCursor/hasMore。
+type cursorTweetPage struct {
+	storage.TweetPage
+	NextCursor string `json:"nextCursor"`
+	HasMore    bool   `json:"hasMore"`
 }
 
 func (s *Server) listTweetAuthors(w http.ResponseWriter, r *http.Request) {
