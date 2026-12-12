@@ -1,0 +1,34 @@
+{
+  "schema": 1,
+  "repo": "open-Xdownload",
+  "provider": "github",
+  "github_repo": "chenbin3625/open-Xdownload",
+  "branch": "main",
+  "tag_prefix": "v",
+  "latest": true,
+  "tools": ["git", "gh", "go", "npm", "sha256sum", "tar", "zip", "gzip"],
+  "version_hook": "scripts/release-version.sh",
+  "prepare_hook": "scripts/release-prepare.sh",
+  "build_hook": "scripts/release-build.sh",
+  "commit_paths": [
+    "package.json",
+    "apps/web/package.json",
+    "apps/web/package-lock.json",
+    "internal/webui/dist"
+  ],
+  "verify": [
+    "test -z \"$(gofmt -l cmd internal)\"",
+    "go mod tidy -diff",
+    "go vet ./...",
+    "go test -race -shuffle=on ./...",
+    "npm --prefix apps/web run test"
+  ],
+  "docker": {
+    "enabled": true,
+    "image": "chenbin3625/open-xdownload",
+    "platforms": ["linux/amd64", "linux/arm64"],
+    "context": ".",
+    "dockerfile": "Dockerfile",
+    "latest": true
+  }
+}

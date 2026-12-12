@@ -49,22 +49,20 @@ npx --prefix apps/web tsc --noEmit      # TypeScript 类型检查
 go mod tidy                             # Go 模块整理
 ```
 
-## CI/CD
+## 发布
 
-- `.github/workflows/ci.yml` — PR/push 到 main：Go 测试 + 前端测试 + 构建 + gofmt 检查
-- `.github/workflows/release.yml` — v* tag：多平台二进制发布
-- `.github/workflows/dockerhub.yml` — Docker 镜像发布
+仓库不使用 GitHub Actions。测试、构建、镜像推送和 GitHub Release 都由本地 `scripts/release` 完成，详见 `RELEASING.md`。
 
 ## 发布 SOP
 
-1. 确保所有测试通过：`npm test`
-2. 前端构建并同步嵌入资源：`npm run build:embedded`
-3. 提交嵌入资源变更（CI 会校验是否与源码一致）
-4. 打 v* tag 触发 release workflow
-5. Docker 镜像自动发布到 DockerHub
+1. 确认工作区干净且与 `origin/main` 同步：`scripts/release --check`
+2. 预演：`scripts/release X.Y.Z --dry-run`
+3. 正式发布：`scripts/release X.Y.Z`
+
+脚本会依次完成版本校验、前端构建与嵌入资源同步、测试、发布提交、多平台编译、镜像推送、tag、draft release 和资产校验，最后才公开 release。
 
 ## 注意事项
 
-- 前端构建产物需 `sync:web` 同步到 `internal/webui/dist` 并提交
-- CI 校验嵌入资源是否最新，不同步会导致 CI 失败
+- 前端构建产物由 `scripts/release` 同步到 `internal/webui/dist` 并纳入发布提交
+- 发布前必须保证版本文件、嵌入资源和源码一致
 - `.env` 文件不入库
