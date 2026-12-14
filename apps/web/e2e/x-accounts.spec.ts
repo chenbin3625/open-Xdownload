@@ -10,6 +10,7 @@ import chinese from "../src/locales/zh-CN.json" with { type: "json" };
 // 直接往 x_account_locks 写一把锁；未设置时跳过该用例。
 
 const dbPath = process.env.OPEN_XDOWNLOAD_E2E_DB ?? "";
+const mutationHeaders = { "X-XDownload-Request": "1" };
 
 type AccountView = {
   id: number;
@@ -46,14 +47,14 @@ async function findAccount(request: APIRequestContext, authToken: string) {
 async function deleteIfPresent(request: APIRequestContext, authToken: string) {
   const account = await findAccount(request, authToken);
   if (account && account.source === "db") {
-    await request.delete(`/api/x-accounts/${account.id}`);
+    await request.delete(`/api/x-accounts/${account.id}`, { headers: mutationHeaders });
   }
 }
 
 async function openAccountsPage(page: Page, en: boolean) {
   await page.addInitScript(language => localStorage.setItem("open-xdownload-language", language), en ? "en" : "zh-CN");
   await page.goto("/settings");
-  await page.getByRole("tab", { name: en ? "X accounts" : "X 账号", exact: true }).click();
+  await page.getByRole("link", { name: en ? english["X 账号池"] : chinese["X 账号池"], exact: true }).click();
   await expect(page.locator(".x-accounts-table")).toBeVisible();
 }
 
@@ -129,7 +130,10 @@ test.describe("X account pool", () => {
       await expect.poll(async () => (await findAccount(page.request, authToken))?.active).toBe(true);
 
       // 检测：假凭据不能被判定为通过；账号要么被确认失效而停用，要么只记录错误。
-      await page.request.patch(`/api/x-accounts/${created!.id}`, { data: { proxy: "" } });
+      await page.request.patch(`/api/x-accounts/${created!.id}`, {
+        headers: mutationHeaders,
+        data: { proxy: "" },
+      });
       await page.reload();
       await expect(row).toBeVisible();
       const checkResponse = page.waitForResponse(response =>
@@ -139,7 +143,7 @@ test.describe("X account pool", () => {
       await row.getByRole("button", { name: `${text("检测")} ${label}`, exact: true }).click();
       const check = await (await checkResponse).json();
       expect(check.ok).toBe(false);
-      await expect(page.locator(".semi-toast").last()).toContainText(text("账号检测未通过"));
+      await expect(page.getByText(text("账号检测未通过"), { exact: true })).toBeVisible();
       const checked = await findAccount(page.request, authToken);
       expect(checked?.errorMsg).not.toBe("");
 
@@ -155,6 +159,47 @@ test.describe("X account pool", () => {
     }
   });
 
+  test("keeps the account proxy when replacing only the cookie", async ({ page }, info) => {
+    const en = info.project.name.endsWith("-en");
+    const text = (key: string) => ((en ? english : chinese) as Record<string, string>)[key] ?? key;
+    const authToken = randomToken(40);
+    const newCt0 = randomToken(32);
+    const cookie = `auth_token=${authToken}; ct0=${newCt0}`;
+    const maskedProxy = "http://********@127.0.0.1:7890";
+    try {
+      const created = await page.request.post("/api/x-accounts", {
+        headers: mutationHeaders,
+        data: {
+          cookie: `auth_token=${authToken}; ct0=${randomToken(32)}`,
+          proxy: "http://e2e-user:e2e-secret@127.0.0.1:7890",
+        },
+      });
+      expect(created.status()).toBe(201);
+      const account: AccountView = await created.json();
+
+      await openAccountsPage(page, en);
+      await page.getByRole("button", { name: `${text("编辑")} ${masked(authToken)}`, exact: true }).click();
+      const edit = page.getByRole("dialog").filter({ hasText: text("编辑账号") });
+      await expect(edit.getByRole("textbox", { name: text("代理") })).toHaveValue(maskedProxy);
+      await edit.getByRole("textbox", { name: text("替换 Cookie") }).fill(cookie);
+
+      const saved = page.waitForResponse(response =>
+        response.url().endsWith(`/api/x-accounts/${account.id}`) && response.request().method() === "PATCH",
+      );
+      await edit.getByRole("button", { name: text("保存"), exact: true }).click();
+      const response = await saved;
+      expect(response.ok()).toBe(true);
+      expect(response.request().postDataJSON()).toEqual({ cookie });
+      await expect(edit).toHaveCount(0);
+      expect(await findAccount(page.request, authToken)).toMatchObject({
+        csrfToken: masked(newCt0),
+        proxy: maskedProxy,
+      });
+    } finally {
+      await deleteIfPresent(page.request, authToken);
+    }
+  });
+
   test("unlocks an account with active locks", async ({ page }, info) => {
     test.skip(!dbPath, "设置 OPEN_XDOWNLOAD_E2E_DB 为预览服务的数据库路径后运行");
     const en = info.project.name.endsWith("-en");
@@ -162,6 +207,7 @@ test.describe("X account pool", () => {
     const authToken = randomToken(40);
     try {
       const created = await page.request.post("/api/x-accounts", {
+        headers: mutationHeaders,
         data: { cookie: `auth_token=${authToken}; ct0=${randomToken(32)}` },
       });
       expect(created.status()).toBe(201);
@@ -176,7 +222,7 @@ test.describe("X account pool", () => {
       await expect(row.getByText("UserMedia", { exact: true })).toBeVisible();
 
       await row.getByRole("button", { name: `${text("解锁")} ${label}`, exact: true }).click();
-      await expect(page.locator(".semi-toast").last()).toContainText(text("账号已解锁"));
+      await expect(page.getByText(text("账号已解锁"), { exact: true })).toBeVisible();
       await expect(row.getByText(text("账号级冷却"), { exact: true })).toHaveCount(0);
       expect((await findAccount(page.request, authToken))?.locks).toEqual([]);
     } finally {
