@@ -148,6 +148,10 @@ func (m *Manager) collectArchiveMembersWithRecheck(ctx, saveCtx context.Context,
 			if err := flushCheckpoint(); err != nil {
 				return nil, err
 			}
+			if job.Kind == storage.JobKindFollowing && !state.Complete {
+				job.Message = fmt.Sprintf("%s已获取 %d 个关注用户", followingProgressPrefix(job), len(state.Users))
+				m.save(saveCtx, job)
+			}
 		}
 		if shouldYield {
 			return nil, errYieldExecution

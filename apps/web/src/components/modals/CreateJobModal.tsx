@@ -567,8 +567,10 @@ export const CreateJobModal = React.memo(function CreateJobModal({
     return [];
   }, [activeTab, currentBatchSummary.items, bookmarkFolderId, likesTarget, searchQuery, searchProduct, threadUrl, threadIncludeReplies]);
 
-  const activeFilterRule = useMemo(() => cleanArchiveFilter(archiveFilter), [archiveFilter]);
-  const activeFilterCount = useMemo(() => countArchiveFilterRules(archiveFilter), [archiveFilter]);
+  const activeFilterRule = useMemo(() => cleanArchiveFilter(
+    activeTab === "following" ? archiveFilter : { ...archiveFilter, skipFollowingOverlap: undefined },
+  ), [activeTab, archiveFilter]);
+  const activeFilterCount = countArchiveFilterRules(activeFilterRule);
 
   function removeBatchLine(kind: BatchKind, lineNumber: number, tokenIndex?: number) {
     setBatchInputs(current => {
@@ -1045,7 +1047,7 @@ export const CreateJobModal = React.memo(function CreateJobModal({
           </div>
           {filterOpen && (
             <div className="mt-3 border-t border-line pt-3">
-              <ArchiveFilterFields value={archiveFilter} onChange={setArchiveFilter} />
+              <ArchiveFilterFields value={activeFilterRule} onChange={setArchiveFilter} showFollowingOverlap={activeTab === "following"} />
             </div>
           )}
         </div>

@@ -96,6 +96,67 @@ func TestArchiveUsersAppliesBatchSizeToTweetModes(t *testing.T) {
 	}
 }
 
+func TestFollowingOverlapBeforeBatchSelection(t *testing.T) {
+	for _, skip := range []bool{false, true} {
+		t.Run(fmt.Sprintf("skip=%t", skip), func(t *testing.T) {
+			store, err := storage.Open(filepath.Join(t.TempDir(), "test.db"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer store.Close()
+			ctx := context.Background()
+			for _, input := range []string{"@ALICE", "202"} {
+				if _, err := store.CreateJob(ctx, storage.JobKindUser, input, input); err != nil {
+					t.Fatal(err)
+				}
+			}
+			job, err := store.CreateArchiveJob(ctx, storage.JobDraft{
+				Kind: storage.JobKindFollowing, Input: "@owner", ArchiveMode: storage.ArchiveTweets, BatchSize: 1,
+				Filter: &config.ArchiveFilter{SkipFollowingOverlap: skip},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			cfg := config.AppConfig{DownloadDir: t.TempDir(), StorageType: config.StorageLocal, ArchiveFilter: &config.ArchiveFilter{MinBytes: 100}}
+			if filter := effectiveFilter(cfg, job); filter == nil || filter.MinBytes != 100 {
+				t.Fatalf("global media filter lost: %+v", filter)
+			}
+			pool := archiveTestPool(t, &cfg, func(w http.ResponseWriter, r *http.Request) {
+				fmt.Fprint(w, emptyTimelinePayload)
+			})
+			manager := NewManager(store, parser.NewService(), NewEventBus())
+			list, err := manager.ensureListEntity(ctx, cfg, "following", "following-owner:1", "owner")
+			if err != nil {
+				t.Fatal(err)
+			}
+			users := []xapi.User{{ID: "101", ScreenName: "alice"}, {ID: "202", ScreenName: "bob"}, {ID: "303", ScreenName: "carol"}}
+			if err := store.SaveTweetSync(ctx, storage.TweetSync{UserID: "303", LastID: "100", Status: "completed"}); err != nil {
+				t.Fatal(err)
+			}
+			stats, err := manager.archiveUsers(ctx, ctx, job, cfg, pool, users, &list, 0, 1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			wantID, wantSkipped, wantIncremental := "101", 0, 0
+			if skip {
+				wantID, wantSkipped, wantIncremental = "303", 2, 1
+			}
+			if stats.Users != 1 || stats.OverlapCount != 2 || stats.SkippedUsers != wantSkipped || stats.IncrementalUsers != wantIncremental || len(stats.Issues) != 0 {
+				t.Fatalf("unexpected stats: %+v", stats)
+			}
+			links, err := store.GetUserLinkTargets(ctx, wantID)
+			if err != nil || len(links) != 1 || links[0].ListID != list.ListID {
+				t.Fatalf("user %s links = %+v, err = %v", wantID, links, err)
+			}
+			manager.completeArchive(ctx, job, stats, 0)
+			saved, err := store.GetJob(ctx, job.ID)
+			if err != nil || saved.Error != "" || !strings.Contains(saved.Message, "关注 @owner") || !strings.Contains(saved.Message, "@alice、@bob") {
+				t.Fatalf("completion = %+v, err = %v", saved, err)
+			}
+		})
+	}
+}
+
 func TestArchiveUsersBatchSizeIgnoredForMediaMode(t *testing.T) {
 	store, err := storage.Open(filepath.Join(t.TempDir(), "test.db"))
 	if err != nil {

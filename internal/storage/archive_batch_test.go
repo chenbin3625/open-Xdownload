@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/chenbin3625/open-Xdownload/internal/config"
 )
 
 func TestArchiveScheduleBatchSizeRoundTripAndValidation(t *testing.T) {
@@ -66,6 +68,7 @@ func TestJobBatchSizePersistsThroughCreateRetryAndScheduleClaim(t *testing.T) {
 
 	job, err := store.CreateArchiveJob(ctx, JobDraft{
 		Kind: JobKindFollowing, Input: "me", ArchiveMode: ArchiveTweets, BatchSize: 25,
+		Filter: &config.ArchiveFilter{SkipFollowingOverlap: true, ExcludeReplies: true},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -85,11 +88,15 @@ func TestJobBatchSizePersistsThroughCreateRetryAndScheduleClaim(t *testing.T) {
 	if retried.BatchSize != 25 {
 		t.Fatalf("retried batchSize = %d, want 25", retried.BatchSize)
 	}
+	if retried.Filter == nil || !retried.Filter.SkipFollowingOverlap || !retried.Filter.ExcludeReplies {
+		t.Fatalf("retried filter = %+v", retried.Filter)
+	}
 
 	schedule, err := store.CreateArchiveSchedule(ctx, ArchiveSchedule{
 		Name: "weekly", Enabled: true, IntervalMinutes: 10080,
 		Items: []ArchiveScheduleItem{{
 			Kind: JobKindFollowing, Input: "you", ArchiveMode: ArchiveTweets, BatchSize: 50,
+			Filter: &config.ArchiveFilter{SkipFollowingOverlap: true},
 		}},
 	})
 	if err != nil {
@@ -101,6 +108,9 @@ func TestJobBatchSizePersistsThroughCreateRetryAndScheduleClaim(t *testing.T) {
 	}
 	if len(jobs) != 1 || jobs[0].BatchSize != 50 {
 		t.Fatalf("scheduled jobs = %+v, want batchSize 50", jobs)
+	}
+	if jobs[0].Filter == nil || !jobs[0].Filter.SkipFollowingOverlap {
+		t.Fatalf("scheduled filter = %+v", jobs[0].Filter)
 	}
 }
 

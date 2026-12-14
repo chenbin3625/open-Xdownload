@@ -2227,6 +2227,17 @@ func (s *Store) GetJob(ctx context.Context, id int64) (Job, error) {
 	return hydrateJob(job), err
 }
 
+// UserArchiveInputs 返回已排队、执行中或已完成的单用户归档输入。
+// 关注归档用它标识潜在重叠，默认只提示，不改变既有归档行为。
+func (s *Store) UserArchiveInputs(ctx context.Context) ([]string, error) {
+	var inputs []string
+	err := s.db.SelectContext(ctx, &inputs, `
+SELECT DISTINCT input FROM jobs
+WHERE kind = ? AND status IN (?, ?, ?, ?, ?)
+`, JobKindUser, JobPending, JobResolving, JobDownloading, JobCompleted, JobCompletedWithErrors)
+	return inputs, err
+}
+
 func (s *Store) ListJobs(ctx context.Context, limit int) ([]Job, error) {
 	if limit <= 0 || limit > 200 {
 		limit = 100
@@ -2594,19 +2605,16 @@ SELECT COUNT(*) FROM jobs WHERE kind = ? AND input = ? AND status IN (`+activeJo
 	now := time.Now().UTC()
 	retried := Job{}
 	if err := tx.GetContext(ctx, &retried, `
-INSERT INTO jobs (kind, status, input, title, progress, message, created_at, updated_at, enqueued_at, enqueue_ns, source)
-VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?)
-RETURNING *`, job.Kind, JobPending, job.Input, job.Title, "排队中", now, now, now, now.UnixNano(), JobSourceManual); err != nil {
+INSERT INTO jobs (kind, status, input, title, progress, message, created_at, updated_at, enqueued_at, enqueue_ns, source, archive_mode, backfill, batch_size, filter_json)
+VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+RETURNING *`, job.Kind, JobPending, job.Input, job.Title, "排队中", now, now, now, now.UnixNano(), JobSourceManual,
+		job.ArchiveMode, job.Backfill, job.BatchSize, job.FilterJSON); err != nil {
 		return Job{}, err
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE jobs SET archive_mode=?, backfill=?, batch_size=? WHERE id=?`, job.ArchiveMode, job.Backfill, job.BatchSize, retried.ID); err != nil {
-		return Job{}, err
-	}
-	retried.ArchiveMode, retried.Backfill, retried.BatchSize = job.ArchiveMode, job.Backfill, job.BatchSize
 	if err := tx.Commit(); err != nil {
 		return Job{}, err
 	}
-	return retried, nil
+	return hydrateJob(retried), nil
 }
 
 func (s *Store) RequeueInterruptedJobs(ctx context.Context) ([]Job, error) {

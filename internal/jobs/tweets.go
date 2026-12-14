@@ -59,6 +59,7 @@ func (m *Manager) archiveFullTimeline(ctx, saveCtx context.Context, job storage.
 		state.HeadID = ""
 		state.Count = 0
 	}
+	incremental := state.LastID != ""
 	state.Status = "running"
 	state.Error = ""
 	if err := m.store.SaveTweetSync(saveCtx, state); err != nil {
@@ -141,6 +142,9 @@ func (m *Manager) archiveFullTimeline(ctx, saveCtx context.Context, job storage.
 			return stats, saveErr
 		}
 		return stats, err
+	}
+	if job.Kind == storage.JobKindFollowing && incremental {
+		stats.IncrementalUsers = 1
 	}
 	if job.ArchiveMode == storage.ArchiveBoth {
 		cp.Replay = &tweetMediaReplay{UserID: user.ID, ArchivedBefore: time.Now().UTC()}

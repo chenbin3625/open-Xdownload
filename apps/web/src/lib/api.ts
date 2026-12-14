@@ -39,6 +39,7 @@ export interface ArchiveFilter {
   minHeight?: number;
   sinceDate?: string;
   untilDate?: string;
+  skipFollowingOverlap?: boolean;
 }
 
 export interface AppConfig {
