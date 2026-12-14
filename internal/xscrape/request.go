@@ -232,45 +232,43 @@ func (e *Engine) nextAccount(ctx context.Context, queue string, excluded map[int
 		if err := ctx.Err(); err != nil {
 			return storage.XAccount{}, nil, err
 		}
-		now := e.now()
-		account, ok, err := e.pickAccountWithPrimaryReserve(ctx, queue, excludeIDs, excluded, now)
+		account, release, ok, err := e.reserveAccount(ctx, queue, excludeIDs, excluded)
 		if err != nil {
 			return storage.XAccount{}, nil, err
 		}
 		if ok {
-			_, release, slotWaited, err := e.slots.acquire(ctx, account.ID)
+			if release != nil {
+				return account, release, nil
+			}
+			_, release, _, err := e.slots.acquire(ctx, account.ID)
 			if err != nil {
 				return storage.XAccount{}, nil, err
 			}
-			if slotWaited {
-				// 等待期间账号可能已被停用、删除或加锁：重新读取后再决定是否使用。
-				// 仅在账号确实不存在（sql.ErrNoRows）时排除重试；瞬时 DB 错误直接上报。
-				current, err := e.store.GetXAccount(ctx, account.ID)
-				if err != nil {
-					release()
-					if errors.Is(err, sql.ErrNoRows) {
-						excluded[account.ID] = true
-						excludeIDs = appendUnique(excludeIDs, account.ID)
-						continue
-					}
-					return storage.XAccount{}, nil, err
-				}
-				locked, err := e.accountLocked(ctx, account.ID, queue)
-				if err != nil {
-					release()
-					return storage.XAccount{}, nil, err
-				}
-				if !current.Active || locked {
-					release()
-					if !current.Active {
-						excluded[account.ID] = true
-						excludeIDs = appendUnique(excludeIDs, account.ID)
-					}
+			// 等待期间账号可能已被停用、删除或加锁，拿到执行槽后重新确认。
+			current, err := e.store.GetXAccount(ctx, account.ID)
+			if err != nil {
+				release()
+				if errors.Is(err, sql.ErrNoRows) {
+					excluded[account.ID] = true
+					excludeIDs = appendUnique(excludeIDs, account.ID)
 					continue
 				}
-				account = current
+				return storage.XAccount{}, nil, err
 			}
-			return account, release, nil
+			locked, err := e.accountLocked(ctx, account.ID, queue)
+			if err != nil {
+				release()
+				return storage.XAccount{}, nil, err
+			}
+			if !current.Active || locked {
+				release()
+				if !current.Active {
+					excluded[account.ID] = true
+					excludeIDs = appendUnique(excludeIDs, account.ID)
+				}
+				continue
+			}
+			return current, release, nil
 		}
 
 		accounts, err := e.store.ListXAccounts(ctx)
@@ -336,31 +334,44 @@ func appendUnique(ids []int64, id int64) []int64 {
 	return append(ids, id)
 }
 
+// reserveAccount 让并发的池化请求依次选号和尝试占槽。忙碌时由调用方在锁外等待。
+func (e *Engine) reserveAccount(ctx context.Context, queue string, excludeIDs []int64, excluded map[int64]bool) (storage.XAccount, func(), bool, error) {
+	e.accountPickMu.Lock()
+	defer e.accountPickMu.Unlock()
+	account, ok, err := e.pickAccountWithPrimaryReserve(ctx, queue, excludeIDs, excluded, e.now())
+	if err != nil || !ok {
+		return account, nil, ok, err
+	}
+	return account, e.slots.slot(account.ID).tryAcquire(), true, nil
+}
+
 // pickAccountWithPrimaryReserve 在主账号当前 queue 剩余配额偏低时，优先从非主账号中选取，
 // 为私密用户和关注请求保留主账号配额；若所有非主账号均不可用，再回退到包含主账号的完整池。
 func (e *Engine) pickAccountWithPrimaryReserve(ctx context.Context, queue string, excludeIDs []int64, excluded map[int64]bool, now time.Time) (storage.XAccount, bool, error) {
+	opts := storage.XAccountPickOptions{BusyIDs: e.slots.busyIDs()}
 	if accounts, err := e.store.ListXAccounts(ctx); err == nil {
 		var primaryID int64
-		nonPrimaryActive := 0
+		active := 0
 		for _, acc := range accounts {
 			if !acc.Active || excluded[acc.ID] {
 				continue
 			}
+			active++
 			if acc.IsPrimary {
 				primaryID = acc.ID
-			} else {
-				nonPrimaryActive++
 			}
 		}
-		if primaryID != 0 && nonPrimaryActive > 0 && e.rateLimits.isLowQuota(primaryID, queue, now) {
+		if primaryID != 0 && active > 1 && e.rateLimits.isLowQuota(primaryID, queue, now) {
 			withPrimaryExcluded := append(append([]int64(nil), excludeIDs...), primaryID)
-			account, ok, err := e.store.PickXAccount(ctx, queue, withPrimaryExcluded, now)
+			opts.RotationWindow = accountRequestInterval * time.Duration(active-1)
+			account, ok, err := e.store.PickXAccount(ctx, queue, withPrimaryExcluded, now, opts)
 			if err != nil || ok {
 				return account, ok, err
 			}
 		}
+		opts.RotationWindow = accountRequestInterval * time.Duration(active)
 	}
-	return e.store.PickXAccount(ctx, queue, excludeIDs, now)
+	return e.store.PickXAccount(ctx, queue, excludeIDs, now, opts)
 }
 
 func (e *Engine) accountLockUntil(ctx context.Context, id int64, queue string) (bool, time.Time, error) {

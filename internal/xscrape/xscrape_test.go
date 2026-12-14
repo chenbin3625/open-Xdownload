@@ -187,6 +187,72 @@ func TestGraphQLRotatesAccountsByLRUAndCountsStats(t *testing.T) {
 	}
 }
 
+func TestGraphQLUsesRecentLoadAndPoolSizeForRotation(t *testing.T) {
+	ctx := context.Background()
+	h := newHarness(t, emptyGraphQL)
+	heavy := h.account("heavy", "ct-heavy", "")
+	light := h.account("light", "ct-light", "")
+	for range 2 {
+		if err := h.store.IncrementXAccountStat(ctx, heavy.ID, "UserTweets", h.clock.Now()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	src := h.source()
+	for _, want := range []int64{light.ID, heavy.ID} {
+		_, used, err := src.graphQLWithAccount(ctx, xapi.UserMediaPath, nil, nil)
+		if err != nil || used.ID != want {
+			t.Fatalf("account = %d, err=%v, want %d", used.ID, err, want)
+		}
+		// The lighter account still has less history after one success. More than one
+		// account interval elapses, but less than a full two-account rotation.
+		h.clock.Advance(accountRequestInterval + time.Second)
+	}
+}
+
+func TestGraphQLConcurrentRequestsPreferIdleAccount(t *testing.T) {
+	started := make(chan string, 2)
+	finish := make(chan struct{})
+	h := newHarness(t, func(h *testHarness, w http.ResponseWriter, r *http.Request) {
+		started <- requestAuthToken(r)
+		select {
+		case <-finish:
+			emptyGraphQL(h, w, r)
+		case <-r.Context().Done():
+		}
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	heavy := h.account("heavy", "ct-heavy", "")
+	h.account("light", "ct-light", "")
+	if err := h.store.IncrementXAccountStat(ctx, heavy.ID, "UserTweets", h.clock.Now()); err != nil {
+		t.Fatal(err)
+	}
+	src := h.source()
+	results := make(chan error, 2)
+	for _, want := range []string{"light", "heavy"} {
+		go func() {
+			_, err := src.GraphQL(ctx, xapi.UserMediaPath, nil)
+			results <- err
+		}()
+		select {
+		case token := <-started:
+			if token != want {
+				t.Fatalf("started account = %q, want %q", token, want)
+			}
+		case <-ctx.Done():
+			t.Fatalf("account %q never started: %v", want, ctx.Err())
+		}
+		// The account is still busy after its rotation window has elapsed.
+		h.clock.Advance(2*accountRequestInterval + time.Second)
+	}
+	close(finish)
+	for range 2 {
+		if err := <-results; err != nil {
+			t.Fatalf("concurrent request: %v", err)
+		}
+	}
+}
+
 func TestGraphQLRateLimitLocksQueueAndRotates(t *testing.T) {
 	var mu sync.Mutex
 	var tokens []string
@@ -230,22 +296,33 @@ func TestGraphQLRateLimitLocksQueueAndRotates(t *testing.T) {
 		t.Fatalf("lock until = %v, want in the future", locks[0].Until)
 	}
 
-	h.clock.Advance(61 * time.Second)
+	h.clock.Advance(7 * time.Second)
+	if _, err := src.GraphQL(ctx, xapi.UserByRestIDPath, url.Values{}); err != nil {
+		t.Fatal(err)
+	}
+	h.clock.Advance(54 * time.Second)
 	if _, err := src.GraphQL(ctx, xapi.UserByRestIDPath, url.Values{}); err != nil {
 		t.Fatal(err)
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	if len(tokens) != 3 || tokens[0] != "token-1" || tokens[1] != "token-2" || tokens[2] != "token-1" {
-		t.Fatalf("tokens = %v, want token-1, token-2, then token-1 after reset", tokens)
+	if len(tokens) != 4 || tokens[0] != "token-1" || tokens[1] != "token-2" || tokens[2] != "token-2" || tokens[3] != "token-1" {
+		t.Fatalf("tokens = %v, want token-1, token-2 twice, then token-1 after reset", tokens)
 	}
 }
 
 func TestGraphQLAllLockedYieldsImmediatelyForScheduler(t *testing.T) {
 	h := newHarness(t, emptyGraphQL)
 	account := h.account("token-1", "ct0-1", "")
+	other := h.account("token-2", "ct0-2", "")
 	reset := time.Unix(h.clock.Now().Add(time.Minute).Unix(), 0).UTC()
 	if err := h.store.LockXAccount(context.Background(), account.ID, "UserByRestId", reset, "test"); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.store.LockXAccount(context.Background(), other.ID, "UserByRestId", reset.Add(-20*time.Second), "test"); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.store.LockXAccount(context.Background(), other.ID, "*", reset.Add(20*time.Second), "test"); err != nil {
 		t.Fatal(err)
 	}
 	ctx := xapi.WithYieldToScheduler(context.Background())

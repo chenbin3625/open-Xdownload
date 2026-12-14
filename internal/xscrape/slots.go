@@ -42,23 +42,45 @@ func (s *accountSlots) slot(id int64) *accountSlot {
 	return slot
 }
 
+func (s *accountSlots) busyIDs() []int64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var busy []int64
+	for id, slot := range s.items {
+		if len(slot.sem) > 0 {
+			busy = append(busy, id)
+		}
+	}
+	return busy
+}
+
+func (slot *accountSlot) tryAcquire() func() {
+	select {
+	case slot.sem <- struct{}{}:
+		return slot.releaseFunc()
+	default:
+		return nil
+	}
+}
+
+func (slot *accountSlot) releaseFunc() func() {
+	var once sync.Once
+	return func() { once.Do(func() { <-slot.sem }) }
+}
+
 // acquire 占用账号的执行槽。waited 表示执行槽当时被别的请求占用、本次等待过：
 // 等待期间账号可能已被加锁或停用，调用方需要重新确认。
 func (s *accountSlots) acquire(ctx context.Context, id int64) (slot *accountSlot, release func(), waited bool, err error) {
 	slot = s.slot(id)
+	if release = slot.tryAcquire(); release != nil {
+		return slot, release, false, nil
+	}
 	select {
 	case slot.sem <- struct{}{}:
-	default:
-		waited = true
-		select {
-		case slot.sem <- struct{}{}:
-		case <-ctx.Done():
-			return nil, nil, true, ctx.Err()
-		}
+		return slot, slot.releaseFunc(), true, nil
+	case <-ctx.Done():
+		return nil, nil, true, ctx.Err()
 	}
-	var once sync.Once
-	release = func() { once.Do(func() { <-slot.sem }) }
-	return slot, release, waited, nil
 }
 
 // pace 在持有执行槽时调用：保证同一账号两次请求间隔至少 3 秒，再经过按代理隔离的节流器。

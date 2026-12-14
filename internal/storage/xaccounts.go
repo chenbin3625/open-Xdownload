@@ -15,8 +15,7 @@ import (
 
 // XAccount 是 x_accounts 表的一行。账号只通过导入 Cookie 添加，不保存密码。
 //
-// 时间列沿用仓库统一约定：写入时绑定 UTC time.Time，驱动以 RFC3339Nano 文本落库
-// （DSN 打开 _texttotime），因此 SQL 侧直接比较这些列是安全的。
+// 用于选号的 last_used 按定宽 UTC 文本存储，SQL 可以直接比较。
 type XAccount struct {
 	ID           int64        `db:"id"`
 	ScreenName   string       `db:"screen_name"`
@@ -108,8 +107,31 @@ CREATE TABLE IF NOT EXISTS x_account_stats (
   requests INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY(account_id, queue, day)
 );
+CREATE INDEX IF NOT EXISTS idx_x_account_stats_account_day ON x_account_stats(account_id, day);
 `)
 	return err
+}
+
+func (s *Store) normalizeXAccountLastUsed(exec migrationExecutor) error {
+	var rows []struct {
+		ID       int64  `db:"id"`
+		LastUsed string `db:"last_used"`
+	}
+	if err := exec.Select(&rows, `
+SELECT id, CAST(last_used AS TEXT) AS last_used FROM x_accounts WHERE last_used IS NOT NULL`); err != nil {
+		return err
+	}
+	for _, row := range rows {
+		if isSortableTimestamp(row.LastUsed) {
+			continue
+		}
+		if at, ok := parseStoredTimestamp(row.LastUsed); ok {
+			if _, err := exec.Exec(`UPDATE x_accounts SET last_used = ? WHERE id = ?`, formatSortableTime(at), row.ID); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // migrateCookiesToXAccounts 把 app_config 里的旧 Cookie 列导入账号表。直接读原始列，
@@ -614,28 +636,30 @@ func sqlPlaceholders(n int) string {
 	return strings.TrimSuffix(strings.Repeat("?,", n), ",")
 }
 
-// PickXAccount 原子地选出一个可用账号并把 last_used 更新为 now。
+// XAccountPickOptions 提供忙碌账号和轮换窗口，用于账号排序。
+type XAccountPickOptions struct {
+	BusyIDs        []int64       // 在途账号排在空闲账号之后，必要时仍可等待其执行槽
+	RotationWindow time.Duration // 窗口内用过的账号按最近使用时间轮换
+}
+
+// PickXAccount 原子地选出一个可用账号并记录本次使用时间。
 //
-// 单条 UPDATE ... RETURNING 完成"选 + 标记"，不依赖 BEGIN IMMEDIATE：database/sql 的
-// 连接池会让事务开始时的写锁不可靠，而单语句本身在 SQLite 内是原子的。候选条件为
-// active、不在 exclude、且 queue 与 '*' 都没有仍未过期的锁；排序让从未使用过的账号
-// 优先，其后按 last_used 最早、id 最小轮换。
-func (s *Store) PickXAccount(ctx context.Context, queue string, exclude []int64, now time.Time) (XAccount, bool, error) {
+// 候选账号必须启用、未被排除，且 queue 与 '*' 均无有效锁。先选空闲账号，
+// 再比较轮换窗口外账号在 UTC 今日和昨日的全队列成功请求量，最后按 last_used 轮换。
+func (s *Store) PickXAccount(ctx context.Context, queue string, exclude []int64, now time.Time, opts XAccountPickOptions) (XAccount, bool, error) {
+	now = now.UTC()
 	nowText := formatSortableTime(now)
 	query := `
-UPDATE x_accounts SET last_used = ?
+UPDATE x_accounts SET last_used = COALESCE(MAX(last_used, ?), ?)
 WHERE id = (
 	SELECT a.id FROM x_accounts a
 	WHERE a.active = 1`
-	args := make([]any, 0, len(exclude)+4)
-	args = append(args, nowText)
+	args := []any{nowText, nowText}
 	if len(exclude) > 0 {
-		placeholders := make([]string, len(exclude))
-		for index, id := range exclude {
-			placeholders[index] = "?"
+		query += ` AND a.id NOT IN (` + sqlPlaceholders(len(exclude)) + `)`
+		for _, id := range exclude {
 			args = append(args, id)
 		}
-		query += ` AND a.id NOT IN (` + strings.Join(placeholders, ",") + `)`
 	}
 	query += `
 	  AND NOT EXISTS (
@@ -644,11 +668,26 @@ WHERE id = (
 		  AND l.queue IN (?, ?)
 		  AND l.until > ?
 	  )
-	ORDER BY a.last_used IS NOT NULL, a.last_used, a.id
+	ORDER BY `
+	args = append(args, queue, "*", nowText)
+	if len(opts.BusyIDs) > 0 {
+		query += `a.id IN (` + sqlPlaceholders(len(opts.BusyIDs)) + `), `
+		for _, id := range opts.BusyIDs {
+			args = append(args, id)
+		}
+	}
+	query += `
+	  CASE WHEN a.last_used > ? THEN 1 ELSE 0 END,
+	  CASE WHEN a.last_used > ? THEN 0 ELSE COALESCE((
+		SELECT SUM(stats.requests) FROM x_account_stats stats
+		WHERE stats.account_id = a.id AND stats.day IN (?, ?)
+	  ), 0) END,
+	  a.last_used, a.id
 	LIMIT 1
 )
 RETURNING *`
-	args = append(args, queue, "*", nowText)
+	cutoff := formatSortableTime(now.Add(-opts.RotationWindow))
+	args = append(args, cutoff, cutoff, now.Format("2006-01-02"), now.AddDate(0, 0, -1).Format("2006-01-02"))
 
 	account := XAccount{}
 	err := s.db.GetContext(ctx, &account, query, args...)
@@ -919,13 +958,14 @@ func (s *Store) updateXAccountState(ctx context.Context, query string, args ...a
 	return nil
 }
 
-// MarkXAccountUsed 把 last_used 更新为 at。PickXAccount 已在选号时更新；固定使用
+// MarkXAccountUsed 记录使用时间，保留较晚的 last_used。PickXAccount 已在选号时更新，固定使用
 // 某个账号（主账号、成员分页绑定的账号）的请求不经过 PickXAccount，用它补记。
 func (s *Store) MarkXAccountUsed(ctx context.Context, id int64, at time.Time) error {
 	if at.IsZero() {
 		at = time.Now()
 	}
-	return s.updateXAccountState(ctx, `UPDATE x_accounts SET last_used = ? WHERE id = ?`, formatSortableTime(at), id)
+	atText := formatSortableTime(at)
+	return s.updateXAccountState(ctx, `UPDATE x_accounts SET last_used = COALESCE(MAX(last_used, ?), ?) WHERE id = ?`, atText, atText, id)
 }
 
 // IncrementXAccountStat 累加账号在 UTC 当天、指定 queue 上的请求次数。

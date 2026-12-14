@@ -73,8 +73,7 @@ type Engine struct {
 	baseURL    string
 	apiBaseURL string
 
-	// now 与 sleep 是可替换的时钟。SQLite 里的时间按文本比较，只在不同秒之间可靠，
-	// 测试用整秒推进的假时钟驱动锁、等待和退避。
+	// 测试可用假时钟驱动轮换、冷却、等待和退避。
 	now   func() time.Time
 	sleep func(ctx context.Context, d time.Duration) error
 
@@ -92,12 +91,13 @@ type Engine struct {
 	transports     map[string]*http.Transport
 	transportOrder []string
 
-	queryIDs   queryIDTable
-	slots      accountSlots
-	guest      guestTokens
-	probes     probeRecords
-	assets     assetCache
-	rateLimits rateLimitTracker
+	queryIDs      queryIDTable
+	accountPickMu sync.Mutex // 池化请求的选号和非阻塞占槽一起执行
+	slots         accountSlots
+	guest         guestTokens
+	probes        probeRecords
+	assets        assetCache
+	rateLimits    rateLimitTracker
 
 	onDeactivatedMu sync.RWMutex
 	onDeactivated   func(accountID int64, screenName, reason string)

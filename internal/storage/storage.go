@@ -734,6 +734,9 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
 	if err := s.migrateXAccounts(); err != nil {
 		return err
 	}
+	if err := s.runMigrationOnce("normalize_x_account_last_used", s.normalizeXAccountLastUsed); err != nil {
+		return err
+	}
 	// 旧 app_config Cookie 列一次性导入账号池；旧列保留到下一个版本再删。
 	if err := s.runMigrationOnce("migrate_cookies_to_x_accounts", s.migrateCookiesToXAccounts); err != nil {
 		return err
