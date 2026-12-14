@@ -19,13 +19,27 @@ export interface AppSidebarProps {
 // overview / workbench / tasks 三个 section 都落到「任务中心」这一项上。
 const taskCenterSections: SectionKey[] = ["overview", "workbench", "tasks"];
 
-const navigationItems = [
-  { key: "tasks", icon: ListChecks, label: "任务中心" },
-  { key: "schedules", icon: Clock, label: "归档计划" },
-  { key: "gallery", icon: Images, label: "媒体归档" },
-  { key: "tweets", icon: FileText, label: "archive.title" },
-  { key: "settings", icon: Settings, label: "系统配置" },
+const navigationGroups = [
+  {
+    key: "task-management",
+    label: "任务管理",
+    items: [
+      { key: "tasks", icon: ListChecks, label: "任务中心" },
+      { key: "schedules", icon: Clock, label: "归档计划" },
+    ],
+  },
+  {
+    key: "media-browsing",
+    label: "媒体浏览",
+    items: [
+      { key: "gallery", icon: Images, label: "媒体归档" },
+      { key: "tweets", icon: FileText, label: "archive.title" },
+    ],
+  },
 ] as const;
+
+const settingsItem = { key: "settings", icon: Settings, label: "系统配置" } as const;
+const navigationItems = [...navigationGroups[0].items, ...navigationGroups[1].items, settingsItem];
 
 export const AppSidebar = React.memo(function AppSidebar({
   activeSection,
@@ -37,9 +51,6 @@ export const AppSidebar = React.memo(function AppSidebar({
 
   useLayoutEffect(() => {
     sidebar.current?.querySelector('[role="menu"]')?.setAttribute("aria-label", t("主导航"));
-    sidebar.current?.querySelectorAll('[role="menuitem"]').forEach((element, index) => {
-      if (navigationItems[index]?.key === currentKey) element.setAttribute("aria-current", "page"); else element.removeAttribute("aria-current");
-    });
   });
 
   return (
@@ -54,7 +65,28 @@ export const AppSidebar = React.memo(function AppSidebar({
           </div>
         </div>
 
-        <Nav aria-label={t("主导航")} selectedKeys={[currentKey]} onSelect={data => onSectionChange(data.itemKey as SectionKey)} items={navigationItems.map(({ key, label, icon: Icon }) => ({ itemKey: key, text: t(label), icon: <Icon className="size-[18px] shrink-0" /> }))} style={{ border: 0, width: "100%" }} />
+        <Nav
+          limitIndent
+          selectedKeys={[currentKey]}
+          defaultOpenKeys={navigationGroups.map(({ key }) => key)}
+          renderWrapper={({ itemElement, props }) => props.itemKey === currentKey
+            ? React.cloneElement(itemElement, { "aria-current": "page" })
+            : itemElement}
+          onSelect={data => onSectionChange(data.itemKey as SectionKey)}
+          items={[
+            ...navigationGroups.map(({ key, label, items }) => ({
+              itemKey: key,
+              text: t(label),
+              items: items.map(({ key: itemKey, label: itemLabel, icon: ItemIcon }) => ({
+                itemKey,
+                text: t(itemLabel),
+                icon: <ItemIcon className="size-[18px] shrink-0" />,
+              })),
+            })),
+            { itemKey: settingsItem.key, text: t(settingsItem.label), icon: <Settings className="size-[18px] shrink-0" /> },
+          ]}
+          style={{ border: 0, width: "100%", paddingInline: 0 }}
+        />
 
       </div>
 

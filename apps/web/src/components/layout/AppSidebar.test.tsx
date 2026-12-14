@@ -35,6 +35,25 @@ describe("AppSidebar", () => {
     ).toBe(false);
   });
 
+  it("分组可独立折叠，只有点击页面才触发导航", async () => {
+    const user = userEvent.setup();
+    const onSectionChange = vi.fn();
+    render(<AppSidebar {...baseProps} onSectionChange={onSectionChange} activeSection="gallery" />);
+
+    const tasks = screen.getByRole("menuitem", { name: "任务管理", expanded: true });
+    const media = screen.getByRole("menuitem", { name: "媒体浏览", expanded: true });
+    await user.click(media);
+    expect(media.getAttribute("aria-expanded")).toBe("false");
+    expect(tasks.getAttribute("aria-expanded")).toBe("true");
+    expect(screen.getByRole("menuitem", { name: "任务中心" })).not.toBeNull();
+    expect(screen.getByRole("menuitem", { name: "归档计划" })).not.toBeNull();
+    await user.click(media);
+    expect(onSectionChange).not.toHaveBeenCalled();
+    expect(screen.getByRole("menuitem", { name: "媒体归档", current: "page" })).not.toBeNull();
+    await user.click(screen.getByRole("menuitem", { name: "推文归档" }));
+    expect(onSectionChange).toHaveBeenCalledWith("tweets");
+  });
+
   it("overview / workbench / tasks 都落在任务调度中心一项上", () => {
     for (const section of ["overview", "workbench", "tasks"] as const) {
       const { unmount } = render(<AppSidebar {...baseProps} activeSection={section} />);
