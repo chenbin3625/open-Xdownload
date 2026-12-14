@@ -43,6 +43,32 @@ it("edits mixed targets without losing per-target options or rounding the interv
   }));
 });
 
+it("replays saved filter rules in the edit form and preserves them on save", async () => {
+  const user = userEvent.setup();
+  const savedFilter = { excludeRetweets: true, minWidth: 640 };
+  const filteredSchedule: api.ArchiveSchedule = {
+    ...schedule,
+    items: [
+      { ...schedule.items[0], filter: savedFilter },
+      { ...schedule.items[1], kind: "following", filter: { mediaTypes: ["video"], excludeReplies: true, skipFollowingOverlap: true } },
+    ],
+  };
+  vi.mocked(api.updateArchiveSchedule).mockResolvedValue(filteredSchedule);
+  renderSchedules([filteredSchedule]);
+
+  await user.click(screen.getByRole("button", { name: "编辑计划 Mixed archive" }));
+  expect((screen.getAllByRole("checkbox", { name: "跳过转推" })[0] as HTMLInputElement).checked).toBe(true);
+  expect((screen.getAllByRole("spinbutton", { name: "最小宽度 (px)" })[0] as HTMLInputElement).value).toBe("640");
+  const overlap = screen.getByRole("checkbox", { name: "关注归档中跳过已有单用户归档" }) as HTMLInputElement;
+  expect(overlap.checked).toBe(true);
+  await user.click(overlap);
+  await user.click(screen.getByRole("button", { name: "保存计划" }));
+
+  await waitFor(() => expect(api.updateArchiveSchedule).toHaveBeenCalledWith(1, expect.objectContaining({
+    items: [filteredSchedule.items[0], { ...filteredSchedule.items[1], filter: { mediaTypes: ["video"], excludeReplies: true } }],
+  })));
+});
+
 it("blocks repeated executions across rows while a request is pending", async () => {
   const user = userEvent.setup();
   let finish!: (jobs: api.Job[]) => void;

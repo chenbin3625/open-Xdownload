@@ -25,6 +25,7 @@ import { Field } from "../components/semi/controls";
 import { Drawer, Modal, Popconfirm, Tooltip } from "../components/semi/overlays";
 import { Tag } from "../components/semi/data";
 import { toast } from "../components/semi/toast";
+import { ArchiveFilterFields, cleanArchiveFilter } from "../components/common/ArchiveFilterFields";
 
 type EditingSchedule = Omit<ArchiveSchedule, "intervalMinutes"> & {
   intervalMinutes: number | string;
@@ -570,7 +571,13 @@ export function SchedulesPage({
                     setEditing({
                       ...editing,
                       items: editing.items.map((current, position) =>
-                        position === index ? { ...current, kind: String(kind) as ArchiveSchedule["items"][number]["kind"] } : current,
+                        position === index ? {
+                          ...current,
+                          kind: String(kind) as ArchiveSchedule["items"][number]["kind"],
+                          filter: kind !== "following" && current.filter?.skipFollowingOverlap
+                            ? cleanArchiveFilter({ ...current.filter, skipFollowingOverlap: undefined })
+                            : current.filter,
+                        } : current,
                       ),
                     })
                   }
@@ -613,6 +620,21 @@ export function SchedulesPage({
                     }
                   />
                 </Tooltip>
+                <fieldset className="schedule-edit-filter" disabled={save.isPending}>
+                  <legend className="text-xs font-semibold text-fg-muted">{t("归档过滤规则")}</legend>
+                  <ArchiveFilterFields
+                    value={item.filter}
+                    showFollowingOverlap={item.kind === "following"}
+                    onChange={(filter) =>
+                      setEditing({
+                        ...editing,
+                        items: editing.items.map((current, position) =>
+                          position === index ? { ...current, filter } : current,
+                        ),
+                      })
+                    }
+                  />
+                </fieldset>
               </div>
             ))}
             <Button
