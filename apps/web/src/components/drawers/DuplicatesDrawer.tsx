@@ -1,4 +1,5 @@
 import { t, useTranslation } from "../../lib/i18n";
+import "../../styles/dedup.css";
 import React, { useEffect, useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import Button from "@douyinfe/semi-ui/lib/es/button";
@@ -16,18 +17,14 @@ import {
   type DuplicateGroup,
   type DuplicateList,
 } from "../../lib/api";
-import { Alert, Drawer, Empty, Popconfirm, Skeleton, Tag, toast, Tooltip } from "../semi";
+import { Alert, Empty, Skeleton } from "../semi/feedback";
+import { Drawer, Popconfirm, Tooltip } from "../semi/overlays";
+import { Tag } from "../semi/data";
+import { toast } from "../semi/toast";
 import { getErrorMessage } from "../common/CommonUI";
 
 const PAGE_SIZE = 20;
-
-const strategyOptions: { value: DedupStrategy; label: string }[] = [
-  { value: "referenced", label: t("引用最多优先") },
-  { value: "oldest", label: t("保留最早的文件") },
-  { value: "newest", label: t("保留最新文件") },
-  { value: "shortest", label: t("保留路径最短的文件") },
-  { value: "manual", label: t("手动选择保留文件") },
-];
+const VIDEO_FILE_RE = /\.(mp4|webm|mov|m4v|ogv)$/i;
 
 function fileScore(file: DuplicateFile, strategy: DedupStrategy) {
   switch (strategy) {
@@ -82,11 +79,35 @@ function statusTone(status: DuplicateGroup["status"]) {
 }
 
 function Thumbnail({ file, kind }: { file: DuplicateFile; kind: DuplicateGroup["kind"] }) {
-  const [failed, setFailed] = useState(false);
+  const sources = useMemo(() => {
+    const list: string[] = [];
+    const push = (url?: string) => {
+      if (url && !list.includes(url)) list.push(url);
+    };
+    const isVideo = kind === "video" || VIDEO_FILE_RE.test(file.path);
+    if (isVideo) {
+      if (file.sampleDownloadId && file.sampleDownloadId > 0) {
+        push(`/api/library/downloads/${file.sampleDownloadId}/preview`);
+      }
+      if (file.previewUrl && !VIDEO_FILE_RE.test(file.previewUrl.split(/[?#]/)[0])) {
+        push(file.previewUrl);
+      }
+    } else {
+      if (file.sampleDownloadId && file.sampleDownloadId > 0) {
+        push(`/api/library/downloads/${file.sampleDownloadId}/thumbnail`);
+      }
+      push(file.previewUrl);
+      push(file.fileUrl);
+    }
+    return list;
+  }, [file.fileUrl, file.path, file.previewUrl, file.sampleDownloadId, kind]);
+  const [srcIndex, setSrcIndex] = useState(0);
+  useEffect(() => { setSrcIndex(0); }, [sources]);
+  const currentSrc = srcIndex < sources.length ? sources[srcIndex] : undefined;
   return (
     <button type="button" className="dedup-thumb" onClick={() => window.open(file.fileUrl, "_blank", "noopener")} title={t("打开文件")} aria-label={t("打开文件")}>
-      {failed ? (kind === "image" || kind === "gif" ? <ImageIcon size={18} /> : <Film size={18} />) : (
-        <img src={file.previewUrl || file.fileUrl} alt="" loading="lazy" onError={() => setFailed(true)} />
+      {!currentSrc ? (kind === "image" || kind === "gif" ? <ImageIcon size={18} /> : <Film size={18} />) : (
+        <img src={currentSrc} alt="" loading="lazy" decoding="async" onError={() => setSrcIndex(current => current + 1)} />
       )}
     </button>
   );
@@ -98,7 +119,14 @@ interface DuplicatesDrawerProps {
 }
 
 export function DuplicatesDrawer({ open, onClose }: DuplicatesDrawerProps) {
-  useTranslation();
+  const { i18n } = useTranslation();
+  const strategyOptions = useMemo<{ value: DedupStrategy; label: string }[]>(() => [
+    { value: "referenced", label: t("引用最多优先") },
+    { value: "oldest", label: t("保留最早的文件") },
+    { value: "newest", label: t("保留最新文件") },
+    { value: "shortest", label: t("保留路径最短的文件") },
+    { value: "manual", label: t("手动选择保留文件") },
+  ], [i18n.resolvedLanguage]);
   const queryClient = useQueryClient();
   const [page, setPage] = useState(1);
   const [strategy, setStrategy] = useState<DedupStrategy>("referenced");
@@ -151,7 +179,6 @@ export function DuplicatesDrawer({ open, onClose }: DuplicatesDrawerProps) {
       setExcluded(new Set());
       toast.success({ message: t("扫描任务已创建"), description: t("扫描会在后台进行，可在任务中心查看进度") });
       await queryClient.invalidateQueries({ queryKey: duplicateListQueryRoot });
-      await queryClient.refetchQueries({ queryKey: duplicateListQueryRoot });
     } catch (error) {
       toast.error({ message: t("无法开始扫描"), description: getErrorMessage(error) });
     } finally {

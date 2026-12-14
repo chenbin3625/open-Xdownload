@@ -103,3 +103,27 @@ it("trims whitespace around username and drops minLength after 409 conflict swit
   await waitFor(() => expect(api.loginAccount).toHaveBeenNthCalledWith(2, "alice", "short", false));
   expect(await screen.findByText("app-ready")).toBeTruthy();
 });
+
+it("hydrates immediately from authenticated initialSession without mount fetch while keeping focus revalidation", async () => {
+  vi.mocked(api.getLoginSession).mockResolvedValue({ configured: true, authenticated: true, username: "alice" });
+
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  renderWithProviders(
+    <QueryClientProvider client={client}>
+      <AuthGate initialSession={{ configured: true, authenticated: true, username: "alice" }}>
+        <div>hydrated-app</div>
+      </AuthGate>
+    </QueryClientProvider>,
+  );
+
+  // Renders children synchronously on first paint without spinner or mount session fetch
+  expect(screen.getByText("hydrated-app")).toBeTruthy();
+  expect(screen.queryByRole("status")).toBeNull();
+  expect(api.getLoginSession).not.toHaveBeenCalled();
+
+  // Focus revalidation still runs
+  await act(async () => {
+    window.dispatchEvent(new Event("focus"));
+  });
+  await waitFor(() => expect(api.getLoginSession).toHaveBeenCalledTimes(1));
+});

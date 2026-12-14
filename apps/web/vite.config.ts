@@ -111,9 +111,8 @@ export default defineConfig({
         manualChunks(id) {
           if (!id.includes("node_modules")) return undefined;
           if (id.includes("/react/") || id.includes("/react-dom/") || id.includes("/scheduler/")) return "react";
-          if (id.includes("/@tanstack/")) return "query";
-          if (id.includes("/lucide-react/")) return "icons";
-          // 组件按页面入口自然分块；把整套 Semi 合成一个共享 chunk 会把设置/归档专用控件提前带入首屏。
+          if (/\/@tanstack\/(react-query|query-core)\//.test(id)) return "query";
+          // lucide-react / @douyinfe 按页面入口自然分块，避免把非首屏路由的图标和控件提前带入首屏。
           if (id.includes("/@douyinfe/")) return undefined;
           // 只把首屏必需的基础库合并；date-fns、dnd-kit、react-window 等跟着用到它们的页面/组件按需分块。
           if (/\/node_modules\/(i18next|react-i18next|tailwind-merge|clsx|classnames|prop-types|@babel\/runtime|use-sync-external-store|lodash|lodash-es)\//.test(id)) return "vendor";

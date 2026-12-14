@@ -60,9 +60,15 @@ type Store struct {
 	unsafeDirMu         sync.Mutex
 	lastUnsafeDir       string
 
-	configMu       sync.RWMutex
-	cachedStored   *config.AppConfig
-	cachedStoredAt time.Time
+	configMu        sync.RWMutex
+	cachedStored    *config.AppConfig
+	cachedStoredAt  time.Time
+	lastValidEnvDir string
+
+	downloadRootsMu    sync.RWMutex
+	downloadRootsCache []string
+	downloadRootsOK    bool
+	downloadRootsGen   atomic.Uint64
 
 	// libraryCache avoids repeating the relatively expensive user-path joins and
 	// download-directory walk whenever the gallery is revisited or refreshed.
@@ -264,7 +270,7 @@ func (s *Store) hasLegacyDownloadCreatedAt(ctx context.Context) bool {
 // 而不是等待。开头就取写锁后，冲突走 busy_timeout 排队。
 // _texttotime 让 modernc 把 DATE/DATETIME/TIMESTAMP 文本列交给 time.Time
 // 扫描器解析；否则新版驱动会返回原始字符串，SELECT * 到模型时直接报 Scan 错误。
-const sqliteOpenOptions = "?_txlock=immediate&_texttotime=1&_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)&_pragma=synchronous(NORMAL)&_pragma=temp_store(MEMORY)&_pragma=cache_size(-64000)&_pragma=mmap_size(268435456)"
+const sqliteOpenOptions = "?_txlock=immediate&_texttotime=1&_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)&_pragma=synchronous(NORMAL)&_pragma=temp_store(MEMORY)&_pragma=cache_size(-16000)&_pragma=mmap_size(268435456)"
 
 // schemaVersion 是当前二进制认识的库结构版本，迁移完成后写入 PRAGMA user_version。
 // 向前迁移是可加、幂等的，但没有版本闸门时，回滚镜像会让旧二进制打开新库并正常启动，
@@ -320,6 +326,7 @@ func Open(path string) (*Store, error) {
 	// 与 API 请求时在后台写入期间排队；busy_timeout(5000) 在写锁冲突时等待而不是 SQLITE_BUSY。
 	db.SetMaxOpenConns(8)
 	db.SetMaxIdleConns(8)
+	db.SetConnMaxIdleTime(5 * time.Minute)
 	if err := db.Ping(); err != nil {
 		_ = db.Close()
 		return nil, err
@@ -404,6 +411,11 @@ func (s *Store) warnUnsafeDownloadDir(dir string, cause error) {
 	}
 	s.lastUnsafeDir = dir
 	log.Printf("[storage][WARNING] 下载目录不可用作媒体库沙箱：%q（%v）；本次运行将使用安全兜底目录。请修正配置。", dir, cause)
+}
+
+func (s *Store) Optimize(ctx context.Context) error {
+	_, err := s.db.ExecContext(ctx, `PRAGMA optimize`)
+	return err
 }
 
 func (s *Store) Close() error {
@@ -754,6 +766,9 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
 		return err
 	}
 	if err := s.runMigrationOnce("backfill_tweets_fts", s.backfillTweetsFTS); err != nil {
+		return err
+	}
+	if err := s.runMigrationOnce("rebuild_tweets_fts_trigram_rowid", s.rebuildTweetsFTSTrigramRowid); err != nil {
 		return err
 	}
 	if err := s.runMigrationOnce("normalize_sortable_timestamps", s.normalizeSortableTimestamps); err != nil {
@@ -1501,6 +1516,12 @@ func (s *Store) addMissingIndexes() error {
 	_, err := s.db.Exec(`
 	CREATE INDEX IF NOT EXISTS idx_jobs_pending_queue
 	ON jobs (status, available_ns, enqueue_ns, id);
+	CREATE INDEX IF NOT EXISTS idx_jobs_kind_status
+	ON jobs (kind, status);
+	CREATE INDEX IF NOT EXISTS idx_jobs_kind_input_id
+	ON jobs (kind, input, id DESC);
+	CREATE INDEX IF NOT EXISTS idx_jobs_status_created_at_id
+	ON jobs (status, created_at DESC, id DESC);
 	CREATE UNIQUE INDEX IF NOT EXISTS idx_downloads_tweet_media_unique
 	ON downloads (tweet_id, media_url)
 	WHERE tweet_id <> '';
@@ -1612,30 +1633,30 @@ func (s *Store) GetStoredConfig(ctx context.Context) (config.AppConfig, error) {
 	if s.cachedStored != nil && time.Since(s.cachedStoredAt) < storedConfigCacheTTL {
 		cfg := *s.cachedStored
 		s.configMu.RUnlock()
-		return s.guardStoredDownloadDir(cfg), nil
+		return cfg, nil
 	}
 	s.configMu.RUnlock()
 
 	s.configMu.Lock()
 	defer s.configMu.Unlock()
 	if s.cachedStored != nil && time.Since(s.cachedStoredAt) < storedConfigCacheTTL {
-		return s.guardStoredDownloadDir(*s.cachedStored), nil
+		return *s.cachedStored, nil
 	}
 	cfg := config.AppConfig{}
 	err := s.db.GetContext(ctx, &cfg, storedConfigQuery)
 	if errors.Is(err, sql.ErrNoRows) {
-		cfg = config.Default()
+		cfg = s.guardStoredDownloadDir(config.Default())
 		s.cachedStored = &cfg
 		s.cachedStoredAt = time.Now()
-		return s.guardStoredDownloadDir(cfg), nil
+		return cfg, nil
 	}
 	if err != nil {
 		return config.AppConfig{}, err
 	}
-	cfg = cfg.Normalized()
+	cfg = s.guardStoredDownloadDir(cfg.Normalized())
 	s.cachedStored = &cfg
 	s.cachedStoredAt = time.Now()
-	return s.guardStoredDownloadDir(cfg), nil
+	return cfg, nil
 }
 
 // guardStoredDownloadDir 把不可信的下载目录替换为安全兜底目录（<dataDir>/downloads）。
@@ -1667,9 +1688,18 @@ func (s *Store) GetConfig(ctx context.Context) (config.AppConfig, error) {
 	// env 覆盖的下载目录同样不能是 `/`/家目录：此时忽略该 env 值，退回库内（已守卫的）
 	// 有效目录。不要写库——env 是部署方的输入，重启后还可能变化。
 	if config.IsEnvOverridden("DownloadDir") {
-		if rootErr := validateTrustedDownloadRoot(cfg.DownloadDir); rootErr != nil {
-			s.warnUnsafeDownloadDir(cfg.DownloadDir, rootErr)
-			cfg.DownloadDir = stored.DownloadDir
+		s.configMu.RLock()
+		envValid := cfg.DownloadDir != "" && s.lastValidEnvDir == cfg.DownloadDir
+		s.configMu.RUnlock()
+		if !envValid {
+			if rootErr := validateTrustedDownloadRoot(cfg.DownloadDir); rootErr != nil {
+				s.warnUnsafeDownloadDir(cfg.DownloadDir, rootErr)
+				cfg.DownloadDir = stored.DownloadDir
+			} else {
+				s.configMu.Lock()
+				s.lastValidEnvDir = cfg.DownloadDir
+				s.configMu.Unlock()
+			}
 		}
 	}
 	return cfg, nil
@@ -1814,6 +1844,7 @@ ON CONFLICT(path) DO UPDATE SET last_seen_at = excluded.last_seen_at`, clean, ti
 	s.cachedStoredAt = time.Now()
 	locked = false
 	s.configMu.Unlock()
+	s.invalidateDownloadRootsCache()
 	s.invalidateLibraryDownloadsCache()
 	// 可信根只增不减会永久扩大媒体库的解析面；按最近使用/最长前缀保留有限条数。
 	// 清理失败不影响已提交的配置保存。
@@ -1830,7 +1861,24 @@ ON CONFLICT(path) DO UPDATE SET last_seen_at = excluded.last_seen_at`, clean, ti
 // （调用方会直接把它交给 httpapi 的路径沙箱解析，相对路径或尾斜杠差异会让"最长前缀
 // 优先"的匹配顺序退化）、已去重、已过滤不可信根（`/`、家目录），并按路径长度降序
 // 返回（更具体的根先匹配）。过滤只在读侧进行，写侧由 seed/updateConfig/Prune 负责清理。
+func (s *Store) invalidateDownloadRootsCache() {
+	s.downloadRootsGen.Add(1)
+	s.downloadRootsMu.Lock()
+	s.downloadRootsCache = nil
+	s.downloadRootsOK = false
+	s.downloadRootsMu.Unlock()
+}
+
 func (s *Store) DownloadRoots(ctx context.Context) ([]string, error) {
+	s.downloadRootsMu.RLock()
+	if s.downloadRootsOK {
+		cached := append([]string(nil), s.downloadRootsCache...)
+		s.downloadRootsMu.RUnlock()
+		return cached, nil
+	}
+	s.downloadRootsMu.RUnlock()
+
+	gen := s.downloadRootsGen.Load()
 	raw := []string{}
 	if err := s.db.SelectContext(ctx, &raw, `SELECT path FROM download_roots`); err != nil {
 		return nil, err
@@ -1857,6 +1905,13 @@ func (s *Store) DownloadRoots(ctx context.Context) ([]string, error) {
 		roots = append(roots, clean)
 	}
 	sort.SliceStable(roots, func(i, j int) bool { return len(roots[i]) > len(roots[j]) })
+
+	s.downloadRootsMu.Lock()
+	if s.downloadRootsGen.Load() == gen {
+		s.downloadRootsCache = append([]string(nil), roots...)
+		s.downloadRootsOK = true
+	}
+	s.downloadRootsMu.Unlock()
 	return roots, nil
 }
 
@@ -1911,6 +1966,7 @@ ON CONFLICT(path) DO UPDATE SET last_seen_at = excluded.last_seen_at`, clean, ti
 		}
 		keep = append(keep, clean)
 	}
+	s.invalidateDownloadRootsCache()
 	// Pre-v4 databases did not register historical roots. Recover only the
 	// immediate parents of existing, regular, recorded media files, once. This
 	// never promotes a filesystem/home root or follows a file symlink.
@@ -2131,6 +2187,7 @@ WHERE version = (SELECT MAX(version) FROM storage_versions)
 	if err := tx.Commit(); err != nil {
 		return 0, err
 	}
+	s.invalidateDownloadRootsCache()
 	return len(remove), nil
 }
 
@@ -2205,15 +2262,28 @@ func (s *Store) ListJobsPageFiltered(ctx context.Context, limit int, page int, f
 	}
 
 	baseWhere, baseArgs := jobListWhere(filter, false)
-	countWhere, countArgs := jobListWhere(filter, true)
 	result := JobListPage{Items: []Job{}, Page: page, PageSize: limit, Counts: JobListCounts{}}
-	countSQL := fmt.Sprintf(`SELECT COUNT(*),
+	if filter.Kind == "" && strings.TrimSpace(filter.Keyword) == "" {
+		stats, _, err := s.DashboardMeta(ctx)
+		if err != nil {
+			return JobListPage{}, err
+		}
+		result.Counts = JobListCounts{
+			All:       stats.Total,
+			Active:    stats.Active,
+			Completed: stats.Completed,
+			Failed:    stats.Failed,
+		}
+	} else {
+		countWhere, countArgs := jobListWhere(filter, true)
+		countSQL := fmt.Sprintf(`SELECT COUNT(*),
 	COALESCE(SUM(CASE WHEN status IN (%s) THEN 1 ELSE 0 END), 0),
 	COALESCE(SUM(CASE WHEN status = '%s' THEN 1 ELSE 0 END), 0),
 	COALESCE(SUM(CASE WHEN status IN (%s) THEN 1 ELSE 0 END), 0)
 	FROM jobs WHERE `+countWhere, activeJobStatusesSQL, JobCompleted, failedJobStatusesSQL)
-	if err := s.db.QueryRowContext(ctx, countSQL, countArgs...).Scan(&result.Counts.All, &result.Counts.Active, &result.Counts.Completed, &result.Counts.Failed); err != nil {
-		return JobListPage{}, err
+		if err := s.db.QueryRowContext(ctx, countSQL, countArgs...).Scan(&result.Counts.All, &result.Counts.Active, &result.Counts.Completed, &result.Counts.Failed); err != nil {
+			return JobListPage{}, err
+		}
 	}
 	switch filter.Status {
 	case "active":
@@ -2874,43 +2944,79 @@ LIMIT ?`, now.UTC(), limit); err != nil {
 	return hydrateArchiveSchedules(items)
 }
 
+type scheduleJobRunSummary struct {
+	ID      int64     `db:"id"`
+	Status  JobStatus `db:"status"`
+	Message string    `db:"message"`
+	Error   string    `db:"error"`
+}
+
 func (s *Store) enrichArchiveScheduleRunStatuses(ctx context.Context, schedules []ArchiveSchedule) ([]ArchiveSchedule, error) {
-	for i := range schedules {
-		item, err := s.enrichArchiveScheduleRunStatus(ctx, schedules[i])
+	if len(schedules) == 0 {
+		return schedules, nil
+	}
+	seenIDs := make(map[int64]struct{})
+	var allIDs []int64
+	for _, sc := range schedules {
+		for _, id := range sc.LastJobIDs {
+			if id <= 0 {
+				continue
+			}
+			if _, ok := seenIDs[id]; !ok {
+				seenIDs[id] = struct{}{}
+				allIDs = append(allIDs, id)
+			}
+		}
+	}
+	if len(allIDs) == 0 {
+		return schedules, nil
+	}
+	byID := make(map[int64]scheduleJobRunSummary, len(allIDs))
+	const chunkSize = 500
+	for start := 0; start < len(allIDs); start += chunkSize {
+		chunk := allIDs[start:min(start+chunkSize, len(allIDs))]
+		query, args, err := sqlx.In(`SELECT id, status, message, error FROM jobs WHERE id IN (?)`, chunk)
 		if err != nil {
 			return nil, err
 		}
-		schedules[i] = item
+		var rows []scheduleJobRunSummary
+		if err := s.db.SelectContext(ctx, &rows, s.db.Rebind(query), args...); err != nil {
+			return nil, err
+		}
+		for _, row := range rows {
+			byID[row.ID] = row
+		}
+	}
+	for i := range schedules {
+		schedules[i] = applyArchiveScheduleRunStatus(schedules[i], byID)
 	}
 	return schedules, nil
 }
 
 func (s *Store) enrichArchiveScheduleRunStatus(ctx context.Context, schedule ArchiveSchedule) (ArchiveSchedule, error) {
-	if len(schedule.LastJobIDs) == 0 {
-		return schedule, nil
-	}
-	type jobResult struct {
-		Status  JobStatus `db:"status"`
-		Message string    `db:"message"`
-		Error   string    `db:"error"`
-	}
-	query, args, err := sqlx.In(`SELECT status, message, error FROM jobs WHERE id IN (?)`, schedule.LastJobIDs)
+	items, err := s.enrichArchiveScheduleRunStatuses(ctx, []ArchiveSchedule{schedule})
 	if err != nil {
 		return schedule, err
 	}
-	var results []jobResult
-	if err := s.db.SelectContext(ctx, &results, s.db.Rebind(query), args...); err != nil {
-		return schedule, err
+	return items[0], nil
+}
+
+func applyArchiveScheduleRunStatus(schedule ArchiveSchedule, jobsByID map[int64]scheduleJobRunSummary) ArchiveSchedule {
+	if len(schedule.LastJobIDs) == 0 {
+		return schedule
 	}
-	if len(results) == 0 {
-		return schedule, nil
-	}
+	matched := 0
 	hasActive := false
 	hasFailed := false
 	hasCanceled := false
 	message := ""
 	failureMessage := ""
-	for _, result := range results {
+	for _, id := range schedule.LastJobIDs {
+		result, ok := jobsByID[id]
+		if !ok {
+			continue
+		}
+		matched++
 		if IsActiveJobStatus(result.Status) {
 			hasActive = true
 		}
@@ -2933,6 +3039,9 @@ func (s *Store) enrichArchiveScheduleRunStatus(ctx context.Context, schedule Arc
 			}
 		}
 	}
+	if matched == 0 {
+		return schedule
+	}
 	switch {
 	case hasActive:
 		schedule.LastRunStatus = "running"
@@ -2945,7 +3054,7 @@ func (s *Store) enrichArchiveScheduleRunStatus(ctx context.Context, schedule Arc
 		schedule.LastRunStatus = "success"
 	}
 	schedule.LastRunMessage = message
-	return schedule, nil
+	return schedule
 }
 
 func (s *Store) DeleteArchiveSchedule(ctx context.Context, id int64) error {
@@ -3226,11 +3335,11 @@ ORDER BY COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ', d.created_at), d.created_at) DE
 	if err != nil {
 		return nil, false, err
 	}
-	// 孤儿扫描只遍历当前下载根，根外的历史路径不可能命中；按前缀过滤后避免大型
-	// 归档把全部 downloads 行的 file_path 读进内存。LIKE 的 %/_ 必须转义。
-	pattern := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(root+string(filepath.Separator)) + "%"
+	// 孤儿扫描只遍历当前下载根，根外的历史路径不可能命中；使用 [prefix, upper)
+	// 范围谓词直接命中 idx_downloads_file_path，避免 LIKE 通配符与全表扫描。
+	prefix, upper := pathPrefixRange(root)
 	var recordedPaths []string
-	if err := s.db.SelectContext(ctx, &recordedPaths, `SELECT file_path FROM downloads WHERE file_path LIKE ? ESCAPE '\'`, pattern); err != nil {
+	if err := s.db.SelectContext(ctx, &recordedPaths, `SELECT file_path FROM downloads WHERE file_path >= ? AND file_path < ?`, prefix, upper); err != nil {
 		return nil, false, err
 	}
 	known := make(map[string]struct{}, len(recordedPaths))
@@ -3493,6 +3602,11 @@ func (s *Store) invalidateLibraryDownloadsCache() {
 	s.orphanCacheMu.Unlock()
 }
 
+// InvalidateLibraryDownloadsCache 供外部包（如批量去重清理收尾）显式清空媒体库与孤儿文件缓存。
+func (s *Store) InvalidateLibraryDownloadsCache() {
+	s.invalidateLibraryDownloadsCache()
+}
+
 // markLibraryDownloadsCacheStale 标记缓存待失效并推进代数。真正的清理在读取路径上执行
 // （见 invalidateStaleLibraryDownloadsCache），因此并发构造的旧快照不会覆盖新写入，
 // 下一次读取也一定会看到新数据。
@@ -3628,12 +3742,17 @@ func (s *Store) UpdateDownloadPreviewURL(ctx context.Context, id int64, previewU
 	return nil
 }
 
+func pathPrefixRange(dir string) (string, string) {
+	prefix := strings.TrimRight(filepath.Clean(dir), `/\`) + string(filepath.Separator)
+	upper := prefix[:len(prefix)-1] + string(prefix[len(prefix)-1]+1)
+	return prefix, upper
+}
+
 // RewriteDownloadPathPrefix 在目录被重命名（如用户改显示名）后，把位于 oldDir 之下的
-// 下载记录的 file_path 改写到 newDir 之下，返回改写行数。前缀用 substr 等值比较而
-// 不是 LIKE：目录名里常见的 "_"、"%" 在 LIKE 中是通配符。SQLite 的 substr 对 TEXT
-// 按字符计数，长度必须用 rune 数而不是字节数，否则含中文/emoji 的显示名永远匹配不上。
+// 下载记录的 file_path 改写到 newDir 之下，返回改写行数。使用 [oldPrefix, oldUpper)
+// 范围谓词直接命中 idx_downloads_file_path 索引，并避免 LIKE 通配符误伤。
 func (s *Store) RewriteDownloadPathPrefix(ctx context.Context, oldDir string, newDir string) (int64, error) {
-	oldPrefix := strings.TrimRight(filepath.Clean(oldDir), `/\`) + string(filepath.Separator)
+	oldPrefix, oldUpper := pathPrefixRange(oldDir)
 	newPrefix := strings.TrimRight(filepath.Clean(newDir), `/\`) + string(filepath.Separator)
 	if oldPrefix == newPrefix {
 		return 0, nil
@@ -3642,7 +3761,7 @@ func (s *Store) RewriteDownloadPathPrefix(ctx context.Context, oldDir string, ne
 
 	result, err := s.db.ExecContext(ctx, `
 UPDATE downloads SET file_path = ? || substr(file_path, ?)
-WHERE substr(file_path, 1, ?) = ?`, newPrefix, prefixChars+1, prefixChars, oldPrefix)
+WHERE file_path >= ? AND file_path < ?`, newPrefix, prefixChars+1, oldPrefix, oldUpper)
 	if err != nil {
 		return 0, err
 	}
@@ -3654,6 +3773,52 @@ WHERE substr(file_path, 1, ?) = ?`, newPrefix, prefixChars+1, prefixChars, oldPr
 		s.invalidateLibraryDownloadsCache()
 	}
 	return total, nil
+}
+
+// GetDownloadsByIDs 按输入顺序批量读取下载记录（自动去重、跳过 <=0 或不存在的 ID），
+// 按 500 条分块查询以规避 SQLite 单语句参数上限，避免导出 ZIP 时 N+1 查询。
+func (s *Store) GetDownloadsByIDs(ctx context.Context, ids []int64) ([]DownloadRecord, error) {
+	if len(ids) == 0 {
+		return []DownloadRecord{}, nil
+	}
+	unique := make([]int64, 0, len(ids))
+	seen := make(map[int64]struct{}, len(ids))
+	for _, id := range ids {
+		if id <= 0 {
+			continue
+		}
+		if _, exists := seen[id]; exists {
+			continue
+		}
+		seen[id] = struct{}{}
+		unique = append(unique, id)
+	}
+	if len(unique) == 0 {
+		return []DownloadRecord{}, nil
+	}
+	byID := make(map[int64]DownloadRecord, len(unique))
+	const chunkSize = 500
+	for start := 0; start < len(unique); start += chunkSize {
+		chunk := unique[start:min(start+chunkSize, len(unique))]
+		args := make([]any, len(chunk))
+		for i, id := range chunk {
+			args[i] = id
+		}
+		var rows []DownloadRecord
+		if err := s.db.SelectContext(ctx, &rows, `SELECT * FROM downloads WHERE id IN (`+sqlPlaceholders(len(chunk))+`)`, args...); err != nil {
+			return nil, err
+		}
+		for _, row := range rows {
+			byID[row.ID] = row
+		}
+	}
+	result := make([]DownloadRecord, 0, len(byID))
+	for _, id := range unique {
+		if rec, ok := byID[id]; ok {
+			result = append(result, rec)
+		}
+	}
+	return result, nil
 }
 
 // GetDownload returns one archived media record by its stable database ID.
@@ -4573,8 +4738,12 @@ func (s *Store) ListFailedTweetsForRetry(ctx context.Context, limit int, force b
 		limit = 20
 	}
 	items := []FailedTweet{}
+	if force {
+		err := s.db.SelectContext(ctx, &items, `SELECT * FROM failed_tweets ORDER BY COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ', updated_at), updated_at) ASC, updated_at ASC, id ASC LIMIT ?`, limit)
+		return items, err
+	}
 	now := time.Now().UTC()
-	err := s.db.SelectContext(ctx, &items, `SELECT * FROM failed_tweets WHERE (? OR next_retry_at IS NULL OR next_retry_at <= ?) ORDER BY COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ', updated_at), updated_at) ASC, updated_at ASC, id ASC LIMIT ?`, force, now, limit)
+	err := s.db.SelectContext(ctx, &items, `SELECT * FROM failed_tweets WHERE (next_retry_at IS NULL OR next_retry_at <= ?) ORDER BY COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ', updated_at), updated_at) ASC, updated_at ASC, id ASC LIMIT ?`, now, limit)
 	return items, err
 }
 
@@ -4610,8 +4779,8 @@ func (s *Store) ListFailedTweetViewsPage(ctx context.Context, limit int, offset 
 		offset = 0
 	}
 	rows := []FailedTweetView{}
-	// COUNT(*) OVER() 会强制先对四表 join 的全部结果求值再输出 LIMIT：失败表有几万行时
-	// 每页都要全量连接 + 临时排序。总数直接取触发器维护的物化计数器。
+	// 先在子查询中完成 failed_tweets 的排序与分页，再对当前页做三表 LEFT JOIN，
+	// 避免失败表较大时为非当前页行做多余连接；总数直接取触发器维护的物化计数器。
 	err := s.db.SelectContext(ctx, &rows, `
 SELECT
 	ft.id, ft.job_id, ft.entity_id, ft.tweet_id, ft.error, ft.created_at, ft.updated_at,
@@ -4621,12 +4790,16 @@ SELECT
 	COALESCE(u.id, '') AS user_id,
 	COALESCE(u.screen_name, '') AS user_screen_name,
 	COALESCE(u.name, '') AS user_name
-FROM failed_tweets ft
+FROM (
+	SELECT id, job_id, entity_id, tweet_id, error, created_at, updated_at
+	FROM failed_tweets
+	ORDER BY COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ', updated_at), updated_at) ASC, updated_at ASC, id ASC
+	LIMIT ? OFFSET ?
+) ft
 LEFT JOIN jobs j ON j.id = ft.job_id
 LEFT JOIN user_entities ue ON ue.id = ft.entity_id
 LEFT JOIN users u ON u.id = ue.user_id
-ORDER BY COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ', ft.updated_at), ft.updated_at) ASC, ft.updated_at ASC, ft.id ASC
-LIMIT ? OFFSET ?`, limit, offset)
+ORDER BY COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ', ft.updated_at), ft.updated_at) ASC, ft.updated_at ASC, ft.id ASC`, limit, offset)
 	if err != nil {
 		return nil, 0, err
 	}

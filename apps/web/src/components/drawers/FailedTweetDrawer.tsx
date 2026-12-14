@@ -11,7 +11,7 @@ export interface FailedTweetDrawerProps {
   total: number;
 }
 
-export function FailedTweetDrawer({
+export const FailedTweetDrawer = React.memo(function FailedTweetDrawer({
   open,
   onClose,
   total,
@@ -37,4 +37,4 @@ export function FailedTweetDrawer({
       </div>
     </Drawer>
   );
-}
+});

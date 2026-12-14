@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/chenbin3625/open-Xdownload/internal/xapi"
@@ -29,8 +30,9 @@ const (
 	// queryDiscoveryTimeout 是单次后台发现的超时。
 	queryDiscoveryTimeout = 45 * time.Second
 	// discoveryMaxScripts / discoveryMaxBytes 限制发现过程抓取的数据量。
-	discoveryMaxScripts = 24
-	discoveryMaxBytes   = 16 << 20
+	discoveryMaxScripts  = 24
+	discoveryMaxBytes    = 16 << 20
+	discoveryConcurrency = 4
 	// discoveryPairDistance 是 queryId 与 operationName 在压缩代码里的最大字符距离。
 	discoveryPairDistance = 600
 )
@@ -307,21 +309,58 @@ func discoverQueryIDs(ctx context.Context, e *Engine, proxy string) (map[string]
 	}
 
 	scripts := scriptURLs(reply.payload, homeURL)
-	for index, script := range scripts {
-		if index >= discoveryMaxScripts {
-			break
-		}
-		if err := ctx.Err(); err != nil {
-			return ids, err
-		}
-		body, err := fetchScript(ctx, client, script)
-		if err != nil {
-			continue
-		}
-		scanQueryIDs(body, ids)
-		if allQueryIDsFound(ids) {
-			break
-		}
+	if len(scripts) > discoveryMaxScripts {
+		scripts = scripts[:discoveryMaxScripts]
+	}
+	if len(scripts) == 0 {
+		return ids, nil
+	}
+	fetchCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	var (
+		mu      sync.Mutex
+		nextIdx atomic.Int64
+		wg      sync.WaitGroup
+	)
+	workers := min(discoveryConcurrency, len(scripts))
+	wg.Add(workers)
+	for range workers {
+		go func() {
+			defer wg.Done()
+			for {
+				if fetchCtx.Err() != nil {
+					return
+				}
+				index := int(nextIdx.Add(1) - 1)
+				if index >= len(scripts) {
+					return
+				}
+				body, err := fetchScript(fetchCtx, client, scripts[index])
+				if err != nil {
+					continue
+				}
+				local := map[string]string{}
+				scanQueryIDs(body, local)
+				if len(local) == 0 {
+					continue
+				}
+				mu.Lock()
+				for op, qid := range local {
+					ids[op] = qid
+				}
+				done := allQueryIDsFound(ids)
+				mu.Unlock()
+				if done {
+					cancel()
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	if err := ctx.Err(); err != nil {
+		return ids, err
 	}
 	return ids, nil
 }

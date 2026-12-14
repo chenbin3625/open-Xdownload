@@ -301,14 +301,22 @@ func (s *Store) ListLibraryDownloadsPage(ctx context.Context, opts LibraryPageOp
 	offset := (page - 1) * pageSize
 	need := min(offset+pageSize, total)
 
-	merged := mergeLibraryEntries(dbItems, orphans, need, order)
-	if offset < len(merged) {
-		merged = merged[offset:]
+	var merged []DownloadRecord
+	if len(orphans) == 0 {
+		if offset < len(dbItems) {
+			end := min(offset+pageSize, len(dbItems))
+			merged = dbItems[offset:end]
+		}
 	} else {
-		merged = nil
-	}
-	if len(merged) > pageSize {
-		merged = merged[:pageSize]
+		merged = mergeLibraryEntries(dbItems, orphans, need, order)
+		if offset < len(merged) {
+			merged = merged[offset:]
+		} else {
+			merged = nil
+		}
+		if len(merged) > pageSize {
+			merged = merged[:pageSize]
+		}
 	}
 	pageRes := buildLibraryPageResponse(snap, merged, page, pageSize, total, totalPages, false, opts.OmitUsers)
 	s.attachDownloadTags(ctx, pageRes.Items)
@@ -503,7 +511,11 @@ func (s *Store) listLibraryDownloadsPageSQL(ctx context.Context, snap *librarySn
 		window := make([]DownloadRecord, 0, min(dbLimit, pageSize+len(orphans)))
 		for rows.Next() {
 			var item DownloadRecord
-			if err := rows.StructScan(&item); err != nil {
+			if err := rows.Scan(
+				&item.ID, &item.JobID, &item.TweetID, &item.MediaURL, &item.PreviewURL,
+				&item.FilePath, &item.Bytes, &item.CreatedAt, &item.MediaKey,
+				&item.ContentHash, &item.Starred, &item.UserScreenName, &item.UserName,
+			); err != nil {
 				return 0, nil, 0, err
 			}
 			if item.UserScreenName == "" && item.FilePath != "" {
@@ -850,7 +862,7 @@ func filterLibraryEntries(entries []DownloadRecord, filter LibraryFilter, snap *
 	if _, ok := libraryKindExts(filter.Kind); !ok {
 		return nil
 	}
-	items := make([]DownloadRecord, 0, len(entries))
+	items := make([]DownloadRecord, 0, min(len(entries), 256))
 	user := ""
 	if filter.User != libraryKindAll && filter.User != libraryUserUnknown {
 		user = strings.ToLower(strings.TrimPrefix(filter.User, "@"))
@@ -925,8 +937,9 @@ func mergeLibraryEntries(dbItems, orphans []DownloadRecord, need int, order stri
 	if need <= 0 {
 		return nil
 	}
-	merged := make([]DownloadRecord, 0, min(need, len(dbItems)+len(orphans)))
-	positions := make(map[string]int, len(dbItems)+len(orphans))
+	capHint := min(need, len(dbItems)+len(orphans))
+	merged := make([]DownloadRecord, 0, capHint)
+	positions := make(map[string]int, capHint)
 	add := func(item DownloadRecord) {
 		key := item.FilePath
 		if key == "" {
@@ -1125,7 +1138,7 @@ ORDER BY ue.id`); err != nil {
 
 	// 单次顺序扫描 downloads LEFT JOIN tweets（命中 idx_tweets_id_author 覆盖索引），
 	// 在 Go 侧完成按 file_path 去重与排序，免去 SQLite 两次 TEMP B-TREE 与逐行 strftime。
-	rows, err := s.db.QueryxContext(ctx, `
+	rows, err := s.db.QueryContext(ctx, `
 SELECT d.id, d.job_id, d.tweet_id, d.media_url, d.preview_url, d.file_path, d.bytes,
 	d.created_at, d.media_key, d.content_hash, d.starred,
 	COALESCE(t.screen_name, '') AS user_screen_name, COALESCE(t.author_name, '') AS user_name
@@ -1134,11 +1147,34 @@ LEFT JOIN tweets t ON t.id = d.tweet_id`)
 	if err != nil {
 		return nil, err
 	}
+	type compactSnapEntry struct {
+		id             int64
+		filePath       string
+		bytes          int64
+		createdAt      time.Time
+		userScreenName string
+		userName       string
+	}
+	compactBetter := func(a, b compactSnapEntry) bool {
+		if !a.createdAt.Equal(b.createdAt) {
+			return a.createdAt.After(b.createdAt)
+		}
+		if a.id != b.id {
+			return a.id > b.id
+		}
+		return a.filePath < b.filePath
+	}
+
 	byKey := make(map[string]int, 1024)
 	deduped := make([]DownloadRecord, 0, 1024)
+	var compact []compactSnapEntry
 	for rows.Next() {
 		var item DownloadRecord
-		if err := rows.StructScan(&item); err != nil {
+		if err := rows.Scan(
+			&item.ID, &item.JobID, &item.TweetID, &item.MediaURL, &item.PreviewURL,
+			&item.FilePath, &item.Bytes, &item.CreatedAt, &item.MediaKey,
+			&item.ContentHash, &item.Starred, &item.UserScreenName, &item.UserName,
+		); err != nil {
 			rows.Close()
 			return nil, err
 		}
@@ -1146,13 +1182,57 @@ LEFT JOIN tweets t ON t.id = d.tweet_id`)
 		if key == "" {
 			key = "record:" + strconv.FormatInt(item.ID, 10)
 		}
-		if idx, exists := byKey[key]; exists {
-			if libraryEntryLess(item, deduped[idx], "date_desc") {
-				deduped[idx] = item
+		if !snap.entriesTruncated {
+			if idx, exists := byKey[key]; exists {
+				if libraryEntryLess(item, deduped[idx], "date_desc") {
+					deduped[idx] = item
+				}
+			} else if len(deduped) >= librarySnapshotMaxEntries {
+				// 超过快照缓存阈值后立即停止向 deduped 追加完整记录并转为紧凑摘要，
+				// 避免在超大媒体库中把数十万条完整 DownloadRecord（含 URL/哈希等）全部堆入内存。
+				snap.entriesTruncated = true
+				compact = make([]compactSnapEntry, len(deduped), len(deduped)+1)
+				for i := range deduped {
+					compact[i] = compactSnapEntry{
+						id:             deduped[i].ID,
+						filePath:       deduped[i].FilePath,
+						bytes:          deduped[i].Bytes,
+						createdAt:      deduped[i].CreatedAt,
+						userScreenName: deduped[i].UserScreenName,
+						userName:       deduped[i].UserName,
+					}
+				}
+				deduped = nil
+				byKey[key] = len(compact)
+				compact = append(compact, compactSnapEntry{
+					id:             item.ID,
+					filePath:       item.FilePath,
+					bytes:          item.Bytes,
+					createdAt:      item.CreatedAt,
+					userScreenName: item.UserScreenName,
+					userName:       item.UserName,
+				})
+			} else {
+				byKey[key] = len(deduped)
+				deduped = append(deduped, item)
 			}
 		} else {
-			byKey[key] = len(deduped)
-			deduped = append(deduped, item)
+			cItem := compactSnapEntry{
+				id:             item.ID,
+				filePath:       item.FilePath,
+				bytes:          item.Bytes,
+				createdAt:      item.CreatedAt,
+				userScreenName: item.UserScreenName,
+				userName:       item.UserName,
+			}
+			if idx, exists := byKey[key]; exists {
+				if compactBetter(cItem, compact[idx]) {
+					compact[idx] = cItem
+				}
+			} else {
+				byKey[key] = len(compact)
+				compact = append(compact, cItem)
+			}
 		}
 	}
 	rowsErr := rows.Err()
@@ -1161,11 +1241,13 @@ LEFT JOIN tweets t ON t.id = d.tweet_id`)
 		return nil, rowsErr
 	}
 
-	known := make(map[string]struct{}, len(deduped))
-	pathVariants := make(map[string][]string, len(deduped))
-	for i := range deduped {
-		item := &deduped[i]
-		filePath := item.FilePath
+	entryCount := len(deduped)
+	if snap.entriesTruncated {
+		entryCount = len(compact)
+	}
+	known := make(map[string]struct{}, entryCount)
+	pathVariants := make(map[string][]string, entryCount)
+	processMeta := func(filePath string, bytes int64, createdAt time.Time, userScreen, userName string) (string, string) {
 		if filePath != "" {
 			if abs, absErr := filepath.Abs(filePath); absErr == nil {
 				cleaned := filepath.Clean(abs)
@@ -1185,24 +1267,35 @@ LEFT JOIN tweets t ON t.id = d.tweet_id`)
 		case libraryKindGifs:
 			snap.counts.gifs++
 		}
-		if item.UserScreenName != "" {
-			addUser(item.UserScreenName, item.UserName)
+		if userScreen != "" {
+			addUser(userScreen, userName)
 		} else if prefix, ok := snap.matchUser(filePath); ok {
-			item.UserScreenName = prefix.screen
-			item.UserName = prefix.name
+			userScreen = prefix.screen
+			userName = prefix.name
 			addUser(prefix.screen, prefix.name)
 		} else {
 			snap.unknownEntries++
 		}
-		addUserAggregate(*item)
+		addUserAggregate(DownloadRecord{
+			Bytes:          bytes,
+			CreatedAt:      createdAt,
+			UserScreenName: userScreen,
+			UserName:       userName,
+		})
+		return userScreen, userName
 	}
-	// 仅在总数不超过阈值时排序并常驻快照；超过阈值后分页查询自动回退 SQL，
-	// 避免把超大媒体库的全部记录常驻内存，同时保证筛选/排序/统计 100% 一致。
-	if len(deduped) > librarySnapshotMaxEntries {
-		snap.entriesTruncated = true
-	} else {
+	if !snap.entriesTruncated {
+		for i := range deduped {
+			item := &deduped[i]
+			item.UserScreenName, item.UserName = processMeta(item.FilePath, item.Bytes, item.CreatedAt, item.UserScreenName, item.UserName)
+		}
 		sort.Slice(deduped, func(i, j int) bool { return libraryEntryLess(deduped[i], deduped[j], "date_desc") })
 		snap.entries = deduped
+	} else {
+		for i := range compact {
+			c := &compact[i]
+			processMeta(c.filePath, c.bytes, c.createdAt, c.userScreenName, c.userName)
+		}
 	}
 
 	cfg, err := s.GetConfig(ctx)

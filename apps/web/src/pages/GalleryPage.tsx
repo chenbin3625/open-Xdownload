@@ -1,4 +1,5 @@
 import { t, useTranslation } from "../lib/i18n";
+import "../styles/gallery.css";
 import {
   Archive,
   CalendarDays,
@@ -42,6 +43,7 @@ import {
   exportMediaZip,
   formatBytes,
   getCollections,
+  getConfig,
   getLibraryDownloadsPage,
   getLibraryUsers,
   getTags,
@@ -68,8 +70,14 @@ import { MediaModal, Modal, SimplePopover, Tooltip } from "../components/semi/ov
 import { Pagination, Tag } from "../components/semi/data";
 import { Checkbox as ControlCheckbox, Field, SearchSelect, Select as ControlSelect } from "../components/semi/controls";
 import { toast } from "../components/semi/toast";
-import { OrganizeManagerModal, safeCollectionList, safeTagList } from "../components/organize/OrganizeManagerModal";
-import { DuplicatesDrawer } from "../components/drawers/DuplicatesDrawer";
+import { safeCollectionList, safeTagList } from "../components/organize/organizeUtils";
+
+const OrganizeManagerModal = React.lazy(() =>
+  import("../components/organize/OrganizeManagerModal").then((module) => ({ default: module.OrganizeManagerModal })),
+);
+const DuplicatesDrawer = React.lazy(() =>
+  import("../components/drawers/DuplicatesDrawer").then((module) => ({ default: module.DuplicatesDrawer })),
+);
 
 const VIDEO_EXTENSIONS = [".mp4", ".mov", ".m4v", ".webm", ".ogv"];
 const IMAGE_EXTENSIONS = [".jpg", ".jpeg", ".png", ".webp", ".avif"];
@@ -202,17 +210,33 @@ const GalleryCard = React.memo(function GalleryCard({
   const fileName = displayFileName(item);
   const ext = fileName.split(".").pop()?.toUpperCase() || "FILE";
   const previewURL = fileURL(item);
-  // 缩略图默认优先图床小图，开启离线缩略图时优先走本地缩略图缓存；下载链接仍指向原文件。
-  const remoteThumbnail = useMemo(() => (offlineThumbnails ? undefined : smallTwimgUrl(item.previewUrl)), [offlineThumbnails, item.previewUrl]);
-  const offlineThumbUrl = offlineThumbnails && item.id > 0 ? `/api/library/downloads/${item.id}/thumbnail` : undefined;
-  const localThumbnail = item.id > 0 ? `/api/library/downloads/${item.id}/file` : previewURL;
-  const preferredSource = offlineThumbUrl ?? remoteThumbnail ?? localThumbnail;
-  const [imageSource, setImageSource] = useState(preferredSource);
+  // 缩略图默认优先图床小图，失败先回退本地缩略图再回退原文件；开启离线缩略图时直接走本地缩略图。
+  const imageCandidates = useMemo(() => {
+    const list: { url: string; remote: boolean }[] = [];
+    const push = (url: string | undefined, remote: boolean) => {
+      if (url && !list.some((entry) => entry.url === url)) {
+        list.push({ url, remote });
+      }
+    };
+    const thumbUrl = item.id > 0 ? `/api/library/downloads/${item.id}/thumbnail` : undefined;
+    const fileFallback = item.id > 0 ? `/api/library/downloads/${item.id}/file` : previewURL;
+    if (offlineThumbnails) {
+      push(thumbUrl, false);
+      push(fileFallback, false);
+    } else {
+      push(smallTwimgUrl(item.previewUrl), true);
+      push(thumbUrl, false);
+      push(fileFallback, false);
+    }
+    return list;
+  }, [offlineThumbnails, item.id, item.previewUrl, previewURL]);
+  const [imageIndex, setImageIndex] = useState(0);
   const [imageFailed, setImageFailed] = useState(false);
   useEffect(() => {
     setImageFailed(false);
-    setImageSource(preferredSource);
-  }, [preferredSource]);
+    setImageIndex(0);
+  }, [imageCandidates]);
+  const currentImage = imageCandidates[imageIndex];
 
   return (
     <Card
@@ -229,7 +253,7 @@ const GalleryCard = React.memo(function GalleryCard({
                 <div className="flex h-full flex-col items-center justify-center gap-1.5 text-fg-subtle">
                   <ImageIcon className="size-8" />
                   <span className="text-xs">{t("预览不可用")}</span>
-                  <button type="button" className="text-xs text-brand-600 hover:underline" onClick={() => setImageFailed(false)}>
+                  <button type="button" className="text-xs text-brand-600 hover:underline" onClick={() => { setImageFailed(false); setImageIndex(0); }}>
                     {t("重试预览")}
                   </button>
                 </div>
@@ -245,12 +269,15 @@ const GalleryCard = React.memo(function GalleryCard({
                     <span className="text-xs text-fg-subtle">{ext}</span>
                   </div>
                   <img
-                    src={imageSource}
+                    src={currentImage?.url}
                     alt={fileName}
                     loading="lazy"
                     decoding="async"
-                    referrerPolicy={imageSource === remoteThumbnail ? "no-referrer" : undefined}
-                    onError={() => { if (imageSource !== localThumbnail) setImageSource(localThumbnail); else setImageFailed(true); }}
+                    referrerPolicy={currentImage?.remote ? "no-referrer" : undefined}
+                    onError={() => {
+                      if (imageIndex + 1 < imageCandidates.length) setImageIndex(imageIndex + 1);
+                      else setImageFailed(true);
+                    }}
                     className={`relative z-10 h-full w-full ${thumbnailFit === "cover" ? "object-cover" : "object-contain"} transition-transform duration-200 group-hover/img:scale-[1.03]`}
                   />
                 </button>
@@ -296,68 +323,62 @@ const GalleryCard = React.memo(function GalleryCard({
           <time dateTime={item.createdAt} title={formatDateTime(item.createdAt)}>{formatDateTime(item.createdAt)}</time>
           <div className="gallery-card-actions">
             {item.id > 0 && onToggleStar && (
-              <Tooltip title={item.starred ? t("取消收藏") : t("收藏媒体")}>
-                <Button
-                  theme="borderless"
-                  type={item.starred ? "warning" : "tertiary"}
-                  icon={<Star size={16} fill={item.starred ? "currentColor" : "none"} />}
-                  onClick={() => onToggleStar(item)}
-                  aria-label={item.starred ? t("取消收藏") : t("收藏媒体")}
-                  aria-pressed={Boolean(item.starred)}
-                />
-              </Tooltip>
+              <Button
+                theme="borderless"
+                type={item.starred ? "warning" : "tertiary"}
+                icon={<Star size={16} fill={item.starred ? "currentColor" : "none"} />}
+                onClick={() => onToggleStar(item)}
+                title={item.starred ? t("取消收藏") : t("收藏媒体")}
+                aria-label={item.starred ? t("取消收藏") : t("收藏媒体")}
+                aria-pressed={Boolean(item.starred)}
+              />
             )}
-            <Tooltip title={t("下载原文件")}>
-              <a
-                className="gallery-download semi-button semi-button-borderless semi-button-tertiary semi-button-size-default semi-button-with-icon-only"
-                href={previewURL}
-                download={fileName}
-                aria-label={t("下载原文件")}
-              >
-                <Download size={16} />
-              </a>
-            </Tooltip>
-            <Tooltip title={t("复制本地路径")}>
-              <Button
-                theme="borderless"
-                type="tertiary"
-                icon={<Copy size={16} />}
-                onClick={() => void copyToClipboard(item.filePath, t("本地路径"))}
-                aria-label={t("复制本地路径")}
-              />
-            </Tooltip>
-            <Tooltip title={t("复制媒体直链")}>
-              <Button
-                theme="borderless"
-                type="tertiary"
-                icon={<Link size={16} />}
-                onClick={() => void copyToClipboard(item.mediaUrl, t("原始下载直链"))}
-                aria-label={t("复制下载直链")}
-              />
-            </Tooltip>
+            <a
+              className="gallery-download semi-button semi-button-borderless semi-button-tertiary semi-button-size-default semi-button-with-icon-only"
+              href={previewURL}
+              download={fileName}
+              title={t("下载原文件")}
+              aria-label={t("下载原文件")}
+            >
+              <Download size={16} />
+            </a>
+            <Button
+              theme="borderless"
+              type="tertiary"
+              icon={<Copy size={16} />}
+              onClick={() => void copyToClipboard(item.filePath, t("本地路径"))}
+              title={t("复制本地路径")}
+              aria-label={t("复制本地路径")}
+            />
+            <Button
+              theme="borderless"
+              type="tertiary"
+              icon={<Link size={16} />}
+              onClick={() => void copyToClipboard(item.mediaUrl, t("原始下载直链"))}
+              title={t("复制媒体直链")}
+              aria-label={t("复制下载直链")}
+            />
             {sourceTweetURL(item) && (
-              <Tooltip title={t("打开来源推文")}>
-                <a
-                  className="gallery-source-link semi-button semi-button-borderless semi-button-tertiary semi-button-size-default semi-button-with-icon-only"
-                  href={sourceTweetURL(item)}
-                  target="_blank"
-                  rel="noreferrer"
-                  aria-label={t("打开来源推文")}
-                >
-                  <ExternalLink size={16} />
-                </a>
-              </Tooltip>
+              <a
+                className="gallery-source-link semi-button semi-button-borderless semi-button-tertiary semi-button-size-default semi-button-with-icon-only"
+                href={sourceTweetURL(item)}
+                target="_blank"
+                rel="noreferrer"
+                title={t("打开来源推文")}
+                aria-label={t("打开来源推文")}
+              >
+                <ExternalLink size={16} />
+              </a>
             )}
             {item.id > 0 && onRequestDelete && (
-              <Tooltip title={t("删除媒体")}>
-                <Button
-                  theme="borderless"
-                  type="danger"
-                  icon={<Trash2 size={16} />}
-                  onClick={() => onRequestDelete(item)}
-                  aria-label={t("删除媒体")}
-                />
-              </Tooltip>
+              <Button
+                theme="borderless"
+                type="danger"
+                icon={<Trash2 size={16} />}
+                onClick={() => onRequestDelete(item)}
+                title={t("删除媒体")}
+                aria-label={t("删除媒体")}
+              />
             )}
           </div>
         </div>
@@ -436,7 +457,12 @@ export function GalleryPage({ filter: controlledFilter, onFilterChange }: Galler
   const debouncedUsersSearch = useDebouncedValue(usersSearch, GALLERY_SEARCH_DEBOUNCE_MS);
   const [cachedUserOptions, setCachedUserOptions] = useState<{ value: string; label: string }[]>([]);
   const filter = controlledFilter ?? localFilter;
-  const offlineThumbnails = Boolean(queryClient.getQueryData<AppConfig>(configQueryRoot)?.offlineThumbnails);
+  const { data: offlineThumbnails = false } = useQuery<AppConfig, Error, boolean>({
+    queryKey: configQueryRoot,
+    queryFn: ({ signal }) => getConfig(signal),
+    enabled: false,
+    select: (cfg) => Boolean(cfg?.offlineThumbnails),
+  });
   const [organizeOpen, setOrganizeOpen] = useState(false);
   const [organizeLoaded, setOrganizeLoaded] = useState(false);
   const [deletingIds, setDeletingIds] = useState<number[] | null>(null);
@@ -468,17 +494,84 @@ export function GalleryPage({ filter: controlledFilter, onFilterChange }: Galler
   useEffect(() => { try { localStorage.setItem("gallery-view", view); localStorage.setItem("gallery-density", density); localStorage.setItem("gallery-thumbnail-fit", thumbnailFit); } catch { /* Storage may be unavailable in private browsing. */ } }, [view, density, thumbnailFit]);
   useEffect(() => { setSelected(new Set()); lastSelectedKeyRef.current = null; }, [filter.page, filter.kind, filter.user, filter.search, filter.sort, filter.from, filter.to, filter.minBytes, filter.maxBytes, filter.starred, filter.tagId, filter.collectionId]);
   const pageSize = galleryPageSize;
-  // 输入框即时响应，查询键用 300ms 防抖后的值。
-  const debouncedSearch = useDebouncedValue(filter.search, GALLERY_SEARCH_DEBOUNCE_MS);
-  const debouncedMinBytes = useDebouncedValue(filter.minBytes, GALLERY_SEARCH_DEBOUNCE_MS);
-  const debouncedMaxBytes = useDebouncedValue(filter.maxBytes, GALLERY_SEARCH_DEBOUNCE_MS);
+  // 输入框本地缓冲：即时回显且避免每次按键都触发 history.replaceState 和父组件重渲染；
+  // 300ms 防抖收敛后统一写回路由筛选与服务端查询。
+  const [searchInput, setSearchInput] = useState(filter.search);
+  const [minBytesInput, setMinBytesInput] = useState(filter.minBytes);
+  const [maxBytesInput, setMaxBytesInput] = useState(filter.maxBytes);
+  const lastSyncedInputsRef = useRef({
+    search: filter.search,
+    minBytes: filter.minBytes,
+    maxBytes: filter.maxBytes,
+  });
+  const externalSearchChanged = filter.search !== lastSyncedInputsRef.current.search;
+  const externalMinBytesChanged = filter.minBytes !== lastSyncedInputsRef.current.minBytes;
+  const externalMaxBytesChanged = filter.maxBytes !== lastSyncedInputsRef.current.maxBytes;
+
+  useEffect(() => {
+    if (filter.search !== lastSyncedInputsRef.current.search) {
+      lastSyncedInputsRef.current.search = filter.search;
+      setSearchInput(filter.search);
+    }
+    if (filter.minBytes !== lastSyncedInputsRef.current.minBytes) {
+      lastSyncedInputsRef.current.minBytes = filter.minBytes;
+      setMinBytesInput(filter.minBytes);
+    }
+    if (filter.maxBytes !== lastSyncedInputsRef.current.maxBytes) {
+      lastSyncedInputsRef.current.maxBytes = filter.maxBytes;
+      setMaxBytesInput(filter.maxBytes);
+    }
+  }, [filter.search, filter.minBytes, filter.maxBytes]);
+
+  const debouncedSearch = useDebouncedValue(searchInput, GALLERY_SEARCH_DEBOUNCE_MS);
+  const debouncedMinBytes = useDebouncedValue(minBytesInput, GALLERY_SEARCH_DEBOUNCE_MS);
+  const debouncedMaxBytes = useDebouncedValue(maxBytesInput, GALLERY_SEARCH_DEBOUNCE_MS);
+
+  useEffect(() => {
+    if (externalSearchChanged || externalMinBytesChanged || externalMaxBytesChanged) return;
+    const patch: Partial<GalleryRouteState> = {};
+    let changed = false;
+    if (debouncedSearch === searchInput && debouncedSearch !== lastSyncedInputsRef.current.search) {
+      lastSyncedInputsRef.current.search = debouncedSearch;
+      patch.search = debouncedSearch;
+      changed = true;
+    }
+    if (debouncedMinBytes === minBytesInput && debouncedMinBytes !== lastSyncedInputsRef.current.minBytes) {
+      lastSyncedInputsRef.current.minBytes = debouncedMinBytes;
+      patch.minBytes = debouncedMinBytes;
+      changed = true;
+    }
+    if (debouncedMaxBytes === maxBytesInput && debouncedMaxBytes !== lastSyncedInputsRef.current.maxBytes) {
+      lastSyncedInputsRef.current.maxBytes = debouncedMaxBytes;
+      patch.maxBytes = debouncedMaxBytes;
+      changed = true;
+    }
+    if (changed) {
+      updateFilter({ ...patch, page: 1 }, { replace: true });
+    }
+  }, [
+    externalSearchChanged,
+    externalMinBytesChanged,
+    externalMaxBytesChanged,
+    debouncedSearch,
+    searchInput,
+    debouncedMinBytes,
+    minBytesInput,
+    debouncedMaxBytes,
+    maxBytesInput,
+    updateFilter,
+  ]);
+
   const filtersPendingDebounce =
-    debouncedSearch !== filter.search ||
-    debouncedMinBytes !== filter.minBytes ||
-    debouncedMaxBytes !== filter.maxBytes;
+    debouncedSearch !== searchInput ||
+    debouncedMinBytes !== minBytesInput ||
+    debouncedMaxBytes !== maxBytesInput ||
+    externalSearchChanged ||
+    externalMinBytesChanged ||
+    externalMaxBytesChanged;
   const rangeError = filter.from && filter.to && filter.from > filter.to
     ? t("开始日期不能晚于结束日期")
-    : filter.minBytes !== "" && filter.maxBytes !== "" && Number(filter.minBytes) > Number(filter.maxBytes)
+    : minBytesInput !== "" && maxBytesInput !== "" && Number(minBytesInput) > Number(maxBytesInput)
       ? t("最小体积不能大于最大体积") : "";
 
   const shouldLoadOrganize = organizeLoaded || organizeOpen || Boolean(organizingDownload) || batchCollectionOpen || Boolean(filter.tagId) || Boolean(filter.collectionId);
@@ -648,8 +741,8 @@ export function GalleryPage({ filter: controlledFilter, onFilterChange }: Galler
   );
   const selectionDisabled = libraryQuery.isPlaceholderData || Boolean(rangeError) || filtersPendingDebounce;
   const hasActiveFilter =
-    filter.kind !== "all" || filter.user !== "all" || filter.search.trim() !== "" ||
-    filter.from !== "" || filter.to !== "" || filter.minBytes !== "" || filter.maxBytes !== "" ||
+    filter.kind !== "all" || filter.user !== "all" || searchInput.trim() !== "" ||
+    filter.from !== "" || filter.to !== "" || minBytesInput !== "" || maxBytesInput !== "" ||
     Boolean(filter.starred) || Boolean(filter.tagId) || Boolean(filter.collectionId);
 
   const starMutation = useMutation({
@@ -939,8 +1032,8 @@ export function GalleryPage({ filter: controlledFilter, onFilterChange }: Galler
             prefix={<Search size={16} />}
             aria-label={t("搜索文件名、推文 ID...")}
             placeholder={t("搜索文件名、推文 ID...")}
-            value={filter.search}
-            onChange={(value) => updateFilter({ search: value, page: 1 }, { replace: true })}
+            value={searchInput}
+            onChange={setSearchInput}
             showClear
             className="toolbar-search"
           />
@@ -1024,45 +1117,59 @@ export function GalleryPage({ filter: controlledFilter, onFilterChange }: Galler
         <SimplePopover trigger={<Button
           icon={<HardDrive size={16} />}
           theme="light"
-          type={filter.minBytes !== "" || filter.maxBytes !== "" ? "primary" : "tertiary"}
+          type={minBytesInput !== "" || maxBytesInput !== "" ? "primary" : "tertiary"}
           aria-label={t("文件体积（MiB）")}
-          aria-pressed={filter.minBytes !== "" || filter.maxBytes !== ""}
-          title={`${t("文件体积（MiB）")}: ${filter.minBytes === "" ? t("不限") : formatBytes(Number(filter.minBytes))} ~ ${filter.maxBytes === "" ? t("不限") : formatBytes(Number(filter.maxBytes))}`}
+          aria-pressed={minBytesInput !== "" || maxBytesInput !== ""}
+          title={`${t("文件体积（MiB）")}: ${minBytesInput === "" ? t("不限") : formatBytes(Number(minBytesInput))} ~ ${maxBytesInput === "" ? t("不限") : formatBytes(Number(maxBytesInput))}`}
         />}>
         <div className="toolbar-field gallery-range-panel">
           <label id="gallery-size-label">{t("文件体积（MiB）")}</label>
           <div className="gallery-range-inputs" role="group" aria-labelledby="gallery-size-label">
-            {(["minBytes", "maxBytes"] as const).map((key, index) => <React.Fragment key={key}>
-              {index > 0 && <span className="text-fg-subtle">~</span>}
-              <InputNumber
-                aria-label={t(index === 0 ? "最小体积" : "最大体积")}
-                placeholder={t("不限")}
-                min={0} max={Number.MAX_SAFE_INTEGER / 1048576}
-                value={filter[key] === "" ? "" : Number((Number(filter[key]) / 1048576).toFixed(6))}
-                onChange={value => {
-                  if (value !== "" && (!Number.isFinite(Number(value)) || Number(value) < 0)) return;
-                  updateFilter({ [key]: value === "" ? "" : String(Math.round(Number(value) * 1048576)), page: 1 }, { replace: true });
-                }}
-              />
-            </React.Fragment>)}
+            {(["minBytes", "maxBytes"] as const).map((key, index) => {
+              const rawValue = key === "minBytes" ? minBytesInput : maxBytesInput;
+              const setRawValue = key === "minBytes" ? setMinBytesInput : setMaxBytesInput;
+              return <React.Fragment key={key}>
+                {index > 0 && <span className="text-fg-subtle">~</span>}
+                <InputNumber
+                  aria-label={t(index === 0 ? "最小体积" : "最大体积")}
+                  placeholder={t("不限")}
+                  min={0} max={Number.MAX_SAFE_INTEGER / 1048576}
+                  value={rawValue === "" ? "" : Number((Number(rawValue) / 1048576).toFixed(6))}
+                  onChange={value => {
+                    if (value !== "" && (!Number.isFinite(Number(value)) || Number(value) < 0)) return;
+                    setRawValue(value === "" ? "" : String(Math.round(Number(value) * 1048576)));
+                  }}
+                />
+              </React.Fragment>;
+            })}
           </div>
         </div>
         </SimplePopover>
-        {hasActiveFilter && <Tooltip title={t("清除筛选")}><Button theme="borderless" type="tertiary" icon={<X size={16} />} aria-label={t("清除筛选")} onClick={() => updateFilter({ kind: "all", user: "all", search: "", from: "", to: "", minBytes: "", maxBytes: "", ...(filter.starred ? { starred: "" } : {}), ...(filter.tagId ? { tagId: "" } : {}), ...(filter.collectionId ? { collectionId: "" } : {}), page: 1 })} /></Tooltip>}
+        {hasActiveFilter && <Tooltip title={t("清除筛选")}><Button theme="borderless" type="tertiary" icon={<X size={16} />} aria-label={t("清除筛选")} onClick={() => {
+          lastSyncedInputsRef.current = { search: "", minBytes: "", maxBytes: "" };
+          setSearchInput("");
+          setMinBytesInput("");
+          setMaxBytesInput("");
+          updateFilter({ kind: "all", user: "all", search: "", from: "", to: "", minBytes: "", maxBytes: "", ...(filter.starred ? { starred: "" } : {}), ...(filter.tagId ? { tagId: "" } : {}), ...(filter.collectionId ? { collectionId: "" } : {}), page: 1 });
+        }} /></Tooltip>}
         </div>
         </div>
       </div>
       {hasActiveFilter && <div className="active-filter-tags">
         {[
-          { key: "search", label: filter.search, patch: { search: "" } },
+          { key: "search", label: searchInput, patch: { search: "" } },
           { key: "kind", label: filter.kind !== "all" ? filter.kind === "images" ? t("图片") : filter.kind === "videos" ? t("视频") : t("动图") : "", patch: { kind: "all" as const } },
           { key: "user", label: filter.user !== "all" ? filter.user : "", patch: { user: "all" } },
           { key: "dates", label: filter.from || filter.to ? `${filter.from || t("不限")} ~ ${filter.to || t("不限")}` : "", patch: { from: "", to: "" } },
-          { key: "bytes", label: filter.minBytes || filter.maxBytes ? `${filter.minBytes ? formatBytes(Number(filter.minBytes)) : t("不限")} ~ ${filter.maxBytes ? formatBytes(Number(filter.maxBytes)) : t("不限")}` : "", patch: { minBytes: "", maxBytes: "" } },
+          { key: "bytes", label: minBytesInput || maxBytesInput ? `${minBytesInput ? formatBytes(Number(minBytesInput)) : t("不限")} ~ ${maxBytesInput ? formatBytes(Number(maxBytesInput)) : t("不限")}` : "", patch: { minBytes: "", maxBytes: "" } },
           { key: "starred", label: filter.starred === "1" ? t("已收藏") : "", patch: { starred: "" } },
           { key: "tagId", label: filter.tagId ? `${t("标签")}: ${tagsList.find((tg) => String(tg.id) === filter.tagId)?.name ?? filter.tagId}` : "", patch: { tagId: "" } },
           { key: "collectionId", label: filter.collectionId ? `${t("合集")}: ${collectionsList.find((col) => String(col.id) === filter.collectionId)?.name ?? filter.collectionId}` : "", patch: { collectionId: "" } },
-        ].filter(item => item.label).map(item => <Button className="filter-chip" size="small" type="tertiary" icon={<X size={12} />} iconPosition="right" key={item.key} onClick={() => updateFilter({ ...item.patch, page: 1 })} aria-label={`${t("移除筛选")} ${item.label}`}>{item.label}</Button>)}
+        ].filter(item => item.label).map(item => <Button className="filter-chip" size="small" type="tertiary" icon={<X size={12} />} iconPosition="right" key={item.key} onClick={() => {
+          if (item.key === "search") { lastSyncedInputsRef.current.search = ""; setSearchInput(""); }
+          if (item.key === "bytes") { lastSyncedInputsRef.current.minBytes = ""; lastSyncedInputsRef.current.maxBytes = ""; setMinBytesInput(""); setMaxBytesInput(""); }
+          updateFilter({ ...item.patch, page: 1 });
+        }} aria-label={`${t("移除筛选")} ${item.label}`}>{item.label}</Button>)}
       </div>}
       <div className={`gallery-result-bar${selectedEntries.length > 0 ? " gallery-result-bar-active" : ""}`}>
         <Checkbox checked={Boolean(visibleEntries.length) && selectedEntries.length === visibleEntries.length} indeterminate={selectedEntries.length > 0 && selectedEntries.length < visibleEntries.length} disabled={selectionDisabled || !visibleEntries.length} onChange={event => setSelected(event.target.checked ? new Set(visibleEntries.map(({ item }) => entryKey(item))) : new Set())}>{t("选择本页")}</Checkbox>
@@ -1534,8 +1641,16 @@ export function GalleryPage({ filter: controlledFilter, onFilterChange }: Galler
         </Field>
       </Modal>
 
-      <OrganizeManagerModal open={organizeOpen} onClose={() => setOrganizeOpen(false)} />
-      <DuplicatesDrawer open={duplicatesOpen} onClose={() => setDuplicatesOpen(false)} />
+      {organizeOpen && (
+        <React.Suspense fallback={null}>
+          <OrganizeManagerModal open={organizeOpen} onClose={() => setOrganizeOpen(false)} />
+        </React.Suspense>
+      )}
+      {duplicatesOpen && (
+        <React.Suspense fallback={null}>
+          <DuplicatesDrawer open={duplicatesOpen} onClose={() => setDuplicatesOpen(false)} />
+        </React.Suspense>
+      )}
     </div>
   );
 }

@@ -20,8 +20,9 @@ import {
 } from "./jobStatus";
 
 export function invalidateWorkbenchQueries(queryClient: QueryClient) {
-  // 整体刷新会立即重拉媒体库，挂起的"终态合并刷新"就没必要再发一次了。
+  // 整体刷新会立即重拉媒体库，挂起的"终态/删除合并刷新"就没必要再发一次了。
   cancelScheduledTerminalRefresh(queryClient);
+  cancelScheduledDeleteRefresh(queryClient);
   return Promise.all([
     queryClient.invalidateQueries({ queryKey: jobsQueryRoot }),
     queryClient.invalidateQueries({ queryKey: dashboardMetaQueryRoot }),
@@ -189,6 +190,10 @@ export function mergeNewerJobs(
 // 统一 refetch"，既不丢失效语义（期间新挂载的查询仍会自己拉），也把请求压到一次。
 export const TERMINAL_REFRESH_DEBOUNCE_MS = 300;
 
+// 批量删除任务会连续触发数十/上百条 job.deleted SSE 事件；同样用"立即标脏 + 300ms 合并重拉"
+// 避免每条删除都打出 5 次并发网络请求。
+export const DELETE_REFRESH_DEBOUNCE_MS = 300;
+
 // job.updated 在批量归档时每秒可达数条；逐条写缓存会让整页跟着重渲染。
 // 同一任务 id 只保留最新一条，最多每 250ms 合并应用一次。
 export const JOB_UPDATE_FLUSH_MS = 250;
@@ -235,6 +240,44 @@ export function scheduleTerminalDataRefresh(queryClient: QueryClient) {
 /** 取消挂起的终态失效刷新（手动刷新/卸载时调用，避免多余的一次合并请求）。 */
 export function cancelScheduledTerminalRefresh(queryClient: QueryClient) {
   const timers = terminalRefreshTimers.get(queryClient);
+  if (timers?.timer) {
+    clearTimeout(timers.timer);
+    timers.timer = null;
+  }
+}
+
+const deleteRefreshTimers = new WeakMap<QueryClient, TerminalRefreshTimers>();
+
+function deleteTimersFor(queryClient: QueryClient): TerminalRefreshTimers {
+  let timers = deleteRefreshTimers.get(queryClient);
+  if (!timers) {
+    timers = { timer: null };
+    deleteRefreshTimers.set(queryClient, timers);
+  }
+  return timers;
+}
+
+export function scheduleDeleteDataRefresh(queryClient: QueryClient) {
+  void queryClient.invalidateQueries({ queryKey: jobsQueryRoot, refetchType: "none" });
+  void queryClient.invalidateQueries({ queryKey: libraryDownloadsQueryRoot, refetchType: "none" });
+  void queryClient.invalidateQueries({ queryKey: libraryUsersQueryRoot, refetchType: "none" });
+  void queryClient.invalidateQueries({ queryKey: tweetsQueryKey, refetchType: "none" });
+  void queryClient.invalidateQueries({ queryKey: tweetAuthorsQueryKey, refetchType: "none" });
+  const timers = deleteTimersFor(queryClient);
+  if (timers.timer) clearTimeout(timers.timer);
+  timers.timer = setTimeout(() => {
+    timers.timer = null;
+    void queryClient.refetchQueries({ queryKey: jobsQueryRoot, type: "active" });
+    void queryClient.refetchQueries({ queryKey: libraryDownloadsQueryRoot, type: "active" });
+    void queryClient.refetchQueries({ queryKey: libraryUsersQueryRoot, type: "active" });
+    void queryClient.refetchQueries({ queryKey: tweetsQueryKey, type: "active" });
+    void queryClient.refetchQueries({ queryKey: tweetAuthorsQueryKey, type: "active" });
+  }, DELETE_REFRESH_DEBOUNCE_MS);
+}
+
+/** 取消挂起的删除失效刷新（手动刷新/卸载时调用，避免多余的一次合并请求）。 */
+export function cancelScheduledDeleteRefresh(queryClient: QueryClient) {
+  const timers = deleteRefreshTimers.get(queryClient);
   if (timers?.timer) {
     clearTimeout(timers.timer);
     timers.timer = null;
@@ -492,11 +535,7 @@ export function applyDashboardEvent(
       removeJobFromCaches(queryClient, deletedId);
     }
     const metaApplied = applyEventMeta();
-    void queryClient.invalidateQueries({ queryKey: jobsQueryRoot });
-    void queryClient.invalidateQueries({ queryKey: libraryDownloadsQueryRoot });
-    void queryClient.invalidateQueries({ queryKey: libraryUsersQueryRoot });
-    void queryClient.invalidateQueries({ queryKey: tweetsQueryKey });
-    void queryClient.invalidateQueries({ queryKey: tweetAuthorsQueryKey });
+    scheduleDeleteDataRefresh(queryClient);
     return metaApplied ? "handled" : "refresh-meta";
   }
   if (event.type === "job.updated" && isDashboardJobPayload(event.payload)) {
@@ -693,6 +732,7 @@ export function useDashboardEvents(queryClient: QueryClient, onRefresh: () => vo
       jobUpdates.clear();
       metaController?.abort();
       cancelScheduledTerminalRefresh(queryClient);
+      cancelScheduledDeleteRefresh(queryClient);
     };
   }, [enabled, epoch, queryClient, onRefresh]);
 

@@ -5,7 +5,7 @@ import React, { createContext, useCallback, useEffect, useRef, useState } from "
 import { ApiError, getLoginSession, loginAccount, type LoginSession } from "../../lib/api";
 import { noteSessionChange, sessionChangedKey, sessionInvalidatedEvent } from "../../lib/session";
 import Button from "@douyinfe/semi-ui/lib/es/button";
-import { Field, Input } from "../semi/controls";
+import { Field, Input } from "../semi/field";
 import { Spinner } from "../semi/feedback";
 
 export const AccountContext = createContext("");
@@ -15,11 +15,12 @@ export function markIntentionalSessionInvalidation() {
   nextInvalidationIntentional = true;
 }
 
-export function AuthGate({ children }: { children: React.ReactNode }) {
+export function AuthGate({ children, initialSession = null }: { children: React.ReactNode; initialSession?: LoginSession | null }) {
   useTranslation();
   const queryClient = useQueryClient();
-  const [session, setSession] = useState<LoginSession | null>(null);
-  const sessionRef = useRef<LoginSession | null>(null);
+  const [session, setSession] = useState<LoginSession | null>(initialSession);
+  const initialAuthenticatedRef = useRef(Boolean(initialSession?.authenticated));
+  const sessionRef = useRef<LoginSession | null>(session);
   sessionRef.current = session;
   const [loadError, setLoadError] = useState("");
   const [notice, setNotice] = useState("");
@@ -46,7 +47,9 @@ export function AuthGate({ children }: { children: React.ReactNode }) {
   }, [queryClient]);
 
   useEffect(() => {
-    void checkSession();
+    if (!initialAuthenticatedRef.current) {
+      void checkSession();
+    }
     const invalidated = (event: Event) => {
       const detail = (event as CustomEvent<{ intentional?: boolean; silent?: boolean }> | undefined)?.detail;
       const intentional = nextInvalidationIntentional || Boolean(detail?.intentional || detail?.silent);

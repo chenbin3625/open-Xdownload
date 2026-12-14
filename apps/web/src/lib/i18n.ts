@@ -1,14 +1,19 @@
 import i18n from "i18next";
 import { initReactI18next } from "react-i18next";
-import zhCN from "../locales/zh-CN.json";
-import en from "../locales/en.json";
 
 export { useTranslation } from "react-i18next";
 export type LanguagePreference = "auto" | "zh-CN" | "en";
+export type SupportedLanguage = "zh-CN" | "en";
 export const languageStorageKey = "open-xdownload-language";
 let sessionPreference: LanguagePreference | undefined;
 
-export function browserLanguage(languages: readonly string[] = []): "zh-CN" | "en" {
+const localeLoaders: Record<SupportedLanguage, () => Promise<Record<string, string>>> = {
+  "zh-CN": () => import("../locales/zh-CN.json").then((module) => module.default),
+  en: () => import("../locales/en.json").then((module) => module.default),
+};
+const inflightLocales = new Map<SupportedLanguage, Promise<void>>();
+
+export function browserLanguage(languages: readonly string[] = []): SupportedLanguage {
   for (const language of languages) {
     if (/^zh(?:-|$)/i.test(language)) return "zh-CN";
     if (/^en(?:-|$)/i.test(language)) return "en";
@@ -27,15 +32,42 @@ export function readLanguagePreference(): LanguagePreference {
   return "auto";
 }
 
-function resolveLanguage(preference: LanguagePreference) {
+export function resolveLanguage(preference: LanguagePreference = readLanguagePreference()): SupportedLanguage {
   return preference === "auto"
     ? browserLanguage(typeof navigator === "undefined" ? [] : navigator.languages?.length ? navigator.languages : [navigator.language])
     : preference;
 }
 
+function normalizeSupportedLanguage(language: string | undefined): SupportedLanguage | undefined {
+  if (!language) return undefined;
+  if (/^zh(?:-|$)/i.test(language)) return "zh-CN";
+  if (/^en(?:-|$)/i.test(language)) return "en";
+  return undefined;
+}
+
+export function ensureLocaleLoaded(language: SupportedLanguage): Promise<void> {
+  if (i18n.hasResourceBundle(language, "translation")) {
+    return Promise.resolve();
+  }
+  let pending = inflightLocales.get(language);
+  if (!pending) {
+    pending = localeLoaders[language]()
+      .then((bundle) => {
+        i18n.addResourceBundle(language, "translation", bundle, true, true);
+      })
+      .finally(() => {
+        inflightLocales.delete(language);
+      });
+    inflightLocales.set(language, pending);
+  }
+  return pending;
+}
+
+const initialLanguage = resolveLanguage(readLanguagePreference());
+
 void i18n.use(initReactI18next).init({
-  resources: { "zh-CN": { translation: zhCN }, en: { translation: en } },
-  lng: resolveLanguage(readLanguagePreference()),
+  resources: {},
+  lng: initialLanguage,
   fallbackLng: "zh-CN",
   supportedLngs: ["zh-CN", "en"],
   keySeparator: false,
@@ -45,11 +77,28 @@ void i18n.use(initReactI18next).init({
   initAsync: false,
 });
 
+const originalChangeLanguage = i18n.changeLanguage.bind(i18n);
+i18n.changeLanguage = (async (lng?: string, callback?: Parameters<typeof i18n.changeLanguage>[1]) => {
+  const target = normalizeSupportedLanguage(lng);
+  if (target) {
+    await ensureLocaleLoaded(target);
+  }
+  return originalChangeLanguage(lng, callback);
+}) as typeof i18n.changeLanguage;
+
 function updateDocumentLanguage(language: string) {
   if (typeof document !== "undefined") document.documentElement.lang = language;
 }
 i18n.on("languageChanged", updateDocumentLanguage);
 updateDocumentLanguage(i18n.language);
+
+export async function initI18n(): Promise<SupportedLanguage> {
+  const language = resolveLanguage(readLanguagePreference());
+  await ensureLocaleLoaded(language);
+  await originalChangeLanguage(language);
+  updateDocumentLanguage(language);
+  return language;
+}
 
 export async function setLanguagePreference(preference: LanguagePreference) {
   sessionPreference = preference;

@@ -14,15 +14,39 @@ import (
 
 const bootstrapScriptID = "app-bootstrap"
 
+type bootstrapSession struct {
+	Configured    bool   `json:"configured"`
+	Authenticated bool   `json:"authenticated"`
+	Username      string `json:"username,omitempty"`
+}
+
 type appBootstrap struct {
+	Session   *bootstrapSession          `json:"session,omitempty"`
 	Jobs      *jobListPage               `json:"jobs,omitempty"`
 	Meta      *dashboardMeta             `json:"meta,omitempty"`
 	Schedules *[]storage.ArchiveSchedule `json:"schedules,omitempty"`
 	Config    *config.AppConfig          `json:"config,omitempty"`
 }
 
+func normalizeBootstrapPath(path string) string {
+	return strings.TrimSuffix(path, "/")
+}
+
 func includeWorkbenchBootstrap(path string) bool {
-	return strings.TrimSuffix(path, "/") != "/settings"
+	return normalizeBootstrapPath(path) != "/settings"
+}
+
+func includeJobsBootstrap(path string) bool {
+	switch normalizeBootstrapPath(path) {
+	case "", "/overview", "/workbench", "/tasks":
+		return true
+	default:
+		return false
+	}
+}
+
+func includeSchedulesBootstrap(path string) bool {
+	return normalizeBootstrapPath(path) == "/schedules"
 }
 
 func parseWorkbenchPage(r *http.Request) (page int, pageSize int) {
@@ -36,31 +60,6 @@ func parseWorkbenchPage(r *http.Request) (page int, pageSize int) {
 	return page, pageSize
 }
 
-func (s *Server) loadWorkbenchBootstrap(ctx context.Context, page, pageSize int) (jobListPage, dashboardMeta, []storage.ArchiveSchedule, error) {
-	jobPage, err := s.store.ListJobsPageFiltered(ctx, pageSize, page, storage.JobListFilter{})
-	if err != nil {
-		return jobListPage{}, dashboardMeta{}, nil, err
-	}
-	if jobPage.Items == nil {
-		jobPage.Items = []storage.Job{}
-	}
-	stats, failedTweetCount, err := s.store.DashboardMeta(ctx)
-	if err != nil {
-		return jobListPage{}, dashboardMeta{}, nil, err
-	}
-	schedules, err := s.store.ListArchiveSchedules(ctx)
-	if err != nil {
-		return jobListPage{}, dashboardMeta{}, nil, err
-	}
-	if schedules == nil {
-		schedules = []storage.ArchiveSchedule{}
-	}
-	return jobListPage{Items: jobPage.Items, Page: jobPage.Page, PageSize: jobPage.PageSize, Total: jobPage.Total, Counts: jobPage.Counts},
-		dashboardMeta{Stats: stats, FailedTweetCount: failedTweetCount},
-		schedules,
-		nil
-}
-
 func (s *Server) loadAppBootstrap(ctx context.Context, path string, page, pageSize int) (appBootstrap, bool) {
 	payload := appBootstrap{}
 	loaded := false
@@ -72,12 +71,39 @@ func (s *Server) loadAppBootstrap(ctx context.Context, path string, page, pageSi
 		loaded = true
 	}
 	if includeWorkbenchBootstrap(path) {
-		jobs, meta, schedules, err := s.loadWorkbenchBootstrap(ctx, page, pageSize)
-		if err != nil {
-			log.Printf("bootstrap workbench: %v", err)
+		if stats, failedTweetCount, err := s.store.DashboardMeta(ctx); err != nil {
+			log.Printf("bootstrap meta: %v", err)
 		} else {
-			payload.Jobs = &jobs
+			meta := dashboardMeta{Stats: stats, FailedTweetCount: failedTweetCount}
 			payload.Meta = &meta
+			loaded = true
+		}
+	}
+	if includeJobsBootstrap(path) {
+		if jobPage, err := s.store.ListJobsPageFiltered(ctx, pageSize, page, storage.JobListFilter{}); err != nil {
+			log.Printf("bootstrap jobs: %v", err)
+		} else {
+			if jobPage.Items == nil {
+				jobPage.Items = []storage.Job{}
+			}
+			jobs := jobListPage{
+				Items:    jobPage.Items,
+				Page:     jobPage.Page,
+				PageSize: jobPage.PageSize,
+				Total:    jobPage.Total,
+				Counts:   jobPage.Counts,
+			}
+			payload.Jobs = &jobs
+			loaded = true
+		}
+	}
+	if includeSchedulesBootstrap(path) {
+		if schedules, err := s.store.ListArchiveSchedules(ctx); err != nil {
+			log.Printf("bootstrap schedules: %v", err)
+		} else {
+			if schedules == nil {
+				schedules = []storage.ArchiveSchedule{}
+			}
 			payload.Schedules = &schedules
 			loaded = true
 		}
@@ -108,7 +134,7 @@ func injectBootstrapHTML(html []byte, payload any) []byte {
 }
 
 // InjectIndexHTML embeds first-paint JSON into index.html so the SPA can
-// hydrate without waiting on /api/jobs, /api/dashboard/meta, or /api/config.
+// hydrate without waiting on /api/auth/session, /api/jobs, /api/dashboard/meta, or /api/config.
 func (s *Server) InjectIndexHTML(r *http.Request, html []byte) []byte {
 	if s == nil || s.store == nil {
 		return html
@@ -120,9 +146,11 @@ func (s *Server) InjectIndexHTML(r *http.Request, html []byte) []byte {
 		return html
 	}
 	page, pageSize := parseWorkbenchPage(r)
-	payload, ok := s.loadAppBootstrap(r.Context(), r.URL.Path, page, pageSize)
-	if !ok {
-		return html
+	payload, _ := s.loadAppBootstrap(r.Context(), r.URL.Path, page, pageSize)
+	payload.Session = &bootstrapSession{
+		Configured:    true,
+		Authenticated: true,
+		Username:      account.Username,
 	}
 	return injectBootstrapHTML(html, payload)
 }

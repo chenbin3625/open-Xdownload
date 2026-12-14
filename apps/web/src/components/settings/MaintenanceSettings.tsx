@@ -1,4 +1,4 @@
-import React, { useRef, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   Database,
@@ -31,12 +31,35 @@ import { toast } from "../semi/toast";
 export function MaintenanceSettings() {
   useTranslation();
   const queryClient = useQueryClient();
+  const sectionRef = useRef<HTMLElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [scanResult, setScanResult] = useState<MaintenanceScanResult | null>(null);
+  const [statsEnabled, setStatsEnabled] = useState(() => typeof IntersectionObserver === "undefined");
+
+  useEffect(() => {
+    if (statsEnabled) return;
+    const node = sectionRef.current;
+    if (!node || typeof IntersectionObserver === "undefined") {
+      setStatsEnabled(true);
+      return;
+    }
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((entry) => entry.isIntersecting)) {
+          setStatsEnabled(true);
+          observer.disconnect();
+        }
+      },
+      { rootMargin: "200px" },
+    );
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [statsEnabled]);
 
   const statsQuery = useQuery({
     queryKey: maintenanceStatsQueryRoot,
     queryFn: ({ signal }) => getMaintenanceStats(signal),
+    enabled: statsEnabled,
     retry: false,
     staleTime: 60_000,
   });
@@ -111,7 +134,7 @@ export function MaintenanceSettings() {
       : 0;
 
   return (
-    <section id="settings-maintenance" className="semi-settings-section space-y-4">
+    <section ref={sectionRef} id="settings-maintenance" className="semi-settings-section space-y-4">
       <div className="settings-section-heading">
         <h2 className="settings-section-title">
           <Database size={16} className="shrink-0" />
@@ -123,7 +146,10 @@ export function MaintenanceSettings() {
             size="small"
             icon={<RefreshCw size={14} />}
             loading={statsQuery.isFetching}
-            onClick={() => void statsQuery.refetch()}
+            onClick={() => {
+              if (!statsEnabled) setStatsEnabled(true);
+              void statsQuery.refetch();
+            }}
           >
             {t("刷新统计")}
           </Button>

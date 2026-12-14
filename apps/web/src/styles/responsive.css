@@ -1,52 +1,9 @@
 /* =========================================================
-   响应式覆盖
+   响应式覆盖（共享外壳与任务中心）
    断点统一为 640 / 768 / 1100 / 1280（与 Tailwind 的 sm / md / xl 对齐）。
-   同断点的规则集中在这里，就近的组件文件只写默认态。
+   各懒加载路由专属断点已就近放到 gallery.css / tweets.css / settings.css 底部，
+   确保路由样式异步加载后仍按正确层叠顺序生效。
    ========================================================= */
-
-/* ---------------- ≥1280px：导入格式说明双栏 ---------------- */
-
-@media (min-width: 1280px) {
-  .x-account-import-formats {
-    display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 6px 16px;
-  }
-}
-
-/* ---------------- ≤1099.98px：存储设置收窄为单栏 ---------------- */
-
-@media (max-width: 1099.98px) {
-  .settings-download-grid {
-    grid-template-columns: minmax(0, 1fr);
-  }
-
-  .storage-settings {
-    grid-template-columns: minmax(0, 1fr);
-  }
-
-  .storage-media-row {
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-    padding: 12px 0;
-  }
-
-  .storage-media-name {
-    grid-column: span 2;
-  }
-
-  .storage-media-mode {
-    justify-content: flex-end;
-  }
-
-  .storage-inherited-summary,
-  .storage-media-row > .storage-preview-row {
-    grid-column: 1 / -1;
-  }
-
-  .storage-media-row > .storage-preview-row {
-    justify-content: flex-start;
-  }
-}
 
 /* ---------------- ≤767.98px：平板与手机共用 ---------------- */
 
@@ -100,27 +57,6 @@
 
   .task-center .toolbar-status .semi-radio-addon-buttonRadio > span {
     gap: 4px;
-  }
-
-  /* 媒体库工具栏与网格 */
-  .gallery-toolbar .toolbar-status {
-    flex-basis: 100%;
-  }
-
-  .gallery-toolbar .toolbar-status .semi-radioGroup {
-    display: flex;
-    width: 100%;
-  }
-
-  .gallery-toolbar .toolbar-status .semi-radio {
-    flex: 1;
-    min-width: 0;
-    text-align: center;
-  }
-
-  .gallery-grid {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 12px;
   }
 
   /* 外壳与页面骨架 */
@@ -220,41 +156,12 @@
     flex: 1 1 148px;
     width: auto;
   }
-
-  /* 推文归档 */
-  .tweet-archive-compact .tweet-has-media {
-    grid-template-columns: minmax(0, 1fr) 168px;
-    gap: 12px;
-  }
-
-  .tweet-entry {
-    padding-inline: 14px;
-  }
-
-  /* 设置页 */
-  .settings-general-bar {
-    grid-template-columns: minmax(0, 1fr);
-    gap: 16px;
-  }
-
-  .settings-general-bar .settings-account-shortcut {
-    padding-block: 0;
-    padding-left: 0;
-    border-left: 0;
-  }
-
-  .settings-page .semi-settings-section {
-    padding-block: 20px;
-  }
-
 }
 
 /* ---------------- ≤639.98px：手机 ---------------- */
 
 @media (max-width: 639.98px) {
-  /* 状态四项在 360px 以上放得下一行（极窄屏规则仍回退为两列），省掉一整行高度。 */
-
-  /* 工具栏：搜索框与类型下拉同一行，媒体库的用户 / 排序 / 日期 / 体积按钮合成一行。 */
+  /* 工具栏：搜索框与类型下拉同一行 */
   .task-center .toolbar-filters {
     flex-wrap: nowrap;
   }
@@ -267,108 +174,6 @@
   .task-center .toolbar-select {
     flex: 0 0 132px;
     width: 132px;
-  }
-
-  .gallery-toolbar .toolbar-filters {
-    display: grid;
-    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto;
-  }
-
-  .gallery-toolbar .toolbar-search {
-    grid-column: 1 / -1;
-  }
-
-  .gallery-toolbar .toolbar-user-select,
-  .gallery-toolbar .toolbar-select {
-    width: auto;
-  }
-
-  .gallery-toolbar .toolbar-options {
-    flex-wrap: nowrap;
-  }
-
-  /* 设置页 */
-  .settings-download-grid .settings-toggle-list {
-    grid-template-columns: minmax(0, 1fr);
-  }
-
-  .settings-download-grid .settings-toggle-row:nth-child(2) {
-    padding-top: 12px;
-    border-top: 1px solid var(--line);
-  }
-
-  .storage-policy-options,
-  .storage-directory-options.storage-has-targets {
-    grid-template-columns: minmax(0, 1fr);
-  }
-
-  .storage-media-row {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 8px 12px;
-  }
-
-  .storage-media-name {
-    grid-column: auto;
-  }
-
-  .storage-media-field {
-    grid-column: 1 / -1;
-  }
-
-  .settings-page .settings-form {
-    gap: 0;
-  }
-
-  .archive-filters .archive-date {
-    flex-basis: 100%;
-  }
-
-  .archive-date-picker {
-    max-width: calc(100vw - 24px);
-    max-height: 70dvh;
-    overflow: auto;
-  }
-
-  .archive-date-picker .semi-datepicker-month-grid {
-    flex-direction: column;
-  }
-
-  /* 推文归档紧凑视图：单列时媒体移到正文下方。 */
-  .tweet-archive-compact .tweet-has-media {
-    grid-template-columns: minmax(0, 1fr);
-    gap: 10px;
-  }
-
-  .tweet-archive-compact .tweet-has-media > .tweet-media,
-  .tweet-archive-compact .tweet-media-multiple {
-    width: min(100%, 358px);
-  }
-
-  .tweet-archive-meta {
-    flex-basis: 100%;
-    margin-left: 0;
-  }
-
-  .archive-retweets {
-    width: 100%;
-  }
-
-  .archive-retweets .semi-radioGroup {
-    display: flex;
-  }
-
-  .archive-retweets .semi-radio {
-    flex: 1;
-    text-align: center;
-  }
-
-  /* 推文媒体、描述列表、分页 */
-  .tweet-media {
-    max-width: 100%;
-  }
-
-  .tweet-media-count-4 {
-    aspect-ratio: 4 / 3;
   }
 
   .semi-description-grid.semi-descriptions-double tbody {
@@ -389,25 +194,6 @@
     flex-wrap: wrap;
     justify-content: center;
     row-gap: 6px;
-  }
-
-  .account-overview {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 12px 16px;
-  }
-
-  .account-overview > div {
-    padding-inline: 0;
-    overflow-wrap: anywhere;
-  }
-
-  .account-overview > div + div {
-    border-left: 0;
-  }
-
-  .account-overview > div:nth-child(even) {
-    padding-left: 16px;
-    border-left: 1px solid var(--line);
   }
 
   .semi-page-item,

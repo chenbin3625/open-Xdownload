@@ -588,6 +588,9 @@ func (m *Manager) maybeMaintain(ctx context.Context) {
 			log.Printf("removed %d stale temp files in %s", removed, root)
 		}
 	}
+	if err := m.store.Optimize(ctx); err != nil && ctx.Err() == nil {
+		log.Printf("sqlite PRAGMA optimize: %v", err)
+	}
 }
 
 func (m *Manager) startJob(parent context.Context, job storage.Job) {
@@ -1614,6 +1617,38 @@ type archiveStats struct {
 	SkippedPersistent  int
 	Failed             int
 	Issues             []string
+	DroppedIssues      int `json:"droppedIssues,omitempty"`
+}
+
+// maxArchiveStatsIssues 限制持久化到检查点的 Issue 条数上限，避免超大批量任务中
+// Issues 切片随用户/推文数线性膨胀导致检查点序列化退化为 O(U²)。
+const maxArchiveStatsIssues = 100
+
+func (s *archiveStats) addIssue(issue string) {
+	if issue == "" {
+		return
+	}
+	if len(s.Issues) < maxArchiveStatsIssues {
+		s.Issues = append(s.Issues, issue)
+		return
+	}
+	s.DroppedIssues++
+}
+
+func (s *archiveStats) mergeIssues(issues []string, dropped int) {
+	s.DroppedIssues += dropped
+	if len(issues) == 0 {
+		return
+	}
+	if remaining := maxArchiveStatsIssues - len(s.Issues); remaining > 0 {
+		take := min(remaining, len(issues))
+		s.Issues = append(s.Issues, issues[:take]...)
+		if take < len(issues) {
+			s.DroppedIssues += len(issues) - take
+		}
+		return
+	}
+	s.DroppedIssues += len(issues)
 }
 
 // jobMetrics 汇总单个任务从入队到终态的接口/翻页/让出与耗时指标。任务分段或限流
@@ -1673,7 +1708,7 @@ func (s *archiveStats) merge(delta archiveStats) {
 	s.SkippedOversized += delta.SkippedOversized
 	s.SkippedPersistent += delta.SkippedPersistent
 	s.Failed += delta.Failed
-	s.Issues = append(s.Issues, delta.Issues...)
+	s.mergeIssues(delta.Issues, delta.DroppedIssues)
 }
 
 type archiveUserTask struct {
@@ -2005,7 +2040,7 @@ func (m *Manager) archiveUsers(ctx context.Context, saveCtx context.Context, job
 				seenBatch[user.ID] = struct{}{}
 				if shouldSkipArchiveUser(user, hasPrimary) {
 					stats.SkippedUsers++
-					stats.Issues = append(stats.Issues, fmt.Sprintf("跳过 @%s 的归档: 用户屏蔽或静音了本账号", fallbackUserName(user)))
+					stats.addIssue(fmt.Sprintf("跳过 @%s 的归档: 用户屏蔽或静音了本账号", fallbackUserName(user)))
 					if touchErr := m.store.TouchTweetSync(saveCtx, user.ID); touchErr != nil {
 						log.Printf("touch tweet sync for @%s: %v", fallbackUserName(user), touchErr)
 					}
@@ -2038,7 +2073,7 @@ func (m *Manager) archiveUsers(ctx context.Context, saveCtx context.Context, job
 			return stats, err
 		}
 		stats.SkippedUsers += skippedUsers
-		stats.Issues = append(stats.Issues, skippedIssues...)
+		stats.mergeIssues(skippedIssues, 0)
 		if len(tasks) == 0 {
 			return stats, nil
 		}
@@ -2058,7 +2093,7 @@ func (m *Manager) archiveUsers(ctx context.Context, saveCtx context.Context, job
 		stats.SkippedOversized += delta.SkippedOversized
 		stats.SkippedPersistent += delta.SkippedPersistent
 		stats.Failed += delta.Failed
-		stats.Issues = append(stats.Issues, delta.Issues...)
+		stats.mergeIssues(delta.Issues, delta.DroppedIssues)
 	}
 
 	lastProgressWrite := time.Time{}
@@ -2156,7 +2191,7 @@ func (m *Manager) archiveUsers(ctx context.Context, saveCtx context.Context, job
 					return stats, err
 				}
 				stats.Failed++
-				stats.Issues = append(stats.Issues, fmt.Sprintf("读取 @%s 的主账号关系失败: %v", fallbackUserName(task.user), err))
+				stats.addIssue(fmt.Sprintf("读取 @%s 的主账号关系失败: %v", fallbackUserName(task.user), err))
 				if job.ArchiveMode.IncludesTweets() {
 					if touchErr := m.store.TouchTweetSync(saveCtx, task.user.ID); touchErr != nil {
 						log.Printf("touch tweet sync for @%s: %v", fallbackUserName(task.user), touchErr)
@@ -2170,7 +2205,7 @@ func (m *Manager) archiveUsers(ctx context.Context, saveCtx context.Context, job
 			task.user = refreshed
 			if task.user.Blocking || task.user.Muting {
 				stats.SkippedUsers++
-				stats.Issues = append(stats.Issues, fmt.Sprintf("跳过 @%s 的归档: 用户屏蔽或静音了本账号", fallbackUserName(task.user)))
+				stats.addIssue(fmt.Sprintf("跳过 @%s 的归档: 用户屏蔽或静音了本账号", fallbackUserName(task.user)))
 				if job.ArchiveMode.IncludesTweets() && task.user.ID != "" {
 					if touchErr := m.store.TouchTweetSync(saveCtx, task.user.ID); touchErr != nil {
 						log.Printf("touch tweet sync for @%s: %v", fallbackUserName(task.user), touchErr)
@@ -2208,7 +2243,7 @@ func (m *Manager) archiveUsers(ctx context.Context, saveCtx context.Context, job
 			}
 			// 单用户文件系统错误记录后继续；存储等基础设施错误必须上抛。
 			stats.Failed++
-			stats.Issues = append(stats.Issues, fmt.Sprintf("归档 @%s 失败: %v", fallbackUserName(task.user), err))
+			stats.addIssue(fmt.Sprintf("归档 @%s 失败: %v", fallbackUserName(task.user), err))
 			log.Printf("archiveUser @%s: %v", fallbackUserName(task.user), err)
 			if job.ArchiveMode.IncludesTweets() && task.user.ID != "" {
 				if touchErr := m.store.TouchTweetSync(saveCtx, task.user.ID); touchErr != nil {
@@ -2338,7 +2373,7 @@ func (m *Manager) archiveUserWithBudget(ctx context.Context, saveCtx context.Con
 				return stats, err
 			}
 			stats.Failed++
-			stats.Issues = append(stats.Issues, fmt.Sprintf("创建 @%s 的归档链接失败: %v", fallbackUserName(user), err))
+			stats.addIssue(fmt.Sprintf("创建 @%s 的归档链接失败: %v", fallbackUserName(user), err))
 		}
 	}
 	if waited {
@@ -2358,7 +2393,7 @@ func (m *Manager) archiveUserWithBudget(ctx context.Context, saveCtx context.Con
 	}
 	if pool == nil {
 		stats.Failed++
-		stats.Issues = append(stats.Issues, fmt.Sprintf("读取 @%s 的媒体时间线失败: 没有可用 X 客户端", fallbackUserName(user)))
+		stats.addIssue(fmt.Sprintf("读取 @%s 的媒体时间线失败: 没有可用 X 客户端", fallbackUserName(user)))
 		return stats, nil
 	}
 	if job.ArchiveMode.IncludesTweets() {
@@ -2373,7 +2408,7 @@ func (m *Manager) archiveUserWithBudget(ctx context.Context, saveCtx context.Con
 				return stats, err
 			}
 			stats.Failed++
-			stats.Issues = append(stats.Issues, fmt.Sprintf("读取 @%s 的推文时间线失败: %v", fallbackUserName(user), err))
+			stats.addIssue(fmt.Sprintf("读取 @%s 的推文时间线失败: %v", fallbackUserName(user), err))
 			return stats, nil
 		}
 		return stats, nil
@@ -2413,7 +2448,7 @@ func (m *Manager) archiveUserWithBudget(ctx context.Context, saveCtx context.Con
 			return stats, err
 		}
 		stats.Failed++
-		stats.Issues = append(stats.Issues, fmt.Sprintf("读取 @%s 的媒体时间线失败: %v", fallbackUserName(user), err))
+		stats.addIssue(fmt.Sprintf("读取 @%s 的媒体时间线失败: %v", fallbackUserName(user), err))
 		return stats, nil
 	}
 	if err := m.syncUserMediaCount(saveCtx, entity.ID, user.MediaCount); err != nil {
@@ -2536,7 +2571,7 @@ func (m *Manager) archiveMediaTimeline(ctx context.Context, saveCtx context.Cont
 		if walkStats.SkippedTweets > 0 {
 			// 单条推文解析失败被 xclient 跳过（毒丸）：只记 Issue，继续翻页；最终游标
 			// 会用 walkStats.LastSeenTweetID 越过它们。
-			runStats.Issues = append(runStats.Issues, fmt.Sprintf("跳过 @%s 的 %d 条无法解析的推文", fallbackUserName(user), walkStats.SkippedTweets))
+			runStats.addIssue(fmt.Sprintf("跳过 @%s 的 %d 条无法解析的推文", fallbackUserName(user), walkStats.SkippedTweets))
 		}
 		stats.merge(runStats)
 		m.addJobMetrics(job.ID, jobMetrics{
@@ -2680,31 +2715,65 @@ func (m *Manager) archiveTweetsBatch(ctx context.Context, saveCtx context.Contex
 			return stats, nil
 		}
 	}
+	type avatarTarget struct {
+		userID, screenName, avatarURL string
+	}
+	var avatarTargets []avatarTarget
 	cachedAvatars := map[string]bool{}
 	for _, tweet := range tweets {
-		if tweet.Author.AvatarURL != "" && tweet.Author.ScreenName != "" && !cachedAvatars[strings.ToLower(tweet.Author.ScreenName)] {
-			cachedAvatars[strings.ToLower(tweet.Author.ScreenName)] = true
-			m.cacheAuthorAvatar(saveCtx, cfg, tweet.Author.ID, tweet.Author.ScreenName, tweet.Author.AvatarURL)
+		if tweet.Author.AvatarURL != "" && tweet.Author.ScreenName != "" {
+			key := strings.ToLower(tweet.Author.ScreenName)
+			if !cachedAvatars[key] {
+				cachedAvatars[key] = true
+				avatarTargets = append(avatarTargets, avatarTarget{
+					userID:     tweet.Author.ID,
+					screenName: tweet.Author.ScreenName,
+					avatarURL:  tweet.Author.AvatarURL,
+				})
+			}
+		}
+	}
+	var avatarWG sync.WaitGroup
+	avatarCtx, cancelAvatars := context.WithTimeout(ctx, 5*time.Second)
+	defer func() {
+		cancelAvatars()
+		avatarWG.Wait()
+	}()
+	if len(avatarTargets) > 0 && ctx.Err() == nil {
+		workers := min(4, len(avatarTargets))
+		sem := make(chan struct{}, workers)
+		for _, target := range avatarTargets {
+			avatarWG.Add(1)
+			go func(t avatarTarget) {
+				defer avatarWG.Done()
+				select {
+				case sem <- struct{}{}:
+				case <-avatarCtx.Done():
+					return
+				}
+				defer func() { <-sem }()
+				m.cacheAuthorAvatar(avatarCtx, cfg, t.userID, t.screenName, t.avatarURL)
+			}(target)
 		}
 	}
 
+	if ctx.Err() != nil {
+		return stats, context.Canceled
+	}
+	batchItems := make([]storage.ArchiveTweetBatchItem, 0, len(tweets))
 	var works []mediaDownloadWork
 	workIndexByPos := make([][]int, len(tweets))
 	for tweetIdx, tweet := range tweets {
-		if ctx.Err() != nil {
-			return stats, context.Canceled
-		}
-		if err := m.store.RememberMediaContext(saveCtx, tweet); err != nil {
-			return stats, err
-		}
 		if job.ArchiveMode.IncludesTweets() {
 			status := "pending"
 			if job.ArchiveMode == storage.ArchiveTweets || len(tweet.Media) == 0 {
 				status = "not_requested"
 			}
-			if err := m.store.ArchiveTweet(saveCtx, job.ID, tweet, status); err != nil {
-				return stats, err
-			}
+			batchItems = append(batchItems, storage.ArchiveTweetBatchItem{
+				Tweet:       tweet,
+				BodyStatus:  "archived",
+				MediaStatus: status,
+			})
 			if job.ArchiveMode == storage.ArchiveTweets {
 				continue
 			}
@@ -2713,9 +2782,11 @@ func (m *Manager) archiveTweetsBatch(ctx context.Context, saveCtx context.Contex
 			if len(tweet.Media) == 0 {
 				status = "not_requested"
 			}
-			if err := m.store.ArchiveTweetMediaOnly(saveCtx, job.ID, tweet, status); err != nil {
-				return stats, err
-			}
+			batchItems = append(batchItems, storage.ArchiveTweetBatchItem{
+				Tweet:       tweet,
+				BodyStatus:  "not_requested",
+				MediaStatus: status,
+			})
 		}
 		if len(tweet.Media) == 0 {
 			continue
@@ -2736,6 +2807,9 @@ func (m *Manager) archiveTweetsBatch(ctx context.Context, saveCtx context.Contex
 				filenameHint: tweetFilename(cfg, tweet, mediaIndex),
 			})
 		}
+	}
+	if err := m.store.PrepareArchiveTweetsBatch(saveCtx, job.ID, batchItems); err != nil {
+		return stats, err
 	}
 
 	outcomes := make([]mediaDownloadOutcome, len(works))
@@ -2809,11 +2883,21 @@ func (m *Manager) archiveTweetsBatch(ctx context.Context, saveCtx context.Contex
 		}
 	}
 
+	pendingResults := make([]storage.TweetMediaResultItem, 0, len(tweets))
+	flushResults := func() error {
+		if len(pendingResults) == 0 {
+			return nil
+		}
+		err := m.store.FinalizeTweetMediaResultsBatch(saveCtx, job.ID, pendingResults)
+		pendingResults = pendingResults[:0]
+		return err
+	}
 	for tweetIdx, tweet := range tweets {
 		if job.ArchiveMode == storage.ArchiveTweets {
 			continue
 		}
 		if ctx.Err() != nil {
+			_ = flushResults()
 			return stats, context.Canceled
 		}
 		succeeded := 0
@@ -2827,22 +2911,25 @@ func (m *Manager) archiveTweetsBatch(ctx context.Context, saveCtx context.Contex
 				// 重扫）。是否重新解析取决于 xclient 未来能否给出可下载地址。
 				stats.Failed++
 				tweetErrors = append(tweetErrors, "媒体未解析到下载地址")
-				stats.Issues = append(stats.Issues, fmt.Sprintf("推文 %s 的媒体 %d 未解析到下载地址", tweet.ID, mediaIndex+1))
+				stats.addIssue(fmt.Sprintf("推文 %s 的媒体 %d 未解析到下载地址", tweet.ID, mediaIndex+1))
 				continue
 			}
 			out := outcomes[workIdx]
 			if out.err != nil {
 				var databaseError interface{ Code() int }
 				if isCancellation(ctx, out.err) || errors.As(out.err, &databaseError) {
+					_ = flushResults()
 					return stats, out.err
 				}
 				// 磁盘/文件系统致命错误：继续下载只会持续失败并刷满失败记录。
 				if isDiskFatalError(out.err) {
+					_ = flushResults()
 					return stats, fmt.Errorf("磁盘写入失败，中止归档: %w", out.err)
 				}
 				// 同页其他并发下载触发了致命错误并取消了本页子上下文：立即返回该致命错误，
 				// 不把被连带取消的正常媒体记入失败队列。
 				if errors.Is(out.err, context.Canceled) && batchFatalErr != nil {
+					_ = flushResults()
 					if isDiskFatalError(batchFatalErr) {
 						return stats, fmt.Errorf("磁盘写入失败，中止归档: %w", batchFatalErr)
 					}
@@ -2855,12 +2942,14 @@ func (m *Manager) archiveTweetsBatch(ctx context.Context, saveCtx context.Contex
 				}
 				stats.Failed++
 				tweetErrors = append(tweetErrors, out.err.Error())
-				stats.Issues = append(stats.Issues, fmt.Sprintf("推文 %s 下载媒体 %d 失败: %v", tweet.ID, mediaIndex+1, out.err))
+				stats.addIssue(fmt.Sprintf("推文 %s 下载媒体 %d 失败: %v", tweet.ID, mediaIndex+1, out.err))
 				if _, recordErr := m.store.CreateFailedMedia(saveCtx, storage.FailedMedia{JobID: job.ID, MediaURL: works[workIdx].mediaURL, Error: out.err.Error()}); recordErr != nil {
+					_ = flushResults()
 					return stats, recordErr
 				}
 				if shouldRetryMediaError(out.err) || isPermanentlyUnavailableMediaError(out.err) {
 					if rememberErr := m.rememberFailedTweet(saveCtx, job, entity, tweet, out.err); rememberErr != nil {
+						_ = flushResults()
 						return stats, rememberErr
 					}
 				}
@@ -2883,6 +2972,7 @@ func (m *Manager) archiveTweetsBatch(ctx context.Context, saveCtx context.Contex
 				}
 			}
 			if err := m.store.LinkRelatedTweetMedia(saveCtx, job.ID, tweet, media); err != nil {
+				_ = flushResults()
 				return stats, err
 			}
 		}
@@ -2896,14 +2986,15 @@ func (m *Manager) archiveTweetsBatch(ctx context.Context, saveCtx context.Contex
 		if len(tweet.Media) == 0 {
 			status = "not_requested"
 		}
-		if err := m.store.SetTweetMediaResult(saveCtx, job.ID, tweet.ID, status, strings.Join(tweetErrors, "; ")); err != nil {
-			return stats, err
-		}
-		if status == "completed" {
-			if err := m.store.DeleteFailedTweetsByTweetID(saveCtx, tweet.ID); err != nil {
-				return stats, err
-			}
-		}
+		pendingResults = append(pendingResults, storage.TweetMediaResultItem{
+			Tweet:       tweet,
+			Status:      status,
+			Message:     strings.Join(tweetErrors, "; "),
+			ClearFailed: status == "completed",
+		})
+	}
+	if err := flushResults(); err != nil {
+		return stats, err
 	}
 	return stats, nil
 }
@@ -3640,7 +3731,7 @@ func (m *Manager) completeArchive(ctx context.Context, job storage.Job, stats ar
 	}
 	job.Progress = 1
 	job.Message = completionMessage(stats, retried)
-	job.Error = archiveIssueSummary(stats.Issues)
+	job.Error = archiveStatsIssueSummary(stats)
 	m.save(ctx, job)
 	if job.Status == storage.JobCompletedWithErrors {
 		m.emitNotification(notify.Event{
@@ -4073,6 +4164,18 @@ func isUsernameChar(b byte) bool {
 //
 // 刻意不在末尾追加结构化 JSON 段：前端当前会把无法识别的行当成一条单条错误，追加
 // "---\n{json}" 会凭空多出一条错误条目。若将来需要结构化字段，必须先与前端约定剥离规则。
+func archiveStatsIssueSummary(stats archiveStats) string {
+	summary := archiveIssueSummary(stats.Issues)
+	if stats.DroppedIssues > 0 {
+		note := fmt.Sprintf("另有 %d 条异常已省略", stats.DroppedIssues)
+		if summary == "" {
+			return note
+		}
+		return summary + "\n" + note
+	}
+	return summary
+}
+
 func archiveIssueSummary(issues []string) string {
 	if len(issues) == 0 {
 		return ""

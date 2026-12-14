@@ -163,6 +163,7 @@ CREATE TABLE IF NOT EXISTS media_dedup_candidates(
  mod_ns INTEGER NOT NULL,hash TEXT NOT NULL DEFAULT '',PRIMARY KEY(job_id,path)
 );
 CREATE INDEX IF NOT EXISTS idx_media_dedup_candidates_hash ON media_dedup_candidates(job_id,hash);
+CREATE INDEX IF NOT EXISTS idx_media_dedup_candidates_unhashed ON media_dedup_candidates(job_id, size DESC, path) WHERE hash = '';
 CREATE TABLE IF NOT EXISTS media_dedup_groups(
  id INTEGER PRIMARY KEY AUTOINCREMENT,job_id INTEGER NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
  hash TEXT NOT NULL,size INTEGER NOT NULL,kind TEXT NOT NULL,file_count INTEGER NOT NULL,
@@ -339,6 +340,31 @@ func (s *Store) GetDedupFileHash(ctx context.Context, path string) (DedupCandida
 		return DedupCandidate{}, false, nil
 	}
 	return item, err == nil, err
+}
+
+// GetDedupFileHashes 批量读取多个路径的哈希缓存，避免扫描批次内 N+1 查询。
+func (s *Store) GetDedupFileHashes(ctx context.Context, paths []string) (map[string]DedupCandidate, error) {
+	result := make(map[string]DedupCandidate, len(paths))
+	if len(paths) == 0 {
+		return result, nil
+	}
+	const chunkSize = 400
+	for start := 0; start < len(paths); start += chunkSize {
+		end := min(start+chunkSize, len(paths))
+		chunk := paths[start:end]
+		args := make([]any, len(chunk))
+		for i, p := range chunk {
+			args[i] = p
+		}
+		var rows []DedupCandidate
+		if err := s.db.SelectContext(ctx, &rows, `SELECT path,size,mod_ns,hash FROM media_file_hashes WHERE path IN (`+dedupPlaceholders(len(chunk))+`)`, args...); err != nil {
+			return nil, err
+		}
+		for _, row := range rows {
+			result[row.Path] = row
+		}
+	}
+	return result, nil
 }
 
 func (s *Store) PutDedupFileHash(ctx context.Context, item DedupCandidate) error {
@@ -644,6 +670,9 @@ type DedupCleanup struct {
 	Hash           string
 	FreedBytes     int64
 	Note           string
+	// DeferPostActions 为 true 时在批量清理循环内跳过每组全量 RefreshDedupScanSummary
+	// 与媒体库缓存失效（改为事务内增量扣减扫描摘要，由批量任务在让出/完成时统一刷新）。
+	DeferPostActions bool
 }
 
 // ApplyDedupCleanup 在单个写事务中改写所有引用，再交给调用方删除文件。先提交数据库
@@ -703,17 +732,43 @@ func (s *Store) ApplyDedupCleanup(ctx context.Context, cleanup DedupCleanup) err
 			return err
 		}
 	}
+	var oldGroup struct {
+		Status    string `db:"status"`
+		FileCount int    `db:"file_count"`
+		Size      int64  `db:"size"`
+	}
+	hasOldGroup := false
+	if cleanup.ScanJobID != 0 {
+		if err := tx.GetContext(ctx, &oldGroup, `SELECT status, file_count, size FROM media_dedup_groups WHERE id=?`, cleanup.GroupID); err == nil {
+			hasOldGroup = true
+		}
+	}
 	if _, err := tx.ExecContext(ctx, `UPDATE media_dedup_groups SET status=?,keep_path=?,freed_bytes=?,error=? WHERE id=?`,
 		DedupGroupResolved, keepMemberPath, cleanup.FreedBytes, cleanup.Note, cleanup.GroupID); err != nil {
 		return err
 	}
 	if cleanup.ScanJobID != 0 {
-		if _, err := tx.ExecContext(ctx, `UPDATE media_dedup_scans SET freed_bytes=freed_bytes+? WHERE job_id=?`, cleanup.FreedBytes, cleanup.ScanJobID); err != nil {
-			return err
+		if hasOldGroup && (oldGroup.Status == DedupGroupPending || oldGroup.Status == DedupGroupPlanned) {
+			reclaimDelta := oldGroup.Size * int64(max(0, oldGroup.FileCount-1))
+			if _, err := tx.ExecContext(ctx, `UPDATE media_dedup_scans SET
+				freed_bytes = freed_bytes + ?,
+				groups = MAX(0, groups - 1),
+				duplicate_files = MAX(0, duplicate_files - ?),
+				reclaimable_bytes = MAX(0, reclaimable_bytes - ?)
+			WHERE job_id=?`, cleanup.FreedBytes, oldGroup.FileCount, reclaimDelta, cleanup.ScanJobID); err != nil {
+				return err
+			}
+		} else {
+			if _, err := tx.ExecContext(ctx, `UPDATE media_dedup_scans SET freed_bytes=freed_bytes+? WHERE job_id=?`, cleanup.FreedBytes, cleanup.ScanJobID); err != nil {
+				return err
+			}
 		}
 	}
 	if err := tx.Commit(); err != nil {
 		return err
+	}
+	if cleanup.DeferPostActions {
+		return nil
 	}
 	s.invalidateLibraryDownloadsCache()
 	return s.RefreshDedupScanSummary(ctx, cleanup.ScanJobID)

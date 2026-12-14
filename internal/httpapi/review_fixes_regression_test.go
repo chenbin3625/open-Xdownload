@@ -450,12 +450,17 @@ func TestBootstrapWorkbenchAlwaysIncludesEmptySchedules(t *testing.T) {
 	s := NewServer(db, nil, nil, nil)
 	token := testSession(t, s)
 
+	// Schedules are route-scoped to /schedules; when empty on /schedules they must still
+	// serialize as `"schedules":[]` rather than being omitted.
 	for _, tc := range []struct {
 		path          string
 		wantSchedules bool
 	}{
-		{"/", true},
-		{"/overview", true},
+		{"/schedules", true},
+		{"/", false},
+		{"/overview", false},
+		{"/gallery", false},
+		{"/tweets", false},
 		{"/settings", false},
 	} {
 		req := httptest.NewRequest(http.MethodGet, tc.path, nil)

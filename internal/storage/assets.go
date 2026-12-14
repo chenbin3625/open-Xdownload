@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"path"
 	"path/filepath"
 	"strings"
 	"time"
@@ -14,6 +15,7 @@ import (
 	"github.com/chenbin3625/open-Xdownload/internal/config"
 	"github.com/chenbin3625/open-Xdownload/internal/downloader"
 	"github.com/chenbin3625/open-Xdownload/internal/parser"
+	"github.com/jmoiron/sqlx"
 )
 
 type Asset struct {
@@ -50,11 +52,15 @@ CREATE TABLE IF NOT EXISTS assets(
  UNIQUE(target_id,target_version,object_key)
 );
 CREATE INDEX IF NOT EXISTS idx_assets_hash ON assets(content_hash,kind,target_id,target_version);
+CREATE INDEX IF NOT EXISTS idx_assets_policy_version ON assets(policy_version);
 CREATE TABLE IF NOT EXISTS media_assets(
  media_key TEXT NOT NULL,kind TEXT NOT NULL,asset_id TEXT NOT NULL DEFAULT '',status TEXT NOT NULL,error TEXT NOT NULL DEFAULT '',
  job_id INTEGER NOT NULL REFERENCES jobs(id),updated_at DATETIME NOT NULL,PRIMARY KEY(media_key,kind)
 );
+CREATE INDEX IF NOT EXISTS idx_media_assets_job_id ON media_assets(job_id);
+CREATE INDEX IF NOT EXISTS idx_media_assets_asset_id ON media_assets(asset_id);
 CREATE TABLE IF NOT EXISTS download_assets(download_id INTEGER NOT NULL REFERENCES downloads(id) ON DELETE CASCADE,kind TEXT NOT NULL,asset_id TEXT NOT NULL REFERENCES assets(id),PRIMARY KEY(download_id,kind));
+CREATE INDEX IF NOT EXISTS idx_download_assets_asset_id ON download_assets(asset_id, download_id);
 CREATE TABLE IF NOT EXISTS media_context(media_key TEXT PRIMARY KEY,tweet_id TEXT NOT NULL,payload TEXT NOT NULL,position INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS asset_migration_progress(
  job_id INTEGER PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,last_id INTEGER NOT NULL DEFAULT 0,
@@ -194,6 +200,7 @@ func (s *Store) SaveStorageDocument(ctx context.Context, next config.StorageDocu
 	if err := tx.Commit(); err != nil {
 		return next, err
 	}
+	s.invalidateDownloadRootsCache()
 	if cfg, cfgErr := s.GetConfig(ctx); cfgErr == nil && strings.TrimSpace(cfg.DownloadDir) != "" {
 		rootsToKeep = append(rootsToKeep, cfg.DownloadDir)
 	}
@@ -239,10 +246,10 @@ func (s *Store) FreezeJobStorage(ctx context.Context, jobID int64) (config.Stora
 	return s.GetStorageVersion(ctx, version)
 }
 
-func (s *Store) CreateAsset(ctx context.Context, a Asset) (Asset, error) {
+func createAssetTx(ctx context.Context, getter sqlxContextGetter, a Asset) (Asset, error) {
 	a.CreatedAt = time.Now().UTC()
 	var created Asset
-	err := s.db.GetContext(ctx, &created, `INSERT INTO assets(id,kind,policy_version,target_id,target_version,object_key,content_hash,size,content_type,created_at)
+	err := getter.GetContext(ctx, &created, `INSERT INTO assets(id,kind,policy_version,target_id,target_version,object_key,content_hash,size,content_type,created_at)
 VALUES(?,?,?,?,?,?,?,?,?,?)
 ON CONFLICT(target_id,target_version,object_key) DO UPDATE SET
 	kind=excluded.kind,
@@ -253,6 +260,105 @@ ON CONFLICT(target_id,target_version,object_key) DO UPDATE SET
 RETURNING *`,
 		a.ID, a.Kind, a.PolicyVersion, a.TargetID, a.TargetVersion, a.Key, a.ContentHash, a.Size, a.ContentType, formatSortableTime(a.CreatedAt))
 	return created, err
+}
+
+func (s *Store) CreateAsset(ctx context.Context, a Asset) (Asset, error) {
+	return createAssetTx(ctx, s.db, a)
+}
+
+func setMediaAssetTx(ctx context.Context, exec sqlx.ExtContext, m MediaAsset) error {
+	m.UpdatedAt = time.Now().UTC()
+	_, err := sqlx.NamedExecContext(ctx, exec, `INSERT INTO media_assets(media_key,kind,asset_id,status,error,job_id,updated_at) VALUES(:media_key,:kind,:asset_id,:status,:error,:job_id,:updated_at)
+ON CONFLICT(media_key,kind) DO UPDATE SET asset_id=excluded.asset_id,status=excluded.status,error=excluded.error,job_id=excluded.job_id,updated_at=excluded.updated_at`, m)
+	return err
+}
+
+// RecordDownloadedAssetInput 汇总单条媒体资产落盘后的全部元数据写入，
+// 在单个写事务内完成 CreateAsset + SetMediaAsset + CreateDownload + LinkDownloadAsset。
+type RecordDownloadedAssetInput struct {
+	Asset         Asset
+	CreateAsset   bool
+	MediaKey      string
+	Kind          config.AssetKind
+	JobID         int64
+	TweetID       string
+	MediaURL      string
+	PreviewURL    string
+	FilePath      string // 非空时使用该路径（本地/NAS）；为空时按最终 Asset.ID 组装 "asset:<id>/<base>"
+	Existing      *DownloadRecord
+	ReuseExisting bool
+}
+
+// RecordDownloadedAsset 在单个 SQLite 写事务内原子记录资产、媒体资产映射、下载记录与关联，
+// 将每条媒体的 4 次独立写事务合并为 1 次。
+func (s *Store) RecordDownloadedAsset(ctx context.Context, in RecordDownloadedAssetInput) (Asset, DownloadRecord, error) {
+	tx, err := s.db.BeginTxx(ctx, nil)
+	if err != nil {
+		return Asset{}, DownloadRecord{}, err
+	}
+	defer tx.Rollback()
+
+	asset := in.Asset
+	if in.CreateAsset {
+		created, err := createAssetTx(ctx, tx, in.Asset)
+		if err != nil {
+			return Asset{}, DownloadRecord{}, err
+		}
+		asset = created
+	}
+	if err := setMediaAssetTx(ctx, tx, MediaAsset{
+		MediaKey: in.MediaKey,
+		Kind:     in.Kind,
+		AssetID:  asset.ID,
+		Status:   "ready",
+		JobID:    in.JobID,
+	}); err != nil {
+		return Asset{}, DownloadRecord{}, err
+	}
+
+	var record DownloadRecord
+	mutatedDownload := false
+	if in.ReuseExisting && in.Existing != nil {
+		record = *in.Existing
+		links, err := downloadAssetsTx(ctx, tx, record.ID)
+		if err != nil {
+			return Asset{}, DownloadRecord{}, err
+		}
+		if links[in.Kind] != asset.ID {
+			if err := linkDownloadAssetTx(ctx, tx, record.ID, in.Kind, asset.ID); err != nil {
+				return Asset{}, DownloadRecord{}, err
+			}
+		}
+	} else {
+		filePath := in.FilePath
+		if filePath == "" {
+			filePath = "asset:" + asset.ID + "/" + path.Base(asset.Key)
+		}
+		created, err := createDownloadTx(ctx, tx, DownloadRecord{
+			JobID:       in.JobID,
+			TweetID:     in.TweetID,
+			MediaURL:    in.MediaURL,
+			PreviewURL:  in.PreviewURL,
+			FilePath:    filePath,
+			Bytes:       asset.Size,
+			ContentHash: asset.ContentHash,
+		})
+		if err != nil {
+			return Asset{}, DownloadRecord{}, err
+		}
+		record = created
+		mutatedDownload = true
+		if err := linkDownloadAssetTx(ctx, tx, record.ID, in.Kind, asset.ID); err != nil {
+			return Asset{}, DownloadRecord{}, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return Asset{}, DownloadRecord{}, err
+	}
+	if mutatedDownload {
+		s.markLibraryDownloadsCacheStale()
+	}
+	return asset, record, nil
 }
 func (s *Store) GetAsset(ctx context.Context, id string) (Asset, error) {
 	var a Asset

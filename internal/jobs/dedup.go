@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/chenbin3625/open-Xdownload/internal/config"
@@ -28,6 +29,13 @@ const (
 	dedupCleanupInput  = "clean:"
 	dedupPreviewSuffix = ".preview.jpg"
 )
+
+var dedupHashBufPool = sync.Pool{
+	New: func() any {
+		buf := make([]byte, 256*1024)
+		return &buf
+	},
+}
 
 func (m *Manager) processMediaDedup(ctx, saveCtx context.Context, job storage.Job) {
 	if strings.HasPrefix(job.Input, dedupCleanupInput) {
@@ -358,15 +366,21 @@ func (m *Manager) hashDedupCandidates(ctx, saveCtx context.Context, job storage.
 	if len(items) == 0 {
 		return false, nil
 	}
+	paths := make([]string, len(items))
+	for i, item := range items {
+		paths[i] = item.Path
+	}
+	cachedHashes, err := m.store.GetDedupFileHashes(saveCtx, paths)
+	if err != nil {
+		return false, err
+	}
 	hashes := make(map[string]string, len(items))
 	cacheItems := make([]storage.DedupCandidate, 0, len(items))
 	for _, item := range items {
 		if err := ctx.Err(); err != nil {
 			return false, err
 		}
-		if cached, ok, err := m.store.GetDedupFileHash(saveCtx, item.Path); err != nil {
-			return false, err
-		} else if ok && cached.Size == item.Size && cached.ModNS == item.ModNS && cached.Hash != "" {
+		if cached, ok := cachedHashes[item.Path]; ok && cached.Size == item.Size && cached.ModNS == item.ModNS && cached.Hash != "" {
 			hashes[item.Path] = cached.Hash
 			continue
 		}
@@ -417,7 +431,9 @@ func hashDedupFile(ctx context.Context, path string) (string, error) {
 	}
 	defer file.Close()
 	hasher := sha256.New()
-	buffer := make([]byte, 1<<20)
+	bufPtr := dedupHashBufPool.Get().(*[]byte)
+	buffer := *bufPtr
+	defer dedupHashBufPool.Put(bufPtr)
 	for {
 		if err := ctx.Err(); err != nil {
 			return "", err
@@ -532,11 +548,14 @@ func (m *Manager) buildDedupGroups(ctx, saveCtx context.Context, job storage.Job
 }
 
 type dedupMember struct {
-	path      string
-	paths     []string
-	aliases   []string
-	spellings []string
-	modNS     int64
+	path        string
+	paths       []string
+	aliases     []string
+	spellings   []string
+	modNS       int64
+	info        os.FileInfo
+	resolved    string
+	resolvedSet bool
 }
 
 // collapseDedupAliases 用 os.SameFile 识别硬链接：同一个 inode 的多个目录项属于同一个
@@ -549,16 +568,15 @@ func collapseDedupAliases(candidates []storage.DedupCandidate) []dedupMember {
 			continue
 		}
 		merged := false
-		candidateResolved, _ := filepath.EvalSymlinks(candidate.Path)
 		for i := range members {
-			representative, err := os.Stat(members[i].path)
-			if err != nil {
-				continue
-			}
-			if os.SameFile(representative, info) {
+			if os.SameFile(members[i].info, info) {
 				members[i].paths = append(members[i].paths, candidate.Path)
-				representativeResolved, _ := filepath.EvalSymlinks(members[i].path)
-				if candidateResolved != "" && representativeResolved != "" && filepath.Clean(candidateResolved) == filepath.Clean(representativeResolved) {
+				candidateResolved, _ := filepath.EvalSymlinks(candidate.Path)
+				if !members[i].resolvedSet {
+					members[i].resolved, _ = filepath.EvalSymlinks(members[i].path)
+					members[i].resolvedSet = true
+				}
+				if candidateResolved != "" && members[i].resolved != "" && filepath.Clean(candidateResolved) == filepath.Clean(members[i].resolved) {
 					// 同一目录项的另一种写法（符号链接目录），不能单独删除。
 					members[i].spellings = append(members[i].spellings, candidate.Path)
 				} else {
@@ -574,7 +592,7 @@ func collapseDedupAliases(candidates []storage.DedupCandidate) []dedupMember {
 		if merged {
 			continue
 		}
-		members = append(members, dedupMember{path: candidate.Path, paths: []string{candidate.Path}, modNS: candidate.ModNS})
+		members = append(members, dedupMember{path: candidate.Path, paths: []string{candidate.Path}, modNS: candidate.ModNS, info: info})
 	}
 	sort.SliceStable(members, func(i, j int) bool {
 		if len(members[i].paths) != len(members[j].paths) {
@@ -631,21 +649,36 @@ func (m *Manager) processDedupCleanup(ctx, saveCtx context.Context, job storage.
 		m.save(saveCtx, job)
 		return
 	}
+	assetMap, err := m.localAssetPathMap(saveCtx)
+	if err != nil {
+		m.fail(saveCtx, job, "", err)
+		return
+	}
 	started := time.Now()
+	lastProgressWrite := time.Time{}
 	freed, failed, cleaned := int64(0), 0, 0
+	flushDeferred := func() {
+		if cleaned > 0 {
+			_ = m.store.RefreshDedupScanSummary(saveCtx, scanID)
+			m.store.InvalidateLibraryDownloadsCache()
+		}
+	}
 	for index, group := range groups {
 		if err := ctx.Err(); err != nil {
+			flushDeferred()
 			m.handleInterrupt(ctx, saveCtx, job)
 			return
 		}
 		if time.Since(started) > dedupSliceBudget {
+			flushDeferred()
 			m.save(saveCtx, job)
 			m.yieldJob(saveCtx, job, fmt.Sprintf("已清理 %d/%d 组，稍后继续", index, len(groups)))
 			return
 		}
-		groupFreed, err := m.cleanupDedupGroup(ctx, saveCtx, scan, group)
+		groupFreed, err := m.cleanupDedupGroup(ctx, saveCtx, scan, group, assetMap)
 		if err != nil {
 			if ctx.Err() != nil {
+				flushDeferred()
 				m.handleInterrupt(ctx, saveCtx, job)
 				return
 			}
@@ -658,9 +691,15 @@ func (m *Manager) processDedupCleanup(ctx, saveCtx context.Context, job storage.
 		job.Status = storage.JobDownloading
 		job.Progress = float64(index+1) / float64(len(groups))
 		job.Message = fmt.Sprintf("正在清理重复媒体：%d/%d 组，已释放 %s", index+1, len(groups), formatBytes(freed))
-		m.save(saveCtx, job)
+		if now := time.Now(); now.Sub(lastProgressWrite) >= progressWriteInterval {
+			lastProgressWrite = now
+			m.save(saveCtx, job)
+		}
 	}
 	_ = m.store.RefreshDedupScanSummary(saveCtx, scanID)
+	if cleaned > 0 {
+		m.store.InvalidateLibraryDownloadsCache()
+	}
 	job.Progress = 1
 	if failed > 0 {
 		job.Status = storage.JobCompletedWithErrors
@@ -676,7 +715,7 @@ func (m *Manager) processDedupCleanup(ctx, saveCtx context.Context, job storage.
 
 // cleanupDedupGroup 校验保留副本与待删除副本的内容，然后改写引用并删除文件。
 // 任何校验不通过的文件都不会被删除；至少保证保留副本可读且哈希一致。
-func (m *Manager) cleanupDedupGroup(ctx, saveCtx context.Context, scan storage.DedupScan, group storage.DedupGroup) (int64, error) {
+func (m *Manager) cleanupDedupGroup(ctx, saveCtx context.Context, scan storage.DedupScan, group storage.DedupGroup, assetMap map[string][]storage.LocalAsset) (int64, error) {
 	if len(group.Files) < 2 {
 		return 0, fmt.Errorf("重复分组不完整")
 	}
@@ -727,9 +766,12 @@ func (m *Manager) cleanupDedupGroup(ctx, saveCtx context.Context, scan storage.D
 	if len(deletedPaths) == 0 {
 		return 0, fmt.Errorf("没有可安全删除的副本")
 	}
-	assetMap, err := m.localAssetPathMap(saveCtx)
-	if err != nil {
-		return 0, err
+	if assetMap == nil {
+		var err error
+		assetMap, err = m.localAssetPathMap(saveCtx)
+		if err != nil {
+			return 0, err
+		}
 	}
 	keepAssetID := ""
 	for _, path := range keeper.AllPaths() {
@@ -742,13 +784,16 @@ func (m *Manager) cleanupDedupGroup(ctx, saveCtx context.Context, scan storage.D
 		}
 	}
 	victimAssets := map[string]struct{}{}
+	victimAssetPaths := map[string]struct{}{}
 	for _, file := range group.Files {
 		for _, path := range file.AllPaths() {
-			if file.ID == keeper.ID && filepath.Clean(path) == filepath.Clean(keeperPath) {
+			clean := filepath.Clean(path)
+			if file.ID == keeper.ID && clean == filepath.Clean(keeperPath) {
 				continue
 			}
-			for _, asset := range assetMap[filepath.Clean(path)] {
+			for _, asset := range assetMap[clean] {
 				victimAssets[asset.ID] = struct{}{}
+				victimAssetPaths[clean] = struct{}{}
 			}
 		}
 	}
@@ -759,20 +804,35 @@ func (m *Manager) cleanupDedupGroup(ctx, saveCtx context.Context, scan storage.D
 	sort.Strings(assetIDs)
 	note := ""
 	if err := m.store.ApplyDedupCleanup(saveCtx, storage.DedupCleanup{
-		GroupID:        group.ID,
-		ScanJobID:      scan.JobID,
-		KeepPath:       keeperPath,
-		KeepMemberPath: keeper.Path,
-		KeepAssetID:    keepAssetID,
-		VictimAssetIDs: assetIDs,
-		AllVictimPaths: allVictimPaths,
-		KeepAliasPaths: keepAliases,
-		DeletedPaths:   deletedPaths,
-		Size:           group.Size,
-		Hash:           group.Hash,
-		FreedBytes:     freed,
+		GroupID:          group.ID,
+		ScanJobID:        scan.JobID,
+		KeepPath:         keeperPath,
+		KeepMemberPath:   keeper.Path,
+		KeepAssetID:      keepAssetID,
+		VictimAssetIDs:   assetIDs,
+		AllVictimPaths:   allVictimPaths,
+		KeepAliasPaths:   keepAliases,
+		DeletedPaths:     deletedPaths,
+		Size:             group.Size,
+		Hash:             group.Hash,
+		FreedBytes:       freed,
+		DeferPostActions: true,
 	}); err != nil {
 		return 0, err
+	}
+	// 增量更新进程内 assetMap，避免后续分组再次全表加载 assets。
+	for clean := range victimAssetPaths {
+		remaining := assetMap[clean][:0]
+		for _, asset := range assetMap[clean] {
+			if _, deleted := victimAssets[asset.ID]; !deleted {
+				remaining = append(remaining, asset)
+			}
+		}
+		if len(remaining) == 0 {
+			delete(assetMap, clean)
+		} else {
+			assetMap[clean] = remaining
+		}
 	}
 	// 数据库已提交：从这里开始只删除文件。失败只会留下无引用的孤儿文件，下次扫描可见。
 	var removeErrors []string

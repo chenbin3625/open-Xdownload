@@ -45,6 +45,19 @@ describe("parseAppBootstrap", () => {
     expect(parseAppBootstrap("")).toBeNull();
     expect(parseAppBootstrap(JSON.stringify({ schedules: [] }))).toBeNull();
   });
+
+  it("reads server-hydrated login session alongside or without other fields", () => {
+    const session = { configured: true, authenticated: true, username: "owner" };
+    expect(parseAppBootstrap(JSON.stringify({ session }))).toEqual({
+      jobs: undefined,
+      meta: undefined,
+      schedules: undefined,
+      config: undefined,
+      session,
+    });
+    expect(parseAppBootstrap(JSON.stringify({ config, session }))?.session).toEqual(session);
+    expect(parseAppBootstrap(JSON.stringify({ session: { configured: "yes" } }))).toBeNull();
+  });
 });
 describe("hydrateAppQueries", () => {
   it("seeds matching page caches and config", () => {

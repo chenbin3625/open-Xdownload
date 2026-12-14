@@ -24,9 +24,6 @@ import (
 // 先复用 config 的判定（保持错误类型 ErrInvalidDownloadRoot 与文案一致），再把
 // 候选与家目录都解析符号链接后逐一比较，并复查解析后的文件系统根。
 func validateTrustedDownloadRoot(root string) error {
-	if err := config.ValidateDownloadRoot(root); err != nil {
-		return err
-	}
 	abs, err := filepath.Abs(root)
 	if err != nil {
 		return err
@@ -34,20 +31,43 @@ func validateTrustedDownloadRoot(root string) error {
 	abs = filepath.Clean(abs)
 	resolved := evalSymlinksOrSelf(abs)
 	if isFilesystemRootPath(abs) || isFilesystemRootPath(resolved) {
-		return invalidDownloadRootError(abs)
+		return invalidDownloadRootError(resolved)
 	}
 	home, err := os.UserHomeDir()
 	if err != nil || strings.TrimSpace(home) == "" {
 		return nil
 	}
-	homeAbs := filepath.Clean(home)
+	homeAbs, homeErr := filepath.Abs(home)
+	if homeErr != nil {
+		homeAbs = filepath.Clean(home)
+	} else {
+		homeAbs = filepath.Clean(homeAbs)
+	}
 	homeResolved := evalSymlinksOrSelf(homeAbs)
 	for _, candidate := range []string{abs, resolved} {
 		if sameFilesystemPath(candidate, homeAbs) || sameFilesystemPath(candidate, homeResolved) {
 			return invalidDownloadRootError(abs)
 		}
 	}
+	if sameFileOnDisk(resolved, homeResolved) {
+		return invalidDownloadRootError(resolved)
+	}
 	return nil
+}
+
+func sameFileOnDisk(a, b string) bool {
+	if a == "" || b == "" {
+		return false
+	}
+	aInfo, err := os.Stat(a)
+	if err != nil {
+		return false
+	}
+	bInfo, err := os.Stat(b)
+	if err != nil {
+		return false
+	}
+	return os.SameFile(aInfo, bInfo)
 }
 
 func evalSymlinksOrSelf(path string) string {

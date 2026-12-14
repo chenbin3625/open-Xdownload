@@ -537,8 +537,8 @@ it("updates the starred state in the loaded feed in place without refetching the
   await waitFor(() => expect(setTweetStar).toHaveBeenCalledWith(tweet.id, true));
   expect(await screen.findByRole("button", { name: "取消收藏" })).toBeTruthy();
   expect(screen.getByText(tweet.text, { collapseWhitespace: false, trim: false })).toBeTruthy();
-  // 收藏后只会让头部查询（tweetsQueryKey 前缀）失效重拉，不会重建时间线。
-  expect(vi.mocked(getTweets).mock.calls.length - callsBefore).toBeLessThanOrEqual(1);
+  // 收藏后原地改写缓存并仅标脏不主动重拉（非 starred=1 筛选下零额外 getTweets 请求）。
+  expect(vi.mocked(getTweets).mock.calls.length - callsBefore).toBe(0);
 });
 
 it("refresh button resets the feed to its first page and scrolls back to the top", async () => {

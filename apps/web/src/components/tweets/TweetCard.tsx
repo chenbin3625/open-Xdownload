@@ -1,4 +1,4 @@
-import React, { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
+import React, { useEffect, useId, useMemo, useRef, useState } from "react";
 import {
   BarChart2,
   Bookmark,
@@ -27,7 +27,6 @@ import Button from "@douyinfe/semi-ui/lib/es/button";
 import Checkbox from "@douyinfe/semi-ui/lib/es/checkbox";
 import Popover from "@douyinfe/semi-ui/lib/es/popover";
 import { Avatar, Tag } from "../semi/data";
-import { Tooltip } from "../semi/overlays";
 import { formatTweetTime, highlightToken, mediaOfRecord, resolveTweetDisplay, smallTwimgUrl, splitRelatedDownloads, tokenizeTweetText } from "../../lib/tweetDisplay";
 
 const avatarColors = ["blue", "cyan", "green", "indigo", "orange", "pink", "purple", "teal", "violet", "amber"] as const;
@@ -95,6 +94,22 @@ function Highlighted({ value, highlight }: { value: string; highlight: string })
   return <>{parts.map((part, index) => (index % 2 === 1 && part ? <mark key={index}>{part}</mark> : part))}</>;
 }
 
+const SHORT_TWEET_TEXT_THRESHOLD = 180;
+const tweetTextResizeCallbacks = new WeakMap<Element, () => void>();
+let sharedTweetTextResizeObserver: ResizeObserver | null = null;
+
+function getSharedTweetTextResizeObserver(): ResizeObserver | null {
+  if (typeof ResizeObserver === "undefined") return null;
+  if (!sharedTweetTextResizeObserver) {
+    sharedTweetTextResizeObserver = new ResizeObserver((entries) => {
+      for (const entry of entries) {
+        tweetTextResizeCallbacks.get(entry.target)?.();
+      }
+    });
+  }
+  return sharedTweetTextResizeObserver;
+}
+
 /** 正文：@、#、链接按 X 的方式成为实体，其余文本原样保留。 */
 export function TweetText({ text, compact, highlight = "" }: { text: string; compact: boolean; highlight?: string }) {
   useTranslation();
@@ -103,15 +118,36 @@ export function TweetText({ text, compact, highlight = "" }: { text: string; com
   const [expanded, setExpanded] = useState(false);
   const [clipped, setClipped] = useState(false);
   useEffect(() => { setExpanded(false); }, [text, compact]);
-  useLayoutEffect(() => {
+  const mayClip = compact && !expanded && (text.length >= SHORT_TWEET_TEXT_THRESHOLD || text.includes("\n"));
+  useEffect(() => {
     const node = body.current;
-    if (!node || !compact || expanded) return;
-    const measure = () => setClipped(node.scrollHeight > node.clientHeight + 1);
-    measure();
-    const observer = new ResizeObserver(measure);
-    observer.observe(node);
-    return () => observer.disconnect();
-  }, [text, compact, expanded]);
+    if (!node || !mayClip) {
+      setClipped(false);
+      return;
+    }
+    const measure = () => {
+      const next = node.scrollHeight > node.clientHeight + 1;
+      setClipped(current => (current === next ? current : next));
+    };
+    const rafId = typeof window !== "undefined" && typeof window.requestAnimationFrame === "function"
+      ? window.requestAnimationFrame(measure)
+      : null;
+    if (rafId === null) {
+      measure();
+    }
+    const observer = getSharedTweetTextResizeObserver();
+    if (observer) {
+      tweetTextResizeCallbacks.set(node, measure);
+      observer.observe(node);
+    }
+    return () => {
+      if (rafId !== null) window.cancelAnimationFrame(rafId);
+      if (observer) {
+        tweetTextResizeCallbacks.delete(node);
+        observer.unobserve(node);
+      }
+    };
+  }, [text, mayClip]);
   const tokens = useMemo(() => tokenizeTweetText(text), [text]);
   return <div className="tweet-text">
     <p id={id} ref={body} className={`tweet-body${compact && !expanded ? " tweet-body-clamped" : ""}`}>
@@ -262,13 +298,18 @@ function MediaTile({ tweet, owner, record, overflow = 0, offlineThumbnails = fal
         list.push(candidate);
       }
     };
+    const fallbackFile = sanitizeMediaSrc(record.fileUrl) ?? { url: `/api/library/downloads/${record.id}/file`, remote: false };
+    const isLibraryFile = record.id > 0 && fallbackFile.url === `/api/library/downloads/${record.id}/file`;
     if (offlineThumbnails && record.id > 0) {
       push({ url: `/api/library/downloads/${record.id}/thumbnail`, remote: false });
-      push(sanitizeMediaSrc(record.fileUrl) ?? { url: `/api/library/downloads/${record.id}/file`, remote: false });
+      push(fallbackFile);
     } else {
-      // 网格/卡片里优先用 X 图床的小图变体，失败再回退本地原文件。
+      // 网格/卡片里优先用 X 图床的小图变体，失败先回退本地缩略图再回退原文件。
       push(sanitizeMediaSrc(smallTwimgUrl(record.previewUrl)));
-      push(sanitizeMediaSrc(record.fileUrl) ?? { url: `/api/library/downloads/${record.id}/file`, remote: false });
+      if (isLibraryFile) {
+        push({ url: `/api/library/downloads/${record.id}/thumbnail`, remote: false });
+      }
+      push(fallbackFile);
     }
     return list;
   }, [offlineThumbnails, record.fileUrl, record.id, record.previewUrl]);
@@ -303,6 +344,7 @@ function MediaTile({ tweet, owner, record, overflow = 0, offlineThumbnails = fal
           <img
             src={currentPoster.url}
             loading="lazy"
+            decoding="async"
             referrerPolicy={currentPoster.remote ? "no-referrer" : undefined}
             onError={() => setPosterIndex(current => current + 1)}
             alt={altText || `${owner.screenName} · ${owner.id}`}
@@ -365,14 +407,15 @@ export function MediaGrid({ tweet, owner, records, compact, offlineThumbnails, o
   const shown = records.slice(0, 4);
   const hidden = records.length - shown.length;
   const count = shown.length;
+  const firstRecord = records[0];
   const singleRatio = useMemo(() => {
-    if (count !== 1) return undefined;
-    const meta = mediaOfRecord(tweet, shown[0]);
+    if (count !== 1 || !firstRecord) return undefined;
+    const meta = mediaOfRecord(tweet, firstRecord);
     if (meta?.width && meta?.height && meta.width > 0 && meta.height > 0) {
       return Math.min(1.85, Math.max(0.75, meta.width / meta.height));
     }
     return undefined;
-  }, [count, shown, tweet]);
+  }, [count, firstRecord, tweet]);
   // 单图原始比例交给 CSS 变量，紧凑视图据此把宽度收窄到 280px 高度以内。
   const gridStyle = singleRatio ? ({ "--tweet-media-ratio": String(singleRatio) } as React.CSSProperties) : undefined;
   return <div className={`tweet-media tweet-media-count-${count}${count > 1 ? " tweet-media-multiple" : ""}`} style={gridStyle}>
@@ -462,9 +505,12 @@ export const TweetCard = React.memo(function TweetCard({
   useEffect(() => () => {
     if (copiedTimerRef.current !== null) window.clearTimeout(copiedTimerRef.current);
   }, []);
-  const display = resolveTweetDisplay(tweet);
+  const display = useMemo(() => resolveTweetDisplay(tweet), [tweet]);
   const shown = display.tweet;
-  const { main, byRelated } = splitRelatedDownloads(tweet.downloads, display.quotes);
+  const { main, byRelated } = useMemo(
+    () => splitRelatedDownloads(tweet.downloads, display.quotes),
+    [tweet.downloads, display.quotes],
+  );
   const owner = { screenName: shown.author.screenName, id: shown.id };
   const hasMedia = shown.media.length > 0 || display.quotes.some(q => q.media.length > 0);
   const retryable = hasMedia && !["completed", "not_requested"].includes(tweet.mediaStatus);
@@ -580,19 +626,18 @@ export const TweetCard = React.memo(function TweetCard({
         <div className="tweet-toolbar" role="group" aria-label={t("archive.actions")}>
           <div className="tweet-engagement-bar">
             {hasThread ? (
-              <Tooltip content={t("查看长串对话")}>
-                <Button
-                  className="tweet-action tweet-metric-action"
-                  size="small"
-                  theme="borderless"
-                  type="tertiary"
-                  icon={<MessageCircle size={15} />}
-                  aria-label={t("查看长串对话")}
-                  onClick={() => onOpenThread?.(tweet.id)}
-                >
-                  {metrics?.replies ? <span className="tweet-metric-count">{formatMetricCount(metrics.replies)}</span> : null}
-                </Button>
-              </Tooltip>
+              <Button
+                className="tweet-action tweet-metric-action"
+                size="small"
+                theme="borderless"
+                type="tertiary"
+                icon={<MessageCircle size={15} />}
+                title={t("查看长串对话")}
+                aria-label={t("查看长串对话")}
+                onClick={() => onOpenThread?.(tweet.id)}
+              >
+                {metrics?.replies ? <span className="tweet-metric-count">{formatMetricCount(metrics.replies)}</span> : null}
+              </Button>
             ) : metrics?.replies ? (
               <span className="tweet-metric-pill" title={`${t("回复")}: ${metrics.replies.toLocaleString()}`}>
                 <MessageCircle size={15} aria-hidden="true" />
@@ -618,20 +663,19 @@ export const TweetCard = React.memo(function TweetCard({
               </span>
             ) : null}
             {onToggleStar && (
-              <Tooltip content={tweet.starred ? t("取消收藏") : t("收藏推文")}>
-                <Button
-                  className={`tweet-action tweet-metric-action${tweet.starred ? " tweet-action-starred" : ""}`}
-                  size="small"
-                  theme="borderless"
-                  type={tweet.starred ? "warning" : "tertiary"}
-                  icon={<Star size={15} fill={tweet.starred ? "currentColor" : "none"} />}
-                  aria-label={tweet.starred ? t("取消收藏") : t("收藏推文")}
-                  aria-pressed={Boolean(tweet.starred)}
-                  onClick={() => onToggleStar(tweet.id, !tweet.starred)}
-                >
-                  {metrics?.bookmarks ? <span className="tweet-metric-count">{formatMetricCount(metrics.bookmarks)}</span> : null}
-                </Button>
-              </Tooltip>
+              <Button
+                className={`tweet-action tweet-metric-action${tweet.starred ? " tweet-action-starred" : ""}`}
+                size="small"
+                theme="borderless"
+                type={tweet.starred ? "warning" : "tertiary"}
+                icon={<Star size={15} fill={tweet.starred ? "currentColor" : "none"} />}
+                title={tweet.starred ? t("取消收藏") : t("收藏推文")}
+                aria-label={tweet.starred ? t("取消收藏") : t("收藏推文")}
+                aria-pressed={Boolean(tweet.starred)}
+                onClick={() => onToggleStar(tweet.id, !tweet.starred)}
+              >
+                {metrics?.bookmarks ? <span className="tweet-metric-count">{formatMetricCount(metrics.bookmarks)}</span> : null}
+              </Button>
             )}
             {!onToggleStar && metrics?.bookmarks ? (
               <span className="tweet-metric-pill" title={`${t("书签")}: ${metrics.bookmarks.toLocaleString()}`}>
@@ -645,33 +689,31 @@ export const TweetCard = React.memo(function TweetCard({
             {retryable && <Button className="tweet-retry" size="small" theme="borderless" type="tertiary" icon={<RefreshCw size={13} />} loading={retryPending} disabled={retryPending} aria-busy={retryPending} onClick={() => onRetry(tweet.id)}>{t("archive.retryMedia")}</Button>}
             <div className="tweet-utility-actions">
               {onOpenOrganize && (
-                <Tooltip content={t("标签与合集")}>
-                  <Button
-                    className="tweet-action"
-                    size="small"
-                    theme="borderless"
-                    type="tertiary"
-                    icon={<TagIcon size={15} />}
-                    aria-label={t("设置标签与合集")}
-                    onClick={() => onOpenOrganize(tweet.id)}
-                  />
-                </Tooltip>
+                <Button
+                  className="tweet-action"
+                  size="small"
+                  theme="borderless"
+                  type="tertiary"
+                  icon={<TagIcon size={15} />}
+                  title={t("标签与合集")}
+                  aria-label={t("设置标签与合集")}
+                  onClick={() => onOpenOrganize(tweet.id)}
+                />
               )}
-              <Tooltip content={t("查看归档详情")}><Button className="tweet-action" size="small" theme="borderless" type="tertiary" icon={<FileText size={15} />} aria-label={t("查看归档详情")} onClick={() => onOpenDetail(tweet.id)} /></Tooltip>
-              <Tooltip content={t("复制正文")}><Button className="tweet-action" size="small" theme="borderless" type="tertiary" icon={copiedText ? <Check size={15} className="text-success" /> : <Copy size={15} />} aria-label={t("复制正文")} onClick={handleCopyText} /></Tooltip>
-              {safeOriginalUrl ? <Tooltip content={t("archive.original")}><a className="tweet-action tweet-original semi-button semi-button-size-small semi-button-borderless semi-button-tertiary semi-button-with-icon-only" aria-label={t("archive.original")} href={safeOriginalUrl} target="_blank" rel="noreferrer"><ExternalLink size={15} /></a></Tooltip> : <Button className="tweet-action tweet-original" size="small" theme="borderless" type="tertiary" icon={<ExternalLink size={15} />} aria-label={t("archive.original")} disabled />}
+              <Button className="tweet-action" size="small" theme="borderless" type="tertiary" icon={<FileText size={15} />} title={t("查看归档详情")} aria-label={t("查看归档详情")} onClick={() => onOpenDetail(tweet.id)} />
+              <Button className="tweet-action" size="small" theme="borderless" type="tertiary" icon={copiedText ? <Check size={15} className="text-success" /> : <Copy size={15} />} title={t("复制正文")} aria-label={t("复制正文")} onClick={handleCopyText} />
+              {safeOriginalUrl ? <a className="tweet-action tweet-original semi-button semi-button-size-small semi-button-borderless semi-button-tertiary semi-button-with-icon-only" title={t("archive.original")} aria-label={t("archive.original")} href={safeOriginalUrl} target="_blank" rel="noreferrer"><ExternalLink size={15} /></a> : <Button className="tweet-action tweet-original" size="small" theme="borderless" type="tertiary" icon={<ExternalLink size={15} />} title={t("archive.original")} aria-label={t("archive.original")} disabled />}
               {onRequestDelete && (
-                <Tooltip content={t("删除归档推文")}>
-                  <Button
-                    className="tweet-action"
-                    size="small"
-                    theme="borderless"
-                    type="danger"
-                    icon={<Trash2 size={15} />}
-                    aria-label={t("删除归档推文")}
-                    onClick={() => onRequestDelete(tweet.id)}
-                  />
-                </Tooltip>
+                <Button
+                  className="tweet-action"
+                  size="small"
+                  theme="borderless"
+                  type="danger"
+                  icon={<Trash2 size={15} />}
+                  title={t("删除归档推文")}
+                  aria-label={t("删除归档推文")}
+                  onClick={() => onRequestDelete(tweet.id)}
+                />
               )}
             </div>
           </div>

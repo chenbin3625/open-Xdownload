@@ -361,3 +361,102 @@ func TestMetaProxyFallbackUsesAccountProxyWhenGlobalEmpty(t *testing.T) {
 		t.Fatalf("metaProxyFor with global proxy = %q, want global proxy", got)
 	}
 }
+
+func TestCachingAssetTransportSingleflightCoalescesConcurrentFetches(t *testing.T) {
+	var hits atomic.Int32
+	started := make(chan struct{}, 1)
+	release := make(chan struct{})
+	h := newHarness(t, func(h *testHarness, w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/bundle.js" {
+			if hits.Add(1) == 1 {
+				started <- struct{}{}
+			}
+			<-release
+			w.Header().Set("Content-Type", "application/javascript")
+			_, _ = w.Write([]byte(`console.log("shared-bundle");`))
+			return
+		}
+		http.NotFound(w, r)
+	})
+
+	transport, err := h.engine.transport("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := newHTTPClient(h.engine.assetRoundTripper("", transport))
+
+	const workers = 8
+	var wg sync.WaitGroup
+	bodies := make([]string, workers)
+	errs := make([]error, workers)
+	for i := range workers {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			body, err := fetchScript(context.Background(), client, h.engine.baseURL+"/bundle.js")
+			bodies[idx] = string(body)
+			errs[idx] = err
+		}(i)
+	}
+	<-started
+	time.Sleep(25 * time.Millisecond)
+	close(release)
+	wg.Wait()
+
+	if got := hits.Load(); got != 1 {
+		t.Fatalf("upstream hits = %d, want 1 due to singleflight", got)
+	}
+	for i := range workers {
+		if errs[i] != nil {
+			t.Fatalf("worker %d err = %v", i, errs[i])
+		}
+		if bodies[i] != `console.log("shared-bundle");` {
+			t.Fatalf("worker %d body = %q", i, bodies[i])
+		}
+	}
+}
+
+func TestDiscoverQueryIDsConcurrentBundleFetch(t *testing.T) {
+	var active atomic.Int32
+	var maxActive atomic.Int32
+	h := newHarness(t, func(h *testHarness, w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/" {
+			writeJSON(w, http.StatusOK, `<html>
+				<script src="/s1.js"></script>
+				<script src="/s2.js"></script>
+				<script src="/s3.js"></script>
+				<script src="/s4.js"></script>
+			</html>`)
+			return
+		}
+		cur := active.Add(1)
+		for {
+			prev := maxActive.Load()
+			if cur <= prev || maxActive.CompareAndSwap(prev, cur) {
+				break
+			}
+		}
+		time.Sleep(40 * time.Millisecond)
+		active.Add(-1)
+		w.Header().Set("Content-Type", "application/javascript")
+		switch r.URL.Path {
+		case "/s1.js":
+			_, _ = w.Write([]byte(`{queryId:"qidUserMedia123",operationName:"UserMedia"}`))
+		case "/s4.js":
+			_, _ = w.Write([]byte(`{queryId:"qidLikes123456",operationName:"Likes"}`))
+		default:
+			_, _ = w.Write([]byte(`console.log("noop")`))
+		}
+	})
+
+	ids, err := discoverQueryIDs(context.Background(), h.engine, "")
+	if err != nil {
+		t.Fatalf("discoverQueryIDs: %v", err)
+	}
+	if ids["UserMedia"] != "qidUserMedia123" || ids["Likes"] != "qidLikes123456" {
+		t.Fatalf("ids = %v", ids)
+	}
+	if got := maxActive.Load(); got < 2 {
+		t.Fatalf("maxActive concurrent script fetches = %d, want >= 2", got)
+	}
+}

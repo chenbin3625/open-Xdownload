@@ -14,6 +14,7 @@ import {
   jobsQueryRoot,
   type JobKind,
   type JobsPage,
+  type LoginSession,
 } from "./lib/api";
 import {
   invalidateWorkbenchQueries,
@@ -33,9 +34,10 @@ import { GlobalLoadingBar } from "./components/common/GlobalLoadingBar";
 import { TaskCenterPage } from "./pages/TaskCenterPage";
 
 // 任务中心是首屏，保持静态；其余页面按路由懒加载，减小首屏 bundle。
+const loadSettingsPage = () => import("./pages/SettingsPage");
 const SchedulesPage = React.lazy(() => import("./pages/SchedulesPage").then(module => ({ default: React.memo(module.SchedulesPage) })));
 const GalleryPage = React.lazy(() => import("./pages/GalleryPage").then(module => ({ default: React.memo(module.GalleryPage) })));
-const SettingsPage = React.lazy(() => import("./pages/SettingsPage").then(module => ({ default: React.memo(module.SettingsPage) })));
+const SettingsPage = React.lazy(() => loadSettingsPage().then(module => ({ default: React.memo(module.SettingsPage) })));
 const TweetsPage = React.lazy(() => import("./pages/TweetsPage").then(module => ({ default: React.memo(module.TweetsPage) })));
 const CreateJobModal = React.lazy(() => import("./components/modals/CreateJobModal").then(module => ({ default: module.CreateJobModal })));
 const FailedTweetDrawer = React.lazy(() => import("./components/drawers/FailedTweetDrawer").then(module => ({ default: module.FailedTweetDrawer })));
@@ -92,11 +94,11 @@ export class AppErrorBoundary extends React.Component<
   }
 }
 
-export default function App() {
+export default function App({ initialSession = null }: { initialSession?: LoginSession | null }) {
   useTranslation();
   return (
     <AppErrorBoundary fullScreen>
-      <AuthGate>
+      <AuthGate initialSession={initialSession}>
         <Workbench />
       </AuthGate>
     </AppErrorBoundary>
@@ -135,6 +137,7 @@ function Workbench() {
 
   // 模态框与抽屉状态
   const [createModalOpen, setCreateModalOpen] = useState(false);
+  const [hasOpenedCreateModal, setHasOpenedCreateModal] = useState(false);
   const [createInitialInput, setCreateInitialInput] = useState("");
   const [createInitialKind, setCreateInitialKind] = useState<JobKind | "schedule">("user");
   const [failedDrawerOpen, setFailedDrawerOpen] = useState(false);
@@ -161,7 +164,14 @@ function Workbench() {
     isWorkbenchActive,
   );
 
-  // 任务分页 Query
+  // 进入 /settings 时立即与 /api/config 并行预加载 SettingsPage chunk，消除串行瀑布。
+  useEffect(() => {
+    if (activeSection === "settings") {
+      void loadSettingsPage();
+    }
+  }, [activeSection]);
+
+  // 任务分页 Query（仅任务中心激活时拉取）
   const jobs = useQuery({
     queryKey: [...jobsQueryRoot, jobPage, jobPageSize, jobStatus, jobKind, jobSearch],
     queryFn: async ({ queryKey, signal }) => {
@@ -174,7 +184,7 @@ function Workbench() {
     },
     placeholderData: (previousData) => previousData,
     staleTime: 15_000,
-    enabled: isWorkbenchActive,
+    enabled: isTaskCenterActive,
     // SSE 已连接时进度由事件推送，轮询只做兜底；断线才回到 5s。
     refetchInterval: () => (sseConnected ? 30_000 : 5_000),
   });
@@ -189,12 +199,12 @@ function Workbench() {
     refetchInterval: () => (sseConnected ? 30_000 : 5_000),
   });
 
-  // 定时计划 Query
+  // 定时计划 Query（仅归档计划页激活时拉取）
   const schedules = useQuery({
     queryKey: archiveScheduleQueryRoot,
     queryFn: ({ signal }) => getArchiveSchedules(signal),
     staleTime: 15_000,
-    enabled: isWorkbenchActive,
+    enabled: activeSection === "schedules",
   });
 
   // 系统配置 Query（媒体库和推文页也会读取 offlineThumbnails 等展示偏好）
@@ -208,7 +218,7 @@ function Workbench() {
   // 分页边界校验：若当前页响应未携带 total，必须等 meta 成功加载后再裁剪，
   // 避免直达 /tasks?page=N 时在 meta 未就绪前误重置到第 1 页。
   useEffect(() => {
-    if (jobs.isPlaceholderData || !jobs.data) return;
+    if (!isTaskCenterActive || jobs.isPlaceholderData || !jobs.data) return;
     const isUnfiltered = jobStatus === "all" && jobKind === "all" && !jobSearch;
     if (jobs.data.total === undefined) {
       if (!isUnfiltered || !meta.isSuccess || meta.isPlaceholderData || !meta.data) return;
@@ -222,6 +232,7 @@ function Workbench() {
       syncServerPage(totalPages);
     }
   }, [
+    isTaskCenterActive,
     jobPage,
     jobPageSize,
     jobStatus,
@@ -253,6 +264,7 @@ function Workbench() {
   const openCreateModal = useCallback((initial = "", kind: JobKind | "schedule" = "user") => {
     setCreateInitialInput(initial);
     setCreateInitialKind(kind);
+    setHasOpenedCreateModal(true);
     setCreateModalOpen(true);
   }, []);
 
@@ -335,7 +347,7 @@ function Workbench() {
         <main className="app-main min-h-0 flex-1 overflow-y-auto">
           <div className="page-content mx-auto flex w-full min-w-0 max-w-[100rem] flex-col gap-4 p-3 sm:p-4 lg:p-6">
             {/* 异常状态提示 */}
-            {isWorkbenchActive && jobs.isError && (
+            {isTaskCenterActive && jobs.isError && (
               <Alert
                 type="error"
                 showIcon
@@ -436,24 +448,28 @@ function Workbench() {
         {isCompact && <AppMobileNavigation activeSection={activeSection} onSectionChange={handleSectionChange} />}
       </div>
 
-      {/* 统一新建任务/归档模态框 */}
-      <React.Suspense fallback={null}>
-        <CreateJobModal
-          open={createModalOpen}
-          onClose={closeCreateModal}
-          initialInput={createInitialInput}
-          initialKind={createInitialKind}
-        />
-      </React.Suspense>
+      {/* 统一新建任务/归档模态框：首次打开后再挂载，避免首屏加载懒块 */}
+      {(createModalOpen || hasOpenedCreateModal) && (
+        <React.Suspense fallback={null}>
+          <CreateJobModal
+            open={createModalOpen}
+            onClose={closeCreateModal}
+            initialInput={createInitialInput}
+            initialKind={createInitialKind}
+          />
+        </React.Suspense>
+      )}
 
-      {/* 失败推文重试抽屉 */}
-      <React.Suspense fallback={null}>
-        <FailedTweetDrawer
-          open={failedDrawerOpen}
-          onClose={closeFailedDrawer}
-          total={failedTweetCount}
-        />
-      </React.Suspense>
+      {/* 失败推文重试抽屉：仅打开时挂载 */}
+      {failedDrawerOpen && (
+        <React.Suspense fallback={null}>
+          <FailedTweetDrawer
+            open={failedDrawerOpen}
+            onClose={closeFailedDrawer}
+            total={failedTweetCount}
+          />
+        </React.Suspense>
+      )}
     </Layout>
   );
 }

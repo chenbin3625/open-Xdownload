@@ -82,15 +82,22 @@ func removeWrittenAsset(target config.StorageTarget, key string) {
 	}
 }
 
-func (m *Manager) saveAsset(ctx, saveCtx context.Context, document config.StorageDocument, kind config.AssetKind, tweet parser.TweetData, media parser.Media, index int, source assetInput) (storage.Asset, error) {
+type preparedAsset struct {
+	asset          storage.Asset
+	needsCreate    bool
+	rollbackTarget config.StorageTarget
+	rollbackKey    string
+}
+
+func (m *Manager) prepareAsset(ctx, saveCtx context.Context, document config.StorageDocument, kind config.AssetKind, tweet parser.TweetData, media parser.Media, index int, source assetInput) (preparedAsset, error) {
 	rule, target, err := document.Rule(kind)
 	if err != nil {
-		return storage.Asset{}, err
+		return preparedAsset{}, err
 	}
 	hash, size := source.hash, source.size
 	if hash == "" || size <= 0 {
 		if hash, size, err = filestore.AssetHash(ctx, source.path); err != nil {
-			return storage.Asset{}, err
+			return preparedAsset{}, err
 		}
 	}
 	ext := strings.TrimPrefix(filepath.Ext(source.path), ".")
@@ -103,20 +110,20 @@ func (m *Manager) saveAsset(ctx, saveCtx context.Context, document config.Storag
 	}
 	existing, err := m.store.FindAssetHash(saveCtx, hash, kind, target, document.Version)
 	if err != nil {
-		return storage.Asset{}, err
+		return preparedAsset{}, err
 	}
 	if existing != nil && existing.PolicyVersion == document.Version {
 		file, _, openErr := filestore.OpenAsset(ctx, target, existing.Key)
 		if openErr == nil {
 			file.Close()
-			return *existing, nil
+			return preparedAsset{asset: *existing}, nil
 		}
 		if !isAssetNotExistError(openErr) {
-			return storage.Asset{}, openErr
+			return preparedAsset{}, openErr
 		}
 		id, err := newAssetID()
 		if err != nil {
-			return storage.Asset{}, err
+			return preparedAsset{}, err
 		}
 		ct := existing.ContentType
 		if ct == "" {
@@ -124,24 +131,24 @@ func (m *Manager) saveAsset(ctx, saveCtx context.Context, document config.Storag
 		}
 		restoredKey, err := putAssetForInput(ctx, target, existing.Key, source, ct, id)
 		if err != nil {
-			return storage.Asset{}, err
+			return preparedAsset{}, err
 		}
 		if restoredKey == existing.Key {
-			return *existing, nil
+			return preparedAsset{asset: *existing}, nil
 		}
 		replacement := *existing
 		replacement.ID, replacement.Key = id, restoredKey
 		replacement.Size, replacement.ContentType = size, ct
-		created, err := m.store.CreateAsset(saveCtx, replacement)
-		if err != nil {
-			removeWrittenAsset(target, restoredKey)
-			return storage.Asset{}, err
-		}
-		return created, nil
+		return preparedAsset{
+			asset:          replacement,
+			needsCreate:    true,
+			rollbackTarget: target,
+			rollbackKey:    restoredKey,
+		}, nil
 	}
 	desiredKey, err := filestore.TemplatePath(rule, kind, tweet, media, index, ext)
 	if err != nil {
-		return storage.Asset{}, err
+		return preparedAsset{}, err
 	}
 	if existing != nil && desiredKey == existing.Key {
 		// 策略升级但目标与模板渲染后的 object_key 与既有同哈希资产一致：
@@ -158,56 +165,74 @@ func (m *Manager) saveAsset(ctx, saveCtx context.Context, document config.Storag
 			upgraded.PolicyVersion = document.Version
 			upgraded.Size = size
 			upgraded.ContentType = ct
-			return m.store.CreateAsset(saveCtx, upgraded)
+			return preparedAsset{asset: upgraded, needsCreate: true}, nil
 		}
 		if !isAssetNotExistError(openErr) {
-			return storage.Asset{}, openErr
+			return preparedAsset{}, openErr
 		}
 		id, err := newAssetID()
 		if err != nil {
-			return storage.Asset{}, err
+			return preparedAsset{}, err
 		}
 		restoredKey, err := putAssetForInput(ctx, target, existing.Key, source, ct, id)
 		if err != nil {
-			return storage.Asset{}, err
+			return preparedAsset{}, err
 		}
 		candidate := *existing
 		candidate.PolicyVersion = document.Version
 		candidate.Size = size
 		candidate.ContentType = ct
+		rollbackKey := ""
 		if restoredKey != existing.Key {
 			candidate.ID, candidate.Key = id, restoredKey
+			rollbackKey = restoredKey
 		}
-		created, err := m.store.CreateAsset(saveCtx, candidate)
-		if err != nil {
-			if restoredKey != existing.Key {
-				removeWrittenAsset(target, restoredKey)
-			}
-			return storage.Asset{}, err
-		}
-		return created, nil
+		return preparedAsset{
+			asset:          candidate,
+			needsCreate:    true,
+			rollbackTarget: target,
+			rollbackKey:    rollbackKey,
+		}, nil
 	}
 	id, err := newAssetID()
 	if err != nil {
-		return storage.Asset{}, err
+		return preparedAsset{}, err
 	}
 	writtenKey, err := putAssetForInput(ctx, target, desiredKey, source, contentType, id)
 	if err != nil {
+		return preparedAsset{}, err
+	}
+	return preparedAsset{
+		asset: storage.Asset{
+			ID:            id,
+			Kind:          kind,
+			PolicyVersion: document.Version,
+			TargetID:      target.ID,
+			TargetVersion: target.Version,
+			Key:           writtenKey,
+			ContentHash:   hash,
+			Size:          size,
+			ContentType:   contentType,
+		},
+		needsCreate:    true,
+		rollbackTarget: target,
+		rollbackKey:    writtenKey,
+	}, nil
+}
+
+func (m *Manager) saveAsset(ctx, saveCtx context.Context, document config.StorageDocument, kind config.AssetKind, tweet parser.TweetData, media parser.Media, index int, source assetInput) (storage.Asset, error) {
+	prep, err := m.prepareAsset(ctx, saveCtx, document, kind, tweet, media, index, source)
+	if err != nil {
 		return storage.Asset{}, err
 	}
-	created, err := m.store.CreateAsset(saveCtx, storage.Asset{
-		ID:            id,
-		Kind:          kind,
-		PolicyVersion: document.Version,
-		TargetID:      target.ID,
-		TargetVersion: target.Version,
-		Key:           writtenKey,
-		ContentHash:   hash,
-		Size:          size,
-		ContentType:   contentType,
-	})
+	if !prep.needsCreate {
+		return prep.asset, nil
+	}
+	created, err := m.store.CreateAsset(saveCtx, prep.asset)
 	if err != nil {
-		removeWrittenAsset(target, writtenKey)
+		if prep.rollbackKey != "" {
+			removeWrittenAsset(prep.rollbackTarget, prep.rollbackKey)
+		}
 		return storage.Asset{}, err
 	}
 	return created, nil
@@ -217,29 +242,30 @@ func (m *Manager) saveAsset(ctx, saveCtx context.Context, document config.Storag
 // 指向它，不再下载、也不再写入第二份文件。
 type reusableMedia struct {
 	asset *storage.Asset
+	doc   *config.StorageDocument
 	path  string
 	size  int64
 	hash  string
 }
 
-// assetAvailable 检查资产指向的字节仍然可读。资产可能因为手工删除文件、目标下线而失效，
-// 此时必须重新下载，而不是把记录指向空位置。
-func (m *Manager) assetAvailable(ctx context.Context, asset storage.Asset) bool {
+// assetAvailable 检查资产指向的字节仍然可读，并返回已解析的 StorageDocument，
+// 避免调用方重复查询策略版本与二次 OpenAsset。
+func (m *Manager) assetAvailable(ctx context.Context, asset storage.Asset) (config.StorageDocument, bool) {
 	document, err := m.store.GetStorageVersion(ctx, asset.PolicyVersion)
 	if err != nil {
-		return false
+		return config.StorageDocument{}, false
 	}
 	for _, target := range document.Targets {
 		if target.ID == asset.TargetID && target.Version == asset.TargetVersion {
 			file, _, err := filestore.OpenAsset(ctx, target, asset.Key)
 			if err != nil {
-				return false
+				return config.StorageDocument{}, false
 			}
 			file.Close()
-			return true
+			return document, true
 		}
 	}
-	return false
+	return config.StorageDocument{}, false
 }
 
 // findReusableMedia 按媒体身份查找已有副本。它覆盖两类历史数据：
@@ -262,15 +288,19 @@ func (m *Manager) findReusableMedia(ctx, saveCtx context.Context, key string, ki
 			}
 			if id := links[kind]; id != "" {
 				asset, err := m.store.GetAsset(saveCtx, id)
-				if err == nil && m.assetAvailable(ctx, asset) {
-					return &reusableMedia{asset: &asset, size: asset.Size, hash: asset.ContentHash}, nil
+				if err == nil {
+					if doc, ok := m.assetAvailable(ctx, asset); ok {
+						return &reusableMedia{asset: &asset, doc: &doc, size: asset.Size, hash: asset.ContentHash}, nil
+					}
 				}
 			}
 			path := strings.TrimSpace(copy.FilePath)
 			if id := assetIDFromPath(path); id != "" {
 				asset, err := m.store.GetAsset(saveCtx, id)
-				if err == nil && m.assetAvailable(ctx, asset) {
-					return &reusableMedia{asset: &asset, size: asset.Size, hash: asset.ContentHash}, nil
+				if err == nil {
+					if doc, ok := m.assetAvailable(ctx, asset); ok {
+						return &reusableMedia{asset: &asset, doc: &doc, size: asset.Size, hash: asset.ContentHash}, nil
+					}
 				}
 				continue
 			}
@@ -303,21 +333,21 @@ func assetIDFromPath(path string) string {
 
 // findReusableAssetByHash 查找内容相同且仍可读的资产，不限制存储策略版本与目标。
 // 同一张图片以不同媒体 ID 再次出现时，复用已有资产即可，不必再落盘第二份。
-func (m *Manager) findReusableAssetByHash(ctx, saveCtx context.Context, hash string, kind config.AssetKind) (*storage.Asset, error) {
+func (m *Manager) findReusableAssetByHash(ctx, saveCtx context.Context, hash string, kind config.AssetKind) (*storage.Asset, *config.StorageDocument, error) {
 	hash = strings.TrimSpace(hash)
 	if hash == "" {
-		return nil, nil
+		return nil, nil, nil
 	}
 	assets, err := m.store.FindAssetsByHash(saveCtx, hash, kind)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	for i := range assets {
-		if m.assetAvailable(ctx, assets[i]) {
-			return &assets[i], nil
+		if doc, ok := m.assetAvailable(ctx, assets[i]); ok {
+			return &assets[i], &doc, nil
 		}
 	}
-	return nil, nil
+	return nil, nil, nil
 }
 
 // findReusableFileByHash 查找内容相同的历史本地文件。资产存储启用前的下载记录没有
@@ -434,8 +464,10 @@ func (m *Manager) downloadAssetMediaWithTweet(ctx, saveCtx context.Context, job 
 	if reuse == nil {
 		if found, err := m.store.GetMediaAsset(saveCtx, key, kind); err != nil {
 			return mediaDownloadResult{}, err
-		} else if found != nil && m.assetAvailable(ctx, *found) {
-			reuse = &reusableMedia{asset: found, size: found.Size, hash: found.ContentHash}
+		} else if found != nil {
+			if doc, ok := m.assetAvailable(ctx, *found); ok {
+				reuse = &reusableMedia{asset: found, doc: &doc, size: found.Size, hash: found.ContentHash}
+			}
 		}
 	}
 	preview := ""
@@ -448,8 +480,14 @@ func (m *Manager) downloadAssetMediaWithTweet(ctx, saveCtx context.Context, job 
 	}
 
 	var asset *storage.Asset
+	var resolvedDoc config.StorageDocument
+	hasResolvedDoc := false
 	if reuse != nil {
 		asset = reuse.asset
+		if reuse.doc != nil {
+			resolvedDoc = *reuse.doc
+			hasResolvedDoc = true
+		}
 	}
 	var tempDir string
 	defer func() {
@@ -491,9 +529,8 @@ func (m *Manager) downloadAssetMediaWithTweet(ctx, saveCtx context.Context, job 
 
 	source := assetInput{}
 	skipped := asset != nil
-	var resolvedDoc config.StorageDocument
-	hasResolvedDoc := false
-	if asset != nil {
+	var prep preparedAsset
+	if asset != nil && !hasResolvedDoc {
 		prior, err := storageDocForVersion(asset.PolicyVersion)
 		if err != nil {
 			return mediaDownloadResult{}, err
@@ -551,12 +588,16 @@ func (m *Manager) downloadAssetMediaWithTweet(ctx, saveCtx context.Context, job 
 			}
 		}
 		// 同一内容已存在（跨存储策略版本的资产或旧本地文件）时不再落盘第二份。
-		reusedAsset, reuseErr := m.findReusableAssetByHash(ctx, saveCtx, source.hash, kind)
+		reusedAsset, reusedDoc, reuseErr := m.findReusableAssetByHash(ctx, saveCtx, source.hash, kind)
 		if reuseErr != nil {
 			return mediaDownloadResult{}, reuseErr
 		}
 		if reusedAsset != nil {
 			asset = reusedAsset
+			if reusedDoc != nil {
+				resolvedDoc = *reusedDoc
+				hasResolvedDoc = true
+			}
 			skipped = true
 		} else if source.path != "" {
 			path, size, fileErr := m.findReusableFileByHash(ctx, saveCtx, source.hash, source.path)
@@ -568,66 +609,66 @@ func (m *Manager) downloadAssetMediaWithTweet(ctx, saveCtx context.Context, job 
 			}
 		}
 		if asset == nil {
-			created, err := m.saveAsset(ctx, saveCtx, document, kind, tweet, media, index, source)
-			if err != nil {
-				return mediaDownloadResult{}, err
+			var prepErr error
+			prep, prepErr = m.prepareAsset(ctx, saveCtx, document, kind, tweet, media, index, source)
+			if prepErr != nil {
+				return mediaDownloadResult{}, prepErr
 			}
-			asset = &created
+			asset = &prep.asset
+			resolvedDoc = document
+			hasResolvedDoc = true
 		}
 	}
-	// 补写 media_assets 映射：一次性覆盖媒体身份查找的旧路径，后续归档直接命中。
-	if err := m.store.SetMediaAsset(saveCtx, storage.MediaAsset{MediaKey: key, Kind: kind, AssetID: asset.ID, Status: "ready", JobID: job.ID}); err != nil {
-		return mediaDownloadResult{}, err
-	}
-	filePath := "asset:" + asset.ID + "/" + path.Base(asset.Key)
+	localFilePath := ""
 	isLocalTarget := false
 	prior := resolvedDoc
 	if !hasResolvedDoc || asset.PolicyVersion != prior.Version {
 		var verErr error
 		prior, verErr = storageDocForVersion(asset.PolicyVersion)
 		if verErr != nil {
+			if prep.rollbackKey != "" {
+				removeWrittenAsset(prep.rollbackTarget, prep.rollbackKey)
+			}
 			return mediaDownloadResult{}, verErr
 		}
 	}
 	if target, found := findStorageTarget(prior, asset.TargetID, asset.TargetVersion); found && target.Type != "s3" {
-		filePath = filepath.Join(target.Root, filepath.FromSlash(asset.Key))
+		localFilePath = filepath.Join(target.Root, filepath.FromSlash(asset.Key))
 		isLocalTarget = true
 	}
 	if isLocalTarget && !published.IsZero() && !skipped {
-		_ = os.Chtimes(filePath, published, published)
+		_ = os.Chtimes(localFilePath, published, published)
 	}
 	if isLocalTarget && cfg.WriteMetadataSidecar && !skipped {
-		if metaErr := metadata.WriteSidecarAndEmbed(filePath, tweet, media); metaErr != nil {
-			log.Printf("write metadata sidecar for %s: %v", filePath, metaErr)
+		if metaErr := metadata.WriteSidecarAndEmbed(localFilePath, tweet, media); metaErr != nil {
+			log.Printf("write metadata sidecar for %s: %v", localFilePath, metaErr)
 		}
 	}
-	var record storage.DownloadRecord
-	if skipped && existing != nil {
-		// 命中既有缓存且本条推文+媒体已有下载记录：直接复用，不再调用 CreateDownload
-		// 刷新 created_at（会打乱媒体库按时间倒序的展示顺序）。
-		record = *existing
-		links, linkErr := m.store.DownloadAssets(saveCtx, record.ID)
-		if linkErr != nil {
-			return mediaDownloadResult{}, linkErr
+	// 单写事务合并 CreateAsset + SetMediaAsset + CreateDownload + LinkDownloadAsset。
+	recordedAsset, record, err := m.store.RecordDownloadedAsset(saveCtx, storage.RecordDownloadedAssetInput{
+		Asset:         *asset,
+		CreateAsset:   prep.needsCreate,
+		MediaKey:      key,
+		Kind:          kind,
+		JobID:         job.ID,
+		TweetID:       tweetID,
+		MediaURL:      mediaURL,
+		PreviewURL:    preview,
+		FilePath:      localFilePath,
+		Existing:      existing,
+		ReuseExisting: skipped && existing != nil,
+	})
+	if err != nil {
+		if prep.rollbackKey != "" {
+			removeWrittenAsset(prep.rollbackTarget, prep.rollbackKey)
 		}
-		if links[kind] != asset.ID {
-			if err := m.store.LinkDownloadAsset(saveCtx, record.ID, kind, asset.ID); err != nil {
-				return mediaDownloadResult{}, err
-			}
-		}
-	} else {
-		record, err = m.store.CreateDownload(saveCtx, storage.DownloadRecord{JobID: job.ID, TweetID: tweetID, MediaURL: mediaURL, PreviewURL: preview, FilePath: filePath, Bytes: asset.Size, ContentHash: asset.ContentHash})
-		if err != nil {
-			return mediaDownloadResult{}, err
-		}
-		if err := m.store.LinkDownloadAsset(saveCtx, record.ID, kind, asset.ID); err != nil {
-			return mediaDownloadResult{}, err
-		}
+		return mediaDownloadResult{}, err
 	}
+	_ = recordedAsset
 	if isLocalTarget && !photo {
 		if localStore, storeErr := filestore.New(cfg); storeErr == nil {
 			posterRecord := record
-			posterRecord.FilePath = filePath
+			posterRecord.FilePath = localFilePath
 			m.ensureVideoPoster(ctx, cfg, localStore, &posterRecord, preview)
 		}
 	}

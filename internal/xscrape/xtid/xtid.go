@@ -32,8 +32,9 @@ const (
 	fetchTimeout   = 45 * time.Second
 
 	// 初始化最多抓取的脚本数量，避免在异常页面里无限爬取。
-	maxCrawlChunks = 24
-	maxCrawlDepth  = 3
+	maxCrawlChunks   = 24
+	maxCrawlDepth    = 3
+	crawlConcurrency = 4
 	// 单个响应体上限，正常脚本远小于此值。
 	maxBodyBytes = 16 << 20
 )
@@ -313,6 +314,12 @@ func (g *Generator) crawlForIndices(ctx context.Context, seeds []string) ([]byte
 		url   string
 		depth int
 	}
+	type fetchResult struct {
+		it   item
+		body []byte
+		err  error
+	}
+
 	queue := make([]item, 0, len(seeds))
 	for _, u := range seeds {
 		queue = append(queue, item{url: u})
@@ -321,44 +328,79 @@ func (g *Generator) crawlForIndices(ctx context.Context, seeds []string) ([]byte
 	tried := 0
 	var lastErr error
 
-	for len(queue) > 0 && tried < maxCrawlChunks {
+	fetchCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	results := make(chan fetchResult, crawlConcurrency)
+	inFlight := 0
+	drain := func() {
+		cancel()
+		for inFlight > 0 {
+			<-results
+			inFlight--
+		}
+	}
+
+	for {
 		if err := ctx.Err(); err != nil {
+			drain()
 			return nil, err
 		}
-		it := queue[0]
-		queue = queue[1:]
-		if seen[it.url] {
-			continue
-		}
-		seen[it.url] = true
-		tried++
-
-		body, err := g.get(ctx, it.url)
-		if err != nil {
-			lastErr = err
-			continue
-		}
-		if matchesKeyByteIndices(body) {
-			return body, nil
-		}
-		if it.depth >= maxCrawlDepth {
-			continue
-		}
-
-		priority, normal := chunkReferences(body, it.url)
-		if len(priority) > 0 {
-			next := make([]item, 0, len(priority)+len(queue)+len(normal))
-			for _, u := range priority {
-				next = append(next, item{url: u, depth: it.depth + 1})
+		for inFlight < crawlConcurrency && tried < maxCrawlChunks && len(queue) > 0 {
+			it := queue[0]
+			queue = queue[1:]
+			if seen[it.url] {
+				continue
 			}
-			next = append(next, queue...)
-			for _, u := range normal {
-				next = append(next, item{url: u, depth: it.depth + 1})
+			seen[it.url] = true
+			tried++
+			inFlight++
+			go func(target item) {
+				body, err := g.get(fetchCtx, target.url)
+				results <- fetchResult{it: target, body: body, err: err}
+			}(it)
+		}
+		if inFlight == 0 {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			drain()
+			return nil, ctx.Err()
+		case res := <-results:
+			inFlight--
+			if res.err != nil {
+				lastErr = res.err
+				continue
 			}
-			queue = next
-		} else {
-			for _, u := range normal {
-				queue = append(queue, item{url: u, depth: it.depth + 1})
+			if matchesKeyByteIndices(res.body) {
+				drain()
+				return res.body, nil
+			}
+			if res.it.depth >= maxCrawlDepth {
+				continue
+			}
+			priority, normal := chunkReferences(res.body, res.it.url)
+			if len(priority) > 0 {
+				next := make([]item, 0, len(priority)+len(queue)+len(normal))
+				for _, u := range priority {
+					if !seen[u] {
+						next = append(next, item{url: u, depth: res.it.depth + 1})
+					}
+				}
+				next = append(next, queue...)
+				for _, u := range normal {
+					if !seen[u] {
+						next = append(next, item{url: u, depth: res.it.depth + 1})
+					}
+				}
+				queue = next
+			} else {
+				for _, u := range normal {
+					if !seen[u] {
+						queue = append(queue, item{url: u, depth: res.it.depth + 1})
+					}
+				}
 			}
 		}
 	}

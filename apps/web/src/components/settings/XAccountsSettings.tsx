@@ -11,7 +11,7 @@ import {
   Upload,
   Users,
 } from "lucide-react";
-import React, { useEffect, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import Button from "@douyinfe/semi-ui/lib/es/button";
 import {
@@ -88,6 +88,76 @@ function useNow(active: boolean) {
   return now;
 }
 
+const LockCountdown = React.memo(function LockCountdown({ locks }: { locks: XAccountLock[] }) {
+  useTranslation();
+  const hasLocks = locks.length > 0;
+  const now = useNow(hasLocks && activeLocks(locks, Date.now()).length > 0);
+  const currentLocks = activeLocks(locks, now);
+  if (currentLocks.length === 0) {
+    return <span className="text-fg-subtle">—</span>;
+  }
+  return (
+    <div className="x-account-locks">
+      {currentLocks.map((lock) => (
+        <span
+          key={lock.queue}
+          className="x-account-lock"
+          title={
+            lock.reason
+              ? `${formatDateTime(lock.until)} · ${lock.reason}`
+              : formatDateTime(lock.until)
+          }
+        >
+          <Tag tone="warning" size="sm">
+            {queueLabel(lock.queue)}
+          </Tag>
+          <span className="text-xs text-fg-muted">
+            {t("剩余 {{value0}}", { value0: formatRemaining(lock.until, now) })}
+          </span>
+        </span>
+      ))}
+    </div>
+  );
+});
+
+const LockedAccountsCount = React.memo(function LockedAccountsCount({ accounts }: { accounts: XAccountView[] }) {
+  const hasAnyLock = accounts.some((account) => activeLocks(account.locks, Date.now()).length > 0);
+  const now = useNow(hasAnyLock);
+  return <>{accounts.filter((account) => activeLocks(account.locks, now).length > 0).length}</>;
+});
+
+const AccountUnlockButton = React.memo(function AccountUnlockButton({
+  account,
+  label,
+  loading,
+  disabled,
+  onUnlock,
+}: {
+  account: XAccountView;
+  label: string;
+  loading: boolean;
+  disabled: boolean;
+  onUnlock: (id: number) => void;
+}) {
+  useTranslation();
+  const hasLocks = account.locks.length > 0 && activeLocks(account.locks, Date.now()).length > 0;
+  const now = useNow(hasLocks);
+  if (activeLocks(account.locks, now).length === 0) return null;
+  return (
+    <Tooltip content={t("解锁")}>
+      <Button
+        theme="borderless"
+        type="tertiary"
+        icon={<Unlock className="size-4" />}
+        aria-label={`${t("解锁")} ${label}`}
+        loading={loading}
+        disabled={disabled}
+        onClick={() => onUnlock(account.id)}
+      />
+    </Tooltip>
+  );
+});
+
 function addPendingId(setter: React.Dispatch<React.SetStateAction<Set<number>>>, id: number) {
   setter((prev) => {
     const next = new Set(prev);
@@ -106,7 +176,7 @@ function removePendingId(setter: React.Dispatch<React.SetStateAction<Set<number>
 }
 
 export function XAccountsSettings() {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const queryClient = useQueryClient();
   const [importOpen, setImportOpen] = useState(false);
   const [importText, setImportText] = useState("");
@@ -133,7 +203,6 @@ export function XAccountsSettings() {
   });
   const accounts = query.data?.accounts ?? [];
   const scraping = query.data?.scraper;
-  const now = useNow(accounts.some((account) => activeLocks(account.locks, Date.now()).length > 0));
 
   const refresh = () => queryClient.invalidateQueries({ queryKey: xAccountsQueryRoot });
 
@@ -274,15 +343,44 @@ export function XAccountsSettings() {
     importMutation.mutate(text);
   }
 
-  function openEdit(account: XAccountView) {
-    if (checkAll.isPending) {
+  const checkAllPending = checkAll.isPending;
+  const editPending = editMutation.isPending;
+  const editingId = editing?.id;
+
+  const openEdit = useCallback((account: XAccountView) => {
+    if (checkAllPending) {
       return;
     }
     setEditing(account);
     setEditUserAgent(account.userAgent);
     setEditProxy(null);
     setEditCookie("");
-  }
+  }, [checkAllPending]);
+
+  const handleCheckOne = useCallback((id: number) => checkOne.mutate(id), [checkOne.mutate]);
+  const handleUpdateRow = useCallback((id: number, patch: XAccountPatch) => updateRow.mutate({ id, patch }), [updateRow.mutate]);
+  const handleUnlock = useCallback((id: number) => unlock.mutate(id), [unlock.mutate]);
+  const handleRemove = useCallback((id: number) => {
+    if (!deletingIds.has(id) && !checkAllPending) remove.mutate(id);
+  }, [checkAllPending, deletingIds, remove.mutate]);
+  const accountRowKey = useCallback((account: XAccountView) => account.id, []);
+  const renderExpandedAccount = useCallback((account: XAccountView) => (
+    <div className="x-account-requests">
+      <h3 className="settings-subsection-title">{t("今日请求明细")}</h3>
+      {account.requestsByQueue.length > 0 ? (
+        <ul className="x-account-request-list">
+          {account.requestsByQueue.map((item) => (
+            <li key={item.queue}>
+              <span className="font-mono text-xs">{queueLabel(item.queue)}</span>
+              <span className="tabular-nums">{item.requests}</span>
+            </li>
+          ))}
+        </ul>
+      ) : (
+        <p className="text-xs text-fg-muted">{t("今天还没有请求")}</p>
+      )}
+    </div>
+  ), [t]);
 
   function closeEdit() {
     if (editMutation.isPending) {
@@ -316,7 +414,7 @@ export function XAccountsSettings() {
     editMutation.mutate({ id: editing.id, patch });
   }
 
-  const columns: TableColumn<XAccountView>[] = [
+  const columns = useMemo<TableColumn<XAccountView>[]>(() => [
     {
       key: "account",
       title: t("账号"),
@@ -382,34 +480,7 @@ export function XAccountsSettings() {
       key: "locks",
       title: t("当前锁"),
       width: 170,
-      render: (account) => {
-        const locks = activeLocks(account.locks, now);
-        if (locks.length === 0) {
-          return <span className="text-fg-subtle">—</span>;
-        }
-        return (
-          <div className="x-account-locks">
-            {locks.map((lock) => (
-              <span
-                key={lock.queue}
-                className="x-account-lock"
-                title={
-                  lock.reason
-                    ? `${formatDateTime(lock.until)} · ${lock.reason}`
-                    : formatDateTime(lock.until)
-                }
-              >
-                <Tag tone="warning" size="sm">
-                  {queueLabel(lock.queue)}
-                </Tag>
-                <span className="text-xs text-fg-muted">
-                  {t("剩余 {{value0}}", { value0: formatRemaining(lock.until, now) })}
-                </span>
-              </span>
-            ))}
-          </div>
-        );
-      },
+      render: (account) => <LockCountdown locks={account.locks} />,
     },
     {
       key: "requests",
@@ -437,13 +508,11 @@ export function XAccountsSettings() {
         const label = accountLabel(account);
         const isEnv = account.source === "env";
         const rowChecking = checkingIds.has(account.id);
-        const rowUpdating = updatingIds.has(account.id) || (editMutation.isPending && editing?.id === account.id);
+        const rowUpdating = updatingIds.has(account.id) || (editPending && editingId === account.id);
         const rowToggling = togglingIds.has(account.id);
         const rowUnlocking = unlockingIds.has(account.id);
         const rowDeleting = deletingIds.has(account.id);
-        const bulkChecking = checkAll.isPending;
-        const busy = rowUpdating || rowDeleting || bulkChecking;
-        const locks = activeLocks(account.locks, now);
+        const busy = rowUpdating || rowDeleting || checkAllPending;
         return (
           <div className="x-account-actions">
             <Tooltip content={t("检测")}>
@@ -454,7 +523,7 @@ export function XAccountsSettings() {
                 aria-label={`${t("检测")} ${label}`}
                 loading={rowChecking}
                 disabled={rowChecking || busy}
-                onClick={() => checkOne.mutate(account.id)}
+                onClick={() => handleCheckOne(account.id)}
               />
             </Tooltip>
             <Tooltip content={account.active ? t("停用") : t("启用")}>
@@ -464,9 +533,7 @@ export function XAccountsSettings() {
                   loading={rowToggling}
                   disabled={busy || rowChecking}
                   ariaLabel={`${t("启用状态")} ${label}`}
-                  onChange={(checked) =>
-                    updateRow.mutate({ id: account.id, patch: { active: checked } })
-                  }
+                  onChange={(checked) => handleUpdateRow(account.id, { active: checked })}
                 />
               </span>
             </Tooltip>
@@ -477,7 +544,7 @@ export function XAccountsSettings() {
                 icon={<Star className={cn("size-4", account.isPrimary && "fill-current")} />}
                 aria-label={`${t("设为主账号")} ${label}`}
                 disabled={account.isPrimary || busy || rowChecking}
-                onClick={() => updateRow.mutate({ id: account.id, patch: { isPrimary: true } })}
+                onClick={() => handleUpdateRow(account.id, { isPrimary: true })}
               />
             </Tooltip>
             <Tooltip content={t("编辑")}>
@@ -490,19 +557,13 @@ export function XAccountsSettings() {
                 onClick={() => openEdit(account)}
               />
             </Tooltip>
-            {locks.length > 0 && (
-              <Tooltip content={t("解锁")}>
-                <Button
-                  theme="borderless"
-                  type="tertiary"
-                  icon={<Unlock className="size-4" />}
-                  aria-label={`${t("解锁")} ${label}`}
-                  loading={rowUnlocking}
-                  disabled={rowUnlocking || rowDeleting || bulkChecking}
-                  onClick={() => unlock.mutate(account.id)}
-                />
-              </Tooltip>
-            )}
+            <AccountUnlockButton
+              account={account}
+              label={label}
+              loading={rowUnlocking}
+              disabled={rowUnlocking || rowDeleting || checkAllPending}
+              onUnlock={handleUnlock}
+            />
             {isEnv ? (
               <Tooltip content={t("环境变量账号为只读，不能删除")}>
                 <span tabIndex={0}>
@@ -524,9 +585,7 @@ export function XAccountsSettings() {
                 cancelText={t("取消")}
                 danger
                 disabled={busy || rowChecking || rowUnlocking}
-                onConfirm={() => {
-                  if (!deletingIds.has(account.id) && !checkAll.isPending) remove.mutate(account.id);
-                }}
+                onConfirm={() => handleRemove(account.id)}
               >
                 <Button
                   theme="borderless"
@@ -542,7 +601,23 @@ export function XAccountsSettings() {
         );
       },
     },
-  ];
+  ], [
+    checkAllPending,
+    checkingIds,
+    deletingIds,
+    editPending,
+    editingId,
+    handleCheckOne,
+    handleRemove,
+    handleUnlock,
+    handleUpdateRow,
+    i18n.resolvedLanguage,
+    openEdit,
+    t,
+    togglingIds,
+    unlockingIds,
+    updatingIds,
+  ]);
 
   const heading = (
     <div className="settings-section-heading x-accounts-heading">
@@ -591,7 +666,7 @@ export function XAccountsSettings() {
       <dl className="account-overview">
         <div><dt>{t("全部账号")}</dt><dd>{accounts.length}</dd></div>
         <div><dt>{t("已启用")}</dt><dd>{accounts.filter(account => account.active).length}</dd></div>
-        <div><dt>{t("受限账号")}</dt><dd>{accounts.filter(account => activeLocks(account.locks, now).length > 0).length}</dd></div>
+        <div><dt>{t("受限账号")}</dt><dd><LockedAccountsCount accounts={accounts} /></dd></div>
         <div><dt>{t("异常账号")}</dt><dd>{accounts.filter(account => account.errorMsg).length}</dd></div>
       </dl>
 
@@ -606,7 +681,7 @@ export function XAccountsSettings() {
         <Table<XAccountView>
           columns={columns}
           data={accounts}
-          rowKey={(account) => account.id}
+          rowKey={accountRowKey}
           loading={query.isLoading}
           minWidth={1056}
           className="x-accounts-table data-table"
@@ -622,23 +697,7 @@ export function XAccountsSettings() {
               }
             />
           }
-          expandedRowRender={(account) => (
-            <div className="x-account-requests">
-              <h3 className="settings-subsection-title">{t("今日请求明细")}</h3>
-              {account.requestsByQueue.length > 0 ? (
-                <ul className="x-account-request-list">
-                  {account.requestsByQueue.map((item) => (
-                    <li key={item.queue}>
-                      <span className="font-mono text-xs">{queueLabel(item.queue)}</span>
-                      <span className="tabular-nums">{item.requests}</span>
-                    </li>
-                  ))}
-                </ul>
-              ) : (
-                <p className="text-xs text-fg-muted">{t("今天还没有请求")}</p>
-              )}
-            </div>
-          )}
+          expandedRowRender={renderExpandedAccount}
         />
       )}
 

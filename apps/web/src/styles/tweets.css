@@ -1378,4 +1378,68 @@ button.tweet-media-count:focus-visible {
   .archive-filters:not(.archive-filters-expanded) .archive-filter-fields {
     display: none;
   }
+
+  /* 推文归档 */
+  .tweet-archive-compact .tweet-has-media {
+    grid-template-columns: minmax(0, 1fr) 168px;
+    gap: 12px;
+  }
+
+  .tweet-entry {
+    padding-inline: 14px;
+  }
+}
+
+@media (max-width: 639.98px) {
+  .archive-filters .archive-date {
+    flex-basis: 100%;
+  }
+
+  .archive-date-picker {
+    max-width: calc(100vw - 24px);
+    max-height: 70dvh;
+    overflow: auto;
+  }
+
+  .archive-date-picker .semi-datepicker-month-grid {
+    flex-direction: column;
+  }
+
+  /* 推文归档紧凑视图：单列时媒体移到正文下方。 */
+  .tweet-archive-compact .tweet-has-media {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 10px;
+  }
+
+  .tweet-archive-compact .tweet-has-media > .tweet-media,
+  .tweet-archive-compact .tweet-media-multiple {
+    width: min(100%, 358px);
+  }
+
+  .tweet-archive-meta {
+    flex-basis: 100%;
+    margin-left: 0;
+  }
+
+  .archive-retweets {
+    width: 100%;
+  }
+
+  .archive-retweets .semi-radioGroup {
+    display: flex;
+  }
+
+  .archive-retweets .semi-radio {
+    flex: 1;
+    text-align: center;
+  }
+
+  /* 推文媒体 */
+  .tweet-media {
+    max-width: 100%;
+  }
+
+  .tweet-media-count-4 {
+    aspect-ratio: 4 / 3;
+  }
 }

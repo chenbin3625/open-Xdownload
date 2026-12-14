@@ -78,13 +78,19 @@ func filterTweetByRules(tweet parser.TweetData, filter *config.ArchiveFilter) (p
 }
 
 // cacheAuthorAvatar 将作者头像下载缓存到 dataDir/avatars，失败不阻断归档流程。
+// 使用任务 ctx 并附加短超时，避免任务取消后阻塞等待外部 CDN。
 func (m *Manager) cacheAuthorAvatar(ctx context.Context, cfg config.AppConfig, userID, screenName, avatarURL string) {
+	if ctx.Err() != nil {
+		return
+	}
 	screenName = strings.TrimPrefix(strings.TrimSpace(screenName), "@")
 	avatarURL = strings.TrimSpace(avatarURL)
 	if screenName == "" || avatarURL == "" || m.store == nil {
 		return
 	}
-	if existing, err := m.store.GetAvatarCache(ctx, screenName); err == nil && existing != nil {
+	avatarCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	if existing, err := m.store.GetAvatarCache(avatarCtx, screenName); err == nil && existing != nil {
 		if existing.SourceURL == avatarURL && existing.FilePath != "" {
 			if _, statErr := os.Stat(existing.FilePath); statErr == nil && time.Since(existing.UpdatedAt) < 7*24*time.Hour {
 				return
@@ -95,14 +101,12 @@ func (m *Manager) cacheAuthorAvatar(ctx context.Context, cfg config.AppConfig, u
 	if err := os.MkdirAll(avatarDir, 0o700); err != nil {
 		return
 	}
-	reqCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, avatarURL, nil)
+	req, err := http.NewRequestWithContext(avatarCtx, http.MethodGet, avatarURL, nil)
 	if err != nil {
 		return
 	}
 	req.Header.Set("User-Agent", xapi.UserAgent)
-	client := httpx.Client(cfg.ProxyURL, 10*time.Second)
+	client := httpx.Client(cfg.ProxyURL, 5*time.Second)
 	resp, err := client.Do(req)
 	if err != nil {
 		return
@@ -139,7 +143,7 @@ func (m *Manager) cacheAuthorAvatar(ctx context.Context, cfg config.AppConfig, u
 		_ = os.Remove(tmp)
 		return
 	}
-	_ = m.store.UpsertAvatarCache(ctx, storage.AvatarCache{
+	_ = m.store.UpsertAvatarCache(avatarCtx, storage.AvatarCache{
 		UserID:      userID,
 		ScreenName:  screenName,
 		SourceURL:   avatarURL,
@@ -383,14 +387,7 @@ func (m *Manager) runTimelineStreamJob(
 			if err != nil {
 				return err
 			}
-			stats.Tweets += part.Tweets
-			stats.Downloaded += part.Downloaded
-			stats.SkippedMedia += part.SkippedMedia
-			stats.SkippedUnavailable += part.SkippedUnavailable
-			stats.SkippedOversized += part.SkippedOversized
-			stats.SkippedPersistent += part.SkippedPersistent
-			stats.Failed += part.Failed
-			stats.Issues = append(stats.Issues, part.Issues...)
+			stats.merge(part)
 		}
 		state.Count += len(page.Tweets)
 		state.Cursor = page.Cursor

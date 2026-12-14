@@ -3,7 +3,6 @@ package httpapi
 import (
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -48,6 +47,15 @@ func (s *Server) cleanupMaintenance(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) downloadBackup(w http.ResponseWriter, r *http.Request) {
+	if !s.backupRunning.CompareAndSwap(false, true) {
+		writeError(w, http.StatusConflict, &storage.UserFacingError{
+			Status:  http.StatusConflict,
+			Message: "数据库备份正在进行中，请稍后再试",
+		})
+		return
+	}
+	defer s.backupRunning.Store(false)
+
 	tmpFile, err := os.CreateTemp(s.store.DataDir(), "open-xdownload-backup-*.db")
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err)
@@ -67,10 +75,15 @@ func (s *Server) downloadBackup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
 	filename := fmt.Sprintf("open-xdownload-backup-%s.db", time.Now().UTC().Format("2006-01-02"))
 	w.Header().Set("Content-Type", "application/x-sqlite3")
 	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, filename))
-	_, _ = io.Copy(w, f)
+	http.ServeContent(w, r, filename, info.ModTime(), f)
 }
 
 type configExportBundle struct {

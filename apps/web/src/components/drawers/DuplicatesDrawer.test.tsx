@@ -134,4 +134,38 @@ describe("DuplicatesDrawer", () => {
       groupIds: [11],
     })));
   });
+
+  it("uses thumbnail endpoint with async decoding for images and avoids rendering video .mp4 in img", async () => {
+    vi.mocked(api.getDuplicates).mockResolvedValue({
+      ...list,
+      groups: [
+        list.groups[0],
+        {
+          ...list.groups[0],
+          id: 12,
+          kind: "video",
+          files: [
+            {
+              id: 3,
+              path: "/media/clip.mp4",
+              size: 4096,
+              modNs: 3,
+              downloadRefs: 1,
+              assetRefs: 0,
+              status: "present",
+              fileUrl: "/api/library/downloads/3/file",
+              previewUrl: "/media/clip.mp4",
+            },
+          ],
+        },
+      ],
+      total: 2,
+    });
+    renderDrawer();
+    await screen.findByText("/media/a.png");
+
+    const imgs = Array.from(document.querySelectorAll(".dedup-thumb img"));
+    expect(imgs.some(img => img.getAttribute("src") === "/api/library/downloads/1/thumbnail" && img.getAttribute("decoding") === "async")).toBe(true);
+    expect(imgs.some(img => (img.getAttribute("src") ?? "").includes(".mp4"))).toBe(false);
+  });
 });

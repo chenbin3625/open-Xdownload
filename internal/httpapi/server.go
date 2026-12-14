@@ -14,10 +14,12 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode"
 
@@ -31,6 +33,24 @@ import (
 	"github.com/go-chi/chi/v5"
 )
 
+type rootCacheKey struct {
+	homeDir string
+	root    string
+}
+
+type cachedRootEntry struct {
+	rootAbs      string
+	resolvedRoot string
+	unsafe       bool
+	exists       bool
+	expiresAt    time.Time
+}
+
+const (
+	rootCacheTTL        = 15 * time.Second
+	maxRootCacheEntries = 256
+)
+
 type Server struct {
 	store       *storage.Store
 	parser      *parser.Service
@@ -38,6 +58,10 @@ type Server struct {
 	eventBus    *jobs.EventBus
 	authMu      sync.RWMutex
 	authChanged chan struct{}
+	// accountCache 缓存单例账号（仅缓存非 nil 账号），由 accountCacheGen 防止并发修改回填陈旧值。
+	accountCacheMu  sync.RWMutex
+	cachedAccount   *storage.Account
+	accountCacheGen uint64
 	// 登录限速按来源地址分桶，检查时即预留额度，成功后清零。
 	loginMu       sync.Mutex
 	loginAttempts map[string][]time.Time
@@ -48,6 +72,21 @@ type Server struct {
 	// xAccountMu 串行化账号代理还原更新与探测结果写回，避免并发 TOCTOU 覆写。
 	xAccountMu sync.Mutex
 	notifier   *notify.Dispatcher
+
+	// storageVersions 缓存不可变的 storage_versions 快照（按 PolicyVersion 索引）。
+	storageVerMu    sync.RWMutex
+	storageVersions map[int64]config.StorageDocument
+
+	// rootCache 缓存下载根校验与符号链接解析结果，减少媒体请求的重复 syscall。
+	rootCacheMu sync.RWMutex
+	rootCache   map[rootCacheKey]cachedRootEntry
+
+	// 缩略图生成按 ID single-flight 与有界并发控制。
+	thumbGroup   *posterFetchSingleFlight
+	thumbLimiter countingSemaphore
+
+	// backupRunning 限制同一时刻仅执行一个在线 SQLite 备份。
+	backupRunning atomic.Bool
 }
 
 const maxLoginAttempts = 10             // 窗口内最大尝试次数
@@ -56,11 +95,16 @@ const loginRateWindow = 5 * time.Minute // 滑动窗口时长
 const maxConcurrentBcrypt = 2           // 并发 bcrypt 上限
 
 func NewServer(store *storage.Store, parserService *parser.Service, manager *jobs.Manager, eventBus *jobs.EventBus) *Server {
+	thumbConcurrency := min(max(4, runtime.GOMAXPROCS(0)), 8)
 	return &Server{
 		store: store, parser: parserService, manager: manager, eventBus: eventBus,
-		authChanged:   make(chan struct{}),
-		bcryptSem:     make(chan struct{}, maxConcurrentBcrypt),
-		loginAttempts: make(map[string][]time.Time),
+		authChanged:     make(chan struct{}),
+		bcryptSem:       make(chan struct{}, maxConcurrentBcrypt),
+		loginAttempts:   make(map[string][]time.Time),
+		storageVersions: make(map[int64]config.StorageDocument),
+		rootCache:       make(map[rootCacheKey]cachedRootEntry),
+		thumbGroup:      &posterFetchSingleFlight{},
+		thumbLimiter:    make(countingSemaphore, thumbConcurrency),
 	}
 }
 
@@ -334,6 +378,7 @@ func (s *Server) updateConfig(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
+	s.invalidateRootCache()
 	// 响应也要套一层 env 覆盖：GET 返回的是 env 生效值，若 PUT 响应回库内值，
 	// 前端"保存后比对"会永远不相等（这正是"env 覆盖部署下刷新配置被吞"的根因）。
 	writeJSON(w, http.StatusOK, config.ApplyEnvOverrides(updated).Redacted())
@@ -539,6 +584,7 @@ func (s *Server) createLocalDirectory(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, storage.ErrValidation("不允许创建此目录，请检查路径和访问权限"))
 		return
 	}
+	s.invalidateRootCache()
 	listing, err := localDirectoryListingForPath(dir)
 	if err != nil {
 		log.Printf("createLocalDirectory listing: %v", err)
@@ -1438,7 +1484,7 @@ func (s *Server) serveDownloadPreview(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
-	archive, video, videoName, err := s.openDownloadFile(r.Context(), cfg.DownloadDir, record.FilePath)
+	archive, video, videoInfo, videoName, err := s.openDownloadFileInfo(r.Context(), cfg.DownloadDir, record.FilePath)
 	if err != nil {
 		writeResolveError(w, err)
 		return
@@ -1446,7 +1492,7 @@ func (s *Server) serveDownloadPreview(w http.ResponseWriter, r *http.Request) {
 	defer archive.Close()
 	defer video.Close()
 	if storage.IsLibraryMediaPath(videoName) && !isVideoURL(videoName) {
-		serveOpenedMedia(w, r, video)
+		serveOpenedMediaInfo(w, r, video, videoInfo)
 		return
 	}
 	posterName := videoName + ".preview.jpg"
@@ -1842,36 +1888,131 @@ func writeResolveError(w http.ResponseWriter, err error) {
 	writeError(w, http.StatusForbidden, storage.ErrValidation("文件不可访问"))
 }
 
+func resolveLocalLibraryPathWithResolvedRoot(rootAbs, resolvedRoot, requested string) (string, string, error) {
+	filePath, err := filepath.Abs(requested)
+	if err != nil {
+		return "", "", fmt.Errorf("文件路径无效")
+	}
+	rel, err := filepath.Rel(rootAbs, filePath)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return "", "", errFileOutsideDownloadDir
+	}
+	if resolvedRoot == "" {
+		return "", "", fmt.Errorf("下载目录不存在: %w", os.ErrNotExist)
+	}
+	resolvedFile, err := filepath.EvalSymlinks(filePath)
+	if err != nil {
+		return "", "", fmt.Errorf("文件不存在: %w", os.ErrNotExist)
+	}
+	resolvedRel, err := filepath.Rel(resolvedRoot, resolvedFile)
+	if err != nil || resolvedRel == ".." || strings.HasPrefix(resolvedRel, ".."+string(filepath.Separator)) || filepath.IsAbs(resolvedRel) {
+		return "", "", errFileOutsideDownloadDir
+	}
+	return resolvedFile, resolvedRoot, nil
+}
+
+func (s *Server) invalidateRootCache() {
+	if s == nil {
+		return
+	}
+	s.rootCacheMu.Lock()
+	clear(s.rootCache)
+	s.rootCacheMu.Unlock()
+}
+
+func (s *Server) lookupValidatedRoot(homeDir, root string) cachedRootEntry {
+	rootAbs, err := filepath.Abs(root)
+	if err != nil {
+		return cachedRootEntry{unsafe: true}
+	}
+	rootAbs = filepath.Clean(rootAbs)
+	now := time.Now()
+	key := rootCacheKey{homeDir: homeDir, root: rootAbs}
+
+	s.rootCacheMu.RLock()
+	if entry, ok := s.rootCache[key]; ok && now.Before(entry.expiresAt) {
+		s.rootCacheMu.RUnlock()
+		return entry
+	}
+	s.rootCacheMu.RUnlock()
+
+	unsafe := unsafeDownloadRoot(rootAbs)
+	entry := cachedRootEntry{
+		rootAbs:   rootAbs,
+		unsafe:    unsafe,
+		expiresAt: now.Add(rootCacheTTL),
+	}
+	if !unsafe {
+		if resolvedRoot, evalErr := filepath.EvalSymlinks(rootAbs); evalErr == nil {
+			entry.resolvedRoot = resolvedRoot
+			entry.exists = true
+		}
+	}
+	// 仅缓存 unsafe 或已存在的目录，避免目录尚待创建时缓存负结果。
+	if entry.unsafe || entry.exists {
+		s.rootCacheMu.Lock()
+		if s.rootCache == nil {
+			s.rootCache = make(map[rootCacheKey]cachedRootEntry)
+		}
+		if len(s.rootCache) >= maxRootCacheEntries {
+			for k, existing := range s.rootCache {
+				if !now.Before(existing.expiresAt) {
+					delete(s.rootCache, k)
+				}
+			}
+			if len(s.rootCache) >= maxRootCacheEntries {
+				clear(s.rootCache)
+			}
+		}
+		s.rootCache[key] = entry
+		s.rootCacheMu.Unlock()
+	}
+	return entry
+}
+
 func (s *Server) resolveDownloadPath(ctx context.Context, currentRoot, requested string) (string, string, error) {
 	allRoots, err := s.store.DownloadRoots(ctx)
 	if err != nil {
 		return "", "", err
 	}
-	// 历史根来自 storage 的 download_roots 表。写侧已用 config.ValidateDownloadRoot
-	// 过滤，但该函数对"家目录本身"存在符号链接漏判（见 unsafeDownloadRoot），
-	// 因此读侧再过一遍 httpapi 自己的沙箱判断，绝不把家目录/文件系统根当媒体根。
-	roots := make([]string, 0, len(allRoots)+1)
+	homeDir, _ := os.UserHomeDir()
+	// 历史根来自 storage 的 download_roots 表，与当前根合并去重后再做沙箱校验，
+	// 避免 currentRoot 已在 allRoots 中时重复走两遍 EvalSymlinks。
+	seen := make(map[string]struct{}, len(allRoots)+1)
+	validated := make([]cachedRootEntry, 0, len(allRoots)+1)
+	addRoot := func(raw string, isCurrent bool) {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			return
+		}
+		abs, absErr := filepath.Abs(trimmed)
+		if absErr != nil {
+			return
+		}
+		abs = filepath.Clean(abs)
+		if _, dup := seen[abs]; dup {
+			return
+		}
+		seen[abs] = struct{}{}
+		entry := s.lookupValidatedRoot(homeDir, abs)
+		if entry.unsafe {
+			if isCurrent {
+				logUnsafeCurrentDownloadRoot(trimmed)
+			} else {
+				logUnsafeHistoricalDownloadRoot(trimmed)
+			}
+			return
+		}
+		validated = append(validated, entry)
+	}
 	for _, root := range allRoots {
-		if unsafeDownloadRoot(root) {
-			logUnsafeHistoricalDownloadRoot(root)
-			continue
-		}
-		roots = append(roots, root)
+		addRoot(root, false)
 	}
-	// 当前根也要过同一套校验：库内值在启动时已被 repair，但
-	// OPEN_XDOWNLOAD_DOWNLOAD_DIR 由部署方任意设置，`/` 或家目录本身一旦被
-	// 当成当前根，record 端点就会对任意绝对路径放行、海报的 root 校验也会失效。
-	// 非法值直接跳过（可信根表里本来也不会包含它们）。
-	if strings.TrimSpace(currentRoot) != "" {
-		if unsafeDownloadRoot(currentRoot) {
-			logUnsafeCurrentDownloadRoot(currentRoot)
-		} else {
-			roots = append(roots, currentRoot)
-		}
-	}
+	addRoot(currentRoot, true)
+
 	lastErr := errFileOutsideDownloadDir
-	for _, root := range roots {
-		path, resolvedRoot, err := resolveLocalLibraryPath(root, requested)
+	for _, entry := range validated {
+		path, resolvedRoot, err := resolveLocalLibraryPathWithResolvedRoot(entry.rootAbs, entry.resolvedRoot, requested)
 		if err == nil {
 			return path, resolvedRoot, nil
 		}
@@ -1883,22 +2024,27 @@ func (s *Server) resolveDownloadPath(ctx context.Context, currentRoot, requested
 }
 
 func (s *Server) openDownloadFile(ctx context.Context, currentRoot, requested string) (*os.Root, *os.File, string, error) {
+	archive, file, _, relative, err := s.openDownloadFileInfo(ctx, currentRoot, requested)
+	return archive, file, relative, err
+}
+
+func (s *Server) openDownloadFileInfo(ctx context.Context, currentRoot, requested string) (*os.Root, *os.File, os.FileInfo, string, error) {
 	path, root, err := s.resolveDownloadPath(ctx, currentRoot, requested)
 	if err != nil {
-		return nil, nil, "", err
+		return nil, nil, nil, "", err
 	}
 	archive, err := os.OpenRoot(root)
 	if err != nil {
-		return nil, nil, "", err
+		return nil, nil, nil, "", err
 	}
 	relative, err := filepath.Rel(root, path)
 	if err != nil || !filepath.IsLocal(relative) {
 		archive.Close()
-		return nil, nil, "", errFileOutsideDownloadDir
+		return nil, nil, nil, "", errFileOutsideDownloadDir
 	}
 	file, err := archive.Open(relative)
+	var info os.FileInfo
 	if err == nil {
-		var info os.FileInfo
 		info, err = file.Stat()
 		if err == nil && !info.Mode().IsRegular() {
 			err = os.ErrNotExist
@@ -1909,14 +2055,22 @@ func (s *Server) openDownloadFile(ctx context.Context, currentRoot, requested st
 			file.Close()
 		}
 		archive.Close()
-		return nil, nil, "", err
+		return nil, nil, nil, "", err
 	}
-	return archive, file, relative, nil
+	return archive, file, info, relative, nil
 }
 
 func serveOpenedMedia(w http.ResponseWriter, r *http.Request, file *os.File) {
 	info, err := file.Stat()
 	if err != nil || !info.Mode().IsRegular() {
+		writeError(w, http.StatusNotFound, fmt.Errorf("文件不存在"))
+		return
+	}
+	serveOpenedMediaInfo(w, r, file, info)
+}
+
+func serveOpenedMediaInfo(w http.ResponseWriter, r *http.Request, file *os.File, info os.FileInfo) {
+	if info == nil || !info.Mode().IsRegular() {
 		writeError(w, http.StatusNotFound, fmt.Errorf("文件不存在"))
 		return
 	}
@@ -1950,7 +2104,7 @@ func (s *Server) serveLibraryFile(w http.ResponseWriter, r *http.Request) {
 	// 与 /api/library/downloads/{id}/file 保持同一套多根语义：改过下载目录之后，
 	// 旧目录里的孤儿文件（画廊用 ?path= 打开的条目）也应该继续可读，否则同一份
 	// 文件"有记录能播、没记录 404"。
-	archive, file, relative, err := s.openDownloadFile(r.Context(), cfg.DownloadDir, pathValue)
+	archive, file, info, relative, err := s.openDownloadFileInfo(r.Context(), cfg.DownloadDir, pathValue)
 	if err != nil {
 		writeResolveError(w, err)
 		return
@@ -1961,7 +2115,7 @@ func (s *Server) serveLibraryFile(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusForbidden, fmt.Errorf("不允许读取非媒体文件"))
 		return
 	}
-	serveOpenedMedia(w, r, file)
+	serveOpenedMediaInfo(w, r, file, info)
 }
 
 // serveDownloadFile exposes only files recorded by the local filestore and
@@ -1989,14 +2143,14 @@ func (s *Server) serveDownloadFile(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
-	archive, file, _, err := s.openDownloadFile(r.Context(), cfg.DownloadDir, record.FilePath)
+	archive, file, info, _, err := s.openDownloadFileInfo(r.Context(), cfg.DownloadDir, record.FilePath)
 	if err != nil {
 		writeResolveError(w, err)
 		return
 	}
 	defer archive.Close()
 	defer file.Close()
-	serveOpenedMedia(w, r, file)
+	serveOpenedMediaInfo(w, r, file, info)
 }
 
 func (s *Server) listFailedMedia(w http.ResponseWriter, r *http.Request) {
@@ -2362,7 +2516,7 @@ func unsafeDownloadRoot(dir string) bool {
 	if err != nil {
 		return true
 	}
-	if isFilesystemRoot(resolved) || isHomeDirectory(resolved) {
+	if isFilesystemRoot(resolved) || isResolvedHomeDirectory(resolved) {
 		return true
 	}
 	return config.ValidateDownloadRoot(dir) != nil
@@ -2501,15 +2655,19 @@ func isFilesystemRoot(path string) bool {
 }
 
 func isHomeDirectory(path string) bool {
+	resolved, err := resolvePathForCheck(path)
+	if err != nil {
+		return false
+	}
+	return isResolvedHomeDirectory(resolved)
+}
+
+func isResolvedHomeDirectory(resolved string) bool {
 	home, err := os.UserHomeDir()
 	if err != nil || home == "" {
 		return false
 	}
 	resolvedHome, err := resolvePathForCheck(home)
-	if err != nil {
-		return false
-	}
-	resolved, err := resolvePathForCheck(path)
 	return err == nil && resolved == resolvedHome
 }
 

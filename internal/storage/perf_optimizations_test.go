@@ -1,0 +1,375 @@
+package storage
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/chenbin3625/open-Xdownload/internal/config"
+	"github.com/chenbin3625/open-Xdownload/internal/parser"
+)
+
+func TestTweetsFTSTrigramRowIDAlignmentSearchAndMigration(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "fts.db")
+	store, err := Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	job, err := store.CreateArchiveJob(ctx, JobDraft{Kind: JobKindUser, Input: "alice", ArchiveMode: ArchiveBoth})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t0 := time.Date(2026, 11, 1, 10, 0, 0, 0, time.UTC)
+	tweets := []parser.TweetData{
+		{
+			ID: "tw-1", Text: "Golang #golang concurrency patterns", CreatedAt: t0,
+			Author: parser.Author{ID: "u1", Name: "Alice", ScreenName: "alice"},
+			Media:  []parser.Media{{ID: "m1", Type: parser.MediaPhoto, URL: "https://pbs.twimg.com/1.jpg", AltText: "Goroutine scheduler diagram"}},
+		},
+		{
+			ID: "tw-2", Text: "深入理解 Go 并发模式与内存模型 正文内容", CreatedAt: t0.Add(time.Minute),
+			Author: parser.Author{ID: "u2", Name: "张三", ScreenName: "zhangsan"},
+		},
+		{
+			ID: "tw-3", Text: "Rust ownership and c++ templates", CreatedAt: t0.Add(2 * time.Minute),
+			Author: parser.Author{ID: "u3", Name: "Bob", ScreenName: "bob"},
+		},
+	}
+	for _, tw := range tweets {
+		if err := store.ArchiveTweet(ctx, job.ID, tw, "completed"); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Upsert tw-1 (empty alt_texts in update should preserve existing alt_texts in both tweets and tweets_fts).
+	updated := tweets[0]
+	updated.Text = "Golang #golang updated concurrency patterns"
+	updated.Media = nil
+	if err := store.ArchiveTweet(ctx, job.ID, updated, "completed"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify tweets_fts.rowid strictly equals tweets.rowid.
+	var misaligned int
+	if err := store.db.Get(&misaligned, `
+		SELECT COUNT(*) FROM tweets t
+		WHERE NOT EXISTS (SELECT 1 FROM tweets_fts f WHERE f.rowid = t.rowid AND f.tweet_id = t.id)`); err != nil {
+		t.Fatal(err)
+	}
+	if misaligned != 0 {
+		t.Fatalf("misaligned tweets_fts rowids = %d, want 0", misaligned)
+	}
+
+	// Verify trigram search cases: case-insensitive ASCII, alt_texts, punctuation, CJK 3+ runes, CJK 2 runes, mixed short+long tokens.
+	cases := []struct {
+		search string
+		wantID string
+	}{
+		{"GOROUTINE", "tw-1"},
+		{"#golang", "tw-1"},
+		{"concurrency patterns", "tw-1"},
+		{"并发模式", "tw-2"},
+		{"正文", "tw-2"},
+		{"Go 并发模式", "tw-2"},
+		{"c++", "tw-3"},
+		{"zhangsan", "tw-2"},
+	}
+	for _, tc := range cases {
+		page, err := store.ListTweets(ctx, TweetFilter{Search: tc.search})
+		if err != nil {
+			t.Fatalf("search %q: %v", tc.search, err)
+		}
+		if len(page.Items) != 1 || page.Items[0].ID != tc.wantID {
+			t.Fatalf("search %q got %v, want [%s]", tc.search, page.Items, tc.wantID)
+		}
+	}
+
+	// Verify EXPLAIN QUERY PLAN for >= 3-rune search uses tweets_fts without unindexed OR fallback.
+	clause, args, _ := store.buildTweetWhere(ctx, TweetFilter{Search: "concurrency"})
+	if strings.Contains(clause, "instr(") {
+		t.Fatalf("expected sargable FTS5 clause without instr fallback, got %q", clause)
+	}
+	type planRow struct {
+		ID      int    `db:"id"`
+		Parent  int    `db:"parent"`
+		NotUsed int    `db:"notused"`
+		Detail  string `db:"detail"`
+	}
+	var plan []planRow
+	if err := store.db.Select(&plan, `EXPLAIN QUERY PLAN SELECT t.id FROM tweets t WHERE `+clause, args...); err != nil {
+		t.Fatalf("explain search plan: %v", err)
+	}
+	var details []string
+	for _, p := range plan {
+		details = append(details, p.Detail)
+	}
+	joinedPlan := strings.Join(details, " | ")
+	if !strings.Contains(joinedPlan, "tweets_fts") {
+		t.Fatalf("expected query plan to use tweets_fts, got: %s", joinedPlan)
+	}
+
+	// Verify DeleteTweets cleans up tweets_fts by rowid.
+	if _, err := store.DeleteTweets(ctx, []string{"tw-3"}, false); err != nil {
+		t.Fatal(err)
+	}
+	page, err := store.ListTweets(ctx, TweetFilter{Search: "ownership"})
+	if err != nil || len(page.Items) != 0 {
+		t.Fatalf("deleted tweet still searchable: %+v err=%v", page.Items, err)
+	}
+
+	// Simulate legacy unicode61 tweets_fts with misaligned rowids and verify one-time migration rebuilds cleanly.
+	if _, err := store.db.Exec(`
+		DROP TABLE tweets_fts;
+		CREATE VIRTUAL TABLE tweets_fts USING fts5(tweet_id UNINDEXED, screen_name, author_name, body, alt_texts, tokenize='unicode61');
+		INSERT INTO tweets_fts(rowid, tweet_id, screen_name, author_name, body, alt_texts)
+		SELECT rowid + 1000, id, screen_name, author_name, body, alt_texts FROM tweets;
+		DELETE FROM schema_migrations WHERE name = 'rebuild_tweets_fts_trigram_rowid';
+	`); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	reopened, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("reopen after legacy FTS setup: %v", err)
+	}
+	defer reopened.Close()
+
+	var ftsSQL string
+	if err := reopened.db.Get(&ftsSQL, `SELECT sql FROM sqlite_master WHERE type='table' AND name='tweets_fts'`); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(strings.ToLower(ftsSQL), "trigram") {
+		t.Fatalf("expected tweets_fts rebuilt with trigram tokenizer, got: %s", ftsSQL)
+	}
+	if err := reopened.db.Get(&misaligned, `
+		SELECT COUNT(*) FROM tweets t
+		WHERE NOT EXISTS (SELECT 1 FROM tweets_fts f WHERE f.rowid = t.rowid AND f.tweet_id = t.id)`); err != nil {
+		t.Fatal(err)
+	}
+	if misaligned != 0 {
+		t.Fatalf("after migration misaligned rowids = %d, want 0", misaligned)
+	}
+	rePage, err := reopened.ListTweets(ctx, TweetFilter{Search: "并发模式"})
+	if err != nil || len(rePage.Items) != 1 || rePage.Items[0].ID != "tw-2" {
+		t.Fatalf("post-migration CJK trigram search failed: %+v err=%v", rePage.Items, err)
+	}
+}
+
+func TestPerformanceIndexesPresentAndRedundantDropped(t *testing.T) {
+	store, err := Open(filepath.Join(t.TempDir(), "indexes.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	var names []string
+	if err := store.db.Select(&names, `SELECT name FROM sqlite_master WHERE type='index'`); err != nil {
+		t.Fatal(err)
+	}
+	have := make(map[string]bool, len(names))
+	for _, n := range names {
+		have[n] = true
+	}
+	required := []string{
+		"idx_download_assets_asset_id",
+		"idx_media_assets_job_id",
+		"idx_media_assets_asset_id",
+		"idx_assets_policy_version",
+		"idx_media_dedup_candidates_unhashed",
+		"idx_jobs_kind_status",
+		"idx_jobs_kind_input_id",
+		"idx_jobs_status_created_at_id",
+	}
+	for _, idx := range required {
+		if !have[idx] {
+			t.Errorf("missing expected index %q", idx)
+		}
+	}
+	dropped := []string{"idx_tweet_jobs_job", "idx_tweets_likes"}
+	for _, idx := range dropped {
+		if have[idx] {
+			t.Errorf("redundant index %q should have been dropped", idx)
+		}
+	}
+}
+
+func TestGetDownloadsByIDsOrderDedupeAndChunking(t *testing.T) {
+	ctx := context.Background()
+	store, err := Open(filepath.Join(t.TempDir(), "batch-dl.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	empty, err := store.GetDownloadsByIDs(ctx, nil)
+	if err != nil || empty == nil || len(empty) != 0 {
+		t.Fatalf("empty input = %#v, err=%v", empty, err)
+	}
+
+	job, err := store.CreateJob(ctx, JobKindUser, "alice", "alice")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Insert 520 records to span >1 chunk of 500.
+	createdIDs := make([]int64, 0, 520)
+	for i := 0; i < 520; i++ {
+		rec, err := store.CreateDownload(ctx, DownloadRecord{
+			JobID:    job.ID,
+			TweetID:  fmt.Sprintf("tw-%d", i),
+			MediaURL: fmt.Sprintf("https://pbs.twimg.com/%d.jpg", i),
+			FilePath: fmt.Sprintf("/tmp/dl-%d.jpg", i),
+			Bytes:    int64(i + 1),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		createdIDs = append(createdIDs, rec.ID)
+	}
+
+	// Request in reverse order with duplicates, invalid IDs, and missing IDs.
+	queryIDs := make([]int64, 0, 530)
+	queryIDs = append(queryIDs, 0, -5, 9999999)
+	for i := len(createdIDs) - 1; i >= 0; i-- {
+		queryIDs = append(queryIDs, createdIDs[i])
+	}
+	queryIDs = append(queryIDs, createdIDs[0], createdIDs[519]) // duplicates
+
+	got, err := store.GetDownloadsByIDs(ctx, queryIDs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != len(createdIDs) {
+		t.Fatalf("len(got) = %d, want %d", len(got), len(createdIDs))
+	}
+	for i, rec := range got {
+		wantID := createdIDs[len(createdIDs)-1-i]
+		if rec.ID != wantID {
+			t.Fatalf("index %d: got ID %d, want %d", i, rec.ID, wantID)
+		}
+	}
+}
+
+func TestDownloadRootsCacheAndInvalidation(t *testing.T) {
+	ctx := context.Background()
+	store, err := Open(filepath.Join(t.TempDir(), "roots-cache.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	dir1 := t.TempDir()
+	dir2 := t.TempDir()
+	if _, err := store.UpdateConfig(ctx, config.AppConfig{DownloadDir: dir1}); err != nil {
+		t.Fatal(err)
+	}
+	roots1, err := store.DownloadRoots(ctx)
+	if err != nil || !containsString(roots1, filepath.Clean(dir1)) {
+		t.Fatalf("roots1 = %v err=%v", roots1, err)
+	}
+	store.downloadRootsMu.RLock()
+	cached := store.downloadRootsOK
+	store.downloadRootsMu.RUnlock()
+	if !cached {
+		t.Fatal("expected DownloadRoots cache to be populated")
+	}
+
+	// UpdateConfig must invalidate DownloadRoots cache so dir2 is immediately visible.
+	if _, err := store.UpdateConfig(ctx, config.AppConfig{DownloadDir: dir2}); err != nil {
+		t.Fatal(err)
+	}
+	roots2, err := store.DownloadRoots(ctx)
+	if err != nil || !containsString(roots2, filepath.Clean(dir2)) || !containsString(roots2, filepath.Clean(dir1)) {
+		t.Fatalf("roots2 after UpdateConfig = %v err=%v", roots2, err)
+	}
+
+	// SaveStorageDocument must also invalidate DownloadRoots cache.
+	dir3 := t.TempDir()
+	doc := config.DefaultStorage(dir3)
+	if _, err := store.SaveStorageDocument(ctx, doc); err != nil {
+		t.Fatal(err)
+	}
+	roots3, err := store.DownloadRoots(ctx)
+	if err != nil || !containsString(roots3, filepath.Clean(dir3)) {
+		t.Fatalf("roots3 after SaveStorageDocument = %v err=%v", roots3, err)
+	}
+}
+
+func TestGetDedupFileHashesBatchAndRewritePathPrefixRange(t *testing.T) {
+	ctx := context.Background()
+	store, err := Open(filepath.Join(t.TempDir(), "dedup-prefix.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	// Batched hash cache lookup
+	items := []DedupCandidate{
+		{Path: "/a/1.jpg", Size: 100, ModNS: 111, Hash: "h1"},
+		{Path: "/a/2.jpg", Size: 200, ModNS: 222, Hash: "h2"},
+	}
+	if err := store.PutDedupFileHashes(ctx, items); err != nil {
+		t.Fatal(err)
+	}
+	got, err := store.GetDedupFileHashes(ctx, []string{"/a/1.jpg", "/a/2.jpg", "/a/missing.jpg"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 || got["/a/1.jpg"].Hash != "h1" || got["/a/2.jpg"].Hash != "h2" {
+		t.Fatalf("GetDedupFileHashes = %+v", got)
+	}
+
+	// RewriteDownloadPathPrefix must handle special chars (% and _) and NOT touch sibling directories (/dir vs /dir2).
+	base := t.TempDir()
+	oldDir := filepath.Join(base, "user_100%_中文")
+	siblingDir := filepath.Join(base, "user_100%_中文2")
+	newDir := filepath.Join(base, "user_renamed")
+	job, err := store.CreateJob(ctx, JobKindUser, "u", "u")
+	if err != nil {
+		t.Fatal(err)
+	}
+	r1, err := store.CreateDownload(ctx, DownloadRecord{JobID: job.ID, TweetID: "1", MediaURL: "https://pbs.twimg.com/1.jpg", FilePath: filepath.Join(oldDir, "a.jpg"), Bytes: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r2, err := store.CreateDownload(ctx, DownloadRecord{JobID: job.ID, TweetID: "2", MediaURL: "https://pbs.twimg.com/2.jpg", FilePath: filepath.Join(siblingDir, "b.jpg"), Bytes: 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	affected, err := store.RewriteDownloadPathPrefix(ctx, oldDir, newDir)
+	if err != nil || affected != 1 {
+		t.Fatalf("RewriteDownloadPathPrefix affected=%d err=%v, want 1", affected, err)
+	}
+	got1, _ := store.GetDownload(ctx, r1.ID)
+	got2, _ := store.GetDownload(ctx, r2.ID)
+	if got1.FilePath != filepath.Join(newDir, "a.jpg") {
+		t.Fatalf("r1 path = %q, want %q", got1.FilePath, filepath.Join(newDir, "a.jpg"))
+	}
+	if got2.FilePath != filepath.Join(siblingDir, "b.jpg") {
+		t.Fatalf("sibling r2 path mutated to %q", got2.FilePath)
+	}
+
+	// Verify RunMaintenanceCleanup import_orphans batches in one transaction.
+	dlRoot := t.TempDir()
+	if _, err := store.UpdateConfig(ctx, config.AppConfig{DownloadDir: dlRoot}); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 5; i++ {
+		if err := os.WriteFile(filepath.Join(dlRoot, fmt.Sprintf("orphan-%d.jpg", i)), []byte(fmt.Sprintf("data-%d", i)), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cleanRes, err := store.RunMaintenanceCleanup(ctx, "import_orphans")
+	if err != nil || cleanRes.Affected != 5 {
+		t.Fatalf("import_orphans = %+v err=%v, want affected=5", cleanRes, err)
+	}
+}

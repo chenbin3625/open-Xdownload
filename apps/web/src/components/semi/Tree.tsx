@@ -1,9 +1,9 @@
 import "@douyinfe/semi-ui/react19-adapter";
-import React, { useLayoutEffect, useRef, useState } from "react";
+import React, { useLayoutEffect, useMemo, useRef, useState } from "react";
 import Spin from "@douyinfe/semi-ui/lib/es/spin";
 import STree from "@douyinfe/semi-ui/lib/es/tree";
 import { cn } from "../../lib/cn";
-import { t } from "../../lib/i18n";
+import { t, useTranslation } from "../../lib/i18n";
 
 export interface TreeNode {
   key: string;
@@ -22,6 +22,7 @@ export function Tree({ nodes, expandedKeys, selectedKey, onExpandedChange, onSel
   onLoadError?: (node: TreeNode, e: unknown) => void;
   className?: string;
 }) {
+  const { i18n } = useTranslation();
   const root = useRef<HTMLDivElement>(null);
   const [focused, setFocused] = useState<string>();
   const expanded = useRef(expandedKeys);
@@ -29,35 +30,54 @@ export function Tree({ nodes, expandedKeys, selectedKey, onExpandedChange, onSel
   const [loading, setLoading] = useState<string[]>([]);
   const loadingKeysRef = useRef<Set<string>>(new Set());
 
-  function treeData(items: TreeNode[]): TreeNode[] {
-    return items.map(node => ({
-      ...node,
-      isLeaf: node.isLeaf ?? (node.children ? node.children.length === 0 : !loadChildren),
-      children: node.children ? treeData(node.children) : undefined,
-    }));
-  }
-
-  const normalizedNodes = treeData(nodes);
-  const visible: TreeNode[] = [];
-  const parents = new Map<string, string>();
-
-  function visit(items: TreeNode[], parent?: string) {
-    for (const item of items) {
-      visible.push(item);
-      if (parent) parents.set(item.key, parent);
-      if (expandedKeys.includes(item.key)) visit(item.children ?? [], item.key);
+  const { normalizedNodes, visible, visibleByKey, parents, expandedSet } = useMemo(() => {
+    const nextExpandedSet = new Set(expandedKeys);
+    const hasLoadChildren = Boolean(loadChildren);
+    function treeData(items: TreeNode[]): TreeNode[] {
+      return items.map(node => ({
+        ...node,
+        isLeaf: node.isLeaf ?? (node.children ? node.children.length === 0 : !hasLoadChildren),
+        children: node.children ? treeData(node.children) : undefined,
+      }));
     }
-  }
-  visit(normalizedNodes);
+
+    const nextNormalized = treeData(nodes);
+    const nextVisible: TreeNode[] = [];
+    const nextVisibleByKey = new Map<string, TreeNode>();
+    const nextParents = new Map<string, string>();
+
+    function visit(items: TreeNode[], parent?: string) {
+      for (const item of items) {
+        nextVisible.push(item);
+        nextVisibleByKey.set(item.key, item);
+        if (parent) nextParents.set(item.key, parent);
+        if (nextExpandedSet.has(item.key)) visit(item.children ?? [], item.key);
+      }
+    }
+    visit(nextNormalized);
+
+    return {
+      normalizedNodes: nextNormalized,
+      visible: nextVisible,
+      visibleByKey: nextVisibleByKey,
+      parents: nextParents,
+      expandedSet: nextExpandedSet,
+    };
+  }, [nodes, expandedKeys, loadChildren]);
+
+  const activeKey = focused && visibleByKey.has(focused) ? focused : visible[0]?.key;
 
   useLayoutEffect(() => {
-    root.current?.querySelector('[role="tree"]')?.setAttribute("aria-label", t("目录树"));
-    for (const item of root.current?.querySelectorAll<HTMLElement>('[role="treeitem"]') ?? []) {
-      const node = visible.find(node => node.key === item.dataset.key);
-      item.tabIndex = node?.key === (visible.some(node => node.key === focused) ? focused : visible[0]?.key) ? 0 : -1;
+    const container = root.current;
+    if (!container) return;
+    container.querySelector('[role="tree"]')?.setAttribute("aria-label", t("目录树"));
+    for (const item of container.querySelectorAll<HTMLElement>('[role="treeitem"]')) {
+      const key = item.dataset.key;
+      const node = key !== undefined ? visibleByKey.get(key) : undefined;
+      item.tabIndex = node && node.key === activeKey ? 0 : -1;
       if (node?.isLeaf) item.removeAttribute("aria-expanded");
     }
-  });
+  }, [visibleByKey, activeKey, selectedKey, loading, i18n.resolvedLanguage]);
 
   async function expand(node: TreeNode, open: boolean) {
     if (open && node.isLeaf) return;
@@ -93,10 +113,10 @@ export function Tree({ nodes, expandedKeys, selectedKey, onExpandedChange, onSel
     else if (e.key === "Home") next = visible[0]?.key;
     else if (e.key === "End") next = visible.at(-1)?.key;
     else if (e.key === "ArrowRight" && !node.isLeaf) {
-      if (expandedKeys.includes(node.key)) next = node.children?.[0]?.key;
+      if (expandedSet.has(node.key)) next = node.children?.[0]?.key;
       else void expand(node, true);
     } else if (e.key === "ArrowLeft") {
-      if (expandedKeys.includes(node.key)) void expand(node, false);
+      if (expandedSet.has(node.key)) void expand(node, false);
       else next = parents.get(node.key);
     } else if (e.key === "Enter" || e.key === " ") onSelect(node);
     else return;

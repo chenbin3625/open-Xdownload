@@ -1,4 +1,4 @@
-import React, { useId, useMemo, useState } from "react";
+import React, { useCallback, useId, useMemo, useState } from "react";
 import SButton from "@douyinfe/semi-ui/lib/es/button";
 import STable from "@douyinfe/semi-ui/lib/es/table";
 import { ChevronRight } from "lucide-react";
@@ -15,5 +15,14 @@ export function Table<T extends object>({ columns, data, rowKey, loading, minWid
     if (expandedRowRender) next.unshift({ key: "expand", title: "", width: 56, align: "center", render: (_text: unknown, record: T) => { const key = String(rowKey(record)); const open = expanded.includes(key); return <SButton theme="borderless" type="tertiary" aria-label={t(open ? "收起详情" : "展开详情")} aria-expanded={open} aria-controls={`${id}-${key}`} icon={<ChevronRight size={16} className={open ? "rotate-90" : undefined} />} onClick={() => setExpanded(current => current.includes(key) ? current.filter(v => v !== key) : [...current, key])} />; } });
     return next;
   }, [columns, expanded, expandedRowRender, rowKey, id, i18n.resolvedLanguage]);
-  return <STable<T> className={className} columns={semiColumns} dataSource={data} rowKey={record => record ? String(rowKey(record)) : ""} loading={loading} pagination={false} scroll={minWidth ? { x: minWidth } : undefined} expandedRowRender={expandedRowRender ? (record => record && expanded.includes(String(rowKey(record))) ? <div id={`${id}-${rowKey(record)}`}>{expandedRowRender(record)}</div> : null) : undefined} hideExpandedColumn expandIcon={false} expandedRowKeys={expanded} keepDOM={false} empty={emptyText ?? t("暂无数据")} footer={footer ? () => footer : undefined} size="small" />;
+  const semiRowKey = useCallback((record?: T) => (record ? String(rowKey(record)) : ""), [rowKey]);
+  const semiScroll = useMemo(() => (minWidth ? { x: minWidth } : undefined), [minWidth]);
+  const semiFooter = useMemo(() => (footer ? () => footer : undefined), [footer]);
+  const semiExpandedRowRender = useMemo(
+    () => (expandedRowRender
+      ? (record?: T) => (record && expanded.includes(String(rowKey(record))) ? <div id={`${id}-${rowKey(record)}`}>{expandedRowRender(record)}</div> : null)
+      : undefined),
+    [expanded, expandedRowRender, id, rowKey],
+  );
+  return <STable<T> className={className} columns={semiColumns} dataSource={data} rowKey={semiRowKey} loading={loading} pagination={false} scroll={semiScroll} expandedRowRender={semiExpandedRowRender} hideExpandedColumn expandIcon={false} expandedRowKeys={expanded} keepDOM={false} empty={emptyText ?? t("暂无数据")} footer={semiFooter} size="small" />;
 }

@@ -76,6 +76,37 @@ func validSession(token string, key []byte) bool {
 	return hmac.Equal(decoded, mac.Sum(nil))
 }
 
+func (s *Server) getAccountCached(ctx context.Context) (*storage.Account, error) {
+	s.accountCacheMu.RLock()
+	acc := s.cachedAccount
+	gen := s.accountCacheGen
+	s.accountCacheMu.RUnlock()
+	if acc != nil {
+		return acc, nil
+	}
+	loaded, err := s.store.GetAccount(ctx)
+	if err != nil || loaded == nil {
+		return nil, err
+	}
+	s.accountCacheMu.Lock()
+	if s.accountCacheGen == gen && s.cachedAccount == nil {
+		s.cachedAccount = loaded
+	}
+	res := s.cachedAccount
+	if res == nil {
+		res = loaded
+	}
+	s.accountCacheMu.Unlock()
+	return res, nil
+}
+
+func (s *Server) invalidateAccountCache() {
+	s.accountCacheMu.Lock()
+	s.cachedAccount = nil
+	s.accountCacheGen++
+	s.accountCacheMu.Unlock()
+}
+
 func (s *Server) requestAccount(r *http.Request) (*storage.Account, error) {
 	return s.requestAccountMode(r, true)
 }
@@ -85,10 +116,14 @@ func (s *Server) requestAccountReadOnly(r *http.Request) (*storage.Account, erro
 }
 
 func (s *Server) requestAccountMode(r *http.Request, touch bool) (*storage.Account, error) {
-	account, err := s.store.GetAccount(r.Context())
-	if err != nil {
+	account, err := s.getAccountCached(r.Context())
+	if err != nil || account == nil {
 		return nil, err
 	}
+	return s.authenticateAccount(r, account, touch)
+}
+
+func (s *Server) authenticateAccount(r *http.Request, account *storage.Account, touch bool) (*storage.Account, error) {
 	token, isBearer := requestToken(r)
 	if account == nil || token == "" {
 		return nil, nil
@@ -103,7 +138,10 @@ func (s *Server) requestAccountMode(r *http.Request, touch bool) (*storage.Accou
 	if !validSession(token, account.SessionKey) {
 		return nil, nil
 	}
-	var active bool
+	var (
+		active bool
+		err    error
+	)
 	if touch {
 		active, err = s.store.SessionValid(r.Context(), token, time.Now())
 	} else {
@@ -171,11 +209,11 @@ func (s *Server) requireLogin(next http.Handler) http.Handler {
 
 func (s *Server) sessionStatus(w http.ResponseWriter, r *http.Request) {
 	s.authMu.RLock()
-	account, err := s.store.GetAccount(r.Context())
+	account, err := s.getAccountCached(r.Context())
 	var authenticated bool
 	if err == nil && account != nil {
 		var current *storage.Account
-		current, err = s.requestAccount(r)
+		current, err = s.authenticateAccount(r, account, true)
 		authenticated = current != nil && err == nil
 	}
 	s.authMu.RUnlock()
@@ -207,7 +245,7 @@ func (s *Server) setupAccount(w http.ResponseWriter, r *http.Request) {
 			s.clearLoginFailures(r)
 		}
 	}()
-	if account, err := s.store.GetAccount(r.Context()); err != nil {
+	if account, err := s.getAccountCached(r.Context()); err != nil {
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	} else if account != nil {
@@ -230,7 +268,7 @@ func (s *Server) setupAccount(w http.ResponseWriter, r *http.Request) {
 	}
 	s.authMu.Lock()
 	defer s.authMu.Unlock()
-	if account, err := s.store.GetAccount(r.Context()); err != nil {
+	if account, err := s.getAccountCached(r.Context()); err != nil {
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	} else if account != nil {
@@ -252,6 +290,7 @@ func (s *Server) setupAccount(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
+	s.invalidateAccountCache()
 	succeeded = s.respondLogin(w, r, account, http.StatusCreated)
 }
 
@@ -270,7 +309,7 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err)
 		return
 	}
-	account, err := s.store.GetAccount(r.Context())
+	account, err := s.getAccountCached(r.Context())
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err)
 		return
@@ -293,7 +332,7 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.authMu.RLock()
-	current, err := s.store.GetAccount(r.Context())
+	current, err := s.getAccountCached(r.Context())
 	if err != nil {
 		s.authMu.RUnlock()
 		writeError(w, http.StatusInternalServerError, err)
@@ -383,6 +422,7 @@ func (s *Server) changePassword(w http.ResponseWriter, r *http.Request) {
 	s.authMu.Lock()
 	err = s.store.UpdateAccountPassword(r.Context(), session.account.SessionKey, hash, randomSessionKey())
 	if err == nil {
+		s.invalidateAccountCache()
 		close(s.authChanged)
 		s.authChanged = make(chan struct{})
 	}

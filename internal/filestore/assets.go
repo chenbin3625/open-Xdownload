@@ -348,15 +348,20 @@ func putAsset(ctx context.Context, target config.StorageTarget, key, source, con
 		if err != nil {
 			return "", err
 		}
+		const s3PreCheckSizeThreshold = 5 << 20
 		for attempt := 0; attempt < 10; attempt++ {
 			candidate := assetCollisionCandidate(key, safeID, attempt)
 			if !validAssetKey(candidate) {
 				return "", fmt.Errorf("无效的资产 key")
 			}
-			if _, statErr := client.StatObject(ctx, target.Bucket, candidate, minio.StatObjectOptions{}); statErr == nil {
-				continue
-			} else if response := minio.ToErrorResponse(statErr); response.StatusCode != 404 && response.Code != "NoSuchKey" && response.Code != "NotFound" {
-				return "", statErr
+			// 小文件首轮跳过预检 StatObject，直接依赖 If-None-Match: * 条件写，减少一次 S3 RTT；
+			// 大文件（>= 5 MiB）或冲突重试时保留 StatObject 预检，避免白传大对象。
+			if attempt > 0 || info.Size() >= s3PreCheckSizeThreshold {
+				if _, statErr := client.StatObject(ctx, target.Bucket, candidate, minio.StatObjectOptions{}); statErr == nil {
+					continue
+				} else if response := minio.ToErrorResponse(statErr); response.StatusCode != 404 && response.Code != "NoSuchKey" && response.Code != "NotFound" {
+					return "", statErr
+				}
 			}
 			if _, err = file.Seek(0, io.SeekStart); err != nil {
 				return "", err

@@ -470,13 +470,24 @@ func (s *Store) DeleteDownloads(ctx context.Context, ids []int64, deleteFiles bo
 
 	// 只删除已无任何其他下载记录引用的本地文件，避免误删跨推文去重共享的实体文件。
 	safeToRemove := []string{}
-	if deleteFiles {
-		for _, p := range paths {
-			var refs int
-			if err := tx.GetContext(ctx, &refs, `SELECT COUNT(*) FROM downloads WHERE file_path = ?`, p); err != nil {
+	if deleteFiles && len(paths) > 0 {
+		stillReferenced := make(map[string]bool, len(paths))
+		for start := 0; start < len(paths); start += deleteChunkSize {
+			chunk := paths[start:min(start+deleteChunkSize, len(paths))]
+			pArgs := make([]any, len(chunk))
+			for i, p := range chunk {
+				pArgs[i] = p
+			}
+			var refPaths []string
+			if err := tx.SelectContext(ctx, &refPaths, `SELECT file_path FROM downloads WHERE file_path IN (`+sqlPlaceholders(len(chunk))+`) GROUP BY file_path`, pArgs...); err != nil {
 				return result, err
 			}
-			if refs == 0 {
+			for _, rp := range refPaths {
+				stillReferenced[rp] = true
+			}
+		}
+		for _, p := range paths {
+			if !stillReferenced[p] {
 				safeToRemove = append(safeToRemove, p)
 			} else {
 				result.SkippedFiles++
@@ -556,15 +567,27 @@ func (s *Store) DeleteTweets(ctx context.Context, tweetIDs []string, deleteFiles
 			args[i] = id
 		}
 		ph := sqlPlaceholders(len(chunk))
+		var rowIDs []int64
+		if err := tx.SelectContext(ctx, &rowIDs, `SELECT rowid FROM tweets WHERE id IN (`+ph+`)`, args...); err != nil {
+			return result, err
+		}
 		for _, stmt := range []string{
 			`DELETE FROM tweet_relations WHERE tweet_id IN (` + ph + `)`,
 			`DELETE FROM tweet_jobs WHERE tweet_id IN (` + ph + `)`,
 			`DELETE FROM tweet_media WHERE tweet_id IN (` + ph + `)`,
 			`DELETE FROM tweet_tags WHERE tweet_id IN (` + ph + `)`,
 			`DELETE FROM collection_items WHERE item_type = 'tweet' AND item_id IN (` + ph + `)`,
-			`DELETE FROM tweets_fts WHERE tweet_id IN (` + ph + `)`,
 		} {
 			if _, err := tx.ExecContext(ctx, stmt, args...); err != nil {
+				return result, err
+			}
+		}
+		if len(rowIDs) > 0 {
+			rowArgs := make([]any, len(rowIDs))
+			for i, rid := range rowIDs {
+				rowArgs[i] = rid
+			}
+			if _, err := tx.ExecContext(ctx, `DELETE FROM tweets_fts WHERE rowid IN (`+sqlPlaceholders(len(rowIDs))+`)`, rowArgs...); err != nil {
 				return result, err
 			}
 		}

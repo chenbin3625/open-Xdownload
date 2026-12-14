@@ -8,6 +8,7 @@ import {
   type ArchiveSchedule,
   type DashboardMeta,
   type JobsPage,
+  type LoginSession,
 } from "./api";
 
 export type AppBootstrap = {
@@ -15,7 +16,16 @@ export type AppBootstrap = {
   meta?: DashboardMeta;
   schedules?: ArchiveSchedule[];
   config?: AppConfig;
+  session?: LoginSession;
 };
+
+function isLoginSession(value: unknown): value is LoginSession {
+  if (!value || typeof value !== "object") {
+    return false;
+  }
+  const session = value as Partial<LoginSession>;
+  return typeof session.configured === "boolean" && typeof session.authenticated === "boolean";
+}
 
 function isJobsPage(value: unknown): value is JobsPage {
   if (!value || typeof value !== "object") {
@@ -49,10 +59,11 @@ export function parseAppBootstrap(text: string | null | undefined): AppBootstrap
     const meta = isDashboardMeta(parsed.meta) ? parsed.meta : undefined;
     const config = isAppConfig(parsed.config) ? parsed.config : undefined;
     const schedules = Array.isArray(parsed.schedules) ? parsed.schedules : undefined;
-    if (!jobs && !meta && !config) {
+    const session = isLoginSession(parsed.session) ? parsed.session : undefined;
+    if (!jobs && !meta && !config && !session) {
       return null;
     }
-    return { jobs, meta, schedules, config };
+    return session ? { jobs, meta, schedules, config, session } : { jobs, meta, schedules, config };
   } catch {
     return null;
   }

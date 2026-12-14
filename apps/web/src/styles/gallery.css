@@ -303,3 +303,46 @@
   max-width: none;
   margin: auto;
 }
+
+@media (max-width: 767.98px) {
+  /* 媒体库工具栏与网格 */
+  .gallery-toolbar .toolbar-status {
+    flex-basis: 100%;
+  }
+
+  .gallery-toolbar .toolbar-status .semi-radioGroup {
+    display: flex;
+    width: 100%;
+  }
+
+  .gallery-toolbar .toolbar-status .semi-radio {
+    flex: 1;
+    min-width: 0;
+    text-align: center;
+  }
+
+  .gallery-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 12px;
+  }
+}
+
+@media (max-width: 639.98px) {
+  .gallery-toolbar .toolbar-filters {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto;
+  }
+
+  .gallery-toolbar .toolbar-search {
+    grid-column: 1 / -1;
+  }
+
+  .gallery-toolbar .toolbar-user-select,
+  .gallery-toolbar .toolbar-select {
+    width: auto;
+  }
+
+  .gallery-toolbar .toolbar-options {
+    flex-wrap: nowrap;
+  }
+}

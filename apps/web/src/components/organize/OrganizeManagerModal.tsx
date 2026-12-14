@@ -11,8 +11,6 @@ import {
   getCollections,
   getTags,
   tagsQueryRoot,
-  type CollectionRecord,
-  type TagRecord,
 } from "../../lib/api";
 import { t, useTranslation } from "../../lib/i18n";
 import { notifyError } from "../common/CommonUI";
@@ -20,6 +18,9 @@ import { Field, Input, Select, Tabs } from "../semi/controls";
 import { Tag } from "../semi/data";
 import { Modal, Popconfirm } from "../semi/overlays";
 import { toast } from "../semi/toast";
+import { safeCollectionList, safeTagList } from "./organizeUtils";
+
+export { safeCollectionList, safeTagList };
 
 const TAG_COLORS = [
   "blue",
@@ -33,16 +34,6 @@ const TAG_COLORS = [
   "indigo",
   "teal",
 ] as const;
-
-export function safeTagList(data: unknown): TagRecord[] {
-  if (!Array.isArray(data)) return [];
-  return data.filter((item): item is TagRecord => Boolean(item && typeof item === "object" && typeof (item as TagRecord).name === "string"));
-}
-
-export function safeCollectionList(data: unknown): CollectionRecord[] {
-  if (!Array.isArray(data)) return [];
-  return data.filter((item): item is CollectionRecord => Boolean(item && typeof item === "object" && typeof (item as CollectionRecord).name === "string"));
-}
 
 export function OrganizeManagerModal({
   open,

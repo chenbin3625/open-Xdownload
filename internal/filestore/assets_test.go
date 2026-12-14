@@ -429,3 +429,52 @@ func TestTemplatePathAndSegmentEdgeCases(t *testing.T) {
 		t.Fatalf("{text}_{ext} truncation failed: %q, %v", key2, err)
 	}
 }
+
+func TestS3PutAssetSkipsPreFlightStatForSmallFiles(t *testing.T) {
+	var headCalls, putCalls int
+	var gotIfNoneMatch string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodHead:
+			headCalls++
+			w.WriteHeader(http.StatusNotFound)
+		case http.MethodPut:
+			putCalls++
+			gotIfNoneMatch = r.Header.Get("If-None-Match")
+			w.Header().Set("ETag", `"etag-small"`)
+			w.WriteHeader(http.StatusOK)
+		default:
+			w.WriteHeader(http.StatusOK)
+		}
+	}))
+	defer server.Close()
+
+	source := filepath.Join(t.TempDir(), "small.jpg")
+	if err := os.WriteFile(source, []byte("small-jpeg-bytes"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	target := config.StorageTarget{
+		Type:      "s3",
+		Endpoint:  server.URL,
+		Region:    "us-east-1",
+		Bucket:    "bkt",
+		AccessKey: "ak",
+		SecretKey: "sk",
+	}
+	gotKey, err := PutAsset(context.Background(), target, "dir/small.jpg", source, "image/jpeg", "asset-small")
+	if err != nil {
+		t.Fatalf("PutAsset small file: %v", err)
+	}
+	if gotKey != "dir/small.jpg" {
+		t.Fatalf("key = %q, want dir/small.jpg", gotKey)
+	}
+	if headCalls != 0 {
+		t.Fatalf("small file made %d HEAD pre-flight calls, want 0", headCalls)
+	}
+	if putCalls != 1 {
+		t.Fatalf("putCalls = %d, want 1", putCalls)
+	}
+	if gotIfNoneMatch != "*" {
+		t.Fatalf("If-None-Match = %q, want *", gotIfNoneMatch)
+	}
+}

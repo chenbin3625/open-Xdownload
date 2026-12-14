@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/chenbin3625/open-Xdownload/internal/storage"
 )
@@ -24,6 +25,7 @@ func TestDispatcherDeliversSignedGenericAndDiscordWebhooks(t *testing.T) {
 
 	var mu sync.Mutex
 	var received []struct {
+		path  string
 		event string
 		sig   string
 		body  string
@@ -32,10 +34,11 @@ func TestDispatcherDeliversSignedGenericAndDiscordWebhooks(t *testing.T) {
 		raw, _ := io.ReadAll(r.Body)
 		mu.Lock()
 		received = append(received, struct {
+			path  string
 			event string
 			sig   string
 			body  string
-		}{r.Header.Get("X-XDownload-Event"), r.Header.Get("X-XDownload-Signature-256"), string(raw)})
+		}{r.URL.Path, r.Header.Get("X-XDownload-Event"), r.Header.Get("X-XDownload-Signature-256"), string(raw)})
 		mu.Unlock()
 		w.WriteHeader(http.StatusOK)
 	}))
@@ -72,12 +75,81 @@ func TestDispatcherDeliversSignedGenericAndDiscordWebhooks(t *testing.T) {
 	if !strings.HasPrefix(received[0].sig, "sha256=") {
 		t.Fatalf("missing generic signature: %+v", received[0])
 	}
-	var discordBody map[string]any
-	if err := json.Unmarshal([]byte(received[2].body), &discordBody); err != nil || discordBody["embeds"] == nil {
-		t.Fatalf("invalid discord payload: %s", received[2].body)
+	var gotGeneric, gotDiscord bool
+	for _, item := range received[1:] {
+		if item.path == "/generic" {
+			gotGeneric = true
+			if !strings.HasPrefix(item.sig, "sha256=") {
+				t.Fatalf("missing generic signature on emit: %+v", item)
+			}
+		}
+		if item.path == "/discord" {
+			gotDiscord = true
+			var discordBody map[string]any
+			if err := json.Unmarshal([]byte(item.body), &discordBody); err != nil || discordBody["embeds"] == nil {
+				t.Fatalf("invalid discord payload: %s", item.body)
+			}
+		}
+	}
+	if !gotGeneric || !gotDiscord {
+		t.Fatalf("expected both generic and discord deliveries, got %+v", received[1:])
 	}
 	updated, err := store.GetWebhook(ctx, wh2.ID)
 	if err != nil || updated.LastStatus != "ok" {
 		t.Fatalf("webhook delivery not recorded: %+v err=%v", updated, err)
 	}
+}
+
+func TestDispatcherConcurrentDeliveryDoesNotStarveFastWebhooks(t *testing.T) {
+	ctx := context.Background()
+	store, err := storage.Open(filepath.Join(t.TempDir(), "concurrent.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	fastDone := make(chan time.Time, 1)
+	slowStart := make(chan struct{}, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/slow" {
+			select {
+			case slowStart <- struct{}{}:
+			default:
+			}
+			time.Sleep(250 * time.Millisecond)
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		fastDone <- time.Now()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	if _, err := store.CreateWebhook(ctx, storage.Webhook{
+		Name: "Slow", Kind: "generic", URL: srv.URL + "/slow",
+		Events: []string{"job.failed"}, Enabled: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.CreateWebhook(ctx, storage.Webhook{
+		Name: "Fast", Kind: "generic", URL: srv.URL + "/fast",
+		Events: []string{"job.failed"}, Enabled: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	disp := NewDispatcher(store)
+	disp.SetHTTPClient(srv.Client())
+	start := time.Now()
+	disp.Emit(Event{Type: "job.failed", Title: "Failed", Message: "err", Severity: "error"})
+
+	select {
+	case fastAt := <-fastDone:
+		if fastAt.Sub(start) >= 200*time.Millisecond {
+			t.Fatalf("fast webhook waited %v behind slow webhook, want concurrent delivery", fastAt.Sub(start))
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for fast webhook")
+	}
+	disp.Close()
 }

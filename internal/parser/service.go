@@ -215,18 +215,19 @@ func tweetFromResultDepth(rawURL string, fallbackUsername string, fallbackID str
 	if millis := result.Get("details.created_at_ms").Int(); millis > 0 {
 		createdAt = time.UnixMilli(millis).UTC()
 	}
+	article := parseTweetArticle(result)
 	tweet := TweetData{
 		ID:               id,
 		URL:              canonicalTweetURL(author.ScreenName, id),
 		Text:             text,
 		CreatedAt:        createdAt,
 		Author:           author,
-		Media:            parseTweetResultMedia(result, options),
+		Media:            parseTweetResultMediaWithArticle(result, article, true, options),
 		ConversationID:   legacy.Get("conversation_id_str").String(),
 		ReplyToID:        firstString(legacy.Get("in_reply_to_status_id_str"), legacy.Get("in_reply_to_status_id")),
 		QuotedTweetID:    legacy.Get("quoted_status_id_str").String(),
 		RetweetedTweetID: legacy.Get("retweeted_status_id_str").String(),
-		Article:          parseTweetArticle(result),
+		Article:          article,
 		Poll:             parseTweetPoll(result.Get("card")),
 		Metrics:          parseTweetMetrics(result, legacy),
 	}
@@ -307,9 +308,13 @@ func parseMedia(media gjson.Result) []Media {
 }
 
 func parseTweetResultMedia(result gjson.Result, options ParseOptions) []Media {
+	return parseTweetResultMediaWithArticle(result, nil, false, options)
+}
+
+func parseTweetResultMediaWithArticle(result gjson.Result, article *TweetArticle, hasArticle bool, options ParseOptions) []Media {
 	items := []Media{}
 	seen := map[string]struct{}{}
-	collectTweetResultMedia(result, &items, seen, options, 0)
+	collectTweetResultMedia(result, &items, seen, options, 0, article, hasArticle)
 	return items
 }
 
@@ -332,7 +337,7 @@ func isGraphQLRetweet(result gjson.Result) bool {
 	return false
 }
 
-func collectTweetResultMedia(result gjson.Result, items *[]Media, seen map[string]struct{}, options ParseOptions, depth int) {
+func collectTweetResultMedia(result gjson.Result, items *[]Media, seen map[string]struct{}, options ParseOptions, depth int, preParsedArticle *TweetArticle, hasPreParsedArticle bool) {
 	if !result.Exists() || depth > 2 {
 		return
 	}
@@ -349,7 +354,11 @@ func collectTweetResultMedia(result gjson.Result, items *[]Media, seen map[strin
 		appendUniqueMedia(items, seen, parseMedia(legacy.Get("entities.media")))
 	}
 	appendUniqueMedia(items, seen, parseCardMedia(result.Get("card")))
-	if article := parseTweetArticle(result); article != nil {
+	article := preParsedArticle
+	if !hasPreParsedArticle {
+		article = parseTweetArticle(result)
+	}
+	if article != nil {
 		appendUniqueMedia(items, seen, article.Media)
 	}
 
@@ -366,7 +375,7 @@ func collectTweetResultMedia(result gjson.Result, items *[]Media, seen map[strin
 		"legacy.quoted_status_result.result",
 	} {
 		if nested := result.Get(path); nested.Exists() {
-			collectTweetResultMedia(nested, items, seen, options, depth+1)
+			collectTweetResultMedia(nested, items, seen, options, depth+1, nil, false)
 		}
 	}
 }
@@ -500,18 +509,19 @@ func tweetFromSyndicationDepth(rawURL string, fallbackUsername string, fallbackI
 	if err != nil {
 		return TweetData{}, err
 	}
+	article := parseTweetArticle(result)
 	tweet := TweetData{
 		ID:               id,
 		URL:              canonicalTweetURL(author.ScreenName, id),
 		Text:             html.UnescapeString(result.Get("text").String()),
 		CreatedAt:        createdAt,
 		Author:           author,
-		Media:            parseSyndicationMedia(result, options),
+		Media:            parseSyndicationMediaWithArticle(result, article, true, options),
 		ConversationID:   firstString(result.Get("conversation_id_str"), result.Get("conversation_id")),
 		ReplyToID:        firstString(result.Get("in_reply_to_status_id_str"), result.Get("in_reply_to_status_id"), result.Get("reply_to_id")),
 		QuotedTweetID:    firstString(result.Get("quoted_status_id_str"), result.Get("quoted_status_id"), result.Get("quoted_tweet_id")),
 		RetweetedTweetID: firstString(result.Get("retweeted_status_id_str"), result.Get("retweeted_status_id"), result.Get("retweeted_tweet_id")),
-		Article:          parseTweetArticle(result),
+		Article:          article,
 		Poll:             parseTweetPoll(result.Get("card")),
 		Metrics:          parseSyndicationMetrics(result),
 	}
@@ -579,9 +589,13 @@ func tweetCreatedAt(raw, layout, id string) (time.Time, error) {
 }
 
 func parseSyndicationMedia(result gjson.Result, options ParseOptions) []Media {
+	return parseSyndicationMediaWithArticle(result, nil, false, options)
+}
+
+func parseSyndicationMediaWithArticle(result gjson.Result, article *TweetArticle, hasArticle bool, options ParseOptions) []Media {
 	seen := map[string]struct{}{}
 	items := []Media{}
-	collectSyndicationMedia(result, &items, seen, options, 0)
+	collectSyndicationMedia(result, &items, seen, options, 0, article, hasArticle)
 	return items
 }
 
@@ -598,7 +612,7 @@ func isSyndicationRetweet(result gjson.Result) bool {
 	return false
 }
 
-func collectSyndicationMedia(result gjson.Result, items *[]Media, seen map[string]struct{}, options ParseOptions, depth int) {
+func collectSyndicationMedia(result gjson.Result, items *[]Media, seen map[string]struct{}, options ParseOptions, depth int, preParsedArticle *TweetArticle, hasPreParsedArticle bool) {
 	if !result.Exists() || depth > 2 {
 		return
 	}
@@ -611,7 +625,11 @@ func collectSyndicationMedia(result gjson.Result, items *[]Media, seen map[strin
 		appendUniqueMedia(items, seen, []Media{media})
 	}
 	appendUniqueMedia(items, seen, parseCardMedia(result.Get("card")))
-	if article := parseTweetArticle(result); article != nil {
+	article := preParsedArticle
+	if !hasPreParsedArticle {
+		article = parseTweetArticle(result)
+	}
+	if article != nil {
 		appendUniqueMedia(items, seen, article.Media)
 	}
 	for _, item := range result.Get("photos").Array() {
@@ -640,7 +658,7 @@ func collectSyndicationMedia(result gjson.Result, items *[]Media, seen map[strin
 	}
 	for _, path := range []string{"quoted_tweet", "retweeted_tweet", "quoted_status", "retweeted_status"} {
 		if nested := result.Get(path); nested.Exists() {
-			collectSyndicationMedia(nested, items, seen, options, depth+1)
+			collectSyndicationMedia(nested, items, seen, options, depth+1, nil, false)
 		}
 	}
 }
@@ -754,13 +772,12 @@ func parseCardBindingMedia(binding string, mediaEntities map[string]gjson.Result
 func parseUnifiedCardMedia(result gjson.Result, mediaEntities map[string]gjson.Result) []Media {
 	items := []Media{}
 	seen := map[string]struct{}{}
-	for _, media := range result.Get("media_entities").Array() {
-		appendUniqueMedia(&items, seen, []Media{mediaFromDetail(media)})
+	if cardMedia := result.Get("media_entities"); cardMedia.IsArray() || cardMedia.IsObject() {
+		cardMedia.ForEach(func(_, media gjson.Result) bool {
+			appendUniqueMedia(&items, seen, []Media{mediaFromDetail(media)})
+			return true
+		})
 	}
-	result.Get("media_entities").ForEach(func(_, media gjson.Result) bool {
-		appendUniqueMedia(&items, seen, []Media{mediaFromDetail(media)})
-		return true
-	})
 	for _, mediaID := range result.Get("component_objects.#.data.media_id").Array() {
 		if entity, ok := mediaEntities[mediaID.String()]; ok {
 			appendUniqueMedia(&items, seen, []Media{mediaFromDetail(entity)})

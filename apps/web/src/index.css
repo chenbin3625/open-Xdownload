@@ -1,14 +1,10 @@
 @import "tailwindcss";
 
-/* Semi 提供组件外观，业务样式只补充布局和响应式约束。 */
+/* Semi 提供组件外观，业务样式只补充布局和响应式约束。
+   路由专属样式（gallery / dedup / tweets / settings）随对应懒加载页面按需引入。 */
 @import "./styles/tokens.css";
 @import "./styles/base.css";
 @import "./styles/semi.css";
 @import "./styles/layout.css";
 @import "./styles/tasks.css";
-@import "./styles/gallery.css";
-@import "./styles/dedup.css";
-@import "./styles/tweets.css";
-@import "./styles/tweets-timeline.css";
-@import "./styles/settings.css";
 @import "./styles/responsive.css";

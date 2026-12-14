@@ -4,7 +4,7 @@ FROM --platform=$BUILDPLATFORM node:22-alpine AS web
 WORKDIR /src/apps/web
 COPY apps/web/package*.json ./
 COPY apps/web/patches/ ./patches/
-RUN npm ci
+RUN --mount=type=cache,target=/root/.npm npm ci
 COPY apps/web ./
 RUN npm run build
 
@@ -12,7 +12,7 @@ FROM --platform=$BUILDPLATFORM golang:1.26.11-alpine AS build
 WORKDIR /src
 RUN apk add --no-cache ca-certificates
 COPY go.mod go.sum ./
-RUN go mod download
+RUN --mount=type=cache,target=/go/pkg/mod go mod download
 COPY . .
 COPY --from=web /src/apps/web/dist ./apps/web/dist
 RUN sh scripts/sync-webui.sh
@@ -21,7 +21,9 @@ ARG COMMIT=unknown
 ARG DATE=unknown
 ARG TARGETOS
 ARG TARGETARCH
-RUN set -eux; \
+RUN --mount=type=cache,target=/go/pkg/mod \
+  --mount=type=cache,target=/root/.cache/go-build \
+  set -eux; \
   target_os="${TARGETOS:-linux}"; \
   target_arch="${TARGETARCH:-$(go env GOARCH)}"; \
   CGO_ENABLED=0 GOOS="$target_os" GOARCH="$target_arch" go build -trimpath \

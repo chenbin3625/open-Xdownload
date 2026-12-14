@@ -24,8 +24,30 @@ var gzipWriterPool = sync.Pool{
 
 var brotliWriterPool = sync.Pool{
 	New: func() any {
-		return brotli.NewWriter(io.Discard)
+		return brotli.NewWriterLevel(io.Discard, 4)
 	},
+}
+
+const maxPooledCompressBufferCap = 256 << 10
+
+var compressBufferPool = sync.Pool{
+	New: func() any {
+		return new(bytes.Buffer)
+	},
+}
+
+func getCompressBuffer() *bytes.Buffer {
+	buf := compressBufferPool.Get().(*bytes.Buffer)
+	buf.Reset()
+	return buf
+}
+
+func putCompressBuffer(buf *bytes.Buffer) {
+	if buf == nil || buf.Cap() > maxPooledCompressBufferCap {
+		return
+	}
+	buf.Reset()
+	compressBufferPool.Put(buf)
 }
 
 // maxBufferedJSON caps how much of a JSON response we buffer before deciding
@@ -43,18 +65,26 @@ const minCompressJSON = 1024
 // isStreamingPath reports whether the response must be streamed through without
 // buffering or compression:
 //   - /api/events is SSE and must never be buffered;
-//   - media read endpoints under /api/library/ (record file/preview and the
-//     orphan-file endpoint) can be hundreds of MB, so buffering them until the
-//     8 MiB overflow point only adds first-byte latency and, on an
-//     unauthenticated deployment, memory amplification.
+//   - /api/assets/*, /api/avatars/*, and media read endpoints under /api/library/
+//     (/api/library/file, .../file, .../preview, .../thumbnail) serve binary media
+//     that can be hundreds of MB and should stream immediately.
 //
-// The JSON list endpoint /api/library/downloads is deliberately NOT excluded:
-// it is still JSON and benefits from compression.
+// JSON endpoints under /api/library/ (such as /api/library/downloads,
+// /api/library/users, and /api/library/duplicates) are deliberately NOT excluded
+// so they benefit from compression.
 func isStreamingPath(path string) bool {
-	if strings.HasPrefix(path, "/api/events") || strings.HasPrefix(path, "/api/assets/") {
+	if strings.HasPrefix(path, "/api/events") ||
+		strings.HasPrefix(path, "/api/assets/") ||
+		strings.HasPrefix(path, "/api/avatars/") ||
+		path == "/api/library/file" {
 		return true
 	}
-	return strings.HasPrefix(path, "/api/library/") && path != "/api/library/downloads" && path != "/api/library/users"
+	if strings.HasPrefix(path, "/api/library/") {
+		return strings.HasSuffix(path, "/file") ||
+			strings.HasSuffix(path, "/preview") ||
+			strings.HasSuffix(path, "/thumbnail")
+	}
+	return false
 }
 
 // compressJSON wraps the API router so every JSON response is served compressed
@@ -79,10 +109,10 @@ func compressJSON(next http.Handler) http.Handler {
 		writer := newSniffCompressWriter(w, encoding, r.Method == http.MethodHead)
 		completed := false
 		defer func() {
-			if !completed {
-				return
+			if completed {
+				writer.finish()
 			}
-			writer.finish()
+			writer.release()
 		}()
 		serveWithRecovery(next, writer, r)
 		completed = true
@@ -189,7 +219,7 @@ type sniffCompressWriter struct {
 	http.ResponseWriter
 	encoding           string
 	isHead             bool
-	buffer             bytes.Buffer
+	buffer             *bytes.Buffer
 	contentType        string
 	handlerStatus      int
 	handlerWroteHeader bool
@@ -202,7 +232,15 @@ func newSniffCompressWriter(w http.ResponseWriter, encoding string, isHead bool)
 		ResponseWriter: w,
 		encoding:       encoding,
 		isHead:         isHead,
+		buffer:         getCompressBuffer(),
 		handlerStatus:  http.StatusOK,
+	}
+}
+
+func (g *sniffCompressWriter) release() {
+	if g.buffer != nil {
+		putCompressBuffer(g.buffer)
+		g.buffer = nil
 	}
 }
 
@@ -292,8 +330,9 @@ func (g *sniffCompressWriter) finish() {
 	body := g.buffer.Bytes()
 	noBody := statusForbidsBody(g.handlerStatus)
 	if g.encoding != "" && !noBody && len(body) >= minCompressJSON && isJSONContentType(g.contentType) {
-		var compressed bytes.Buffer
-		if err := writeCompressed(&compressed, g.encoding, body); err == nil {
+		compressed := getCompressBuffer()
+		defer putCompressBuffer(compressed)
+		if err := writeCompressed(compressed, g.encoding, body); err == nil {
 			header := g.ResponseWriter.Header()
 			header.Set("Content-Encoding", g.encoding)
 			header.Set("Content-Length", strconv.Itoa(compressed.Len()))

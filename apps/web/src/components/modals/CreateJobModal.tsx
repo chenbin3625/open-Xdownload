@@ -428,7 +428,7 @@ function TweetLinkTabContent({
   );
 }
 
-export function CreateJobModal({
+export const CreateJobModal = React.memo(function CreateJobModal({
   open,
   onClose,
   initialInput = "",
@@ -1141,4 +1141,4 @@ export function CreateJobModal({
       </div>
     </Modal>
   );
-}
+});

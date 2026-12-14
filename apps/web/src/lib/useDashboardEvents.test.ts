@@ -14,7 +14,9 @@ import {
   invalidateWorkbenchQueries,
   invalidateAfterReconnect,
   cancelScheduledTerminalRefresh,
+  cancelScheduledDeleteRefresh,
   TERMINAL_REFRESH_DEBOUNCE_MS,
+  DELETE_REFRESH_DEBOUNCE_MS,
   sameJob,
 } from "./useDashboardEvents";
 import {
@@ -609,5 +611,36 @@ describe("deleted jobs never resurrect on page 1", () => {
     const afterRemove = queryClient.getQueryData<JobsPage>([...jobsQueryRoot, 1, 20, "all", "all", ""]);
     expect(afterRemove?.items).toEqual([]);
     expect(mergeNewerJobs(afterRemove, makeJobsPage([]), queryClient).items).toEqual([]);
+    cancelScheduledDeleteRefresh(queryClient);
+  });
+
+  it("coalesces a burst of job.deleted events into a single debounced active refetch", async () => {
+    vi.useFakeTimers();
+    try {
+      const queryClient = new QueryClient();
+      queryClient.setQueryData([...jobsQueryRoot, 1, 20, "all", "all", ""], makeJobsPage([makeJob({ id: 1 }), makeJob({ id: 2 })]));
+      queryClient.setQueryData([...libraryDownloadsQueryRoot, "all"], { items: [] });
+      const refetchSpy = vi.spyOn(queryClient, "refetchQueries");
+
+      for (const id of [1, 2, 3, 4, 5]) {
+        applyDashboardEvent(queryClient, {
+          type: "job.deleted",
+          jobId: id,
+          meta: { stats: { total: 0, active: 0, completed: 0, failed: 0 }, failedTweetCount: 0 },
+        });
+      }
+
+      const activeRefetches = () =>
+        refetchSpy.mock.calls.filter(([filters]) => (filters as { type?: string })?.type === "active");
+
+      expect(isInvalidated(queryClient, [...jobsQueryRoot, 1, 20, "all", "all", ""])).toBe(true);
+      expect(isInvalidated(queryClient, [...libraryDownloadsQueryRoot, "all"])).toBe(true);
+      expect(activeRefetches()).toHaveLength(0);
+
+      await vi.advanceTimersByTimeAsync(DELETE_REFRESH_DEBOUNCE_MS);
+      expect(activeRefetches()).toHaveLength(5);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

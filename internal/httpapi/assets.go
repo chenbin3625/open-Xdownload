@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -74,6 +75,7 @@ func (s *Server) updateStorage(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
+	s.invalidateRootCache()
 	writeJSON(w, 200, d.Redacted())
 }
 
@@ -135,6 +137,30 @@ func (s *Server) serveAssetID(w http.ResponseWriter, r *http.Request, id string)
 	_ = s.serveAssetIDResult(w, r, id, true)
 }
 
+func (s *Server) getStorageVersionCached(ctx context.Context, version int64) (config.StorageDocument, error) {
+	s.storageVerMu.RLock()
+	if doc, ok := s.storageVersions[version]; ok {
+		s.storageVerMu.RUnlock()
+		return doc, nil
+	}
+	s.storageVerMu.RUnlock()
+
+	doc, err := s.store.GetStorageVersion(ctx, version)
+	if err != nil {
+		return config.StorageDocument{}, err
+	}
+	s.storageVerMu.Lock()
+	if s.storageVersions == nil {
+		s.storageVersions = make(map[int64]config.StorageDocument)
+	}
+	if len(s.storageVersions) >= 256 {
+		clear(s.storageVersions)
+	}
+	s.storageVersions[version] = doc
+	s.storageVerMu.Unlock()
+	return doc, nil
+}
+
 // serveAssetIDResult writes an asset response and reports whether bytes were
 // served. Download records can retain a legacy local path, so callers that
 // have a fallback must be able to try that path when the versioned asset is
@@ -153,7 +179,7 @@ func (s *Server) serveAssetIDResult(w http.ResponseWriter, r *http.Request, id s
 		}
 		return false
 	}
-	d, err := s.store.GetStorageVersion(r.Context(), a.PolicyVersion)
+	d, err := s.getStorageVersionCached(r.Context(), a.PolicyVersion)
 	if err != nil {
 		if writeErrors {
 			writeError(w, 500, err)

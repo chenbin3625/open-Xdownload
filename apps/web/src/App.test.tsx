@@ -356,4 +356,22 @@ describe("App 的 URL 状态", () => {
       errorSpy.mockRestore();
     }
   });
+
+  it("gates jobs and schedules queries by active section", async () => {
+    window.history.replaceState(null, "", "/gallery");
+    renderApp();
+    await screen.findByText("媒体归档库");
+
+    const galleryPaths = vi.mocked(fetch).mock.calls.map(([input]) => new URL(String(input), "http://localhost").pathname);
+    expect(galleryPaths).not.toContain("/api/jobs");
+    expect(galleryPaths).not.toContain("/api/archive-schedules");
+    expect(galleryPaths).toContain("/api/dashboard/meta");
+
+    goTo("/schedules");
+    await screen.findByRole("heading", { name: "自动归档计划" });
+    await waitFor(() => {
+      const paths = vi.mocked(fetch).mock.calls.map(([input]) => new URL(String(input), "http://localhost").pathname);
+      expect(paths).toContain("/api/archive-schedules");
+    });
+  });
 });

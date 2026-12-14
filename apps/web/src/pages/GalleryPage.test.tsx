@@ -1,11 +1,11 @@
 // @vitest-environment jsdom
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import React, { useState } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { TooltipProvider } from "../components/semi";
-import type { DownloadRecord } from "../lib/api";
+import { configQueryRoot, type DownloadRecord } from "../lib/api";
 import { defaultGalleryFilter, type GalleryRouteState } from "../lib/useRouteState";
 import { GalleryPage } from "./GalleryPage";
 
@@ -593,6 +593,9 @@ it("sets no-referrer on remote twimg card thumbnails, encodes tweetId links, and
   const img = await screen.findByRole("img", { name: "shared.jpg" });
   expect(img.getAttribute("referrerpolicy")).toBe("no-referrer");
   fireEvent.error(img);
+  expect(img.getAttribute("src")).toBe("/api/library/downloads/1/thumbnail");
+  expect(img.hasAttribute("referrerpolicy")).toBe(false);
+  fireEvent.error(img);
   expect(img.getAttribute("src")).toBe("/api/library/downloads/1/file");
   expect(img.hasAttribute("referrerpolicy")).toBe(false);
 
@@ -741,5 +744,39 @@ it("paginates and searches the By Account view and omits users list on subsequen
   await waitFor(() => {
     const searchCall = fetchMock.mock.calls.find(([req]) => String(req).includes("search=alice"));
     expect(searchCall).toBeTruthy();
+  });
+});
+
+it("buffers gallery search input locally and updates thumbnails reactively when offlineThumbnails changes", async () => {
+  vi.stubGlobal("fetch", vi.fn(async () => pagedResponse([{ ...records[0], previewUrl: "https://pbs.twimg.com/media/ABC.jpg" }])));
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const onFilterChange = vi.fn();
+  render(
+    <QueryClientProvider client={client}>
+      <TooltipProvider>
+        <GalleryPage filter={defaultGalleryFilter} onFilterChange={onFilterChange} />
+      </TooltipProvider>
+    </QueryClientProvider>,
+  );
+
+  const img = await screen.findByRole("img", { name: "shared.jpg" });
+  expect(img.getAttribute("src")).toContain("pbs.twimg.com");
+
+  // Reactive offlineThumbnails subscription switches img src immediately on cache update
+  act(() => {
+    client.setQueryData(configQueryRoot, { offlineThumbnails: true });
+  });
+  await waitFor(() => expect(img.getAttribute("src")).toBe("/api/library/downloads/1/thumbnail"));
+
+  // Typing rapidly into search buffers locally without firing onFilterChange per keystroke
+  const input = screen.getByRole("textbox", { name: "搜索文件名、推文 ID..." });
+  fireEvent.change(input, { target: { value: "a" } });
+  fireEvent.change(input, { target: { value: "ab" } });
+  fireEvent.change(input, { target: { value: "abc" } });
+  expect(onFilterChange).not.toHaveBeenCalled();
+
+  await waitFor(() => {
+    expect(onFilterChange).toHaveBeenCalledTimes(1);
+    expect(onFilterChange).toHaveBeenCalledWith({ search: "abc", page: 1 }, { replace: true });
   });
 });

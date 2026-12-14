@@ -10,6 +10,8 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/fstest"
 
@@ -691,5 +693,97 @@ func TestZeroByteIdentityFileIsServedAsEmpty200(t *testing.T) {
 	}
 	if res.Body.Len() != 0 {
 		t.Fatalf("zero-byte file body = %q", res.Body.String())
+	}
+}
+
+type countingFS struct {
+	base  http.FileSystem
+	opens atomic.Int64
+	gate  chan struct{}
+	once  sync.Once
+}
+
+func (f *countingFS) Open(name string) (http.File, error) {
+	f.opens.Add(1)
+	if f.gate != nil && name == "assets/app.js" {
+		<-f.gate
+	}
+	return f.base.Open(name)
+}
+
+func TestAssetCacheImmutableFastPathAndSingleflight(t *testing.T) {
+	cfs := &countingFS{base: testWebFS()}
+	cache := newAssetCacheWithMode(cfs, true)
+
+	first, ok := cache.get("assets/app.js")
+	if !ok || string(first.body("")) != jsBody {
+		t.Fatalf("initial immutable get failed: ok=%v", ok)
+	}
+	opensAfterWarm := cfs.opens.Load()
+	if opensAfterWarm == 0 {
+		t.Fatal("expected initial miss to open underlying FS")
+	}
+
+	// Subsequent hits must not touch the underlying FS at all.
+	for range 20 {
+		got, ok := cache.get("assets/app.js")
+		if !ok || got != first {
+			t.Fatalf("immutable cache hit mismatch: ok=%v", ok)
+		}
+	}
+	if after := cfs.opens.Load(); after != opensAfterWarm {
+		t.Fatalf("immutable cache hit performed %d extra Open calls, want 0", after-opensAfterWarm)
+	}
+
+	// Concurrent misses on the same key must coalesce via singleflight.
+	gate := make(chan struct{})
+	gatedFS := &countingFS{base: testWebFS(), gate: gate}
+	sfCache := newAssetCacheWithMode(gatedFS, true)
+	const workers = 12
+	var wg sync.WaitGroup
+	results := make([]*cachedAsset, workers)
+	for i := range workers {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			item, ok := sfCache.get("assets/app.js")
+			if !ok {
+				t.Errorf("worker %d got !ok", idx)
+				return
+			}
+			results[idx] = item
+		}(i)
+	}
+	close(gate)
+	wg.Wait()
+	for i := 1; i < workers; i++ {
+		if results[i] != results[0] {
+			t.Fatalf("worker %d got distinct cachedAsset instance", i)
+		}
+	}
+	// Each loadAsset reads "", ".gz", ".br" (3 opens total) — must not multiply by workers.
+	if opens := gatedFS.opens.Load(); opens > 3 {
+		t.Fatalf("concurrent misses opened FS %d times, want <= 3 (singleflight)", opens)
+	}
+}
+
+func TestServeInjectedHTMLPooledCompression(t *testing.T) {
+	handler := webAppHandlerWithMode(http.NotFoundHandler(), testWebFS(), func(_ *http.Request, html []byte) []byte {
+		return append(html, []byte(`<script type="application/json" id="app-bootstrap">`+strings.Repeat(`"x":1,`, 200)+`</script>`)...)
+	}, true)
+	for _, enc := range []string{"br", "gzip"} {
+		for range 4 {
+			req := httptest.NewRequest(http.MethodGet, "/", nil)
+			req.Header.Set("Accept-Encoding", enc)
+			res := httptest.NewRecorder()
+			handler.ServeHTTP(res, req)
+			if res.Code != http.StatusOK || res.Header().Get("Content-Encoding") != enc {
+				t.Fatalf("enc=%s code=%d got=%q", enc, res.Code, res.Header().Get("Content-Encoding"))
+			}
+			decoded := decodeBody(t, res.Body.Bytes(), enc)
+			if !strings.Contains(decoded, `id="app-bootstrap"`) {
+				t.Fatalf("enc=%s decoded missing bootstrap", enc)
+			}
+		}
 	}
 }

@@ -230,3 +230,14 @@ it("invalidates local-directories cache when reopening the local directory picke
   await user.click(browseBtn);
   expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ["local-directories"] });
 });
+
+it("fetches sample preview tweets lazily only when clicking preview", async () => {
+  vi.mocked(api).mockResolvedValue({ location: "/downloads/example.jpg" } as never);
+  const user = userEvent.setup();
+  renderStorage();
+  await screen.findByRole("button", { name: "展开默认规则" });
+  expect(getTweets).not.toHaveBeenCalled();
+
+  await user.click(screen.getByRole("button", { name: "图片原文件 预览实际路径" }));
+  await waitFor(() => expect(getTweets).toHaveBeenCalledTimes(1));
+});

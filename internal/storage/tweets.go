@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/chenbin3625/open-Xdownload/internal/config"
 	"github.com/chenbin3625/open-Xdownload/internal/downloader"
@@ -317,7 +318,7 @@ CREATE TABLE IF NOT EXISTS tweet_jobs (
  body_status TEXT NOT NULL DEFAULT 'archived', media_status TEXT NOT NULL DEFAULT 'pending',
  media_error TEXT NOT NULL DEFAULT '', PRIMARY KEY(tweet_id,job_id)
 );
-CREATE INDEX IF NOT EXISTS idx_tweet_jobs_job ON tweet_jobs(job_id);
+DROP INDEX IF EXISTS idx_tweet_jobs_job;
 CREATE TABLE IF NOT EXISTS archive_media (
  id TEXT PRIMARY KEY, media_type TEXT NOT NULL, source_url TEXT NOT NULL, payload TEXT NOT NULL
 );
@@ -357,7 +358,7 @@ CREATE TABLE IF NOT EXISTS tweet_sync (
 	if _, err := tx.Exec(`
 CREATE INDEX IF NOT EXISTS idx_tweets_conversation ON tweets(conversation_id, published_at ASC, id ASC);
 CREATE INDEX IF NOT EXISTS idx_tweets_starred ON tweets(starred, published_at DESC);
-CREATE INDEX IF NOT EXISTS idx_tweets_likes ON tweets(like_count DESC, id DESC);
+DROP INDEX IF EXISTS idx_tweets_likes;
 CREATE INDEX IF NOT EXISTS idx_tweets_legacy_published_at ON tweets(id)
 	WHERE published_at <> '' AND (length(published_at) <> 30 OR substr(published_at, 11, 1) <> 'T' OR substr(published_at, 30, 1) <> 'Z');
 CREATE INDEX IF NOT EXISTS idx_tweets_legacy_updated_at ON tweets(id)
@@ -372,7 +373,7 @@ CREATE INDEX IF NOT EXISTS idx_tweet_relations_rel_tweet ON tweet_relations(rela
 CREATE INDEX IF NOT EXISTS idx_archive_media_type_id ON archive_media(media_type, id);
 CREATE INDEX IF NOT EXISTS idx_tweet_media_media_tweet ON tweet_media(media_id, tweet_id);
 CREATE INDEX IF NOT EXISTS idx_tweet_jobs_job_tweet ON tweet_jobs(job_id, tweet_id);
-CREATE VIRTUAL TABLE IF NOT EXISTS tweets_fts USING fts5(tweet_id UNINDEXED, screen_name, author_name, body, alt_texts, tokenize='unicode61');
+CREATE VIRTUAL TABLE IF NOT EXISTS tweets_fts USING fts5(tweet_id UNINDEXED, screen_name, author_name, body, alt_texts, tokenize='trigram');
 `); err != nil {
 		return err
 	}
@@ -384,9 +385,50 @@ func (s *Store) backfillTweetsFTS(exec migrationExecutor) error {
 		return err
 	}
 	_, err := exec.Exec(`
-INSERT INTO tweets_fts(tweet_id, screen_name, author_name, body, alt_texts)
-SELECT id, screen_name, author_name, body, alt_texts FROM tweets`)
+INSERT INTO tweets_fts(rowid, tweet_id, screen_name, author_name, body, alt_texts)
+SELECT rowid, id, screen_name, author_name, body, alt_texts FROM tweets`)
 	return err
+}
+
+// rebuildTweetsFTSTrigramRowid 一次性把历史库的 tweets_fts 从 unicode61 或错位 rowid
+// 升级为 tokenize='trigram' 且 rowid 与 tweets.rowid 严格对齐的全量索引。
+func (s *Store) rebuildTweetsFTSTrigramRowid(exec migrationExecutor) error {
+	var tableSQL string
+	err := exec.Get(&tableSQL, `SELECT sql FROM sqlite_master WHERE type='table' AND name='tweets_fts'`)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	needsRecreate := !strings.Contains(strings.ToLower(tableSQL), "trigram")
+	if needsRecreate {
+		if _, err := exec.Exec(`DROP TABLE IF EXISTS tweets_fts`); err != nil {
+			return err
+		}
+		if _, err := exec.Exec(`CREATE VIRTUAL TABLE tweets_fts USING fts5(tweet_id UNINDEXED, screen_name, author_name, body, alt_texts, tokenize='trigram')`); err != nil {
+			return err
+		}
+		return s.backfillTweetsFTS(exec)
+	}
+	var tweetCount, ftsCount int
+	if err := exec.Get(&tweetCount, `SELECT COUNT(*) FROM tweets`); err != nil {
+		return err
+	}
+	if err := exec.Get(&ftsCount, `SELECT COUNT(*) FROM tweets_fts`); err != nil {
+		return err
+	}
+	if tweetCount != ftsCount {
+		return s.backfillTweetsFTS(exec)
+	}
+	if tweetCount == 0 {
+		return nil
+	}
+	var misaligned bool
+	if err := exec.Get(&misaligned, `SELECT EXISTS(SELECT 1 FROM tweets t WHERE NOT EXISTS (SELECT 1 FROM tweets_fts f WHERE f.rowid = t.rowid AND f.tweet_id = t.id))`); err != nil {
+		return err
+	}
+	if misaligned {
+		return s.backfillTweetsFTS(exec)
+	}
+	return nil
 }
 
 func collectTweetAltTexts(tweet parser.TweetData) string {
@@ -502,7 +544,9 @@ func archiveTweetTx(ctx context.Context, tx *sqlx.Tx, jobID int64, tweet parser.
 		}
 		altTexts := collectTweetAltTexts(tweet)
 		convID := strings.TrimSpace(tweet.ConversationID)
-		_, err = tx.ExecContext(ctx, `INSERT INTO tweets(id,author_id,screen_name,author_name,body,published_at,payload,archived_at,updated_at,like_count,retweet_count,reply_count,bookmark_count,view_count,conversation_id,alt_texts)
+		var rowID int64
+		var storedAltTexts string
+		err = tx.QueryRowxContext(ctx, `INSERT INTO tweets(id,author_id,screen_name,author_name,body,published_at,payload,archived_at,updated_at,like_count,retweet_count,reply_count,bookmark_count,view_count,conversation_id,alt_texts)
 VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET author_id=excluded.author_id,screen_name=excluded.screen_name,
 author_name=excluded.author_name,body=excluded.body,published_at=excluded.published_at,payload=excluded.payload,updated_at=excluded.updated_at,
 like_count=CASE WHEN excluded.like_count>0 THEN excluded.like_count ELSE tweets.like_count END,
@@ -511,9 +555,10 @@ reply_count=CASE WHEN excluded.reply_count>0 THEN excluded.reply_count ELSE twee
 bookmark_count=CASE WHEN excluded.bookmark_count>0 THEN excluded.bookmark_count ELSE tweets.bookmark_count END,
 view_count=CASE WHEN excluded.view_count>0 THEN excluded.view_count ELSE tweets.view_count END,
 conversation_id=CASE WHEN excluded.conversation_id<>'' THEN excluded.conversation_id ELSE tweets.conversation_id END,
-alt_texts=CASE WHEN excluded.alt_texts<>'' THEN excluded.alt_texts ELSE tweets.alt_texts END`,
+alt_texts=CASE WHEN excluded.alt_texts<>'' THEN excluded.alt_texts ELSE tweets.alt_texts END
+RETURNING rowid, alt_texts`,
 			tweet.ID, tweet.Author.ID, tweet.Author.ScreenName, tweet.Author.Name, tweet.Text, publishedAt, string(payload), now, updatedAt,
-			likeCount, retweetCount, replyCount, bookmarkCount, viewCount, convID, altTexts)
+			likeCount, retweetCount, replyCount, bookmarkCount, viewCount, convID, altTexts).Scan(&rowID, &storedAltTexts)
 		if err != nil {
 			return err
 		}
@@ -525,11 +570,11 @@ alt_texts=CASE WHEN excluded.alt_texts<>'' THEN excluded.alt_texts ELSE tweets.a
 				authorName: tweet.Author.Name,
 			})
 		}
-		if _, err = tx.ExecContext(ctx, `DELETE FROM tweets_fts WHERE tweet_id=?`, tweet.ID); err != nil {
+		if _, err = tx.ExecContext(ctx, `DELETE FROM tweets_fts WHERE rowid=?`, rowID); err != nil {
 			return err
 		}
-		if _, err = tx.ExecContext(ctx, `INSERT INTO tweets_fts(tweet_id,screen_name,author_name,body,alt_texts) VALUES(?,?,?,?,?)`,
-			tweet.ID, tweet.Author.ScreenName, tweet.Author.Name, tweet.Text, altTexts); err != nil {
+		if _, err = tx.ExecContext(ctx, `INSERT INTO tweets_fts(rowid,tweet_id,screen_name,author_name,body,alt_texts) VALUES(?,?,?,?,?,?)`,
+			rowID, tweet.ID, tweet.Author.ScreenName, tweet.Author.Name, tweet.Text, storedAltTexts); err != nil {
 			return err
 		}
 	}
@@ -590,6 +635,96 @@ ON CONFLICT(tweet_id,job_id) DO UPDATE SET
 	return nil
 }
 
+// ArchiveTweetBatchItem 描述一页时间线推文在下载前需批量落盘的条目。
+type ArchiveTweetBatchItem struct {
+	Tweet       parser.TweetData
+	BodyStatus  string
+	MediaStatus string
+}
+
+// PrepareArchiveTweetsBatch 在单个写事务内批量写入一页推文的 media_context 与推文正文/索引，
+// 将每页 2*N 次独立写事务合并为 1 次。
+func (s *Store) PrepareArchiveTweetsBatch(ctx context.Context, jobID int64, items []ArchiveTweetBatchItem) error {
+	if len(items) == 0 {
+		return nil
+	}
+	tx, err := s.db.BeginTxx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	summary := &archivedTweetSummary{}
+	for _, item := range items {
+		if len(item.Tweet.Media) > 0 {
+			data, err := json.Marshal(item.Tweet)
+			if err != nil {
+				return err
+			}
+			for i, media := range item.Tweet.Media {
+				key := downloader.MediaIdentity(parser.MediaDownloadURL(media))
+				if key == "" {
+					continue
+				}
+				if _, err := tx.ExecContext(ctx, `INSERT INTO media_context VALUES(?,?,?,?) ON CONFLICT(media_key) DO UPDATE SET tweet_id=excluded.tweet_id,payload=excluded.payload,position=excluded.position`, key, item.Tweet.ID, string(data), i); err != nil {
+					return err
+				}
+			}
+		}
+		if err := archiveTweetTx(ctx, tx, jobID, item.Tweet, item.BodyStatus, item.MediaStatus, item.MediaStatus, item.Tweet.Media, map[string]struct{}{}, false, summary); err != nil {
+			return err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	s.noteArchivedTweetAuthors(ctx, summary.authors)
+	if len(summary.ids) > 0 && s.anyTweetHasDownload(ctx, summary.ids) {
+		s.markLibraryDownloadsCacheStale()
+	}
+	return nil
+}
+
+// TweetMediaResultItem 描述单条推文在下载完成后的状态汇总与失败队列清理标记。
+type TweetMediaResultItem struct {
+	Tweet       parser.TweetData
+	Status      string
+	Message     string
+	ClearFailed bool
+}
+
+// FinalizeTweetMediaResultsBatch 在单个写事务内批量提交推文媒体状态与失败推文清理。
+func (s *Store) FinalizeTweetMediaResultsBatch(ctx context.Context, jobID int64, items []TweetMediaResultItem) error {
+	if len(items) == 0 {
+		return nil
+	}
+	tx, err := s.db.BeginTxx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var clearIDs []string
+	for i := range items {
+		item := &items[i]
+		if err := setTweetMediaResultWithTweetTx(ctx, tx, jobID, item.Tweet.ID, item.Status, item.Message, &item.Tweet); err != nil {
+			return err
+		}
+		if item.ClearFailed && item.Tweet.ID != "" {
+			clearIDs = append(clearIDs, item.Tweet.ID)
+		}
+	}
+	for start := 0; start < len(clearIDs); start += deleteChunkSize {
+		chunk := clearIDs[start:min(start+deleteChunkSize, len(clearIDs))]
+		args := make([]any, len(chunk))
+		for i, id := range chunk {
+			args[i] = id
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM failed_tweets WHERE tweet_id IN (`+sqlPlaceholders(len(chunk))+`)`, args...); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
 func (s *Store) SetTweetMediaResult(ctx context.Context, jobID int64, tweetID, status, message string) error {
 	tx, err := s.db.BeginTxx(ctx, nil)
 	if err != nil {
@@ -603,20 +738,38 @@ func (s *Store) SetTweetMediaResult(ctx context.Context, jobID int64, tweetID, s
 }
 
 func setTweetMediaResultTx(ctx context.Context, tx *sqlx.Tx, jobID int64, tweetID, status, message string) error {
+	return setTweetMediaResultWithTweetTx(ctx, tx, jobID, tweetID, status, message, nil)
+}
+
+func setTweetMediaResultWithTweetTx(ctx context.Context, tx *sqlx.Tx, jobID int64, tweetID, status, message string, tweetHint *parser.TweetData) error {
 	_, err := tx.ExecContext(ctx, `UPDATE tweet_jobs SET media_status=?,media_error=? WHERE tweet_id=? AND job_id=?`, status, message, tweetID, jobID)
 	if err != nil {
 		return err
 	}
-	var payload string
-	if err := tx.GetContext(ctx, &payload, `SELECT payload FROM tweets WHERE id=?`, tweetID); err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
+	var tweet parser.TweetData
+	if tweetHint != nil {
+		if len(tweetHint.Related) == 0 {
 			return nil
 		}
-		return err
-	}
-	var tweet parser.TweetData
-	if err := json.Unmarshal([]byte(payload), &tweet); err != nil {
-		return err
+		tweet = *tweetHint
+	} else {
+		// 仅当 payload 含 "related" 时才回传并反序列化 JSON，避免绝大多数无关联推文做无效读取与解析。
+		var payload string
+		if err := tx.GetContext(ctx, &payload, `SELECT CASE WHEN instr(payload, '"related"') > 0 THEN payload ELSE '' END FROM tweets WHERE id=?`, tweetID); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return nil
+			}
+			return err
+		}
+		if payload == "" {
+			return nil
+		}
+		if err := json.Unmarshal([]byte(payload), &tweet); err != nil {
+			return err
+		}
+		if len(tweet.Related) == 0 {
+			return nil
+		}
 	}
 	visited := map[string]struct{}{tweetID: {}}
 	var updateRelated func(parser.TweetData) error
@@ -688,6 +841,9 @@ func setTweetMediaResultTx(ctx context.Context, tx *sqlx.Tx, jobID int64, tweetI
 // downloaded file and its versioned assets. Nested media is flattened for the
 // download loop, but each related tweet must still work when opened on its own.
 func (s *Store) LinkRelatedTweetMedia(ctx context.Context, jobID int64, tweet parser.TweetData, media parser.Media) error {
+	if len(tweet.Related) == 0 {
+		return nil
+	}
 	mediaURL := downloader.NormalizeMediaURL(parser.MediaDownloadURL(media))
 	tx, err := s.db.BeginTxx(ctx, nil)
 	if err != nil {
@@ -912,22 +1068,31 @@ SELECT
 	return hydrateArchivedTweetRow(row, jobIDs, bodyStatus, mediaStatus, mediaError, downloads, tagsByTweet[id])
 }
 
-// buildFTS5Query 将用户输入转为安全的 FTS5 MATCH 表达式：每词用双引号包裹并启用前缀匹配，
-// 避免 FTS5 特殊操作符（如 OR/NOT/:/-/"）造成语法错误。
-func buildFTS5Query(search string) string {
+// splitTweetSearchTokens 将搜索词拆分为 FTS5 trigram 查询（所有 >=3 个字符的词项）
+// 与需回退到 instr 匹配的短词项（<3 个字符，trigram 无法索引）。
+func splitTweetSearchTokens(search string) (string, []string) {
 	fields := strings.Fields(strings.TrimSpace(search))
 	if len(fields) == 0 {
-		return ""
+		return "", nil
 	}
-	parts := make([]string, 0, len(fields))
+	ftsParts := make([]string, 0, len(fields))
+	var shortTokens []string
 	for _, field := range fields {
-		clean := strings.ReplaceAll(field, `"`, `""`)
-		if clean == "" {
-			continue
+		if utf8.RuneCountInString(field) >= 3 {
+			clean := strings.ReplaceAll(field, `"`, `""`)
+			ftsParts = append(ftsParts, `"`+clean+`"`)
+		} else {
+			shortTokens = append(shortTokens, field)
 		}
-		parts = append(parts, `"`+clean+`"*`)
 	}
-	return strings.Join(parts, " AND ")
+	return strings.Join(ftsParts, " AND "), shortTokens
+}
+
+// buildFTS5Query 将用户输入转为安全的 FTS5 trigram MATCH 表达式，
+// 避免 FTS5 特殊操作符（如 OR/NOT/:/-/"）造成语法错误。
+func buildFTS5Query(search string) string {
+	q, _ := splitTweetSearchTokens(search)
+	return q
 }
 
 // ListConversationTweets 返回与指定 tweetID 属于同一对话串（conversation_id）的所有已归档推文，
@@ -1148,13 +1313,14 @@ func (s *Store) buildTweetWhere(ctx context.Context, f TweetFilter) (string, []a
 	where := []string{"1=1"}
 	args := []any{}
 	if search := strings.TrimSpace(f.Search); search != "" {
-		ftsQuery := buildFTS5Query(search)
+		ftsQuery, shortTokens := splitTweetSearchTokens(search)
 		if ftsQuery != "" {
-			where = append(where, `(t.id IN (SELECT tweet_id FROM tweets_fts WHERE tweets_fts MATCH ?) OR instr(lower(t.body),lower(?))>0 OR instr(lower(t.alt_texts),lower(?))>0)`)
-			args = append(args, ftsQuery, search, search)
-		} else {
-			where = append(where, `(instr(lower(t.body),lower(?))>0 OR instr(lower(t.alt_texts),lower(?))>0)`)
-			args = append(args, search, search)
+			where = append(where, `t.rowid IN (SELECT rowid FROM tweets_fts WHERE tweets_fts MATCH ?)`)
+			args = append(args, ftsQuery)
+		}
+		for _, tok := range shortTokens {
+			where = append(where, `(instr(lower(t.body),lower(?))>0 OR instr(lower(t.alt_texts),lower(?))>0 OR instr(lower(t.screen_name),lower(?))>0 OR instr(lower(t.author_name),lower(?))>0)`)
+			args = append(args, tok, tok, tok, tok)
 		}
 	}
 	for _, condition := range []struct{ value, sql string }{

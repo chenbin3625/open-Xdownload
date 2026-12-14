@@ -67,7 +67,7 @@ import { Drawer, Tooltip, Popconfirm } from "../components/semi/overlays";
 import { Alert, Empty, LoadingOverlay, Spinner } from "../components/semi/feedback";
 import { Pagination, Avatar, Tag, type Tone } from "../components/semi/data";
 import { Table, type TableColumn } from "../components/semi/table";
-import { Tabs } from "../components/semi/controls";
+import { Tabs } from "../components/semi/tabs";
 import { toast } from "../components/semi/toast";
 import { cn } from "../lib/cn";
 
@@ -158,6 +158,30 @@ function getJobStatusPresentation(status: Job["status"]) {
 }
 
 const pinFailedRetryStorageKey = "open_xdownload_pin_failed_retry";
+const BULK_DELETE_CONCURRENCY = 5;
+
+async function runWithConcurrency<T, R>(
+  items: T[],
+  limit: number,
+  worker: (item: T) => Promise<R>,
+): Promise<PromiseSettledResult<R>[]> {
+  const results = new Array<PromiseSettledResult<R>>(items.length);
+  let nextIndex = 0;
+  const workerCount = Math.min(Math.max(1, limit), items.length);
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (nextIndex < items.length) {
+        const currentIndex = nextIndex++;
+        try {
+          results[currentIndex] = { status: "fulfilled", value: await worker(items[currentIndex]) };
+        } catch (reason) {
+          results[currentIndex] = { status: "rejected", reason };
+        }
+      }
+    }),
+  );
+  return results;
+}
 
 function readPinFailedRetryPreference(): boolean {
   try {
@@ -388,9 +412,11 @@ export const TaskCenterPage = React.memo(function TaskCenterPage({
     setCancelingJobIds(new Set(cancelingIdsRef.current));
   }, []);
 
-  const markRemoving = useCallback((id: number, active: boolean) => {
-    if (active) removingIdsRef.current.add(id);
-    else removingIdsRef.current.delete(id);
+  const markRemoving = useCallback((ids: number[], active: boolean) => {
+    ids.forEach(id => {
+      if (active) removingIdsRef.current.add(id);
+      else removingIdsRef.current.delete(id);
+    });
     setRemovingJobIds(new Set(removingIdsRef.current));
   }, []);
 
@@ -489,7 +515,7 @@ export const TaskCenterPage = React.memo(function TaskCenterPage({
 
   const bulkDelete = useMutation({
     mutationFn: async (ids: number[]) => {
-      const results = await Promise.allSettled(ids.map(async (id) => ({ id, result: await deleteJob(id) })));
+      const results = await runWithConcurrency(ids, BULK_DELETE_CONCURRENCY, async (id) => ({ id, result: await deleteJob(id) }));
       const succeeded: number[] = [];
       const errors: string[] = [];
       for (const result of results) {
@@ -523,7 +549,7 @@ export const TaskCenterPage = React.memo(function TaskCenterPage({
     },
     onError: notifyError(t("批量删除失败")),
     onSettled: (_data, _error, ids) => {
-      ids.forEach(id => markRemoving(id, false));
+      markRemoving(ids, false);
       void invalidateWorkbenchQueries(queryClient);
     },
   });
@@ -546,7 +572,7 @@ export const TaskCenterPage = React.memo(function TaskCenterPage({
     },
     onError: notifyError(t("删除失败")),
     onSettled: (_data, _error, deletedId) => {
-      markRemoving(deletedId, false);
+      markRemoving([deletedId], false);
     },
   });
 
@@ -570,7 +596,7 @@ export const TaskCenterPage = React.memo(function TaskCenterPage({
 
   const handleRemoveJob = useCallback((id: number) => {
     if (tableLoadingRef.current || removingIdsRef.current.has(id) || cancelingIdsRef.current.has(id)) return;
-    markRemoving(id, true);
+    markRemoving([id], true);
     removeJob.mutate(id);
   }, [markRemoving, removeJob.mutate]);
 
@@ -591,7 +617,7 @@ export const TaskCenterPage = React.memo(function TaskCenterPage({
     if (tableLoadingRef.current) return;
     const eligible = ids.filter(id => !removingIdsRef.current.has(id) && !cancelingIdsRef.current.has(id));
     if (eligible.length === 0) return;
-    eligible.forEach(id => markRemoving(id, true));
+    markRemoving(eligible, true);
     bulkDelete.mutate(eligible);
   }, [bulkDelete.mutate, markRemoving]);
 
@@ -653,66 +679,7 @@ export const TaskCenterPage = React.memo(function TaskCenterPage({
 
   // 把 mutation 的瞬时状态收敛成标量，列定义不必随 useMutation 返回的新对象每次重建。
   const retryPendingId = retry.isPending ? retry.variables : undefined;
-
-  const renderJobActions = useCallback((record: Job, includeDetails = false) => {
-    const isCanceling = cancelingJobIds.has(record.id);
-    const isRemoving = removingJobIds.has(record.id);
-    const isRowMutating = isCanceling || isRemoving;
-    return (
-      <div className="flex items-center justify-end gap-1.5">
-        {includeDetails && (
-          <Button
-            theme="borderless"
-            type="tertiary"
-            icon={<FolderCheck className="size-4" />}
-            aria-label={t("查看任务详情")}
-            onClick={() => openJobDetails(record.id)}
-          >
-            {t("详情")}
-          </Button>
-        )}
-        {cancelableStatuses.includes(record.status) && (
-          <Button
-            type="danger"
-            loading={isCanceling}
-            disabled={tableLoading || isRowMutating}
-            aria-busy={isCanceling}
-            onClick={() => handleCancelJob(record.id)}
-          >
-            {t("取消")}</Button>
-        )}
-        {retryableStatuses.includes(record.status) && (
-          <Button
-            type="tertiary"
-            loading={retryPendingId === record.id}
-            aria-busy={retryPendingId === record.id}
-            disabled={tableLoading || retryPendingId !== undefined || isRowMutating}
-            onClick={() => retry.mutate(record.id)}
-          >
-            {t("重试")}</Button>
-        )}
-        {isJobTerminal(record.status) && (
-          <Popconfirm
-            title={t("删除任务")}
-            description={t("确定删除任务 #JOB-{{value0}}？该任务的下载索引会一并移除，磁盘上的媒体文件不受影响。", { value0: record.id })}
-            okText={t("删除")}
-            cancelText={t("取消")}
-            onConfirm={() => handleRemoveJob(record.id)}
-          >
-            <Button
-              theme="borderless"
-              type="danger"
-              icon={<Trash2 className="size-4 text-danger" />}
-              loading={isRemoving}
-              disabled={tableLoading || isRowMutating}
-              aria-busy={isRemoving}
-              aria-label={t("删除任务")}
-            />
-          </Popconfirm>
-        )}
-      </div>
-    );
-  }, [cancelingJobIds, handleCancelJob, handleRemoveJob, openJobDetails, removingJobIds, retry.mutate, retryPendingId, tableLoading]);
+  const handleRetryJob = useCallback((id: number) => retry.mutate(id), [retry.mutate]);
 
   const columns = useMemo<TableColumn<Job>[]>(() => [
     {
@@ -728,11 +695,11 @@ export const TaskCenterPage = React.memo(function TaskCenterPage({
       ),
       width: 42,
       render: record => (
-        <Checkbox
-          aria-label={t("选择任务 #{{value0}}", { value0: record.id })}
+        <JobSelectCell
+          id={record.id}
           checked={selectedJobIds.has(record.id)}
           disabled={tableLoading}
-          onChange={event => toggleSelected(record.id, event.target.checked === true)}
+          onToggle={toggleSelected}
         />
       ),
     },
@@ -765,9 +732,24 @@ export const TaskCenterPage = React.memo(function TaskCenterPage({
       /* 详情 + 取消/重试 + 删除，四枚 32px 控件在 148px 里会溢出。 */
       width: 212,
       align: "right",
-      render: record => renderJobActions(record, true),
+      render: record => (
+        <JobActionCell
+          id={record.id}
+          status={record.status}
+          includeDetails
+          isCanceling={cancelingJobIds.has(record.id)}
+          isRemoving={removingJobIds.has(record.id)}
+          isRetrying={retryPendingId === record.id}
+          retryDisabled={retryPendingId !== undefined}
+          tableLoading={tableLoading}
+          onOpenDetails={openJobDetails}
+          onCancel={handleCancelJob}
+          onRetry={handleRetryJob}
+          onRemove={handleRemoveJob}
+        />
+      ),
     },
-  ], [allVisibleSelected, filteredJobs.length, i18n.resolvedLanguage, openJobDetails, pinFailedRetry, renderJobActions, selectedJobIds, selectedJobs.length, tableLoading, toggleAllVisible, toggleSelected]);
+  ], [allVisibleSelected, cancelingJobIds, filteredJobs.length, handleCancelJob, handleRemoveJob, handleRetryJob, i18n.resolvedLanguage, openJobDetails, pinFailedRetry, removingJobIds, retryPendingId, selectedJobIds, selectedJobs.length, tableLoading, toggleAllVisible, toggleSelected]);
 
   const summaryLabel = hasActiveFilter
     ? serverFiltering
@@ -1147,8 +1129,14 @@ export const TaskCenterPage = React.memo(function TaskCenterPage({
                     pinned={pinFailedRetry && job.kind === "failed_retry"}
                     selected={selectedJobIds.has(job.id)}
                     selectionDisabled={tableLoading}
+                    isCanceling={cancelingJobIds.has(job.id)}
+                    isRemoving={removingJobIds.has(job.id)}
+                    isRetrying={retryPendingId === job.id}
+                    retryDisabled={retryPendingId !== undefined}
                     onSelect={toggleSelected}
-                    renderActions={renderJobActions}
+                    onCancel={handleCancelJob}
+                    onRetry={handleRetryJob}
+                    onRemove={handleRemoveJob}
                     onOpenDetails={openJobDetails}
                   />
                 ))}
@@ -1183,6 +1171,113 @@ export const TaskCenterPage = React.memo(function TaskCenterPage({
 
 // 每个单元格自己 useTranslation()：语言切换会通过 context 触发重渲染，
 // React.memo 只拦住"任务对象没变"的普通列表刷新。
+const JobSelectCell = React.memo(function JobSelectCell({
+  id,
+  checked,
+  disabled,
+  onToggle,
+}: {
+  id: number;
+  checked: boolean;
+  disabled: boolean;
+  onToggle: (id: number, checked: boolean) => void;
+}) {
+  useTranslation();
+  return (
+    <Checkbox
+      aria-label={t("选择任务 #{{value0}}", { value0: id })}
+      checked={checked}
+      disabled={disabled}
+      onChange={event => onToggle(id, event.target.checked === true)}
+    />
+  );
+});
+
+const JobActionCell = React.memo(function JobActionCell({
+  id,
+  status,
+  includeDetails = false,
+  isCanceling,
+  isRemoving,
+  isRetrying,
+  retryDisabled,
+  tableLoading,
+  onOpenDetails,
+  onCancel,
+  onRetry,
+  onRemove,
+}: {
+  id: number;
+  status: Job["status"];
+  includeDetails?: boolean;
+  isCanceling: boolean;
+  isRemoving: boolean;
+  isRetrying: boolean;
+  retryDisabled: boolean;
+  tableLoading: boolean;
+  onOpenDetails: (id: number) => void;
+  onCancel: (id: number) => void;
+  onRetry: (id: number) => void;
+  onRemove: (id: number) => void;
+}) {
+  useTranslation();
+  const isRowMutating = isCanceling || isRemoving;
+  return (
+    <div className="flex items-center justify-end gap-1.5">
+      {includeDetails && (
+        <Button
+          theme="borderless"
+          type="tertiary"
+          icon={<FolderCheck className="size-4" />}
+          aria-label={t("查看任务详情")}
+          onClick={() => onOpenDetails(id)}
+        >
+          {t("详情")}
+        </Button>
+      )}
+      {cancelableStatuses.includes(status) && (
+        <Button
+          type="danger"
+          loading={isCanceling}
+          disabled={tableLoading || isRowMutating}
+          aria-busy={isCanceling}
+          onClick={() => onCancel(id)}
+        >
+          {t("取消")}</Button>
+      )}
+      {retryableStatuses.includes(status) && (
+        <Button
+          type="tertiary"
+          loading={isRetrying}
+          aria-busy={isRetrying}
+          disabled={tableLoading || retryDisabled || isRowMutating}
+          onClick={() => onRetry(id)}
+        >
+          {t("重试")}</Button>
+      )}
+      {isJobTerminal(status) && (
+        <Popconfirm
+          title={t("删除任务")}
+          description={t("确定删除任务 #JOB-{{value0}}？该任务的下载索引会一并移除，磁盘上的媒体文件不受影响。", { value0: id })}
+          okText={t("删除")}
+          cancelText={t("取消")}
+          onConfirm={() => onRemove(id)}
+        >
+          <Button
+            theme="borderless"
+            type="danger"
+            icon={<Trash2 className="size-4 text-danger" />}
+            loading={isRemoving}
+            disabled={tableLoading || isRowMutating}
+            aria-busy={isRemoving}
+            aria-label={t("删除任务")}
+          />
+        </Popconfirm>
+      )}
+    </div>
+  );
+});
+
 const JobTitleCell = React.memo(function JobTitleCell({ job, pinned = false, onOpenDetails }: { job: Job; pinned?: boolean; onOpenDetails: (id: number) => void }) {
   useTranslation();
   return (
@@ -1251,16 +1346,28 @@ const MobileJobCard = React.memo(function MobileJobCard({
   pinned = false,
   selected,
   selectionDisabled,
+  isCanceling,
+  isRemoving,
+  isRetrying,
+  retryDisabled,
   onSelect,
-  renderActions,
+  onCancel,
+  onRetry,
+  onRemove,
   onOpenDetails,
 }: {
   job: Job;
   pinned?: boolean;
   selected: boolean;
   selectionDisabled: boolean;
+  isCanceling: boolean;
+  isRemoving: boolean;
+  isRetrying: boolean;
+  retryDisabled: boolean;
   onSelect: (id: number, checked: boolean) => void;
-  renderActions: (job: Job, includeDetails?: boolean) => React.ReactNode;
+  onCancel: (id: number) => void;
+  onRetry: (id: number) => void;
+  onRemove: (id: number) => void;
   onOpenDetails: (id: number) => void;
 }) {
   useTranslation();
@@ -1298,7 +1405,19 @@ const MobileJobCard = React.memo(function MobileJobCard({
           >
             {t("查看详情")}
           </Button>
-          {renderActions(job)}
+          <JobActionCell
+            id={job.id}
+            status={job.status}
+            isCanceling={isCanceling}
+            isRemoving={isRemoving}
+            isRetrying={isRetrying}
+            retryDisabled={retryDisabled}
+            tableLoading={selectionDisabled}
+            onOpenDetails={onOpenDetails}
+            onCancel={onCancel}
+            onRetry={onRetry}
+            onRemove={onRemove}
+          />
         </div>
       </div>
     </li>

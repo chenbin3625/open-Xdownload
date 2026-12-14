@@ -10,9 +10,12 @@ import { Field, Input, PasswordInput, Select, Switch } from "../semi/controls";
 import { Modal, Popconfirm, Tooltip } from "../semi/overlays";
 import { Tag } from "../semi/data";
 import { toast } from "../semi/toast";
-import { LocalDirectoryPicker } from "./LocalDirectoryPicker";
 import { FilenameStrategy } from "./FilenameStrategy";
 import { copyToClipboard } from "../common/CommonUI";
+
+const LocalDirectoryPicker = React.lazy(() =>
+  import("./LocalDirectoryPicker").then((module) => ({ default: module.LocalDirectoryPicker })),
+);
 
 const kinds: AssetKind[] = ["image", "video"];
 
@@ -29,11 +32,23 @@ function directoryOptions() {
   ];
 }
 
-function StoragePathPreview({ document, kind, tweet: sample }: { document: StorageDocument; kind: AssetKind; tweet?: TweetData }) {
+function StoragePathPreview({ document, kind }: { document: StorageDocument; kind: AssetKind }) {
+  const client = useQueryClient();
   const [location, setLocation] = useState("");
   const current = useRef(document); current.current = document;
   useEffect(() => setLocation(""), [document]);
   const preview = useMutation({ mutationFn: async (submitted: StorageDocument) => {
+    let sample: TweetData | undefined;
+    try {
+      const page = await client.fetchQuery({
+        queryKey: ["storage-preview-tweets"],
+        queryFn: ({ signal }) => getTweets(new URLSearchParams({ pageSize: "1" }), signal),
+        staleTime: 60_000,
+      });
+      sample = page?.items?.[0];
+    } catch {
+      sample = undefined;
+    }
     const tweet = sample ?? { id: "2120206875581186293", text: t("归档预览"), createdAt: "2026-11-10T12:00:00Z", author: { id: "44196397", name: "Author", screenName: "author" }, media: [] };
     const video = kind === "video";
     const index = tweet.media.findIndex(media => video ? media.type !== "photo" : media.type === "photo");
@@ -58,11 +73,6 @@ export function StorageManagement() {
   const [targetsModalOpen, setTargetsModalOpen] = useState(false);
   const [editingTarget, setEditingTarget] = useState<StorageTarget | null>(null);
   const [isNewTarget, setIsNewTarget] = useState(false);
-  const tweets = useQuery({
-    queryKey: ["storage-preview-tweets"],
-    queryFn: ({ signal }) => getTweets(new URLSearchParams({ pageSize: "1" }), signal),
-    staleTime: 60_000,
-  });
   useEffect(() => { if (query.data && !dirty) setDraft(query.data); }, [query.data, dirty]);
   useEffect(() => {
     if (!dirty) return;
@@ -135,11 +145,11 @@ export function StorageManagement() {
         <span className="storage-media-name">{t(`storage.kind.${kind}`)}</span>
         <div className="storage-media-mode"><Switch checked={Boolean(draft.rules[kind])} ariaLabel={`${t(`storage.kind.${kind}`)} ${t("单独设置")}`} onChange={custom => { const rules = { ...draft.rules }; if (custom) rules[kind] = { ...draft.default }; else delete rules[kind]; update({ ...draft, rules }); }} /><span>{t(draft.rules[kind] ? "单独设置" : "使用默认")}</span></div>
         {draft.rules[kind] ? ruleFields(kind, { ...draft.rules[kind]!, separateFolder: draft.rules[kind]?.separateFolder ?? draft.default.separateFolder }) : <div className="storage-inherited-summary"><span>{target?.name || target?.id} · {target?.type === "s3" ? `s3://${target.bucket ?? ""}` : target?.root}</span><span>{directoryOptions().find(option => option.value === draft.default.directoryTemplate)?.label || t("保留现有分类方式")}</span><span>{t("命名策略")}: {draft.default.filenameTemplate.replace(/\{(date|display_name|text|tweet_id|media_id|username|index|ext)\}/g, (_token, field: string) => t(({ date: "推文日期", display_name: "用户昵称", text: "正文", tweet_id: "推文编号", media_id: "媒体编号", username: "用户名", index: "媒体序号", ext: "扩展名" } as Record<string, string>)[field]))}</span></div>}
-        <StoragePathPreview document={draft} kind={kind} tweet={tweets.data?.items[0]} />
+        <StoragePathPreview document={draft} kind={kind} />
       </div>)}
     </div>
     <div className="storage-migration-row"><div><h3 className="settings-subsection-title">{t("历史文件整理")}</h3><p className="text-xs text-fg-muted">{dirty ? t("请先保存存储设置") : t("storage.sourceRetained")}</p>{migrationId && <a className="text-sm text-brand-600" href="/tasks">{t("查看整理任务")} #{migrationId}</a>}</div><Popconfirm title={t("storage.migrateConfirm")} disabled={!draft.enabled || dirty || migration.isPending} onConfirm={() => { if (!draft.enabled || dirty || migration.isPending) return; migration.mutate(); }}><Button type="tertiary" disabled={!draft.enabled || dirty || migration.isPending} loading={migration.isPending} icon={<RefreshCw size={16} />}>{t("storage.migrate")}</Button></Popconfirm></div>
-    <Modal open={pickingDirectory} onClose={() => setPickingDirectory(false)} title={t("选择目录")} footer={null}><LocalDirectoryPicker path={target?.root ?? ""} onSelect={root => { if (!pickingDirectoryRef.current) return; changeRoot(root); setPickingDirectory(false); }} /></Modal>
+    <Modal open={pickingDirectory} onClose={() => setPickingDirectory(false)} title={t("选择目录")} footer={null}>{pickingDirectory && <React.Suspense fallback={<ListSkeleton rows={4} />}><LocalDirectoryPicker path={target?.root ?? ""} onSelect={root => { if (!pickingDirectoryRef.current) return; changeRoot(root); setPickingDirectory(false); }} /></React.Suspense>}</Modal>
     <Modal
       open={targetsModalOpen}
       onClose={() => { setEditingTarget(null); setTargetsModalOpen(false); }}

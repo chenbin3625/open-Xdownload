@@ -117,11 +117,63 @@ func (m *Manager) migrateDownloadAsset(ctx, saveCtx context.Context, job storage
 	}
 	ext := strings.ToLower(filepath.Ext(record.FilePath))
 	kind := classifyMigrationAssetKind(record, links, ext)
-	dir, err := os.MkdirTemp("", "open-xdownload-migration-")
-	if err != nil {
-		return err
+	_, destTarget, hasDestTargetErr := document.Rule(kind)
+
+	var tempDir string
+	defer func() {
+		if tempDir != "" {
+			_ = os.RemoveAll(tempDir)
+		}
+	}()
+	ensureTempDir := func() (string, bool, error) {
+		if tempDir != "" {
+			return tempDir, true, nil
+		}
+		// 本地/NAS 目标优先在 target.Root/.xdl-tmp 下创建临时目录，复制后可直接零拷贝硬链接/重命名。
+		if hasDestTargetErr == nil && destTarget.Type != "s3" && filepath.IsAbs(destTarget.Root) {
+			if config.ValidateDownloadRoot(destTarget.Root) == nil {
+				tmpBase := filepath.Join(destTarget.Root, ".xdl-tmp")
+				if mkErr := os.MkdirAll(tmpBase, 0o700); mkErr == nil {
+					if dir, dirErr := os.MkdirTemp(tmpBase, "migration-"); dirErr == nil {
+						tempDir = dir
+						return tempDir, true, nil
+					}
+				}
+			}
+		}
+		dir, dirErr := os.MkdirTemp("", "open-xdownload-migration-")
+		if dirErr != nil {
+			return "", false, dirErr
+		}
+		tempDir = dir
+		return tempDir, true, nil
 	}
-	defer os.RemoveAll(dir)
+
+	reuseExistingHash := func(hash string) (bool, error) {
+		if hash == "" || hasDestTargetErr != nil {
+			return false, nil
+		}
+		existing, findErr := m.store.FindAssetHash(saveCtx, hash, kind, destTarget, document.Version)
+		if findErr != nil || existing == nil || existing.PolicyVersion != document.Version {
+			return false, findErr
+		}
+		file, _, openErr := filestore.OpenAsset(ctx, destTarget, existing.Key)
+		if openErr != nil {
+			if isAssetNotExistError(openErr) {
+				return false, nil
+			}
+			return false, openErr
+		}
+		file.Close()
+		if err := m.store.LinkDownloadAsset(saveCtx, record.ID, kind, existing.ID); err != nil {
+			return false, err
+		}
+		if err := m.store.SetMediaAsset(saveCtx, storage.MediaAsset{MediaKey: key, Kind: kind, AssetID: existing.ID, JobID: job.ID, Status: "ready"}); err != nil {
+			return false, err
+		}
+		return true, nil
+	}
+
 	source := assetInput{}
 	var original storage.Asset
 	if id := links[kind]; id != "" {
@@ -145,6 +197,15 @@ func (m *Manager) migrateDownloadAsset(ctx, saveCtx context.Context, job storage
 			}
 			original = storage.Asset{}
 		} else {
+			if reused, reuseErr := reuseExistingHash(original.ContentHash); reuseErr != nil {
+				return reuseErr
+			} else if reused {
+				return nil
+			}
+			dir, tempOwned, dirErr := ensureTempDir()
+			if dirErr != nil {
+				return dirErr
+			}
 			source, err = m.copyAssetToTemp(ctx, original, dir)
 			if err != nil {
 				if ctx.Err() != nil {
@@ -156,6 +217,8 @@ func (m *Manager) migrateDownloadAsset(ctx, saveCtx context.Context, job storage
 				original = storage.Asset{}
 				source = assetInput{}
 				err = nil
+			} else {
+				source.tempOwned = tempOwned
 			}
 		}
 	}
@@ -181,15 +244,38 @@ func (m *Manager) migrateDownloadAsset(ctx, saveCtx context.Context, job storage
 				file.Close()
 				return fmt.Errorf("历史文件不是普通文件")
 			}
-			path := filepath.Join(dir, "source"+ext)
-			out, createErr := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+			// 先直接流式计算源文件哈希并检查目标版本是否已存在同内容资产，命中则零拷贝复用、完全跳过临时文件复制。
+			hasher := sha256.New()
+			size, hashErr := io.Copy(hasher, &migrationReader{ctx: ctx, source: file})
+			if hashErr != nil {
+				file.Close()
+				err = hashErr
+				break
+			}
+			hash := hex.EncodeToString(hasher.Sum(nil))
+			if reused, reuseErr := reuseExistingHash(hash); reuseErr != nil {
+				file.Close()
+				return reuseErr
+			} else if reused {
+				file.Close()
+				return nil
+			}
+			if _, seekErr := file.Seek(0, io.SeekStart); seekErr != nil {
+				file.Close()
+				return seekErr
+			}
+			dir, tempOwned, dirErr := ensureTempDir()
+			if dirErr != nil {
+				file.Close()
+				return dirErr
+			}
+			tmpPath := filepath.Join(dir, "source"+ext)
+			out, createErr := os.OpenFile(tmpPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 			if createErr != nil {
 				file.Close()
 				return createErr
 			}
-			// 复制时顺便算哈希/字节数，后面的 saveAsset 不必再整文件读一遍。
-			hasher := sha256.New()
-			size, copyErr := io.Copy(io.MultiWriter(out, hasher), &migrationReader{ctx: ctx, source: file})
+			copiedSize, copyErr := io.Copy(out, &migrationReader{ctx: ctx, source: file})
 			closeErr := out.Close()
 			file.Close()
 			if copyErr == nil {
@@ -197,7 +283,10 @@ func (m *Manager) migrateDownloadAsset(ctx, saveCtx context.Context, job storage
 			}
 			err = copyErr
 			if err == nil {
-				source = assetInput{path: path, hash: hex.EncodeToString(hasher.Sum(nil)), size: size}
+				if copiedSize != size {
+					size = copiedSize
+				}
+				source = assetInput{path: tmpPath, hash: hash, size: size, tempOwned: tempOwned}
 			}
 			break
 		}
@@ -212,6 +301,7 @@ func (m *Manager) migrateDownloadAsset(ctx, saveCtx context.Context, job storage
 	if err != nil {
 		return err
 	}
+	loadedFromContext := tweet.ID != "" && tweet.ID == record.TweetID && len(tweet.Media) > 0
 	if tweet.ID == "" {
 		tweet.ID, tweet.CreatedAt = record.TweetID, record.CreatedAt
 		media.ID = key
@@ -220,14 +310,16 @@ func (m *Manager) migrateDownloadAsset(ctx, saveCtx context.Context, job storage
 			media.Type = parser.MediaPhoto
 		}
 	}
-	if archived, loadErr := m.store.GetTweet(saveCtx, record.TweetID); loadErr == nil {
-		tweet = archived.TweetData
-		for i, item := range tweet.Media {
-			itemURL := parser.MediaDownloadURL(item)
-			if (media.ID != "" && item.ID == media.ID) || itemURL == record.MediaURL || (key != "" && downloader.MediaIdentity(itemURL) == key) {
-				media = item
-				index = i
-				break
+	if strings.TrimSpace(record.TweetID) != "" && !loadedFromContext {
+		if archived, loadErr := m.store.GetTweet(saveCtx, record.TweetID); loadErr == nil {
+			tweet = archived.TweetData
+			for i, item := range tweet.Media {
+				itemURL := parser.MediaDownloadURL(item)
+				if (media.ID != "" && item.ID == media.ID) || itemURL == record.MediaURL || (key != "" && downloader.MediaIdentity(itemURL) == key) {
+					media = item
+					index = i
+					break
+				}
 			}
 		}
 	}

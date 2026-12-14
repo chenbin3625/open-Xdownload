@@ -1,13 +1,13 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import "./index.css";
 import "@douyinfe/semi-ui/lib/es/_base/base.css";
-import "./lib/i18n";
+import { initI18n, resolveLanguage } from "./lib/i18n";
 import { initTheme } from "./lib/theme";
 import React from "react";
 import { createRoot } from "react-dom/client";
 import App from "./App";
 import { ApiError } from "./lib/api";
-import { TooltipProvider } from "./components/semi/provider";
+import { preloadSemiLocale, TooltipProvider } from "./components/semi/provider";
 import { Toaster } from "./components/semi/toast";
 import { hydrateAppQueries, takeAppBootstrap } from "./lib/bootstrap";
 import { readRouteState } from "./lib/useRouteState";
@@ -36,15 +36,22 @@ if (bootstrap) {
   hydrateAppQueries(queryClient, bootstrap, route.jobPage, route.jobPageSize);
 }
 
-createRoot(document.getElementById("root")!).render(
-  <React.StrictMode>
-    <QueryClientProvider client={queryClient}>
-      {/* Tooltip 的延迟与分组行为需要一个全局 Provider；
-          Toaster 只挂一次，命令式 toast.* 由它统一渲染。 */}
-      <TooltipProvider>
-        <App />
-        <Toaster />
-      </TooltipProvider>
-    </QueryClientProvider>
-  </React.StrictMode>,
-);
+const activeLanguage = resolveLanguage();
+
+void Promise.all([
+  initI18n(),
+  preloadSemiLocale(activeLanguage),
+]).finally(() => {
+  createRoot(document.getElementById("root")!).render(
+    <React.StrictMode>
+      <QueryClientProvider client={queryClient}>
+        {/* Tooltip 的延迟与分组行为需要一个全局 Provider；
+            Toaster 只挂一次，命令式 toast.* 由它统一渲染。 */}
+        <TooltipProvider>
+          <App initialSession={bootstrap?.session ?? null} />
+          <Toaster />
+        </TooltipProvider>
+      </QueryClientProvider>
+    </React.StrictMode>,
+  );
+});

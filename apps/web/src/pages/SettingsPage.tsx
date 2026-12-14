@@ -1,4 +1,5 @@
 import React from "react";
+import "../styles/settings.css";
 import type { AppConfig } from "../lib/api";
 import { ConfigForm } from "../components/settings/ConfigForm";
 

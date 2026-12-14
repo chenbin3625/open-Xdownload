@@ -96,30 +96,62 @@ func (d *Dispatcher) Close() {
 	d.wg.Wait()
 }
 
+const (
+	webhookDispatchConcurrency = 6
+	webhookLookupTimeout       = 5 * time.Second
+	webhookDeliveryTimeout     = 10 * time.Second
+)
+
 func (d *Dispatcher) worker() {
 	defer d.wg.Done()
 	for ev := range d.queue {
-		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		d.dispatch(ctx, ev)
-		cancel()
+		d.dispatch(ev)
 	}
 }
 
-func (d *Dispatcher) dispatch(ctx context.Context, ev Event) {
-	webhooks, err := d.store.ListWebhooks(ctx)
+func (d *Dispatcher) dispatch(ev Event) {
+	lookupCtx, cancelLookup := context.WithTimeout(context.Background(), webhookLookupTimeout)
+	webhooks, err := d.store.ListWebhooks(lookupCtx)
 	if err != nil || len(webhooks) == 0 {
+		cancelLookup()
 		return
 	}
 	proxyURL := ""
-	if cfg, err := d.store.GetConfig(ctx); err == nil {
+	if cfg, err := d.store.GetConfig(lookupCtx); err == nil {
 		proxyURL = cfg.ProxyURL
 	}
+	cancelLookup()
+
+	targets := make([]storage.Webhook, 0, len(webhooks))
 	for _, wh := range webhooks {
-		if !wh.Enabled || !webhookSubscribes(wh, ev.Type) {
-			continue
+		if wh.Enabled && webhookSubscribes(wh, ev.Type) {
+			targets = append(targets, wh)
 		}
-		d.deliverOne(ctx, wh, ev, proxyURL)
 	}
+	if len(targets) == 0 {
+		return
+	}
+	if len(targets) == 1 {
+		deliverCtx, cancel := context.WithTimeout(context.Background(), webhookDeliveryTimeout)
+		_ = d.deliverOne(deliverCtx, targets[0], ev, proxyURL)
+		cancel()
+		return
+	}
+	workers := min(webhookDispatchConcurrency, len(targets))
+	sem := make(chan struct{}, workers)
+	var wg sync.WaitGroup
+	for _, wh := range targets {
+		sem <- struct{}{}
+		wg.Add(1)
+		go func(target storage.Webhook) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			deliverCtx, cancel := context.WithTimeout(context.Background(), webhookDeliveryTimeout)
+			defer cancel()
+			_ = d.deliverOne(deliverCtx, target, ev, proxyURL)
+		}(wh)
+	}
+	wg.Wait()
 }
 
 // SendTest 同步向单条 Webhook 发送测试通知，并返回投递结果。
@@ -163,34 +195,35 @@ func (d *Dispatcher) httpClient(proxyURL string) *http.Client {
 	return httpx.Client(proxyURL, 10*time.Second)
 }
 
+func (d *Dispatcher) recordDelivery(wh storage.Webhook, status, errMsg string) {
+	if d.store == nil || wh.ID <= 0 {
+		return
+	}
+	saveCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_ = d.store.RecordWebhookDelivery(saveCtx, wh.ID, status, errMsg, time.Now().UTC())
+}
+
 func (d *Dispatcher) deliverOne(ctx context.Context, wh storage.Webhook, ev Event, proxyURL string) error {
 	req, err := buildWebhookRequest(ctx, wh, ev)
 	if err != nil {
-		if d.store != nil && wh.ID > 0 {
-			_ = d.store.RecordWebhookDelivery(ctx, wh.ID, "failed", err.Error(), time.Now().UTC())
-		}
+		d.recordDelivery(wh, "failed", err.Error())
 		return err
 	}
 	client := d.httpClient(proxyURL)
 	resp, err := client.Do(req)
 	if err != nil {
-		if d.store != nil && wh.ID > 0 {
-			_ = d.store.RecordWebhookDelivery(ctx, wh.ID, "failed", err.Error(), time.Now().UTC())
-		}
+		d.recordDelivery(wh, "failed", err.Error())
 		return err
 	}
 	defer resp.Body.Close()
 	bodyBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 	if resp.StatusCode >= 300 {
 		errMsg := fmt.Sprintf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(bodyBytes)))
-		if d.store != nil && wh.ID > 0 {
-			_ = d.store.RecordWebhookDelivery(ctx, wh.ID, "failed", errMsg, time.Now().UTC())
-		}
+		d.recordDelivery(wh, "failed", errMsg)
 		return fmt.Errorf("%s", errMsg)
 	}
-	if d.store != nil && wh.ID > 0 {
-		_ = d.store.RecordWebhookDelivery(ctx, wh.ID, "ok", "", time.Now().UTC())
-	}
+	d.recordDelivery(wh, "ok", "")
 	return nil
 }
 

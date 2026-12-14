@@ -197,6 +197,10 @@ func classifyLibraryKind(filePath string) string {
 
 // ScanMaintenance 扫描断链记录、磁盘孤儿文件和相同 content_hash 的多路径重复文件。
 func (s *Store) ScanMaintenance(ctx context.Context) (MaintenanceScanResult, error) {
+	return s.scanMaintenance(ctx, true)
+}
+
+func (s *Store) scanMaintenance(ctx context.Context, scanOrphans bool) (MaintenanceScanResult, error) {
 	res := MaintenanceScanResult{
 		BrokenRecords:   []BrokenDownloadItem{},
 		OrphanFiles:     []OrphanFileItem{},
@@ -214,15 +218,34 @@ func (s *Store) ScanMaintenance(ctx context.Context) (MaintenanceScanResult, err
 		return res, err
 	}
 	trackedPaths := make(map[string]bool, len(rows))
+	// 同一磁盘路径可能被多条 downloads 记录共享，缓存 os.Stat 结果避免重复系统调用。
+	// 1 = 存在，2 = 不存在，3 = 其他错误
+	statCache := make(map[string]uint8, len(rows))
 	hashPaths := map[string]map[string]int64{}
 	for _, r := range rows {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return res, ctxErr
+		}
 		if r.FilePath == "" {
 			continue
 		}
 		clean := filepath.Clean(r.FilePath)
 		trackedPaths[clean] = true
-		if _, err := os.Stat(clean); err != nil {
-			if os.IsNotExist(err) {
+		state, seen := statCache[clean]
+		if !seen {
+			if _, err := os.Stat(clean); err != nil {
+				if os.IsNotExist(err) {
+					state = 2
+				} else {
+					state = 3
+				}
+			} else {
+				state = 1
+			}
+			statCache[clean] = state
+		}
+		if state != 1 {
+			if state == 2 {
 				res.BrokenCount++
 				if len(res.BrokenRecords) < 500 {
 					res.BrokenRecords = append(res.BrokenRecords, BrokenDownloadItem{
@@ -265,12 +288,18 @@ func (s *Store) ScanMaintenance(ctx context.Context) (MaintenanceScanResult, err
 			})
 		}
 	}
+	if !scanOrphans {
+		return res, nil
+	}
 	// 扫描下载目录中的孤儿媒体文件
 	cfg, err := s.GetConfig(ctx)
 	if err == nil && strings.TrimSpace(cfg.DownloadDir) != "" {
 		root := filepath.Clean(cfg.DownloadDir)
-		_ = filepath.WalkDir(root, func(p string, d fs.DirEntry, walkErr error) error {
-			if walkErr != nil || ctx.Err() != nil {
+		walkErr := filepath.WalkDir(root, func(p string, d fs.DirEntry, walkErr error) error {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return ctxErr
+			}
+			if walkErr != nil {
 				return nil
 			}
 			if d.IsDir() {
@@ -300,6 +329,10 @@ func (s *Store) ScanMaintenance(ctx context.Context) (MaintenanceScanResult, err
 			}
 			return nil
 		})
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return res, ctxErr
+		}
+		_ = walkErr
 	}
 	return res, nil
 }
@@ -311,7 +344,16 @@ func (s *Store) ScanMaintenance(ctx context.Context) (MaintenanceScanResult, err
 // - dedup_hardlink: 对相同 content_hash 的不同磁盘副本执行原子硬链接替换以节省磁盘空间
 func (s *Store) RunMaintenanceCleanup(ctx context.Context, action string) (MaintenanceCleanupResult, error) {
 	res := MaintenanceCleanupResult{Action: action}
-	scan, err := s.ScanMaintenance(ctx)
+	var scanOrphans bool
+	switch action {
+	case "prune_broken", "dedup_hardlink":
+		scanOrphans = false
+	case "delete_orphans", "import_orphans":
+		scanOrphans = true
+	default:
+		return res, ErrValidation("不支持的维护操作: " + action)
+	}
+	scan, err := s.scanMaintenance(ctx, scanOrphans)
 	if err != nil {
 		return res, err
 	}
@@ -353,20 +395,34 @@ func (s *Store) RunMaintenanceCleanup(ctx context.Context, action string) (Maint
 			return res, err
 		}
 		res.CreatedBackupJob = job.ID
-		for _, orphan := range scan.OrphanFiles {
-			hash, _ := fileSHA256(orphan.FilePath)
-			_, err := s.CreateDownload(ctx, DownloadRecord{
+		hashes := make([]string, len(scan.OrphanFiles))
+		for i, orphan := range scan.OrphanFiles {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return res, ctxErr
+			}
+			hashes[i], _ = fileSHA256(orphan.FilePath)
+		}
+		tx, err := s.db.BeginTxx(ctx, nil)
+		if err != nil {
+			return res, err
+		}
+		defer tx.Rollback()
+		for i, orphan := range scan.OrphanFiles {
+			_, err := createDownloadTx(ctx, tx, DownloadRecord{
 				JobID:       job.ID,
 				MediaURL:    "file://" + filepath.ToSlash(orphan.FilePath),
 				FilePath:    orphan.FilePath,
 				Bytes:       orphan.Bytes,
-				ContentHash: hash,
+				ContentHash: hashes[i],
 			})
 			if err == nil {
 				res.Affected++
 			} else {
 				res.Skipped++
 			}
+		}
+		if err := tx.Commit(); err != nil {
+			return res, err
 		}
 		job.Status = JobCompleted
 		job.Progress = 1

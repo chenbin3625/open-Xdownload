@@ -1,6 +1,7 @@
 package downloader
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -182,6 +183,8 @@ func (d *Downloader) DownloadWithOptions(ctx context.Context, rawURL string, dir
 		// 磁盘上已存在的完整文件可能属于其他推文（同名文本命名导致路径冲突）：此时既不能
 		// 跳过也不能覆盖，需要照常下载并发布到带编号后缀的路径，保证两个推文的媒体都在。
 		if options.ExistingFileOwner == nil || options.ExistingFileOwner(basePath) {
+			// 排空小体量前缀以复用 HTTP keep-alive 连接，同时限定上限避免大视频白读。
+			_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 32<<10))
 			_ = response.Body.Close()
 			existing.ContentHash, err = existingContentHash(existing.Path, options.ExistingContentHash)
 			if err != nil {
@@ -193,7 +196,7 @@ func (d *Downloader) DownloadWithOptions(ctx context.Context, rawURL string, dir
 	} else if replaceExisting {
 		replaceExisting = options.ExistingFileOwner != nil && options.ExistingFileOwner(basePath)
 	}
-	// 原子写入：先写临时文件，fsync 后以不覆盖已有文件的方式发布到最终路径，避免
+	// 原子写入：先写临时文件，以不覆盖已有文件的方式发布到最终路径，避免
 	// 崩溃留下被当作完整下载的残缺文件。临时文件名用短前缀 + 随机串，避免并发下载
 	// 互相覆盖；长度不随最终文件名增长，保证最终文件名接近 NAME_MAX 时也不会触发
 	// ENAMETOOLONG。
@@ -207,33 +210,29 @@ func (d *Downloader) DownloadWithOptions(ctx context.Context, rawURL string, dir
 	}
 	tempPath := tempFile.Name()
 	hasher := sha256.New()
-	bytes, copyErr := httpx.CopyLimited(io.MultiWriter(tempFile, hasher), response.Body, maxMediaBytes)
-	syncErr := tempFile.Sync()
+	var sniffer nonMediaSniffer
+	writtenBytes, copyErr := httpx.CopyLimited(io.MultiWriter(tempFile, hasher, &sniffer), response.Body, maxMediaBytes)
 	closeErr := tempFile.Close()
 	if copyErr != nil {
 		_ = os.Remove(tempPath)
 		return Result{}, copyErr
 	}
-	if syncErr != nil {
-		_ = os.Remove(tempPath)
-		return Result{}, syncErr
-	}
 	if closeErr != nil {
 		_ = os.Remove(tempPath)
 		return Result{}, closeErr
 	}
-	if looksLikeNonMediaPayload(tempPath) {
+	if sniffer.isNonMedia() {
 		_ = os.Remove(tempPath)
-		return Result{}, fmt.Errorf("媒体响应内容疑似 HTML/JSON 错误页")
+		return Result{}, errNonMediaPayload
 	}
 	// 拒绝 0 字节媒体：200 + Content-Length:0 或空 body 会产生空文件，之后被永久
 	// 当成"完整下载"跳过（size 0 == CL 0），永远无法自愈。
-	if bytes == 0 {
+	if writtenBytes == 0 {
 		_ = os.Remove(tempPath)
 		return Result{}, fmt.Errorf("下载得到 0 字节媒体: %s", rawURL)
 	}
 	contentHash := hex.EncodeToString(hasher.Sum(nil))
-	result, skipped, err := publishTempFile(tempPath, basePath, bytes, response.ContentLength, maxFilenameLength, replaceExisting)
+	result, skipped, err := publishTempFile(tempPath, basePath, writtenBytes, response.ContentLength, maxFilenameLength, replaceExisting)
 	if err != nil {
 		_ = os.Remove(tempPath)
 		return Result{}, err
@@ -254,13 +253,63 @@ func (d *Downloader) DownloadWithOptions(ctx context.Context, rawURL string, dir
 	return result, nil
 }
 
-func looksLikeNonMediaPayload(path string) bool {
-	file, err := os.Open(path)
-	if err != nil {
+var errNonMediaPayload = errors.New("媒体响应内容疑似 HTML/JSON 错误页")
+
+// nonMediaSniffer 在流式写入过程中捕获前 512 字节，用于内存内识别伪装成媒体的
+// HTML/XML/JSON 错误页并提前中止，避免写盘后再重新打开文件嗅探。
+type nonMediaSniffer struct {
+	buf      [512]byte
+	n        int
+	decided  bool
+	nonMedia bool
+}
+
+func (s *nonMediaSniffer) Write(p []byte) (int, error) {
+	if !s.decided && s.n < len(s.buf) {
+		copied := copy(s.buf[s.n:], p)
+		s.n += copied
+		if s.checkEarly() {
+			return 0, errNonMediaPayload
+		}
+	}
+	return len(p), nil
+}
+
+func (s *nonMediaSniffer) checkEarly() bool {
+	trimmed := bytes.TrimLeftFunc(s.buf[:s.n], unicode.IsSpace)
+	if len(trimmed) == 0 {
+		if s.n >= len(s.buf) {
+			s.decided = true
+		}
 		return false
 	}
-	defer file.Close()
-	prefix, _ := io.ReadAll(io.LimitReader(file, 512))
+	switch trimmed[0] {
+	case '{', '[':
+		s.decided = true
+		s.nonMedia = true
+		return true
+	case '<':
+		if len(trimmed) >= 9 || s.n >= len(s.buf) {
+			s.decided = true
+			s.nonMedia = looksLikeNonMediaBytes(trimmed)
+			return s.nonMedia
+		}
+		return false
+	default:
+		s.decided = true
+		s.nonMedia = false
+		return false
+	}
+}
+
+func (s *nonMediaSniffer) isNonMedia() bool {
+	if s.decided {
+		return s.nonMedia
+	}
+	return looksLikeNonMediaBytes(s.buf[:s.n])
+}
+
+func looksLikeNonMediaBytes(prefix []byte) bool {
 	body := strings.ToLower(strings.TrimSpace(string(prefix)))
 	return strings.HasPrefix(body, "<html") ||
 		strings.HasPrefix(body, "<!doctype") ||

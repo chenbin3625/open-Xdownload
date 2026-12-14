@@ -1,4 +1,6 @@
 import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import "../styles/tweets.css";
+import "../styles/tweets-timeline.css";
 import { replaceEqualDeep, useInfiniteQuery, useMutation, useQuery, useQueryClient, type InfiniteData, type QueryKey } from "@tanstack/react-query";
 import { useVirtualizer, type Virtualizer } from "@tanstack/react-virtual";
 import {
@@ -34,6 +36,7 @@ import {
   collectionsQueryRoot,
   configQueryRoot,
   getCollections,
+  getConfig,
   getTags,
   libraryDownloadsQueryRoot,
   tagsQueryRoot,
@@ -67,9 +70,12 @@ import { Tag } from "../components/semi/data";
 import { toast } from "../components/semi/toast";
 import { ArticleCard, MediaGrid, PollCard, QuoteCard, TweetAvatar, TweetCard, TweetStatsBar, TweetText } from "../components/tweets/TweetCard";
 import { mediaOfRecord, resolveTweetDisplay, splitRelatedDownloads } from "../lib/tweetDisplay";
-import { OrganizeManagerModal, safeCollectionList, safeTagList } from "../components/organize/OrganizeManagerModal";
+import { safeCollectionList, safeTagList } from "../components/organize/organizeUtils";
 
 const ArchiveDatePicker = lazy(() => import("../components/tweets/ArchiveDatePicker"));
+const OrganizeManagerModal = lazy(() =>
+  import("../components/organize/OrganizeManagerModal").then((module) => ({ default: module.OrganizeManagerModal })),
+);
 
 const VALID_SORTS = new Set(["desc", "asc", "likes_desc", "retweets_desc", "views_desc"]);
 // 限制原生 <datalist> 挂载的 <option> 数量，避免数千归档作者撑爆 DOM。
@@ -235,7 +241,12 @@ export function TweetsPage({ realtimeConnected = true }: { realtimeConnected?: b
   const [activeTweetId, setActiveTweetId] = useState<string | null>(null);
   const debounced = useDebouncedValue(search, 300);
 
-  const offlineThumbnails = Boolean(client.getQueryData<AppConfig>(configQueryRoot)?.offlineThumbnails);
+  const { data: offlineThumbnails = false } = useQuery<AppConfig, Error, boolean>({
+    queryKey: configQueryRoot,
+    queryFn: ({ signal }) => getConfig(signal),
+    enabled: false,
+    select: (cfg) => Boolean(cfg?.offlineThumbnails),
+  });
 
   useEffect(() => { function restore() { const next = readFilters(); setFilters(next); setSearch(next.get("search") ?? ""); setAuthor(next.get("author") ?? ""); } window.addEventListener("popstate", restore); return () => window.removeEventListener("popstate", restore); }, []);
   const change = useCallback((patch: Record<string, string>, replace = false) => {
@@ -387,7 +398,8 @@ export function TweetsPage({ realtimeConnected = true }: { realtimeConnected?: b
     onSuccess: (_, { id, starred }) => {
       setDetailSnapshot(current => current?.id === id ? { ...current, starred } : current);
       patchTweetCaches(item => (item.id === id && item.starred !== starred ? { ...item, starred } : item));
-      void client.invalidateQueries({ queryKey: tweetsQueryKey });
+      const isStarredFilter = readFilters().get("starred") === "1";
+      void client.invalidateQueries({ queryKey: tweetsQueryKey, refetchType: isStarredFilter ? "active" : "none" });
     },
     onError: notifyError(t("操作失败")),
   });
@@ -408,7 +420,9 @@ export function TweetsPage({ realtimeConnected = true }: { realtimeConnected?: b
       }
       setOrganizingTweet(null);
       setSelectedCollectionId("");
-      void client.invalidateQueries({ queryKey: tweetsQueryKey });
+      const activeFilters = readFilters();
+      const organizeFiltered = Boolean(activeFilters.get("tagId") || activeFilters.get("collectionId"));
+      void client.invalidateQueries({ queryKey: tweetsQueryKey, refetchType: organizeFiltered ? "active" : "none" });
       void client.invalidateQueries({ queryKey: collectionsQueryRoot });
       toast.success({ message: t("已更新标签与合集") });
     },
@@ -613,7 +627,9 @@ export function TweetsPage({ realtimeConnected = true }: { realtimeConnected?: b
   }, [measureListOffsets, scrollElement]);
 
   // 键函数保持稳定引用：虚拟器的测量缓存按它失效，每次渲染换新函数会让几千条全部重算。
-  const feedItemKey = useCallback((index: number) => feedItems[index]?.id ?? index, [feedItems]);
+  const pageItemsRef = useRef<ArchivedTweet[]>([]);
+  pageItemsRef.current = feedItems;
+  const feedItemKey = useCallback((index: number) => pageItemsRef.current[index]?.id ?? index, []);
   const virtualizer = useVirtualizer<HTMLElement, HTMLDivElement>({
     count: feedItems.length,
     getScrollElement: () => scrollElement,
@@ -685,8 +701,6 @@ export function TweetsPage({ realtimeConnected = true }: { realtimeConnected?: b
   const feedRefreshing = feed.isFetching && !feed.isFetchingNextPage;
 
   // 卡片用稳定回调 + id 传参，配合 TweetCard 的 React.memo：未变化的卡片不会重渲染。
-  const pageItemsRef = useRef<ArchivedTweet[]>([]);
-  pageItemsRef.current = feedItems;
   const openTweetMedia = useCallback((tweetId: string, record: ArchivedTweet["downloads"][number]) => {
     const tweet = pageItemsRef.current.find(item => item.id === tweetId);
     if (!tweet) return;
@@ -1464,7 +1478,11 @@ export function TweetsPage({ realtimeConnected = true }: { realtimeConnected?: b
       </div>
     </Modal>
 
-    <OrganizeManagerModal open={organizeOpen} onClose={() => setOrganizeOpen(false)} />
+    {organizeOpen && (
+      <Suspense fallback={null}>
+        <OrganizeManagerModal open={organizeOpen} onClose={() => setOrganizeOpen(false)} />
+      </Suspense>
+    )}
 
     <MediaModal open={preview !== null} onClose={() => setPreview(null)} title={preview ? `@${preview.tweet.author?.screenName ?? ""} · ${preview.tweet.id}` : ""}>
       {preview && previewRecord && (

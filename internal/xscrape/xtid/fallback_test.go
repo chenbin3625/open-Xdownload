@@ -2,9 +2,9 @@ package xtid
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -106,40 +106,81 @@ func TestExternalClientRedirectRejectsUntrustedHost(t *testing.T) {
 }
 
 func TestCrawlForIndicesBFSAndPriorityOrder(t *testing.T) {
-	var mu sync.Mutex
-	var order []string
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		mu.Lock()
-		order = append(order, r.URL.Path)
-		mu.Unlock()
-		switch r.URL.Path {
-		case "/seed1.js":
-			// Has one priority dep and one normal dep.
-			_, _ = w.Write([]byte(`import "./normal1.js"; import("./prio1.js").then(e => e.default());`))
-		case "/prio1.js":
-			_, _ = w.Write([]byte(`export const x = 1;`))
-		case "/seed2.js":
-			// Contains key byte indices so crawl terminates here if seed2 is visited before normal1.
-			_, _ = w.Write([]byte(`function f(e){return parseInt(e[12],16)}`))
-		default:
-			_, _ = w.Write([]byte(`export const noop = 0;`))
+	// 1. Remaining seeds must never be starved by normal deps discovered from an earlier seed,
+	// even when seed1 emits more than maxCrawlChunks normal dependencies.
+	t.Run("seeds_not_starved_by_normal_deps", func(t *testing.T) {
+		var normalImports strings.Builder
+		for i := range maxCrawlChunks + 6 {
+			fmt.Fprintf(&normalImports, `import "./normal%d.js";`, i)
 		}
-	}))
-	defer srv.Close()
+		normalImports.WriteString(`import("./prio1.js").then(e => e.default());`)
+		seed1Body := normalImports.String()
 
-	gen := New(srv.Client(), srv.URL, testUserAgent)
-	body, err := gen.crawlForIndices(context.Background(), []string{srv.URL + "/seed1.js", srv.URL + "/seed2.js"})
-	if err != nil {
-		t.Fatalf("crawlForIndices: %v", err)
-	}
-	if !matchesKeyByteIndices(body) {
-		t.Fatalf("unexpected body: %q", string(body))
-	}
-	// Expected visit order: seed1 -> prio1 (prepended) -> seed2 (remaining seed before normal1).
-	want := []string{"/seed1.js", "/prio1.js", "/seed2.js"}
-	if !reflect.DeepEqual(order, want) {
-		t.Fatalf("crawl order = %v, want %v (normal deps must not starve remaining seeds)", order, want)
-	}
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/seed1.js":
+				_, _ = w.Write([]byte(seed1Body))
+			case "/prio1.js":
+				_, _ = w.Write([]byte(`export const x = 1;`))
+			case "/seed2.js":
+				_, _ = w.Write([]byte(`function f(e){return parseInt(e[12],16)}`))
+			default:
+				_, _ = w.Write([]byte(`export const noop = 0;`))
+			}
+		}))
+		defer srv.Close()
+
+		gen := New(srv.Client(), srv.URL, testUserAgent)
+		body, err := gen.crawlForIndices(context.Background(), []string{srv.URL + "/seed1.js", srv.URL + "/seed2.js"})
+		if err != nil {
+			t.Fatalf("crawlForIndices: %v", err)
+		}
+		if !matchesKeyByteIndices(body) {
+			t.Fatalf("unexpected body: %q", string(body))
+		}
+	})
+
+	// 2. Priority deps discovered from a seed are prepended ahead of >maxCrawlChunks normal deps,
+	// so prio1 is guaranteed to be visited before the chunk budget is exhausted.
+	t.Run("priority_deps_before_normal_deps", func(t *testing.T) {
+		var entryBody strings.Builder
+		for i := range maxCrawlChunks + 6 {
+			fmt.Fprintf(&entryBody, `import "./n%d.js";`, i)
+		}
+		entryBody.WriteString(`import("./prio1.js").then(e => e.default());`)
+
+		var mu sync.Mutex
+		visited := map[string]bool{}
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			visited[r.URL.Path] = true
+			mu.Unlock()
+			switch r.URL.Path {
+			case "/entry.js":
+				_, _ = w.Write([]byte(entryBody.String()))
+			case "/prio1.js":
+				_, _ = w.Write([]byte(`function f(e){return parseInt(e[12],16)}`))
+			default:
+				_, _ = w.Write([]byte(`export const noop = 0;`))
+			}
+		}))
+		defer srv.Close()
+
+		gen := New(srv.Client(), srv.URL, testUserAgent)
+		body, err := gen.crawlForIndices(context.Background(), []string{srv.URL + "/entry.js"})
+		if err != nil {
+			t.Fatalf("crawlForIndices: %v", err)
+		}
+		if !matchesKeyByteIndices(body) {
+			t.Fatalf("unexpected body: %q", string(body))
+		}
+		mu.Lock()
+		visitedPrio := visited["/prio1.js"]
+		mu.Unlock()
+		if !visitedPrio {
+			t.Fatal("expected /prio1.js to be visited")
+		}
+	})
 }
 
 func TestExtractScriptURLsLegacyMapScopedToScriptBlock(t *testing.T) {
