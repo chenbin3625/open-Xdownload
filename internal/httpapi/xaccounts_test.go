@@ -133,6 +133,50 @@ func TestXAccountsCreateMasksSecrets(t *testing.T) {
 	}
 }
 
+func TestXAccountsCookiePatchPreservesProxyAndRestoresMaskedProxy(t *testing.T) {
+	server, httpServer := newXAccountsTestServer(t)
+	const proxy = "http://proxy-user:proxy-secret@127.0.0.1:7890"
+	created := mustXAccount[xAccountView](t, xAccountsRequest(t, httpServer, http.MethodPost, "/api/x-accounts", map[string]any{
+		"cookie": cookieLine("cookie-patch-auth-token-0123", "cookie-patch-ct0-0123"),
+		"proxy":  proxy,
+	}))
+	maskedProxy := "http://" + config.SecretPlaceholder + "@127.0.0.1:7890"
+	if created.Proxy != maskedProxy {
+		t.Fatalf("created proxy = %q, want %q", created.Proxy, maskedProxy)
+	}
+
+	updated := mustXAccount[xAccountView](t, xAccountsRequest(t, httpServer, http.MethodPatch, "/api/x-accounts/"+itoa(created.ID), map[string]any{
+		"cookie": cookieLine("cookie-patch-auth-token-4567", "cookie-patch-ct0-4567"),
+	}))
+	if updated.Proxy != maskedProxy {
+		t.Fatalf("cookie-only patch proxy = %q, want %q", updated.Proxy, maskedProxy)
+	}
+	stored, err := server.store.GetXAccount(context.Background(), created.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored.Proxy != proxy {
+		t.Fatalf("cookie-only patch stored proxy = %q, want %q", stored.Proxy, proxy)
+	}
+	if stored.AuthToken != "cookie-patch-auth-token-4567" || stored.CSRFToken != "cookie-patch-ct0-4567" {
+		t.Fatal("cookie-only patch did not replace both Cookie values")
+	}
+
+	updated = mustXAccount[xAccountView](t, xAccountsRequest(t, httpServer, http.MethodPatch, "/api/x-accounts/"+itoa(created.ID), map[string]any{
+		"proxy": maskedProxy,
+	}))
+	if updated.Proxy != maskedProxy {
+		t.Fatalf("masked proxy patch response = %q, want %q", updated.Proxy, maskedProxy)
+	}
+	stored, err = server.store.GetXAccount(context.Background(), created.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored.Proxy != proxy {
+		t.Fatalf("masked proxy patch stored proxy = %q, want %q", stored.Proxy, proxy)
+	}
+}
+
 func TestXAccountsImportReportsIssuesByLine(t *testing.T) {
 	_, httpServer := newXAccountsTestServer(t)
 	text := strings.Join([]string{

@@ -236,6 +236,52 @@ it("sends a patch when toggling an account", async () => {
   await waitFor(() => expect(getXAccounts).toHaveBeenCalledTimes(2));
 });
 
+it.each([
+  "http://********@127.0.0.1:7890",
+  "http://********@127.0.0.1:7890/?note=legacy ",
+])("omits the displayed proxy %j when replacing only the cookie", async (maskedProxy) => {
+  vi.mocked(getXAccounts).mockResolvedValue({
+    scraper: "legacy",
+    accounts: [makeAccount({ proxy: maskedProxy })],
+  });
+  vi.mocked(updateXAccount).mockResolvedValue(makeAccount({ proxy: maskedProxy }));
+  const user = userEvent.setup();
+  renderAccounts();
+  await screen.findByText("@alice");
+
+  await user.click(screen.getByRole("button", { name: "编辑 @alice" }));
+  expect((screen.getByRole("textbox", { name: "代理" }) as HTMLInputElement).value).toBe(maskedProxy);
+  await user.type(
+    screen.getByRole("textbox", { name: "替换 Cookie" }),
+    "auth_token=new-auth-token; ct0=new-ct0-token",
+  );
+  await user.click(screen.getByRole("button", { name: "保存" }));
+
+  await waitFor(() =>
+    expect(updateXAccount).toHaveBeenCalledWith(1, {
+      cookie: "auth_token=new-auth-token; ct0=new-ct0-token",
+    }),
+  );
+});
+
+it("sends an empty proxy when the user clears it explicitly", async () => {
+  const maskedProxy = "http://********@127.0.0.1:7890";
+  vi.mocked(getXAccounts).mockResolvedValue({
+    scraper: "legacy",
+    accounts: [makeAccount({ proxy: maskedProxy })],
+  });
+  vi.mocked(updateXAccount).mockResolvedValue(makeAccount({ proxy: "" }));
+  const user = userEvent.setup();
+  renderAccounts();
+  await screen.findByText("@alice");
+
+  await user.click(screen.getByRole("button", { name: "编辑 @alice" }));
+  await user.clear(screen.getByRole("textbox", { name: "代理" }));
+  await user.click(screen.getByRole("button", { name: "保存" }));
+
+  await waitFor(() => expect(updateXAccount).toHaveBeenCalledWith(1, { proxy: "" }));
+});
+
 it("enforces mutex between checkAll and row actions, and disables spellcheck/autocomplete on cookie textareas", async () => {
   let resolveCheckAll!: (value: XAccountCheckAllResult) => void;
   let resolveRowCheck!: (value: { ok: boolean; screenName: string; account: XAccountView }) => void;

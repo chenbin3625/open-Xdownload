@@ -113,7 +113,7 @@ export function XAccountsSettings() {
   const [importResult, setImportResult] = useState<XAccountImportResult | null>(null);
   const [editing, setEditing] = useState<XAccountView | null>(null);
   const [editUserAgent, setEditUserAgent] = useState("");
-  const [editProxy, setEditProxy] = useState("");
+  const [editProxy, setEditProxy] = useState<string | null>(null);
   const [editCookie, setEditCookie] = useState("");
   const [checkingIds, setCheckingIds] = useState<Set<number>>(() => new Set());
   const [updatingIds, setUpdatingIds] = useState<Set<number>>(() => new Set());
@@ -214,7 +214,7 @@ export function XAccountsSettings() {
     onSuccess: () => {
       setEditing(null);
       setEditUserAgent("");
-      setEditProxy("");
+      setEditProxy(null);
       setEditCookie("");
       toast.success({ message: t("账号已更新") });
       void refresh();
@@ -280,7 +280,7 @@ export function XAccountsSettings() {
     }
     setEditing(account);
     setEditUserAgent(account.userAgent);
-    setEditProxy(account.proxy);
+    setEditProxy(null);
     setEditCookie("");
   }
 
@@ -290,7 +290,7 @@ export function XAccountsSettings() {
     }
     setEditing(null);
     setEditUserAgent("");
-    setEditProxy("");
+    setEditProxy(null);
     setEditCookie("");
   }
 
@@ -302,8 +302,9 @@ export function XAccountsSettings() {
     if (editUserAgent.trim() !== editing.userAgent) {
       patch.userAgent = editUserAgent.trim();
     }
-    if (editProxy.trim() !== editing.proxy) {
-      patch.proxy = editProxy.trim();
+    const proxy = editProxy?.trim();
+    if (proxy !== undefined && proxy !== editing.proxy) {
+      patch.proxy = proxy;
     }
     if (editing.source !== "env" && editCookie.trim()) {
       patch.cookie = editCookie.trim();
@@ -760,7 +761,7 @@ export function XAccountsSettings() {
           </Field>
           <Field label={t("代理（留空使用全局 Proxy）")}>
             <Input
-              value={editProxy}
+              value={editProxy ?? editing?.proxy ?? ""}
               aria-label={t("代理")}
               placeholder={t("http://127.0.0.1:7890 或 socks5://127.0.0.1:1080")}
               disabled={editMutation.isPending}
