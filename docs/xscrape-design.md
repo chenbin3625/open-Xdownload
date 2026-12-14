@@ -61,6 +61,7 @@ CREATE TABLE IF NOT EXISTS x_account_stats (
   requests INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY(account_id, queue, day)
 );
+CREATE INDEX IF NOT EXISTS idx_x_account_stats_account_day ON x_account_stats(account_id, day);
 ```
 
 只持久化**限流和冷却锁**。"正在使用"的租约放在内存里（沿用每账号单槽 + 3 秒间隔），否则两个并发任务撞同一 queue 时第二个会被当成限流、交还调度器 15 分钟。
@@ -68,6 +69,8 @@ CREATE TABLE IF NOT EXISTS x_account_stats (
 ### 一次性迁移
 
 `runMigrationOnce("migrate_cookies_to_x_accounts")`：把 `app_config` 的 `auth_token`/`csrf_token` 写成 `is_primary=1` 账号，`additional_cookies` 用 `config.ParseCookiePairs` 逐条导入；重复 auth_token 跳过。旧列保留不删（下个版本删）。
+
+`normalize_x_account_last_used` 将旧库的 `last_used` 转成定宽 UTC 文本，供轮换窗口比较使用。
 
 ### 环境变量账号
 
@@ -110,9 +113,9 @@ CreateXAccount(ctx, XAccount) (XAccount, error)        // 重复 auth_token -> E
 UpdateXAccount(ctx, id, XAccountPatch) (XAccount, error)
 DeleteXAccount(ctx, id) error                          // env 账号 -> ErrValidation；删 primary 后把最小 id 的 active 账号设为 primary
 UpsertEnvXAccount(ctx, authToken, ct0 string) error
-// PickXAccount 在一个写事务里选出 active、不在 exclude、queue 和 '*' 都没有生效锁的账号中
-// last_used 最早（NULL 最先）的一个，并把 last_used 更新为 now。没有可选账号时 ok=false。
-PickXAccount(ctx, queue string, exclude []int64, now time.Time) (acc XAccount, ok bool, err error)
+// PickXAccount 原子选出 active、未被排除且 queue 与 '*' 都没有生效锁的账号并记录使用时间。
+// 空闲账号优先，窗口外比较 UTC 今日与昨日的成功请求量，之后按 last_used 和 ID 轮换。
+PickXAccount(ctx, queue string, exclude []int64, now time.Time, opts XAccountPickOptions) (acc XAccount, ok bool, err error)
 // EarliestXAccountUnlock：在 active、不在 exclude 的账号里，queue 或 '*' 锁最早的解锁时间。
 EarliestXAccountUnlock(ctx, queue string, exclude []int64, now time.Time) (time.Time, bool, error)
 LockXAccount(ctx, id int64, queue string, until time.Time, reason string) error   // 已有锁取更晚者
@@ -126,6 +129,8 @@ ListXAccountLocks(ctx, now time.Time) ([]XAccountLock, error)   // 只返回未�
 ListXAccountStats(ctx, day string) ([]XAccountStat, error)
 PurgeExpiredXAccountLocks(ctx, now time.Time) error
 ```
+
+池化请求的轮换窗口是每账号最小请求间隔 3 秒乘以本轮活跃且未排除的账号数。队列或全局冷却锁继续控制账号何时可用，全部候选有锁时按最早解锁时间恢复任务。
 
 ## Cookie 输入解析（config）
 

@@ -105,7 +105,7 @@ func TestPickXAccountRotation(t *testing.T) {
 	base := time.Now().UTC().Truncate(time.Microsecond)
 	want := []int64{a1.ID, a2.ID, a3.ID, a1.ID, a2.ID, a3.ID}
 	for index, wantID := range want {
-		account, ok, err := store.PickXAccount(ctx, "UserMedia", nil, base.Add(time.Duration(index)*time.Second))
+		account, ok, err := store.PickXAccount(ctx, "UserMedia", nil, base.Add(time.Duration(index)*time.Second), XAccountPickOptions{})
 		if err != nil {
 			t.Fatalf("pick %d: %v", index, err)
 		}
@@ -121,6 +121,62 @@ func TestPickXAccountRotation(t *testing.T) {
 	}
 }
 
+func TestPickXAccountBalancesRecentRequestsWithoutSkippingRotation(t *testing.T) {
+	store := newXAccountTestStore(t)
+	ctx := context.Background()
+	heavy := mustCreateXAccount(t, store, XAccount{AuthToken: "heavy", CSRFToken: "ct-heavy"})
+	light := mustCreateXAccount(t, store, XAccount{AuthToken: "light", CSRFToken: "ct-light"})
+	// Local tomorrow is still today in UTC. Counts from other queues contribute to overall load.
+	now := time.Date(2026, 11, 15, 7, 59, 55, 0, time.FixedZone("UTC+8", 8*60*60))
+	for _, stat := range []struct {
+		id    int64
+		queue string
+		at    time.Time
+	}{
+		{heavy.ID, "UserTweets", now},
+		{heavy.ID, "UserByRestId", now.AddDate(0, 0, -1)},
+		{light.ID, "UserMedia", now},
+		{light.ID, "UserMedia", now.AddDate(0, 0, -2)},
+		{light.ID, "UserMedia", now.AddDate(0, 0, -2)},
+	} {
+		if err := store.IncrementXAccountStat(ctx, stat.id, stat.queue, stat.at); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := store.MarkXAccountUsed(ctx, heavy.ID, now.Add(-10*time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.MarkXAccountUsed(ctx, light.ID, now.Add(-9*time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	opts := XAccountPickOptions{RotationWindow: 6 * time.Second}
+	for index, want := range []int64{light.ID, heavy.ID, light.ID, heavy.ID} {
+		at := now.Add(time.Duration(index) * time.Second)
+		picked, ok, err := store.PickXAccount(ctx, "UserMedia", nil, at, opts)
+		if err != nil || !ok || picked.ID != want {
+			t.Fatalf("pick %d = %d, ok=%v, err=%v, want %d", index, picked.ID, ok, err, want)
+		}
+	}
+}
+
+func TestPickXAccountEmptyAndSinglePool(t *testing.T) {
+	store := newXAccountTestStore(t)
+	ctx := context.Background()
+	now := time.Now().UTC()
+	opts := XAccountPickOptions{RotationWindow: 3 * time.Second}
+	if _, ok, err := store.PickXAccount(ctx, "UserMedia", nil, now, opts); err != nil || ok {
+		t.Fatalf("empty pool pick: ok=%v, err=%v", ok, err)
+	}
+	account := mustCreateXAccount(t, store, XAccount{AuthToken: "single", CSRFToken: "ct-single"})
+	opts.BusyIDs = []int64{account.ID}
+	for _, at := range []time.Time{now, now.Add(-time.Second)} {
+		picked, ok, err := store.PickXAccount(ctx, "UserMedia", nil, at, opts)
+		if err != nil || !ok || picked.ID != account.ID || !picked.LastUsed.Time.Equal(now) {
+			t.Fatalf("single pool pick: id=%d, last_used=%v, ok=%v, err=%v", picked.ID, picked.LastUsed, ok, err)
+		}
+	}
+}
+
 func TestPickXAccountQueueAndWildcardLocks(t *testing.T) {
 	store := newXAccountTestStore(t)
 	ctx := context.Background()
@@ -131,7 +187,7 @@ func TestPickXAccountQueueAndWildcardLocks(t *testing.T) {
 	if err := store.LockXAccount(ctx, a1.ID, "UserMedia", base.Add(5*time.Minute), "429"); err != nil {
 		t.Fatal(err)
 	}
-	account, ok, err := store.PickXAccount(ctx, "UserMedia", nil, base)
+	account, ok, err := store.PickXAccount(ctx, "UserMedia", nil, base, XAccountPickOptions{})
 	if err != nil || !ok {
 		t.Fatalf("pick after queue lock: %+v ok=%v err=%v", account, ok, err)
 	}
@@ -142,7 +198,7 @@ func TestPickXAccountQueueAndWildcardLocks(t *testing.T) {
 	if err := store.LockXAccount(ctx, a2.ID, "*", base.Add(5*time.Minute), "401"); err != nil {
 		t.Fatal(err)
 	}
-	if _, ok, err := store.PickXAccount(ctx, "UserMedia", nil, base); err != nil || ok {
+	if _, ok, err := store.PickXAccount(ctx, "UserMedia", nil, base, XAccountPickOptions{}); err != nil || ok {
 		t.Fatalf("pick with all locked: ok=%v err=%v", ok, err)
 	}
 
@@ -150,7 +206,7 @@ func TestPickXAccountQueueAndWildcardLocks(t *testing.T) {
 	if err := store.UnlockXAccount(ctx, a1.ID, "UserMedia"); err != nil {
 		t.Fatal(err)
 	}
-	account, ok, err = store.PickXAccount(ctx, "UserMedia", nil, base.Add(time.Second))
+	account, ok, err = store.PickXAccount(ctx, "UserMedia", nil, base.Add(time.Second), XAccountPickOptions{})
 	if err != nil || !ok || account.ID != a1.ID {
 		t.Fatalf("pick after unlock = %+v ok=%v err=%v", account, ok, err)
 	}
@@ -162,7 +218,7 @@ func TestPickXAccountQueueAndWildcardLocks(t *testing.T) {
 	if err := store.LockXAccount(ctx, a2.ID, "Other", base.Add(time.Hour), "cooldown"); err != nil {
 		t.Fatal(err)
 	}
-	account, ok, err = store.PickXAccount(ctx, "UserMedia", nil, base.Add(2*time.Second))
+	account, ok, err = store.PickXAccount(ctx, "UserMedia", nil, base.Add(2*time.Second), XAccountPickOptions{})
 	if err != nil || !ok || account.ID != a2.ID {
 		t.Fatalf("pick ignoring other queue lock = %+v ok=%v err=%v", account, ok, err)
 	}
@@ -175,11 +231,11 @@ func TestPickXAccountExcludeAndExpiredLocks(t *testing.T) {
 	a2 := mustCreateXAccount(t, store, XAccount{AuthToken: "at-2", CSRFToken: "c2"})
 	base := time.Now().UTC().Truncate(time.Microsecond)
 
-	account, ok, err := store.PickXAccount(ctx, "Q", []int64{a1.ID}, base)
+	account, ok, err := store.PickXAccount(ctx, "Q", []int64{a1.ID}, base, XAccountPickOptions{})
 	if err != nil || !ok || account.ID != a2.ID {
 		t.Fatalf("exclude pick = %+v ok=%v err=%v", account, ok, err)
 	}
-	if _, ok, err := store.PickXAccount(ctx, "Q", []int64{a1.ID, a2.ID}, base); err != nil || ok {
+	if _, ok, err := store.PickXAccount(ctx, "Q", []int64{a1.ID, a2.ID}, base, XAccountPickOptions{}); err != nil || ok {
 		t.Fatalf("exclude all: ok=%v err=%v", ok, err)
 	}
 
@@ -187,14 +243,14 @@ func TestPickXAccountExcludeAndExpiredLocks(t *testing.T) {
 	if err := store.LockXAccount(ctx, a1.ID, "Q", base.Add(-time.Minute), "expired"); err != nil {
 		t.Fatal(err)
 	}
-	account, ok, err = store.PickXAccount(ctx, "Q", []int64{a2.ID}, base)
+	account, ok, err = store.PickXAccount(ctx, "Q", []int64{a2.ID}, base, XAccountPickOptions{})
 	if err != nil || !ok || account.ID != a1.ID {
 		t.Fatalf("pick with expired queue lock = %+v ok=%v err=%v", account, ok, err)
 	}
 	if err := store.LockXAccount(ctx, a1.ID, "*", base.Add(-time.Minute), "expired"); err != nil {
 		t.Fatal(err)
 	}
-	account, ok, err = store.PickXAccount(ctx, "Q", []int64{a2.ID}, base)
+	account, ok, err = store.PickXAccount(ctx, "Q", []int64{a2.ID}, base, XAccountPickOptions{})
 	if err != nil || !ok || account.ID != a1.ID {
 		t.Fatalf("pick with expired wildcard lock = %+v ok=%v err=%v", account, ok, err)
 	}
@@ -607,6 +663,9 @@ func TestMarkXAccountUsed(t *testing.T) {
 	if err := store.MarkXAccountUsed(ctx, account.ID, at); err != nil {
 		t.Fatal(err)
 	}
+	if err := store.MarkXAccountUsed(ctx, account.ID, at.Add(-time.Second)); err != nil {
+		t.Fatal(err)
+	}
 	got, err := store.GetXAccount(ctx, account.ID)
 	if err != nil {
 		t.Fatal(err)
@@ -675,7 +734,7 @@ func TestXAccountLocksSurviveReopen(t *testing.T) {
 		t.Fatalf("locks after reopen and purge = %d, want 1", remaining)
 	}
 	for range 3 {
-		picked, ok, err := reopened.PickXAccount(ctx, "UserMedia", nil, time.Now())
+		picked, ok, err := reopened.PickXAccount(ctx, "UserMedia", nil, time.Now(), XAccountPickOptions{})
 		if err != nil || !ok {
 			t.Fatalf("pick after reopen: ok=%v err=%v", ok, err)
 		}
@@ -796,7 +855,7 @@ func TestPickXAccountConcurrent(t *testing.T) {
 		wg.Add(1)
 		go func(index int) {
 			defer wg.Done()
-			account, ok, err := store.PickXAccount(ctx, "UserMedia", nil, base.Add(time.Duration(index)*time.Millisecond))
+			account, ok, err := store.PickXAccount(ctx, "UserMedia", nil, base.Add(time.Duration(index)*time.Millisecond), XAccountPickOptions{RotationWindow: 9 * time.Second})
 			results <- pickResult{id: account.ID, ok: ok, err: err}
 		}(index)
 	}

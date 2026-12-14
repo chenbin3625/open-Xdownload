@@ -48,7 +48,7 @@ func TestXAccountSortableSubSecondTimestampsAndPruneStats(t *testing.T) {
 	if err := store.MarkXAccountUsed(ctx, acc2.ID, base.Add(250*time.Millisecond)); err != nil {
 		t.Fatal(err)
 	}
-	picked, ok, err := store.PickXAccount(ctx, "UserMedia", nil, base.Add(500*time.Millisecond))
+	picked, ok, err := store.PickXAccount(ctx, "UserMedia", nil, base.Add(500*time.Millisecond), XAccountPickOptions{})
 	if err != nil || !ok || picked.ID != acc1.ID {
 		t.Fatalf("picked = %d ok=%v err=%v, want acc1 (%d)", picked.ID, ok, err, acc1.ID)
 	}
@@ -74,6 +74,39 @@ func TestXAccountSortableSubSecondTimestampsAndPruneStats(t *testing.T) {
 	newStats, err := store.ListXAccountStats(ctx, "2026-11-24")
 	if err != nil || len(newStats) != 1 {
 		t.Fatalf("recent stats missing: %+v, %v", newStats, err)
+	}
+}
+
+func TestXAccountLastUsedMigrationKeepsLegacySubSecondTime(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "legacy-xaccounts.db")
+	store, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	account := mustCreateXAccount(t, store, XAccount{AuthToken: "legacy", CSRFToken: "ct-legacy"})
+	at := time.Date(2026, 11, 24, 10, 0, 0, 250000001, time.UTC)
+	if _, err := store.db.ExecContext(ctx, `UPDATE x_accounts SET last_used = ? WHERE id = ?`, at.String(), account.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.db.ExecContext(ctx, `DELETE FROM schema_migrations WHERE name = 'normalize_x_account_last_used'`); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = reopened.Close() })
+	var stored string
+	if err := reopened.db.GetContext(ctx, &stored, `SELECT CAST(last_used AS TEXT) FROM x_accounts WHERE id = ?`, account.ID); err != nil {
+		t.Fatal(err)
+	}
+	if want := formatSortableTime(at); stored != want {
+		t.Fatalf("last_used = %q, want %q", stored, want)
 	}
 }
 
