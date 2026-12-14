@@ -56,6 +56,8 @@ func TestLibraryDownloadsSortAndRanges(t *testing.T) {
 		want  []string
 		total int
 	}{
+		{"sort=published_desc&pageSize=1", []string{"tie.jpg"}, 5},
+		{"sort=published_asc&pageSize=1", []string{"orphan.jpg"}, 5},
 		{"sort=size_desc&pageSize=2", []string{"large.jpg", "tie.jpg"}, 5},
 		{"sort=size_desc&pageSize=2&page=2", []string{"medium.jpg", "orphan.jpg"}, 5},
 		{"sort=size_asc&pageSize=2", []string{"small.jpg", "orphan.jpg"}, 5},

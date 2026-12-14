@@ -120,10 +120,10 @@ type libraryUserAggregate struct {
 type librarySnapshot struct {
 	gen              uint64
 	at               time.Time
-	entries          []DownloadRecord // 去重并按 date_desc 排序后的下载记录（已按目录前缀补全归属），最多 librarySnapshotMaxEntries 条
+	entries          []DownloadRecord // 去重并按 published_desc 排序后的下载记录（已按目录前缀补全归属），最多 librarySnapshotMaxEntries 条
 	entriesTruncated bool
 	sortMu           sync.Mutex
-	sortedIdx        map[string][]int // 按非默认排序（date_asc/size_desc/size_asc）延迟缓存的下标序列
+	sortedIdx        map[string][]int // 按非默认排序延迟缓存的下标序列
 	orphans          []DownloadRecord // 无下载记录的磁盘媒体文件，按 CreatedAt 降序
 	prefixes         []libraryEntityPrefix
 	prefixIndex      map[string]int // 实体前缀 -> prefixes 下标（取 id 最小者）
@@ -187,7 +187,7 @@ func (s *Store) ListLibraryDownloadsPage(ctx context.Context, opts LibraryPageOp
 	}
 	order := opts.Sort
 	if order == "" {
-		order = "date_desc"
+		order = "published_desc"
 	}
 	filter := normalizeLibraryFilter(opts.Filter)
 	snap, err := s.librarySnapshot(ctx)
@@ -202,7 +202,7 @@ func (s *Store) ListLibraryDownloadsPage(ctx context.Context, opts LibraryPageOp
 		return pageRes, err
 	}
 
-	// 无筛选快路径：避免每次翻页拷贝并重排数万条结构体；date_desc 直接切片，
+	// 无筛选快路径：避免每次翻页拷贝并重排数万条结构体；published_desc 直接切片，
 	// 其余排序通过快照级 sortedIdx 延迟索引实现 O(pageSize) 翻页。
 	if isLibraryFilterEmpty(filter) {
 		total := len(snap.entries) + len(snap.orphans)
@@ -214,7 +214,7 @@ func (s *Store) ListLibraryDownloadsPage(ctx context.Context, opts LibraryPageOp
 		need := min(offset+pageSize, total)
 		var merged []DownloadRecord
 		if len(snap.orphans) == 0 {
-			if order == "date_desc" {
+			if order == "published_desc" {
 				if offset < len(snap.entries) {
 					end := min(offset+pageSize, len(snap.entries))
 					merged = append([]DownloadRecord(nil), snap.entries[offset:end]...)
@@ -231,12 +231,12 @@ func (s *Store) ListLibraryDownloadsPage(ctx context.Context, opts LibraryPageOp
 			}
 		} else {
 			orphans := snap.orphans
-			if order != "date_desc" {
+			if order != "published_desc" {
 				orphans = append([]DownloadRecord(nil), snap.orphans...)
 				sort.SliceStable(orphans, func(i, j int) bool { return libraryEntryLess(orphans[i], orphans[j], order) })
 			}
 			var dbSource []DownloadRecord
-			if order == "date_desc" {
+			if order == "published_desc" {
 				dbSource = snap.entries
 			} else {
 				idx := snap.sortedIndices(order)
@@ -266,7 +266,7 @@ func (s *Store) ListLibraryDownloadsPage(ctx context.Context, opts LibraryPageOp
 		return LibraryPage{}, err
 	}
 	// 快照包含全量条目时直接在内存切片上过滤、排序、分页，避免每次翻页重跑全表 SQL。
-	// snap.entries 与 snap.orphans 已按 date_desc 有序，date_desc 筛选后保持有序，无需再次排序。
+	// 默认按发布时间倒序，筛选后保持有序，无需再次排序。
 	entries := filterLibraryEntries(snap.entries, filter, snap)
 	if useAllowed || filter.Starred != nil {
 		filtered := entries[:0]
@@ -281,13 +281,13 @@ func (s *Store) ListLibraryDownloadsPage(ctx context.Context, opts LibraryPageOp
 		}
 		entries = filtered
 	}
-	if order != "date_desc" {
+	if order != "published_desc" {
 		sort.SliceStable(entries, func(i, j int) bool { return libraryEntryLess(entries[i], entries[j], order) })
 	}
 	var orphans []DownloadRecord
 	if !useAllowed && (filter.Starred == nil || !*filter.Starred) {
 		orphans = filterLibraryOrphans(snap.orphans, filter)
-		if order != "date_desc" {
+		if order != "published_desc" {
 			sort.SliceStable(orphans, func(i, j int) bool { return libraryEntryLess(orphans[i], orphans[j], order) })
 		}
 	}
@@ -431,14 +431,15 @@ func (s *Store) listLibraryDownloadsPageSQL(ctx context.Context, snap *librarySn
 	var orphans []DownloadRecord
 	if filter.TagID <= 0 && filter.CollectionID <= 0 && (filter.Starred == nil || !*filter.Starred) {
 		orphans = filterLibraryOrphans(snap.orphans, filter)
-		if order != "date_desc" {
+		if order != "published_desc" {
 			sort.SliceStable(orphans, func(i, j int) bool { return libraryEntryLess(orphans[i], orphans[j], order) })
 		}
 	}
 
 	legacyTS := s.hasLegacyDownloadCreatedAt(ctx)
 	whereClause, args := buildLibraryEntriesWhereSQL(filter, legacyTS)
-	orderBy := libraryEntriesOrderBySQL(order, legacyTS)
+	legacyOrder := legacyTS || ((order == "published_desc" || order == "published_asc") && s.hasLegacyTweetPublishedAt(ctx))
+	orderBy := libraryEntriesOrderBySQL(order, legacyOrder)
 	baseCTE := libraryEntriesCTESQL(legacyTS)
 
 	hasSubMillisBounds := legacyTS && ((!filter.From.IsZero() && filter.From.Nanosecond()%1_000_000 != 0) ||
@@ -514,7 +515,7 @@ func (s *Store) listLibraryDownloadsPageSQL(ctx context.Context, snap *librarySn
 			if err := rows.Scan(
 				&item.ID, &item.JobID, &item.TweetID, &item.MediaURL, &item.PreviewURL,
 				&item.FilePath, &item.Bytes, &item.CreatedAt, &item.MediaKey,
-				&item.ContentHash, &item.Starred, &item.UserScreenName, &item.UserName,
+				&item.ContentHash, &item.Starred, &item.UserScreenName, &item.UserName, &item.PublishedAt,
 			); err != nil {
 				return 0, nil, 0, err
 			}
@@ -706,6 +707,10 @@ func buildLibraryEntriesWhereSQL(filter LibraryFilter, legacyTS bool) (string, [
 func libraryEntriesOrderBySQL(order string, legacyTS bool) string {
 	if !legacyTS {
 		switch order {
+		case "published_asc":
+			return `published_at ASC, tweet_id ASC, created_at ASC, id DESC, file_path ASC`
+		case "published_desc":
+			return `published_at DESC, tweet_id DESC, created_at DESC, id DESC, file_path ASC`
 		case "date_asc":
 			return `created_at ASC, id DESC, file_path ASC`
 		case "size_asc":
@@ -717,7 +722,12 @@ func libraryEntriesOrderBySQL(order string, legacyTS bool) string {
 		}
 	}
 	const normCreated = `COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ', created_at), created_at)`
+	const normPublished = `COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ', published_at), published_at)`
 	switch order {
+	case "published_asc":
+		return normPublished + ` ASC, published_at ASC, tweet_id ASC, ` + normCreated + ` ASC, created_at ASC, id DESC, file_path ASC`
+	case "published_desc":
+		return normPublished + ` DESC, published_at DESC, tweet_id DESC, ` + normCreated + ` DESC, created_at DESC, id DESC, file_path ASC`
 	case "date_asc":
 		return normCreated + ` ASC, created_at ASC, id DESC, file_path ASC`
 	case "size_asc":
@@ -810,7 +820,7 @@ func containsString(items []string, want string) bool {
 
 const libraryEntriesSelectColsSQL = `
 SELECT id, job_id, tweet_id, media_url, preview_url, file_path, bytes, created_at, media_key, content_hash, starred,
-	user_screen_name, user_name
+	user_screen_name, user_name, published_at
 FROM ranked
 WHERE rn = 1`
 
@@ -824,6 +834,7 @@ WITH filtered AS (
 	SELECT d.id, d.job_id, d.tweet_id, d.media_url, d.preview_url, d.file_path, d.bytes,
 		d.created_at, d.media_key, d.content_hash, d.starred,
 		COALESCE(t.screen_name, '') AS user_screen_name, COALESCE(t.author_name, '') AS user_name,
+		CASE WHEN t.published_at IS NULL OR t.published_at = '' OR t.published_at LIKE '0001-%' THEN d.created_at ELSE t.published_at END AS published_at,
 		CASE WHEN d.file_path = '' THEN 'record:' || d.id ELSE d.file_path END AS entry_key
 	FROM downloads d
 	LEFT JOIN tweets t ON t.id = d.tweet_id
@@ -981,8 +992,29 @@ func libraryEntryLess(a, b DownloadRecord, order string) bool {
 		}
 		return a.Bytes > b.Bytes
 	}
+	if order == "published_asc" || order == "published_desc" {
+		at, bt := a.PublishedAt, b.PublishedAt
+		if at.IsZero() {
+			at = a.CreatedAt
+		}
+		if bt.IsZero() {
+			bt = b.CreatedAt
+		}
+		if !at.Equal(bt) {
+			if order == "published_asc" {
+				return at.Before(bt)
+			}
+			return at.After(bt)
+		}
+		if a.TweetID != b.TweetID {
+			if order == "published_asc" {
+				return a.TweetID < b.TweetID
+			}
+			return a.TweetID > b.TweetID
+		}
+	}
 	if !a.CreatedAt.Equal(b.CreatedAt) {
-		if order == "date_asc" {
+		if order == "date_asc" || order == "published_asc" {
 			return a.CreatedAt.Before(b.CreatedAt)
 		}
 		return a.CreatedAt.After(b.CreatedAt)
@@ -1136,12 +1168,13 @@ ORDER BY ue.id`); err != nil {
 		addUser(entity.ScreenName, entity.UserName)
 	}
 
-	// 单次顺序扫描 downloads LEFT JOIN tweets（命中 idx_tweets_id_author 覆盖索引），
+	// 单次顺序扫描 downloads LEFT JOIN tweets，读取归属与发布时间，
 	// 在 Go 侧完成按 file_path 去重与排序，免去 SQLite 两次 TEMP B-TREE 与逐行 strftime。
 	rows, err := s.db.QueryContext(ctx, `
 SELECT d.id, d.job_id, d.tweet_id, d.media_url, d.preview_url, d.file_path, d.bytes,
 	d.created_at, d.media_key, d.content_hash, d.starred,
-	COALESCE(t.screen_name, '') AS user_screen_name, COALESCE(t.author_name, '') AS user_name
+	COALESCE(t.screen_name, '') AS user_screen_name, COALESCE(t.author_name, '') AS user_name,
+	COALESCE(NULLIF(t.published_at, ''), d.created_at) AS published_at
 FROM downloads d
 LEFT JOIN tweets t ON t.id = d.tweet_id`)
 	if err != nil {
@@ -1173,7 +1206,7 @@ LEFT JOIN tweets t ON t.id = d.tweet_id`)
 		if err := rows.Scan(
 			&item.ID, &item.JobID, &item.TweetID, &item.MediaURL, &item.PreviewURL,
 			&item.FilePath, &item.Bytes, &item.CreatedAt, &item.MediaKey,
-			&item.ContentHash, &item.Starred, &item.UserScreenName, &item.UserName,
+			&item.ContentHash, &item.Starred, &item.UserScreenName, &item.UserName, &item.PublishedAt,
 		); err != nil {
 			rows.Close()
 			return nil, err
@@ -1289,7 +1322,7 @@ LEFT JOIN tweets t ON t.id = d.tweet_id`)
 			item := &deduped[i]
 			item.UserScreenName, item.UserName = processMeta(item.FilePath, item.Bytes, item.CreatedAt, item.UserScreenName, item.UserName)
 		}
-		sort.Slice(deduped, func(i, j int) bool { return libraryEntryLess(deduped[i], deduped[j], "date_desc") })
+		sort.Slice(deduped, func(i, j int) bool { return libraryEntryLess(deduped[i], deduped[j], "published_desc") })
 		snap.entries = deduped
 	} else {
 		for i := range compact {
@@ -1354,7 +1387,7 @@ LEFT JOIN tweets t ON t.id = d.tweet_id`)
 		}
 	}
 	sort.SliceStable(snap.orphans, func(i, j int) bool {
-		return snap.orphans[i].CreatedAt.After(snap.orphans[j].CreatedAt)
+		return libraryEntryLess(snap.orphans[i], snap.orphans[j], "published_desc")
 	})
 	if snap.unknownEntries > 0 {
 		userByScreen[libraryUserUnknown] = LibraryUserOption{Value: libraryUserUnknown, Label: "未识别用户"}

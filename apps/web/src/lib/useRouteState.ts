@@ -32,7 +32,7 @@ export interface GalleryRouteState {
   collectionId?: string;
 }
 
-export const gallerySortValues = ["date_desc", "date_asc", "size_desc", "size_asc"] as const;
+export const gallerySortValues = ["published_desc", "published_asc", "date_desc", "date_asc", "size_desc", "size_asc"] as const;
 export type GallerySort = typeof gallerySortValues[number];
 export const galleryKindValues = ["all", "images", "videos", "gifs"];
 export const galleryPageSize = 60;
@@ -42,7 +42,7 @@ export const defaultGalleryFilter: GalleryRouteState = {
   user: "all",
   search: "",
   page: 1,
-  sort: "date_desc",
+  sort: "published_desc",
   from: "",
   to: "",
   minBytes: "",
@@ -217,7 +217,7 @@ export function readRouteState(): RouteState {
           user: params.get("user") || "all",
           search: parseSearchKeyword(params.get("q")),
           page: parsePositiveInteger(params.get("page"), 1),
-          sort: gallerySortValues.includes(params.get("sort") as GallerySort) ? params.get("sort") as GallerySort : "date_desc",
+          sort: gallerySortValues.includes(params.get("sort") as GallerySort) ? params.get("sort") as GallerySort : "published_desc",
           from: parseGalleryDate(params.get("from")),
           to: parseGalleryDate(params.get("to")),
           minBytes: parseGalleryBytes(params.get("minBytes")),

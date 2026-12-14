@@ -19,8 +19,17 @@ describe("URL 路由状态往返", () => {
     setUrl("/gallery?page=3&kind=videos&user=alice&q=cat");
     const state = readRouteState();
     expect(state.section).toBe("gallery");
+    expect(state.gallery.sort).toBe("published_desc");
     expect(state.gallery).toEqual({ ...defaultGalleryFilter, kind: "videos", user: "alice", search: "cat", page: 3 });
     expect(state.shouldReplace).toBe(false);
+  });
+
+  it.each(["date_desc", "date_asc", "published_asc"])("保留媒体库显式时间排序 %s", (sort) => {
+    setUrl(`/gallery?q=cat&sort=${sort}`);
+    const { gallery } = readRouteState();
+    expect(gallery.sort).toBe(sort);
+    updateBrowserRoute({ section: "gallery", gallery: { ...gallery, page: 2 } });
+    expect(readRouteState().gallery.sort).toBe(sort);
   });
 
   it("从 URL 还原任务中心的 status / page / pageSize", () => {
