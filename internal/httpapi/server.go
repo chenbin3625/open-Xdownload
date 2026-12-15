@@ -1505,6 +1505,10 @@ func (s *Server) serveDownloadPreview(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusForbidden, fmt.Errorf("预览图不可访问"))
 		return
 	}
+	if cfg.OfflineThumbnails {
+		writeError(w, http.StatusNotFound, fmt.Errorf("本地视频预览图不存在"))
+		return
+	}
 	posterURL := record.PreviewURL
 	if strings.TrimSpace(posterURL) == "" || isVideoURL(posterURL) {
 		posterURL = storage.VideoPreviewURL(record.MediaURL)

@@ -2,10 +2,10 @@ package jobs
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
-	"log"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -174,7 +174,7 @@ func (m *Manager) processBookmarks(ctx context.Context, saveCtx context.Context,
 	if folderID != "" && !strings.EqualFold(folderID, "all") {
 		syncKey = "bookmarks:" + folderID
 	}
-	m.runTimelineStreamJob(ctx, saveCtx, job, cfg, xapi.User{}, syncKey, "书签归档", func(opts xapi.TweetTimelineOptions, save func(xapi.TweetTimelinePage) error) error {
+	m.runTimelineStreamJob(ctx, saveCtx, job, cfg, pool, xapi.User{}, syncKey, "书签归档", func(opts xapi.TweetTimelineOptions, save func(xapi.TweetTimelinePage) error) error {
 		return extPool.WalkBookmarks(ctx, folderID, opts, save)
 	})
 }
@@ -213,7 +213,7 @@ func (m *Manager) processLikes(ctx context.Context, saveCtx context.Context, job
 	if target.ID != "" {
 		syncKey = "likes:" + target.ID
 	}
-	m.runTimelineStreamJob(ctx, saveCtx, job, cfg, target, syncKey, "点赞归档", func(opts xapi.TweetTimelineOptions, save func(xapi.TweetTimelinePage) error) error {
+	m.runTimelineStreamJob(ctx, saveCtx, job, cfg, pool, target, syncKey, "点赞归档", func(opts xapi.TweetTimelineOptions, save func(xapi.TweetTimelinePage) error) error {
 		return extPool.WalkLikes(ctx, target, opts, save)
 	})
 }
@@ -252,7 +252,7 @@ func (m *Manager) processSearch(ctx context.Context, saveCtx context.Context, jo
 		return
 	}
 	syncKey := "search:" + strings.ToLower(product) + ":" + rawQuery
-	m.runTimelineStreamJob(ctx, saveCtx, job, cfg, xapi.User{}, syncKey, "搜索归档", func(opts xapi.TweetTimelineOptions, save func(xapi.TweetTimelinePage) error) error {
+	m.runTimelineStreamJob(ctx, saveCtx, job, cfg, pool, xapi.User{}, syncKey, "搜索归档", func(opts xapi.TweetTimelineOptions, save func(xapi.TweetTimelinePage) error) error {
 		return extPool.WalkSearchTimeline(ctx, rawQuery, product, opts, save)
 	})
 }
@@ -337,6 +337,7 @@ func (m *Manager) runTimelineStreamJob(
 	ctx, saveCtx context.Context,
 	job storage.Job,
 	cfg config.AppConfig,
+	pool xapi.Source,
 	target xapi.User,
 	syncKey, label string,
 	walk func(opts xapi.TweetTimelineOptions, save func(xapi.TweetTimelinePage) error) error,
@@ -349,24 +350,36 @@ func (m *Manager) runTimelineStreamJob(
 		m.fail(saveCtx, job, "", err)
 		return
 	}
-	if job.Backfill {
+	if job.Backfill && (state.Status == "completed" || state.LastID != "") {
 		state.LastID = ""
 		state.Cursor = ""
 		state.HeadID = ""
 		state.Count = 0
 	}
 	stopID := ""
-	if cfg.IncrementalArchive && !job.Backfill {
+	if cfg.IncrementalArchive && !job.Backfill && strings.HasPrefix(syncKey, "search:latest:") {
 		stopID = state.LastID
 	}
 	state.Status = "running"
 	state.Error = ""
-	_ = m.store.SaveTweetSync(saveCtx, state)
+	if err := m.store.SaveTweetSync(saveCtx, state); err != nil {
+		m.fail(saveCtx, job, "", err)
+		return
+	}
 
 	parseOpts := parserOptionsFromConfig(cfg)
 	parseOpts.RequireRelated = true
 	baseDir := filepath.Clean(cfg.DownloadDir)
 	stats := archiveStats{}
+	if payload, ok, err := m.store.LoadJobCheckpoint(saveCtx, job.ID); err != nil {
+		m.fail(saveCtx, job, "", err)
+		return
+	} else if ok {
+		if err := json.Unmarshal(payload, &stats); err != nil {
+			m.fail(saveCtx, job, "", err)
+			return
+		}
+	}
 	pages := 0
 
 	job.Status = storage.JobDownloading
@@ -374,12 +387,7 @@ func (m *Manager) runTimelineStreamJob(
 	job.Progress = 0.15
 	m.save(saveCtx, job)
 
-	walkErr := walk(xapi.TweetTimelineOptions{
-		Cursor: state.Cursor,
-		StopID: stopID,
-		HeadID: state.HeadID,
-		Parse:  parseOpts,
-	}, func(page xapi.TweetTimelinePage) error {
+	savePage := func(page xapi.TweetTimelinePage) error {
 		pages++
 		if m.jobCanceled(ctx, saveCtx, job.ID) {
 			return context.Canceled
@@ -406,19 +414,57 @@ func (m *Manager) runTimelineStreamJob(
 			state.Status = "completed"
 		}
 		if err := m.store.SaveTweetSync(saveCtx, state); err != nil {
-			log.Printf("save tweet sync %s: %v", syncKey, err)
+			return err
 		}
 		job.Progress = min(0.95, 0.15+float64(pages)*0.05)
 		job.Message = fmt.Sprintf("%s：已处理 %d 条推文，下载 %d 个媒体", label, stats.Tweets, stats.Downloaded)
 		m.save(saveCtx, job)
 		return nil
-	})
+	}
+	var walkErr error
+	for attempt := 0; attempt < 2; attempt++ {
+		startCursor := state.Cursor
+		walkErr = walk(xapi.TweetTimelineOptions{Cursor: startCursor, StopID: stopID, HeadID: state.HeadID, Parse: parseOpts}, savePage)
+		if walkErr == nil || attempt > 0 || startCursor == "" || pages > 0 {
+			break
+		}
+		if !xapi.IsInvalidTimelineCursor(walkErr) && !(xapi.IsUnauthorized(walkErr) && pool.RecheckDisabledClients(ctx)) {
+			break
+		}
+		state.Cursor, state.HeadID, state.Count = "", "", 0
+		if err := m.store.SaveTweetSync(saveCtx, state); err != nil {
+			m.fail(saveCtx, job, "", err)
+			return
+		}
+	}
+	if walkErr == nil && state.Status != "completed" {
+		walkErr = errors.New("时间线未返回完成标记")
+	}
 	if walkErr != nil {
+		resume := errors.Is(walkErr, xapi.ErrTimelinePageLimit) && state.Cursor != ""
 		state.Status = "failed"
+		if _, limited := xapi.RateLimitRetryAt(walkErr); resume || limited || ctx.Err() != nil {
+			state.Status = "interrupted"
+		}
 		state.Error = walkErr.Error()
-		_ = m.store.SaveTweetSync(saveCtx, state)
+		if err := m.store.SaveTweetSync(saveCtx, state); err != nil {
+			m.fail(saveCtx, job, "", err)
+			return
+		}
+		payload, err := json.Marshal(stats)
+		if err == nil {
+			err = m.store.SaveJobCheckpoint(saveCtx, job.ID, payload)
+		}
+		if err != nil {
+			m.fail(saveCtx, job, "", err)
+			return
+		}
 		if m.jobCanceled(ctx, saveCtx, job.ID) {
 			m.handleInterrupt(ctx, saveCtx, job)
+			return
+		}
+		if resume {
+			m.yieldJob(saveCtx, job, fmt.Sprintf("%s：已处理 %d 条推文，稍后继续", label, stats.Tweets))
 			return
 		}
 		m.failTarget(saveCtx, job, target, walkErr)

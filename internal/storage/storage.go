@@ -332,7 +332,8 @@ func (s *Store) reader() *sqlx.DB {
 // archive filter rules, cron schedules, personal API tokens, webhooks, tags/collections, avatar cache.
 // v16: 媒体库去重（扫描/分组/哈希缓存表）。
 // v17: 数据库锁冲突独立退避计时、归档目标封禁记录与任务目标账户状态。
-const schemaVersion = 17
+// v18: 重复分组绑定实际清理任务，避免按扫描编号跨任务清理。
+const schemaVersion = 18
 
 // ErrSchemaTooNew 表示库由更新版本写入，当前二进制不认识。
 var ErrSchemaTooNew = errors.New("数据库结构版本高于当前程序")
@@ -749,6 +750,9 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
 	if _, err := s.db.Exec(schema); err != nil {
 		return err
 	}
+	if err := s.migrateDedup(); err != nil {
+		return err
+	}
 	if err := s.addMissingColumns(); err != nil {
 		return err
 	}
@@ -810,9 +814,6 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
 	// <root>/video/<handle>），旧库里的 <root>/users 行需要改写到新目录并保留游标。
 	// 必须在 migrateAssets() 之后执行，确保 pre-v7 升级时 storage_versions 表已存在。
 	if err := s.runMigrationOnce("user_entities_kind_dirs", s.migrateUserEntitiesToKindDirs); err != nil {
-		return err
-	}
-	if err := s.migrateDedup(); err != nil {
 		return err
 	}
 	if err := s.migrateXAccounts(); err != nil {
@@ -946,6 +947,9 @@ func (s *Store) addMissingColumns() error {
 		{"app_config", "archive_filter_json", `ALTER TABLE app_config ADD COLUMN archive_filter_json TEXT NOT NULL DEFAULT ''`},
 		{"app_config", "write_metadata_sidecar", `ALTER TABLE app_config ADD COLUMN write_metadata_sidecar BOOLEAN NOT NULL DEFAULT 0`},
 		{"app_config", "offline_thumbnails", `ALTER TABLE app_config ADD COLUMN offline_thumbnails BOOLEAN NOT NULL DEFAULT 0`},
+		// 旧计划可能混入已拒绝请求的分组，升级后须重新选择。
+		{"media_dedup_groups", "cleanup_job_id", `ALTER TABLE media_dedup_groups ADD COLUMN cleanup_job_id INTEGER NOT NULL DEFAULT 0;
+UPDATE media_dedup_groups SET status='pending',keep_path='' WHERE status='planned'`},
 		{"jobs", "filter_json", `ALTER TABLE jobs ADD COLUMN filter_json TEXT NOT NULL DEFAULT ''`},
 		{"jobs", "sqlite_busy_seconds", `ALTER TABLE jobs ADD COLUMN sqlite_busy_seconds INTEGER NOT NULL DEFAULT 0`},
 		{"jobs", "target_status", `ALTER TABLE jobs ADD COLUMN target_status TEXT NOT NULL DEFAULT ''`},
@@ -2830,6 +2834,12 @@ func (s *Store) createJobs(ctx context.Context, drafts []JobDraft, dedupe bool) 
 	if err != nil {
 		return nil, err
 	}
+	// 兼容显式 PlanDedupCleanup 后通过 CreateJob 创建的单个清理任务。
+	if !dedupe && len(jobs) == 1 && jobs[0].Kind == JobKindMediaDedup && strings.HasPrefix(jobs[0].Input, "clean:") {
+		if _, err := tx.ExecContext(ctx, `UPDATE media_dedup_groups SET cleanup_job_id=? WHERE job_id=? AND status='planned' AND cleanup_job_id=0`, jobs[0].ID, strings.TrimPrefix(jobs[0].Input, "clean:")); err != nil {
+			return nil, err
+		}
+	}
 	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
@@ -4694,6 +4704,27 @@ func (s *Store) HasDownload(ctx context.Context, tweetID string, mediaURL string
 	}
 	err := s.reader().GetContext(ctx, &count, query, args...)
 	return count > 0, err
+}
+
+// EnsureRetryEntity 为没有固定归档用户的时间线保存重试目录，不覆盖已有作者资料或同步进度。
+func (s *Store) EnsureRetryEntity(ctx context.Context, userID, screenName, name, dir string) (int64, error) {
+	tx, err := s.db.BeginTxx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+	now := time.Now().UTC()
+	if _, err := tx.ExecContext(ctx, `INSERT INTO users(id,screen_name,name,updated_at) VALUES(?,?,?,?) ON CONFLICT(id) DO NOTHING`, userID, screenName, name, now); err != nil {
+		return 0, err
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO user_entities(user_id,name,parent_dir,updated_at) VALUES(?,'',?,?) ON CONFLICT(user_id,parent_dir) DO NOTHING`, userID, dir, now); err != nil {
+		return 0, err
+	}
+	var id int64
+	if err := tx.GetContext(ctx, &id, `SELECT id FROM user_entities WHERE user_id=? AND parent_dir=?`, userID, dir); err != nil {
+		return 0, err
+	}
+	return id, tx.Commit()
 }
 
 func (s *Store) CreateFailedTweet(ctx context.Context, failed FailedTweet) (FailedTweet, error) {

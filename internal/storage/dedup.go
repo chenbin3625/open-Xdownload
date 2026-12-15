@@ -5,12 +5,14 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"sort"
 	"strings"
 	"time"
 
 	"github.com/chenbin3625/open-Xdownload/internal/config"
+	"github.com/jmoiron/sqlx"
 )
 
 // 去重扫描与清理的状态。扫描任务（media_dedup + input=scan）与后台任务队列共用
@@ -124,6 +126,7 @@ func (f DedupFile) DeletePaths() []string {
 }
 
 type DedupGroup struct {
+	CleanupJobID     int64       `db:"cleanup_job_id" json:"-"`
 	ID               int64       `db:"id" json:"id"`
 	JobID            int64       `db:"job_id" json:"scanId"`
 	Hash             string      `db:"hash" json:"hash"`
@@ -546,9 +549,15 @@ func loadDedupFilesWith(ctx context.Context, q sqlxContextSelector, groups []Ded
 }
 
 // PlannedDedupGroups 返回清理任务要处理的分组快照。
-func (s *Store) PlannedDedupGroups(ctx context.Context, jobID int64) ([]DedupGroup, error) {
+func (s *Store) PlannedDedupGroups(ctx context.Context, jobID int64, cleanupID ...int64) ([]DedupGroup, error) {
 	groups := []DedupGroup{}
-	if err := s.reader().SelectContext(ctx, &groups, `SELECT * FROM media_dedup_groups WHERE job_id=? AND status=? ORDER BY reclaimable_bytes DESC,id ASC`, jobID, DedupGroupPlanned); err != nil {
+	query := `SELECT * FROM media_dedup_groups WHERE job_id=? AND status=?`
+	args := []any{jobID, DedupGroupPlanned}
+	if len(cleanupID) > 0 {
+		query += " AND cleanup_job_id=?"
+		args = append(args, cleanupID[0])
+	}
+	if err := s.reader().SelectContext(ctx, &groups, query+" ORDER BY reclaimable_bytes DESC,id ASC", args...); err != nil {
 		return nil, err
 	}
 	if err := s.loadDedupFiles(ctx, groups); err != nil {
@@ -628,6 +637,35 @@ func (s *Store) PlanDedupCleanup(ctx context.Context, jobID int64, groupIDs []in
 		return 0, 0, err
 	}
 	defer tx.Rollback()
+	n, bytes, err := planDedupCleanup(ctx, tx, jobID, 0, groupIDs, strategy, manualKeep)
+	if err != nil {
+		return 0, 0, err
+	}
+	return n, bytes, tx.Commit()
+}
+
+func (s *Store) EnqueueDedupCleanup(ctx context.Context, scanID int64, title string, groupIDs []int64, strategy string, manualKeep map[int64]string) (Job, int, int64, error) {
+	tx, err := s.db.BeginTxx(ctx, nil)
+	if err != nil {
+		return Job{}, 0, 0, err
+	}
+	defer tx.Rollback()
+	draft := JobDraft{Kind: JobKindMediaDedup, Input: fmt.Sprintf("clean:%d", scanID), Title: title, Source: JobSourceManual}
+	jobs, err := s.insertJobs(ctx, tx, []JobDraft{draft}, "排队中", time.Now().UTC(), true)
+	if err != nil {
+		return Job{}, 0, 0, err
+	}
+	if len(jobs) == 0 {
+		return Job{}, 0, 0, &UserFacingError{Status: 409, Message: "同类去重任务已在队列中，请等待完成"}
+	}
+	n, bytes, err := planDedupCleanup(ctx, tx, scanID, jobs[0].ID, groupIDs, strategy, manualKeep)
+	if err != nil {
+		return Job{}, 0, 0, err
+	}
+	return jobs[0], n, bytes, tx.Commit()
+}
+
+func planDedupCleanup(ctx context.Context, tx *sqlx.Tx, jobID, cleanupID int64, groupIDs []int64, strategy string, manualKeep map[int64]string) (int, int64, error) {
 	query := `SELECT * FROM media_dedup_groups WHERE job_id=? AND status IN ('pending','planned')`
 	args := []any{jobID}
 	if len(groupIDs) > 0 {
@@ -650,7 +688,7 @@ func (s *Store) PlanDedupCleanup(ctx context.Context, jobID int64, groupIDs []in
 		if keep == "" || len(group.Files) < 2 {
 			continue
 		}
-		if _, err := tx.ExecContext(ctx, `UPDATE media_dedup_groups SET status=?,keep_path=?,error='' WHERE id=?`, DedupGroupPlanned, keep, group.ID); err != nil {
+		if _, err := tx.ExecContext(ctx, `UPDATE media_dedup_groups SET status=?,keep_path=?,cleanup_job_id=?,error='' WHERE id=?`, DedupGroupPlanned, keep, cleanupID, group.ID); err != nil {
 			return 0, 0, err
 		}
 		planned++
@@ -659,13 +697,14 @@ func (s *Store) PlanDedupCleanup(ctx context.Context, jobID int64, groupIDs []in
 	if planned == 0 {
 		return 0, 0, ErrValidation("没有可清理的重复分组")
 	}
-	return planned, bytes, tx.Commit()
+	return planned, bytes, nil
 }
 
 // DedupCleanup 描述一次单组清理。AllVictimPaths 含硬链接别名，DeletedPaths 只含
 // 成员主路径（用于更新成员状态）；二者分开避免把别名误当成独立成员。
 type DedupCleanup struct {
 	GroupID        int64
+	CleanupJobID   int64
 	ScanJobID      int64
 	KeepPath       string
 	KeepMemberPath string
@@ -692,6 +731,16 @@ func (s *Store) ApplyDedupCleanup(ctx context.Context, cleanup DedupCleanup) err
 		return err
 	}
 	defer tx.Rollback()
+	if cleanup.CleanupJobID != 0 {
+		var owned int
+		if err := tx.GetContext(ctx, &owned, `SELECT COUNT(*) FROM media_dedup_groups g JOIN jobs j ON j.id=g.cleanup_job_id
+WHERE g.id=? AND g.cleanup_job_id=? AND g.status='planned' AND j.status IN (`+activeJobStatusesSQL+`)`, cleanup.GroupID, cleanup.CleanupJobID); err != nil {
+			return err
+		}
+		if owned != 1 {
+			return ErrValidation("清理任务已取消或分组已重新规划")
+		}
+	}
 	repoint := append(append([]string{}, cleanup.AllVictimPaths...), cleanup.KeepAliasPaths...)
 	if len(repoint) > 0 {
 		args := []any{cleanup.KeepPath, cleanup.Size, cleanup.Hash}
@@ -782,8 +831,8 @@ func (s *Store) ApplyDedupCleanup(ctx context.Context, cleanup DedupCleanup) err
 	return s.RefreshDedupScanSummary(ctx, cleanup.ScanJobID)
 }
 
-func (s *Store) MarkDedupGroupFailed(ctx context.Context, groupID int64, message string) error {
-	_, err := s.db.ExecContext(ctx, `UPDATE media_dedup_groups SET status=?,error=? WHERE id=?`, DedupGroupFailed, message, groupID)
+func (s *Store) MarkDedupGroupFailed(ctx context.Context, groupID, cleanupID int64, message string) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE media_dedup_groups SET status=?,error=? WHERE id=? AND cleanup_job_id=?`, DedupGroupFailed, message, groupID, cleanupID)
 	return err
 }
 
@@ -792,8 +841,9 @@ func (s *Store) MarkDedupGroupNote(ctx context.Context, groupID int64, note stri
 	return err
 }
 
-func (s *Store) MarkDedupFileStatus(ctx context.Context, groupID int64, path, status string) error {
-	_, err := s.db.ExecContext(ctx, `UPDATE media_dedup_files SET status=? WHERE group_id=? AND path=?`, status, groupID, path)
+func (s *Store) MarkDedupFileStatus(ctx context.Context, groupID, cleanupID int64, path, status string) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE media_dedup_files SET status=? WHERE group_id=? AND path=?
+AND EXISTS (SELECT 1 FROM media_dedup_groups WHERE id=? AND cleanup_job_id=?)`, status, groupID, path, groupID, cleanupID)
 	return err
 }
 

@@ -17,7 +17,7 @@ type memberCheckpoint struct {
 	ViewerKey   string      `json:"viewerKey"`
 	SeenCursors []string    `json:"seenCursors"`
 	Complete    bool        `json:"complete"`
-	// EmptyPages 记录连续没有新增用户的页数，持久化后分段恢复仍能累计。
+	// EmptyPages 记录连续没有有效用户的页数，持久化后分段恢复仍能累计。
 	EmptyPages int `json:"emptyPages,omitempty"`
 }
 
@@ -116,8 +116,13 @@ func (m *Manager) collectArchiveMembersWithRecheck(ctx, saveCtx context.Context,
 		// 游标不再前进即视为正常结束，而不是让整个列表归档失败。
 		stalled := page.Cursor != "" && (page.Cursor == state.Cursor || seenCursors[page.Cursor])
 		before := len(state.Users)
+		hasUsers := false
 		for _, user := range page.Users {
-			if user.ID != "" && !seenUsers[user.ID] {
+			if user.ID == "" {
+				continue
+			}
+			hasUsers = true
+			if !seenUsers[user.ID] {
 				state.Users = append(state.Users, user)
 				seenUsers[user.ID] = true
 			}
@@ -129,12 +134,12 @@ func (m *Manager) collectArchiveMembersWithRecheck(ctx, saveCtx context.Context,
 		}
 		// X 翻到末尾后仍会返回不断前进的 Bottom cursor（如 "0|..."）但不再有用户；
 		// 不加判断会一直翻到安全页数上限并让整个任务失败。
-		if len(state.Users) > before {
+		if hasUsers {
 			state.EmptyPages = 0
 		} else if !state.Complete {
 			state.EmptyPages++
 			if state.EmptyPages >= xapi.MaxConsecutiveEmptyPages {
-				log.Printf("jobs: 成员列表连续 %d 页没有新增用户，视为已到末尾 (job=%d, users=%d)", state.EmptyPages, job.ID, len(state.Users))
+				log.Printf("jobs: 成员列表连续 %d 页没有有效用户，视为已到末尾 (job=%d, users=%d)", state.EmptyPages, job.ID, len(state.Users))
 				state.Complete = true
 			}
 		}

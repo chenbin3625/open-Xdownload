@@ -62,7 +62,10 @@ func (m *Manager) archiveFullTimeline(ctx, saveCtx context.Context, job storage.
 		state.HeadID = ""
 		state.Count = 0
 	}
-	incremental := state.LastID != ""
+	stopID := ""
+	if !job.Backfill && (cfg.IncrementalArchive || job.Source.Normalized() == storage.JobSourceSchedule) {
+		stopID = state.LastID
+	}
 	state.Status = "running"
 	state.Error = ""
 	if err := m.store.SaveTweetSync(saveCtx, state); err != nil {
@@ -122,7 +125,7 @@ func (m *Manager) archiveFullTimeline(ctx, saveCtx context.Context, job storage.
 	startCursor := state.Cursor
 	for attempt := 0; attempt < 2; attempt++ {
 		pagesSaved := 0
-		err = pool.WalkUserTweets(ctx, user, xapi.TweetTimelineOptions{Cursor: state.Cursor, StopID: state.LastID, HeadID: state.HeadID, Parse: parseOptions}, func(page xapi.TweetTimelinePage) error {
+		err = pool.WalkUserTweets(ctx, user, xapi.TweetTimelineOptions{Cursor: state.Cursor, StopID: stopID, HeadID: state.HeadID, Parse: parseOptions}, func(page xapi.TweetTimelinePage) error {
 			if saveErr := savePage(page); saveErr != nil {
 				return saveErr
 			}
@@ -157,7 +160,7 @@ func (m *Manager) archiveFullTimeline(ctx, saveCtx context.Context, job storage.
 		}
 		return stats, err
 	}
-	if job.Kind == storage.JobKindFollowing && incremental {
+	if job.Kind == storage.JobKindFollowing && stopID != "" {
 		stats.IncrementalUsers = 1
 	}
 	if job.ArchiveMode == storage.ArchiveBoth {

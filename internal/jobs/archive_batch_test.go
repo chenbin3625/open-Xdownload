@@ -117,7 +117,7 @@ func TestFollowingOverlapBeforeBatchSelection(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			cfg := config.AppConfig{DownloadDir: t.TempDir(), StorageType: config.StorageLocal, ArchiveFilter: &config.ArchiveFilter{MinBytes: 100}}
+			cfg := config.AppConfig{DownloadDir: t.TempDir(), StorageType: config.StorageLocal, IncrementalArchive: true, ArchiveFilter: &config.ArchiveFilter{MinBytes: 100}}
 			if filter := effectiveFilter(cfg, job); filter == nil || filter.MinBytes != 100 {
 				t.Fatalf("global media filter lost: %+v", filter)
 			}

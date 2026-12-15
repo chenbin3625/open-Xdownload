@@ -656,7 +656,7 @@ func TestDownloadMediaSkipsExistingTweetMedia(t *testing.T) {
 		TweetID:  "tweet-1",
 		MediaURL: server.URL + "/media.mp4",
 		FilePath: filepath.Join(root, "existing.mp4"),
-		Bytes:    10,
+		Bytes:    int64(len("existing")),
 	}); err != nil {
 		t.Fatalf("seed download: %v", err)
 	}

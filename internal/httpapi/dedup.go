@@ -25,18 +25,19 @@ type dedupFileView struct {
 }
 
 type dedupGroupView struct {
-	ID               int64           `json:"id"`
-	ScanID           int64           `json:"scanId"`
-	Hash             string          `json:"hash"`
-	Size             int64           `json:"size"`
-	Kind             string          `json:"kind"`
-	FileCount        int             `json:"fileCount"`
-	ReclaimableBytes int64           `json:"reclaimableBytes"`
-	Status           string          `json:"status"`
-	KeepPath         string          `json:"keepPath"`
-	FreedBytes       int64           `json:"freedBytes"`
-	Error            string          `json:"error"`
-	Files            []dedupFileView `json:"files"`
+	ID               int64             `json:"id"`
+	ScanID           int64             `json:"scanId"`
+	Hash             string            `json:"hash"`
+	Size             int64             `json:"size"`
+	Kind             string            `json:"kind"`
+	FileCount        int               `json:"fileCount"`
+	ReclaimableBytes int64             `json:"reclaimableBytes"`
+	Status           string            `json:"status"`
+	KeepPath         string            `json:"keepPath"`
+	KeepByStrategy   map[string]string `json:"keepByStrategy"`
+	FreedBytes       int64             `json:"freedBytes"`
+	Error            string            `json:"error"`
+	Files            []dedupFileView   `json:"files"`
 }
 
 type dedupScanView struct {
@@ -105,6 +106,10 @@ func (s *Server) listDuplicates(w http.ResponseWriter, r *http.Request) {
 			FileCount: group.FileCount, ReclaimableBytes: group.ReclaimableBytes, Status: group.Status,
 			KeepPath: group.KeepPath, FreedBytes: group.FreedBytes, Error: group.Error,
 			Files: make([]dedupFileView, 0, len(group.Files)),
+		}
+		item.KeepByStrategy = make(map[string]string, 4)
+		for _, strategy := range []string{"referenced", "oldest", "newest", "shortest"} {
+			item.KeepByStrategy[strategy] = storage.ChooseDedupKeeper(group.Files, strategy, "")
 		}
 		for _, file := range group.Files {
 			fileURL := "/api/library/file?path=" + url.QueryEscape(file.Path)
@@ -177,17 +182,10 @@ func (s *Server) cleanDuplicates(w http.ResponseWriter, r *http.Request) {
 		}
 		manualKeep[id] = value
 	}
-	planned, bytes, err := s.store.PlanDedupCleanup(r.Context(), req.ScanID, req.GroupIDs, req.Strategy, manualKeep)
-	if err != nil {
-		var validation *storage.UserFacingError
-		if errors.As(err, &validation) {
-			writeError(w, validation.Status, err)
-		} else {
-			writeError(w, http.StatusInternalServerError, err)
-		}
-		return
+	if req.Strategy != "manual" {
+		manualKeep = nil
 	}
-	job, err := s.createDedupJob(r, fmt.Sprintf("clean:%d", req.ScanID), dedupCleanupTitle)
+	job, planned, bytes, err := s.store.EnqueueDedupCleanup(r.Context(), req.ScanID, dedupCleanupTitle, req.GroupIDs, req.Strategy, manualKeep)
 	if err != nil {
 		var validation *storage.UserFacingError
 		if errors.As(err, &validation) {

@@ -226,7 +226,7 @@ func (s *Store) scanMaintenance(ctx context.Context, scanOrphans bool) (Maintena
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return res, ctxErr
 		}
-		if r.FilePath == "" {
+		if r.FilePath == "" || strings.HasPrefix(strings.TrimSpace(r.FilePath), "asset:") {
 			continue
 		}
 		clean := filepath.Clean(r.FilePath)
@@ -437,26 +437,35 @@ func (s *Store) RunMaintenanceCleanup(ctx context.Context, action string) (Maint
 				continue
 			}
 			canonical := group.FilePaths[0]
-			canonicalInfo, err := os.Stat(canonical)
-			if err != nil {
+			canonicalInfo, err := os.Lstat(canonical)
+			if err != nil || !canonicalInfo.Mode().IsRegular() || !pathWithinAnyRoot(canonical, roots) {
+				res.Skipped += len(group.FilePaths) - 1
 				continue
 			}
 			for _, dup := range group.FilePaths[1:] {
-				dupInfo, err := os.Stat(dup)
-				if err != nil {
+				dupInfo, err := os.Lstat(dup)
+				if err != nil || !dupInfo.Mode().IsRegular() || dupInfo.Size() != canonicalInfo.Size() {
 					res.Skipped++
 					continue
 				}
 				if os.SameFile(canonicalInfo, dupInfo) {
 					continue
 				}
-				if !pathWithinAnyRoot(dup, roots) || !pathWithinAnyRoot(canonical, roots) {
+				if !pathWithinAnyRoot(dup, roots) {
 					res.Skipped++
 					continue
 				}
 				tmp := dup + ".hl.tmp"
-				_ = os.Remove(tmp)
 				if err := os.Link(canonical, tmp); err != nil {
+					res.Skipped++
+					continue
+				}
+				// 校验实际将要替换的两份内容，历史哈希只用于筛选候选。
+				sourceHash, sourceErr := fileSHA256(tmp)
+				dupHash, dupErr := fileSHA256(dup)
+				current, statErr := os.Lstat(dup)
+				if sourceErr != nil || dupErr != nil || sourceHash != dupHash || statErr != nil || !os.SameFile(current, dupInfo) || ctx.Err() != nil {
+					_ = os.Remove(tmp)
 					res.Skipped++
 					continue
 				}

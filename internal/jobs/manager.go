@@ -1432,7 +1432,11 @@ func (m *Manager) downloadLegacyMedia(ctx, saveCtx context.Context, job storage.
 			if err != nil || record == nil {
 				return false
 			}
-			return strings.TrimSpace(record.FilePath) != "" && filepath.Clean(record.FilePath) == filepath.Clean(path)
+			if strings.TrimSpace(record.FilePath) == "" || filepath.Clean(record.FilePath) != filepath.Clean(path) {
+				return false
+			}
+			valid, _, _ := archivedFileState(ctx, *record)
+			return valid
 		}
 	}
 	result, err := target.SaveMedia(ctx, m.downloader, mediaURL, dir, filenameHint, options)
@@ -1524,11 +1528,11 @@ func (m *Manager) downloadLegacyMedia(ctx, saveCtx context.Context, job storage.
 func (m *Manager) skipArchivedMedia(ctx context.Context, saveCtx context.Context, job storage.Job, cfg config.AppConfig, target filestore.Store, existing *storage.DownloadRecord, mediaKey string, mediaURL string, tweetID string, previewURL string) (bool, error) {
 	if existing != nil {
 		if path := strings.TrimSpace(existing.FilePath); path != "" {
-			info, err := os.Stat(path)
-			if err != nil && !os.IsNotExist(err) {
+			valid, _, err := archivedFileState(ctx, *existing)
+			if err != nil {
 				return false, err
 			}
-			if err == nil && info.Mode().IsRegular() {
+			if valid {
 				// 已下载过的媒体也要补预览：历史记录的 preview_url 与本地海报可能缺失，
 				// 用本次解析重新读到的预览图地址回填（失败只记日志，不影响任务）。
 				m.ensureVideoPoster(ctx, cfg, target, existing, previewURL)
@@ -1543,7 +1547,7 @@ func (m *Manager) skipArchivedMedia(ctx context.Context, saveCtx context.Context
 		}
 		for _, copy := range copies {
 			path := strings.TrimSpace(copy.FilePath)
-			archived, size, err := archivedFileState(path)
+			archived, size, err := archivedFileState(ctx, copy)
 			if err != nil {
 				return false, err
 			}
@@ -1601,12 +1605,16 @@ func (m *Manager) skipSameContentMedia(ctx context.Context, saveCtx context.Cont
 			if err != nil {
 				return false, err
 			}
-			if !copyInfo.Mode().IsRegular() {
+			if !copyInfo.Mode().IsRegular() || copyInfo.Size() != resultInfo.Size() {
 				continue
 			}
 			// 大小写不敏感文件系统或符号链接/同一 inode 不能当作两个独立副本，
 			// 否则 os.Remove 会把磁盘上唯一一份文件删掉。
 			if os.SameFile(resultInfo, copyInfo) {
+				continue
+			}
+			actual, _, err := filestore.AssetHash(ctx, path)
+			if err != nil || actual != contentHash {
 				continue
 			}
 			if err := os.Remove(resultPath); err != nil && !os.IsNotExist(err) {
@@ -1633,8 +1641,12 @@ func (m *Manager) skipSameContentMedia(ctx context.Context, saveCtx context.Cont
 	}
 }
 
-// archivedFileState 报告 path 处是否已经放着普通文件，并返回其字节数。
-func archivedFileState(path string) (bool, int64, error) {
+// archivedFileState 验证旧记录仍指向完整的本地文件。
+func archivedFileState(ctx context.Context, record storage.DownloadRecord) (bool, int64, error) {
+	path := strings.TrimSpace(record.FilePath)
+	if path == "" || assetIDFromPath(path) != "" {
+		return false, 0, nil
+	}
 	info, err := os.Stat(path)
 	if os.IsNotExist(err) {
 		return false, 0, nil
@@ -1642,8 +1654,12 @@ func archivedFileState(path string) (bool, int64, error) {
 	if err != nil {
 		return false, 0, err
 	}
-	if !info.Mode().IsRegular() {
+	if !info.Mode().IsRegular() || (record.Bytes > 0 && info.Size() != record.Bytes) {
 		return false, 0, nil
+	}
+	if len(record.ContentHash) == 64 {
+		hash, size, err := filestore.AssetHash(ctx, path)
+		return hash == record.ContentHash && err == nil, size, err
 	}
 	return true, info.Size(), nil
 }
@@ -3362,6 +3378,21 @@ func (m *Manager) lockUser(ctx context.Context, userID string) (func(), bool, er
 }
 
 func (m *Manager) rememberFailedTweet(ctx context.Context, job storage.Job, entity storage.UserEntity, tweet parser.TweetData, err error) error {
+	if entity.ID == 0 {
+		cfg, cfgErr := m.store.GetConfig(ctx)
+		if cfgErr != nil {
+			return cfgErr
+		}
+		userID := tweet.Author.ID
+		if userID == "" {
+			userID = "tweet:" + tweet.ID
+		}
+		id, entityErr := m.store.EnsureRetryEntity(ctx, userID, tweet.Author.ScreenName, tweet.Author.Name, filepath.Clean(cfg.DownloadDir))
+		if entityErr != nil {
+			return entityErr
+		}
+		entity.ID = id
+	}
 	payload, marshalErr := json.Marshal(tweet)
 	if marshalErr != nil {
 		return marshalErr
@@ -3477,7 +3508,17 @@ func (m *Manager) retryFailedTweets(ctx context.Context, saveCtx context.Context
 			}
 			continue
 		}
-		if filter := cfg.ArchiveFilter; filter != nil && !filter.IsEmpty() {
+		original, err := m.store.GetJob(saveCtx, item.JobID)
+		if err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				continue
+			}
+			return retried, err
+		}
+		retryJob := job
+		retryJob.Filter, retryJob.FilterJSON = original.Filter, original.FilterJSON
+		filter := effectiveFilter(cfg, retryJob)
+		if filter != nil && !filter.IsEmpty() {
 			hadMedia := len(tweet.Media) > 0
 			kept, ok := filterTweetByRules(tweet, filter)
 			if !ok || (hadMedia && len(kept.Media) == 0) {
@@ -3504,7 +3545,7 @@ func (m *Manager) retryFailedTweets(ctx context.Context, saveCtx context.Context
 		if ctx.Err() != nil {
 			return retried, ctx.Err()
 		}
-		if filter := cfg.ArchiveFilter; filter != nil && !filter.IsEmpty() {
+		if filter != nil && !filter.IsEmpty() {
 			hadMedia := len(tweet.Media) > 0
 			kept, ok := filterTweetByRules(tweet, filter)
 			if !ok || (hadMedia && len(kept.Media) == 0) {
@@ -3544,7 +3585,7 @@ func (m *Manager) retryFailedTweets(ctx context.Context, saveCtx context.Context
 			}
 			downloadable = true
 			// 跳过已下载的媒体，避免重试时把之前已成功的部分再下一遍。
-			result, err := m.downloadMediaWithContext(ctx, saveCtx, job, cfg, opts, mediaURL, tweet.ID, dir, tweetFilename(cfg, tweet, index), media.Type == parser.MediaPhoto, tweet.CreatedAt, media.PreviewURL)
+			result, err := m.downloadMediaWithContext(ctx, saveCtx, retryJob, cfg, opts, mediaURL, tweet.ID, dir, tweetFilename(cfg, tweet, index), media.Type == parser.MediaPhoto, tweet.CreatedAt, media.PreviewURL)
 			if err != nil {
 				var databaseError interface{ Code() int }
 				if isCancellation(ctx, err) || errors.As(err, &databaseError) {

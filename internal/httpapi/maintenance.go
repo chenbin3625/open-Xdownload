@@ -129,10 +129,32 @@ func (s *Server) exportConfigBundle(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) importConfigBundle(w http.ResponseWriter, r *http.Request) {
-	var bundle configExportBundle
+	var bundle struct {
+		configExportBundle
+		ArchiveFilter        json.RawMessage `json:"archiveFilter"`
+		WriteMetadataSidecar json.RawMessage `json:"writeMetadataSidecar"`
+		OfflineThumbnails    json.RawMessage `json:"offlineThumbnails"`
+	}
 	if err := decodeJSON(w, r, &bundle); err != nil {
 		writeError(w, http.StatusBadRequest, err)
 		return
+	}
+	fields := map[string]json.RawMessage{}
+	if bundle.WriteMetadataSidecar != nil {
+		fields["writeMetadataSidecar"] = bundle.WriteMetadataSidecar
+	}
+	if bundle.OfflineThumbnails != nil {
+		fields["offlineThumbnails"] = bundle.OfflineThumbnails
+	}
+	// v1 完整导出始终包含两个开关，空过滤器会被 omitempty 省略。
+	if bundle.ArchiveFilter != nil || len(fields) == 2 {
+		fields["archiveFilter"] = bundle.ArchiveFilter
+	}
+	if len(fields) > 0 {
+		if _, err := s.store.UpdateConfigPatch(r.Context(), fields); err != nil {
+			writeStorageError(w, err)
+			return
+		}
 	}
 	createdSchedules, createdTags, createdCollections := 0, 0, 0
 	for _, sc := range bundle.Schedules {
@@ -149,16 +171,6 @@ func (s *Server) importConfigBundle(w http.ResponseWriter, r *http.Request) {
 	for _, col := range bundle.Collections {
 		if _, err := s.store.CreateCollection(r.Context(), col.Name, col.Description); err == nil {
 			createdCollections++
-		}
-	}
-	if bundle.ArchiveFilter != nil || bundle.WriteMetadataSidecar || bundle.OfflineThumbnails {
-		if stored, err := s.store.GetStoredConfig(r.Context()); err == nil {
-			if bundle.ArchiveFilter != nil {
-				stored.ArchiveFilter = bundle.ArchiveFilter
-			}
-			stored.WriteMetadataSidecar = bundle.WriteMetadataSidecar
-			stored.OfflineThumbnails = bundle.OfflineThumbnails
-			_, _ = s.store.UpdateConfig(r.Context(), stored)
 		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{

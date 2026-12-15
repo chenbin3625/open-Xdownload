@@ -883,6 +883,7 @@ func init() {
 		"progress,source,status,title,", "progress,source,sqlite_busy_seconds,status,target_status,title,",
 		";tags(", ";suspended_targets(screen_name,user_id);tags(",
 	).Replace(schemaColumnsForVersion[16])
+	schemaColumnsForVersion[18] = strings.Replace(schemaColumnsForVersion[17], "media_dedup_groups(created_at,", "media_dedup_groups(cleanup_job_id,created_at,", 1)
 }
 
 func TestMigrationFromV16PreservesJobAndCheckpoint(t *testing.T) {
@@ -926,6 +927,35 @@ func TestMigrationFromV16PreservesJobAndCheckpoint(t *testing.T) {
 	}
 	if err := store.MarkTargetSuspended(ctx, "42", "bob"); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestMigrationFromV17ResetsUnownedCleanupPlans(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "v17.db")
+	store, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := t.Context()
+	job, err := store.CreateJob(ctx, JobKindMediaDedup, "scan", "scan")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.db.Exec(`ALTER TABLE media_dedup_groups DROP COLUMN cleanup_job_id;
+INSERT INTO media_dedup_groups(job_id,hash,size,kind,file_count,reclaimable_bytes,status,keep_path,created_at)
+VALUES(?, 'hash', 1, 'image', 2, 1, 'planned', 'a.png', CURRENT_TIMESTAMP);
+PRAGMA user_version = 17;`, job.ID); err != nil {
+		t.Fatal(err)
+	}
+	store.Close()
+	store, err = Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	groups, _, err := store.ListDedupGroups(ctx, job.ID, true, 10, 0)
+	if err != nil || len(groups) != 1 || groups[0].Status != DedupGroupPending || groups[0].KeepPath != "" || groups[0].CleanupJobID != 0 {
+		t.Fatalf("migrated plan: %+v, %v", groups, err)
 	}
 }
 

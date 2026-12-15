@@ -638,7 +638,7 @@ func (m *Manager) processDedupCleanup(ctx, saveCtx context.Context, job storage.
 		m.fail(saveCtx, job, "", fmt.Errorf("读取扫描结果失败：%w", err))
 		return
 	}
-	groups, err := m.store.PlannedDedupGroups(saveCtx, scanID)
+	groups, err := m.store.PlannedDedupGroups(saveCtx, scanID, job.ID)
 	if err != nil {
 		m.fail(saveCtx, job, "", err)
 		return
@@ -683,7 +683,7 @@ func (m *Manager) processDedupCleanup(ctx, saveCtx context.Context, job storage.
 				return
 			}
 			failed++
-			_ = m.store.MarkDedupGroupFailed(saveCtx, group.ID, err.Error())
+			_ = m.store.MarkDedupGroupFailed(saveCtx, group.ID, job.ID, err.Error())
 			continue
 		}
 		cleaned++
@@ -730,40 +730,55 @@ func (m *Manager) cleanupDedupGroup(ctx, saveCtx context.Context, scan storage.D
 	if err != nil {
 		return 0, fmt.Errorf("保留文件校验失败：%w", err)
 	}
-	var keepAliases []string
-	for _, path := range keeper.AllPaths() {
-		if filepath.Clean(path) != filepath.Clean(keeperPath) {
-			keepAliases = append(keepAliases, path)
-		}
-	}
-	// 符号链接拼写属于同一目录项：改写引用但保持文件存在。
-	keepSpellings := map[string]struct{}{}
-	for _, path := range keeper.SpellingPaths() {
-		keepSpellings[filepath.Clean(path)] = struct{}{}
-	}
-	var deletedPaths, allVictimPaths []string
+	// 代表路径、硬链接、目录别名在扫描后都可能独立变化。后续只处理逐个核验过的路径。
+	var keepAliases, deletedPaths, allVictimPaths, removePaths []string
 	freed := int64(0)
 	for _, file := range group.Files {
-		if file.ID == keeper.ID {
+		isKeeper := file.ID == keeper.ID
+		if file.Status == storage.DedupFileSkipped {
 			continue
 		}
-		paths := file.AllPaths()
-		allVictimPaths = append(allVictimPaths, paths...)
-		if err := verifyDedupFile(ctx, file.Path, group.Size, group.Hash); err != nil {
-			// 文件缺失：仍把引用改到保留副本（否则记录继续指向不存在的路径）。
-			if errors.Is(err, os.ErrNotExist) {
-				deletedPaths = append(deletedPaths, file.Path)
+		verified, changed := false, false
+		entries := file.DeletePaths()
+		entryCount := len(entries)
+		for i, path := range append(entries, file.SpellingPaths()...) {
+			if filepath.Clean(path) == filepath.Clean(keeperPath) {
 				continue
 			}
-			// 内容已变化（同大小不同内容）：不做任何改动，交给下次扫描重新判断。
-			_ = m.store.MarkDedupFileStatus(saveCtx, group.ID, file.Path, storage.DedupFileSkipped)
-			allVictimPaths = allVictimPaths[:len(allVictimPaths)-len(paths)]
+			err := verifyDedupFile(ctx, path, group.Size, group.Hash)
+			if ctx.Err() != nil {
+				return 0, ctx.Err()
+			}
+			if err != nil && !errors.Is(err, os.ErrNotExist) {
+				changed = true
+				continue
+			}
+			if isKeeper {
+				keepAliases = append(keepAliases, path)
+			} else {
+				allVictimPaths = append(allVictimPaths, path)
+			}
+			// 缺失路径仅修复引用。目录拼写与主路径是同一目录项，不能再次删除。
+			if err == nil && i < entryCount {
+				removePaths = append(removePaths, path)
+				verified = true
+			}
+		}
+		if isKeeper {
 			continue
 		}
-		deletedPaths = append(deletedPaths, file.Path)
-		freed += group.Size
+		if changed {
+			if err := m.store.MarkDedupFileStatus(saveCtx, group.ID, group.CleanupJobID, file.Path, storage.DedupFileSkipped); err != nil {
+				return 0, err
+			}
+		} else {
+			deletedPaths = append(deletedPaths, file.Path)
+		}
+		if verified {
+			freed += group.Size
+		}
 	}
-	if len(deletedPaths) == 0 {
+	if len(allVictimPaths) == 0 {
 		return 0, fmt.Errorf("没有可安全删除的副本")
 	}
 	if assetMap == nil {
@@ -774,24 +789,15 @@ func (m *Manager) cleanupDedupGroup(ctx, saveCtx context.Context, scan storage.D
 		}
 	}
 	keepAssetID := ""
-	for _, path := range keeper.AllPaths() {
-		for _, asset := range assetMap[filepath.Clean(path)] {
-			keepAssetID = asset.ID
-			break
-		}
-		if keepAssetID != "" {
-			break
-		}
+	if assets := assetMap[filepath.Clean(keeperPath)]; len(assets) > 0 {
+		keepAssetID = assets[0].ID
 	}
 	victimAssets := map[string]struct{}{}
 	victimAssetPaths := map[string]struct{}{}
-	for _, file := range group.Files {
-		for _, path := range file.AllPaths() {
-			clean := filepath.Clean(path)
-			if file.ID == keeper.ID && clean == filepath.Clean(keeperPath) {
-				continue
-			}
-			for _, asset := range assetMap[clean] {
+	for _, path := range append(allVictimPaths, keepAliases...) {
+		clean := filepath.Clean(path)
+		for _, asset := range assetMap[clean] {
+			if asset.ID != keepAssetID {
 				victimAssets[asset.ID] = struct{}{}
 				victimAssetPaths[clean] = struct{}{}
 			}
@@ -802,9 +808,13 @@ func (m *Manager) cleanupDedupGroup(ctx, saveCtx context.Context, scan storage.D
 		assetIDs = append(assetIDs, id)
 	}
 	sort.Strings(assetIDs)
+	if err := verifyDedupFile(ctx, keeperPath, group.Size, group.Hash); err != nil {
+		return 0, fmt.Errorf("保留文件校验失败：%w", err)
+	}
 	note := ""
 	if err := m.store.ApplyDedupCleanup(saveCtx, storage.DedupCleanup{
 		GroupID:          group.ID,
+		CleanupJobID:     group.CleanupJobID,
 		ScanJobID:        scan.JobID,
 		KeepPath:         keeperPath,
 		KeepMemberPath:   keeper.Path,
@@ -836,20 +846,16 @@ func (m *Manager) cleanupDedupGroup(ctx, saveCtx context.Context, scan storage.D
 	}
 	// 数据库已提交：从这里开始只删除文件。失败只会留下无引用的孤儿文件，下次扫描可见。
 	var removeErrors []string
-	for _, file := range group.Files {
-		for _, path := range file.DeletePaths() {
-			if file.ID == keeper.ID && filepath.Clean(path) == filepath.Clean(keeperPath) {
-				continue
-			}
-			if _, isSpelling := keepSpellings[filepath.Clean(path)]; isSpelling {
-				continue
-			}
-			if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
-				removeErrors = append(removeErrors, fmt.Sprintf("%s: %v", filepath.Base(path), err))
-				continue
-			}
-			_ = os.Remove(path + dedupPreviewSuffix)
+	for _, path := range removePaths {
+		if err := verifyDedupFile(ctx, path, group.Size, group.Hash); err != nil {
+			removeErrors = append(removeErrors, fmt.Sprintf("%s: %v", filepath.Base(path), err))
+			continue
 		}
+		if err := os.Remove(path); err != nil {
+			removeErrors = append(removeErrors, fmt.Sprintf("%s: %v", filepath.Base(path), err))
+			continue
+		}
+		_ = os.Remove(path + dedupPreviewSuffix)
 	}
 	if len(removeErrors) > 0 {
 		note = "部分文件删除失败：" + strings.Join(removeErrors, "; ")
