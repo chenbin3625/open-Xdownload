@@ -10,6 +10,36 @@ import (
 	"github.com/chenbin3625/open-Xdownload/internal/parser"
 )
 
+func TestMediaTimelinePausesAfterConsecutiveUnavailablePages(t *testing.T) {
+	req := &fakeRequester{}
+	for i := 0; i < MaxConsecutiveEmptyPages; i++ {
+		result := `{"__typename":"TweetUnavailable"}`
+		if i == 1 {
+			result = `{"rest_id":"99","legacy":{"full_text":"RT","retweeted_status_results":{"result":{"__typename":"TweetTombstone","rest_id":"88"}}}}`
+		}
+		req.pages = append(req.pages, fmt.Sprintf(`{"data":{"user":{"result":{"timeline_v2":{"timeline":{"instructions":[{"type":"TimelineAddEntries","entries":[
+			{"content":{"entryType":"TimelineTimelineItem","itemContent":{"tweet_results":{"result":%s}}}},
+			{"content":{"entryType":"TimelineTimelineCursor","cursorType":"Bottom","value":"next-%d"}}
+		]}]}}}}}}`, result, i+1))
+	}
+	req.pages = append(req.pages, mediaPage([]string{"77"}, ""))
+	user := User{ID: "u1", ScreenName: "owner"}
+	opts := UserMediaTimelineOptions{Parse: parser.ParseOptions{IncludeNestedTweets: true}}
+	var last UserMediaTimelinePage
+	save := func(page UserMediaTimelinePage) error {
+		last = page
+		return nil
+	}
+	_, err := WalkUserMediaPages(t.Context(), req, user, opts, save)
+	if err == nil || req.calls != MaxConsecutiveEmptyPages || last.Complete || last.Cursor != fmt.Sprintf("next-%d", MaxConsecutiveEmptyPages) {
+		t.Fatalf("expected resumable pause, calls=%d last=%+v err=%v", req.calls, last, err)
+	}
+	opts.Cursor = last.Cursor
+	if _, err := WalkUserMediaPages(t.Context(), req, user, opts, save); err != nil || !last.Complete || len(last.Tweets) != 1 || last.Tweets[0].ID != "77" {
+		t.Fatalf("resume lost older media: %+v err=%v", last, err)
+	}
+}
+
 func TestUserMediaTimelineParseFailureAccounting(t *testing.T) {
 	for _, tc := range []struct {
 		name       string

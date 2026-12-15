@@ -77,6 +77,10 @@ func TestArchiveUsersSegmentsAtUserBoundary(t *testing.T) {
 	if calls := timelineCalls.Load(); calls != int64(len(users)) {
 		t.Fatalf("timeline calls = %d, want %d (no user reprocessed)", calls, len(users))
 	}
+	if _, ok, err := store.LoadJobCheckpoint(ctx, job.ID); err != nil || !ok {
+		t.Fatalf("checkpoint lost before terminal save: ok=%v err=%v", ok, err)
+	}
+	manager.completeArchive(ctx, job, last, 0)
 	if _, ok, err := store.LoadJobCheckpoint(ctx, job.ID); err != nil || ok {
 		t.Fatalf("checkpoint not cleared after completion: ok=%v err=%v", ok, err)
 	}

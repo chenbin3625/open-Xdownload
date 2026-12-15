@@ -66,6 +66,7 @@ func WalkUserMediaPages(ctx context.Context, requester Requester, user User, opt
 	failedParseCount := 0
 	parsedTweets := 0
 	emptyPages := 0
+	unavailablePages := 0
 	// 首页命中的 stopID 可能是置顶项；页尾仍比 stopID 新时必须继续翻页。
 	// 为空时全程翻页（全量扫描）。
 	reachedStop := false
@@ -113,6 +114,7 @@ func WalkUserMediaPages(ctx context.Context, requester Requester, user User, opt
 		}
 		lastTweetID := ""
 		pageTweets := []parser.TweetData{}
+		unavailable := 0
 		for _, item := range items {
 			result := item.content.Get("tweet_results.result")
 			if !result.Exists() {
@@ -151,6 +153,7 @@ func WalkUserMediaPages(ctx context.Context, requester Requester, user User, opt
 			}
 			tweet, err := parser.TweetFromGraphQLResultWithOptions("", user.ScreenName, "", result, options.Parse)
 			if errors.Is(err, parser.ErrTweetUnavailable) {
+				unavailable++
 				continue
 			}
 			parseCandidates++
@@ -164,6 +167,10 @@ func WalkUserMediaPages(ctx context.Context, requester Requester, user User, opt
 				continue
 			}
 			if len(tweet.Media) == 0 {
+				// 转推外层仍可解析，但原推可能只剩 ID。不要把普通无媒体推文计入。
+				if options.Parse.IncludeNestedTweets && tweet.RetweetedTweetID != "" && len(tweet.Related) == 0 {
+					unavailable++
+				}
 				continue
 			}
 			pageTweets = append(pageTweets, tweet)
@@ -211,6 +218,16 @@ func WalkUserMediaPages(ctx context.Context, requester Requester, user User, opt
 		}
 		if complete {
 			return stats, nil
+		}
+		// 全是失效条目的页面仍有 items，无法触发空页保护。保留刚保存的下一页游标，
+		// 暂停该用户，本轮继续归档其他人，避免把尚未读取的旧媒体标记为已同步。
+		if unavailable > 0 && unavailable == len(items) {
+			unavailablePages++
+			if unavailablePages >= MaxConsecutiveEmptyPages {
+				return stats, fmt.Errorf("媒体时间线连续 %d 页只有不可用推文或缺失原文的转推，保留游标稍后继续", unavailablePages)
+			}
+		} else {
+			unavailablePages = 0
 		}
 		seenCursor[next] = struct{}{}
 		cursor = next
