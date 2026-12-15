@@ -62,6 +62,7 @@ export interface Job {
   id: number;
   kind: JobKind;
   status: JobStatus;
+  targetStatus?: "available" | "suspended";
   input: string;
   title: string;
   progress: number;

@@ -1601,6 +1601,8 @@ function ExpandedJobDetails({
 
   const downloads = filesQuery.data?.downloads ?? [];
   const failed = filesQuery.data?.failed ?? [];
+  const hasAccountTarget = job.kind === "user" || job.kind === "following" ||
+    (job.kind === "likes" && job.input.trim() !== "" && job.input.trim().toLowerCase() !== "self");
   const hasJobError =
     Boolean(job.error) ||
     job.status === "failed" ||
@@ -1765,6 +1767,16 @@ function ExpandedJobDetails({
         <dl className="task-details-meta">
           <div><dt>{t("任务 ID")}</dt><dd className="tabular-nums">#{job.id}</dd></div>
           <div><dt>{t("创建时间")}</dt><dd className="tabular-nums">{formatDateTime(job.createdAt)}</dd></div>
+          {hasAccountTarget && (
+            <div>
+              <dt>{t("目标账户状态")}</dt>
+              <dd>
+                {job.targetStatus === "suspended" ? <Tag tone="danger">{t("已封禁")}</Tag>
+                  : job.targetStatus === "available" ? <Tag tone="success">{t("资料可访问")}</Tag>
+                    : <Tag tone="default">{t("未知")}</Tag>}
+              </dd>
+            </div>
+          )}
           <div><dt>{t("入库文件")}</dt><dd>
                 <div className="flex flex-wrap items-center gap-2">
                   <Tag tone="success">

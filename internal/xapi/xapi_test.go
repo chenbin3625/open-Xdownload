@@ -2,6 +2,7 @@ package xapi
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"go/ast"
 	goparser "go/parser"
@@ -120,6 +121,31 @@ func TestParseUserUnavailableKeepsReason(t *testing.T) {
 	}
 	if !AgeRestrictedPayload([]byte(`{"data":{"user":{"result":{"__typename":"UserUnavailable","message":"age restricted"}}}}`)) {
 		t.Fatal("AgeRestrictedPayload did not detect age-restricted response")
+	}
+}
+
+func TestTargetSuspendedClassification(t *testing.T) {
+	for _, tc := range []struct {
+		result    string
+		suspended bool
+	}{
+		{`{"__typename":"UserUnavailable","reason":"Suspended","message":"User has been suspended."}`, true},
+		{`{"__typename":"UserUnavailable","reason":"Suspended","message":"User is age-restricted"}`, false},
+		{`{"__typename":"UserUnavailable","reason":"Protected"}`, false},
+		{`{"__typename":"UserUnavailable","reason":"Deactivated"}`, false},
+		{`{"__typename":"UserUnavailable","message":"Possibly suspended"}`, false},
+		{`{"reason":"Suspended"}`, false},
+	} {
+		payload := `{"data":{"user":{"result":` + tc.result + `}}}`
+		_, lookupErr := GetUserByInput(t.Context(), &fakeRequester{pages: []string{payload}}, "@alice", nil)
+		_, _, mediaErr := TimelineItems([]byte(payload), "data.user.result.timeline_v2.timeline.instructions")
+		_, _, fullErr := FullTimelineItems([]byte(strings.Replace(payload, `"user"`, `"user_result_by_screen_name"`, 1)))
+		_, _, likesErr := extractGenericTimelineTweets([]byte(payload), "data.user.result.timeline.timeline.instructions")
+		for _, err := range []error{lookupErr, mediaErr, fullErr, likesErr} {
+			if err == nil || errors.Is(err, ErrTargetSuspended) != tc.suspended {
+				t.Fatalf("%s: unexpected error classification: %v", tc.result, err)
+			}
+		}
 	}
 }
 

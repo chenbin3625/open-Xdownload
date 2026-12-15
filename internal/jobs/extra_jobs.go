@@ -174,7 +174,7 @@ func (m *Manager) processBookmarks(ctx context.Context, saveCtx context.Context,
 	if folderID != "" && !strings.EqualFold(folderID, "all") {
 		syncKey = "bookmarks:" + folderID
 	}
-	m.runTimelineStreamJob(ctx, saveCtx, job, cfg, syncKey, "书签归档", func(opts xapi.TweetTimelineOptions, save func(xapi.TweetTimelinePage) error) error {
+	m.runTimelineStreamJob(ctx, saveCtx, job, cfg, xapi.User{}, syncKey, "书签归档", func(opts xapi.TweetTimelineOptions, save func(xapi.TweetTimelinePage) error) error {
 		return extPool.WalkBookmarks(ctx, folderID, opts, save)
 	})
 }
@@ -200,16 +200,20 @@ func (m *Manager) processLikes(ctx context.Context, saveCtx context.Context, job
 	if input != "" && !strings.EqualFold(input, "self") {
 		resolved, err := pool.GetUserByInput(ctx, input)
 		if err != nil {
-			m.fail(saveCtx, job, "", err)
+			m.failTarget(saveCtx, job, xapi.User{}, err)
+			return
+		}
+		if m.skipSuspendedTarget(saveCtx, job, resolved) {
 			return
 		}
 		target = resolved
+		job.TargetStatus = "available"
 	}
 	syncKey := "likes:self"
 	if target.ID != "" {
 		syncKey = "likes:" + target.ID
 	}
-	m.runTimelineStreamJob(ctx, saveCtx, job, cfg, syncKey, "点赞归档", func(opts xapi.TweetTimelineOptions, save func(xapi.TweetTimelinePage) error) error {
+	m.runTimelineStreamJob(ctx, saveCtx, job, cfg, target, syncKey, "点赞归档", func(opts xapi.TweetTimelineOptions, save func(xapi.TweetTimelinePage) error) error {
 		return extPool.WalkLikes(ctx, target, opts, save)
 	})
 }
@@ -248,7 +252,7 @@ func (m *Manager) processSearch(ctx context.Context, saveCtx context.Context, jo
 		return
 	}
 	syncKey := "search:" + strings.ToLower(product) + ":" + rawQuery
-	m.runTimelineStreamJob(ctx, saveCtx, job, cfg, syncKey, "搜索归档", func(opts xapi.TweetTimelineOptions, save func(xapi.TweetTimelinePage) error) error {
+	m.runTimelineStreamJob(ctx, saveCtx, job, cfg, xapi.User{}, syncKey, "搜索归档", func(opts xapi.TweetTimelineOptions, save func(xapi.TweetTimelinePage) error) error {
 		return extPool.WalkSearchTimeline(ctx, rawQuery, product, opts, save)
 	})
 }
@@ -333,6 +337,7 @@ func (m *Manager) runTimelineStreamJob(
 	ctx, saveCtx context.Context,
 	job storage.Job,
 	cfg config.AppConfig,
+	target xapi.User,
 	syncKey, label string,
 	walk func(opts xapi.TweetTimelineOptions, save func(xapi.TweetTimelinePage) error) error,
 ) {
@@ -416,7 +421,7 @@ func (m *Manager) runTimelineStreamJob(
 			m.handleInterrupt(ctx, saveCtx, job)
 			return
 		}
-		m.fail(saveCtx, job, "", walkErr)
+		m.failTarget(saveCtx, job, target, walkErr)
 		return
 	}
 	m.completeArchive(saveCtx, job, stats, 0)

@@ -484,6 +484,11 @@ func FullTimelineItems(payload []byte) ([]FullTimelineTweet, string, error) {
 		}
 		return results, next, nil
 	}
+	for _, path := range []string{"data.user_result_by_screen_name.result", "data.user.result"} {
+		if result := root.Get(path); result.Get("__typename").String() == "UserUnavailable" {
+			return nil, "", unavailableUserError(result)
+		}
+	}
 	return nil, "", errors.New("全文接口没有返回 timeline；请检查 X Cookie 权限或更新接口，未推进归档进度")
 }
 
