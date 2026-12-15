@@ -55,11 +55,11 @@ func TestAutomaticRetryReuseResetsBudgetAndKeepsAssetReferences(t *testing.T) {
 	if err != nil || job == nil {
 		t.Fatalf("reserve = %+v, %v", job, err)
 	}
-	if _, err := store.db.Exec(`UPDATE jobs SET status = ?, deferred_seconds = 86400 WHERE id = ?`, JobCompleted, job.ID); err != nil {
+	if _, err := store.db.Exec(`UPDATE jobs SET status = ?, deferred_seconds = 86400, sqlite_busy_seconds = 600 WHERE id = ?`, JobCompleted, job.ID); err != nil {
 		t.Fatal(err)
 	}
 	job, err = store.ReserveAutomaticRetryJob(ctx)
-	if err != nil || job == nil || job.DeferredSeconds != 0 {
+	if err != nil || job == nil || job.DeferredSeconds != 0 || job.SQLiteBusySeconds != 0 {
 		t.Fatalf("reused retry = %+v, %v", job, err)
 	}
 	if err := store.SetMediaAsset(ctx, MediaAsset{MediaKey: "media", Kind: config.AssetImage, Status: "failed", JobID: job.ID}); err != nil {

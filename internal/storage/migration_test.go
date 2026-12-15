@@ -879,6 +879,54 @@ func init() {
 			"media_dedup_groups(created_at,error,file_count,freed_bytes,hash,id,job_id,keep_path,kind,reclaimable_bytes,size,status);"+
 			"media_dedup_scans(candidates,duplicate_files,error,files,finished_at,freed_bytes,groups,job_id,phase,reclaimable_bytes,roots,started_at,status);"+
 			"media_file_hashes(checked_at,hash,mod_ns,path,size);", 1)
+	schemaColumnsForVersion[17] = strings.NewReplacer(
+		"progress,source,status,title,", "progress,source,sqlite_busy_seconds,status,target_status,title,",
+		";tags(", ";suspended_targets(screen_name,user_id);tags(",
+	).Replace(schemaColumnsForVersion[16])
+}
+
+func TestMigrationFromV16PreservesJobAndCheckpoint(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "v16.db")
+	store, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	job, err := store.CreateJob(ctx, JobKindFollowing, "alice", "following")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const checkpoint = `{"members":{"cursor":"next"}}`
+	if err := store.SaveJobCheckpoint(ctx, job.ID, []byte(checkpoint)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.db.Exec(`DROP TABLE suspended_targets;
+		ALTER TABLE jobs DROP COLUMN sqlite_busy_seconds;
+		ALTER TABLE jobs DROP COLUMN target_status;
+		UPDATE jobs SET deferred_seconds = 900;
+		PRAGMA user_version = 16;`); err != nil {
+		t.Fatal(err)
+	}
+	store.Close()
+	store, err = Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	var version int
+	if err := store.db.Get(&version, "PRAGMA user_version"); err != nil || version != schemaVersion {
+		t.Fatalf("user_version = %d, %v", version, err)
+	}
+	got, err := store.GetJob(ctx, job.ID)
+	if err != nil || got.DeferredSeconds != 900 || got.SQLiteBusySeconds != 0 || got.TargetStatus != "" {
+		t.Fatalf("migrated job = %+v, %v", got, err)
+	}
+	if data, ok, err := store.LoadJobCheckpoint(ctx, job.ID); err != nil || !ok || string(data) != checkpoint {
+		t.Fatalf("checkpoint = %s, %v, %v", data, ok, err)
+	}
+	if err := store.MarkTargetSuspended(ctx, "42", "bob"); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestSchemaVersionMatchesTableColumns(t *testing.T) {
