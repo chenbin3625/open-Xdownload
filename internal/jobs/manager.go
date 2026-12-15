@@ -2981,14 +2981,6 @@ func (m *Manager) archiveTweetsBatch(ctx context.Context, saveCtx context.Contex
 			})
 		}
 	}
-	if job.Kind == storage.JobKindUser && job.ArchiveMode.IncludesTweets() {
-		// 续跑或重扫可能再次遇到已提交的推文。仍刷新内容，但不重复累计归档数。
-		existing, err := m.store.CountArchivedBatchTweets(saveCtx, job.ID, batchItems)
-		if err != nil {
-			return stats, err
-		}
-		stats.Tweets -= existing
-	}
 	if err := m.store.PrepareArchiveTweetsBatch(saveCtx, job.ID, batchItems); err != nil {
 		stats.Tweets = 0
 		return stats, err

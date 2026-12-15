@@ -71,6 +71,19 @@ func (m *Manager) archiveFullTimeline(ctx, saveCtx context.Context, job storage.
 	parseOptions := parserOptionsFromConfig(cfg)
 	parseOptions.RequireRelated = true
 	collected := map[string]bool{}
+	// 仅在已有归档计数的单用户任务续跑时恢复去重集合。正文已落库但检查点
+	// 尚未推进时仍允许重放，避免遗漏媒体或少计第一批推文。
+	if job.Kind == storage.JobKindUser && cp.Stats.Tweets > 0 {
+		ids, err := m.store.ArchivedTweetIDsForJob(saveCtx, job.ID)
+		if err != nil {
+			return stats, err
+		}
+		if len(ids) == cp.Stats.Tweets {
+			for _, id := range ids {
+				collected[id] = true
+			}
+		}
+	}
 	savePage := func(page xapi.TweetTimelinePage) error {
 		if progress.downloading != nil && job.Kind == storage.JobKindList {
 			progress.downloading(fmt.Sprintf("全文归档 @%s：%d", user.ScreenName, state.Count+len(page.Tweets)))
