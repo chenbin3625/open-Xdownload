@@ -26,33 +26,11 @@ import { getErrorMessage } from "../common/CommonUI";
 const PAGE_SIZE = 20;
 const VIDEO_FILE_RE = /\.(mp4|webm|mov|m4v|ogv)$/i;
 
-function fileScore(file: DuplicateFile, strategy: DedupStrategy) {
-  switch (strategy) {
-    case "oldest":
-      return -file.modNs;
-    case "newest":
-      return file.modNs;
-    case "shortest":
-      return -file.path.length;
-    default:
-      return file.downloadRefs * 2 + file.assetRefs;
-  }
-}
-
-/** 与后端 ChooseDedupKeeper 保持同样的排序：界面展示的"将保留"就是任务实际会保留的文件。 */
+// 排序交给后端，避免 JS 丢失纳秒精度或用 UTF-16 长度比较路径。
 function chooseKeeper(group: DuplicateGroup, strategy: DedupStrategy, manual?: string) {
-  const files = group.files.filter(file => file.status === "present" || file.status === "kept");
-  if (!files.length) return "";
-  if (manual && files.some(file => file.path === manual)) return manual;
-  return [...files].sort((a, b) => {
-    const diff = fileScore(b, strategy) - fileScore(a, strategy);
-    if (diff !== 0) return diff;
-    if (a.downloadRefs !== b.downloadRefs) return b.downloadRefs - a.downloadRefs;
-    if (a.assetRefs !== b.assetRefs) return b.assetRefs - a.assetRefs;
-    if (a.modNs !== b.modNs) return a.modNs - b.modNs;
-    if (a.path.length !== b.path.length) return a.path.length - b.path.length;
-    return a.path < b.path ? -1 : 1;
-  })[0].path;
+  if (group.status !== "pending" && group.keepPath) return group.keepPath;
+  if (strategy === "manual" && manual && group.files.some(file => file.path === manual && file.status === "present")) return manual;
+  return group.keepByStrategy[strategy === "manual" ? "referenced" : strategy];
 }
 
 function groupKindLabel(kind: DuplicateGroup["kind"]) {
@@ -156,8 +134,8 @@ export function DuplicatesDrawer({ open, onClose }: DuplicatesDrawerProps) {
   const selectedBytes = selectedGroups.reduce((sum, group) => sum + group.reclaimableBytes, 0);
 
   useEffect(() => {
-    if (page > totalPages) setPage(totalPages);
-  }, [page, totalPages]);
+    if (data && page > totalPages) setPage(totalPages);
+  }, [data, page, totalPages]);
 
   useEffect(() => {
     if (open) return;
@@ -311,10 +289,10 @@ export function DuplicatesDrawer({ open, onClose }: DuplicatesDrawerProps) {
                               type="radio"
                               name={`dedup-keep-${group.id}`}
                               checked={isKeeper}
-                              disabled={strategy !== "manual"}
+                              disabled={strategy !== "manual" || group.status !== "pending"}
                               onChange={() => setManualKeep(current => ({ ...current, [group.id]: file.path }))}
                             />
-                            {isKeeper ? t("将保留") : strategy === "manual" ? t("改为保留") : t("将删除")}
+                            {isKeeper ? t("将保留") : strategy === "manual" && group.status === "pending" ? t("改为保留") : t("将删除")}
                           </label>
                         ) : <span className="dedup-file-status">{file.status === "kept" ? t("已保留") : file.status === "deleted" ? t("已删除") : t("跳过")}</span>}
                       </li>

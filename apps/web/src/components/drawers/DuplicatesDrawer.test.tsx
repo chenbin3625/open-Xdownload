@@ -43,6 +43,7 @@ const list: api.DuplicateList = {
     reclaimableBytes: 1024,
     status: "pending",
     keepPath: "",
+    keepByStrategy: { referenced: "/media/a.png", oldest: "/media/a.png", newest: "/media/b.png", shortest: "/media/a.png" },
     freedBytes: 0,
     error: "",
     files: [
@@ -113,6 +114,29 @@ describe("DuplicatesDrawer", () => {
     expect(keepLabels).toHaveLength(1);
     expect(keepLabels[0].closest("li")?.textContent).toContain("/media/a.png");
     expect(screen.getByText("已选 1 组，可释放 1.0 KB")).toBeTruthy();
+  });
+
+  it("keeps an uncached second page selected while it loads", async () => {
+    vi.mocked(api.getDuplicates).mockImplementation(async ({ page }) => ({
+      ...list, page, total: 21, groups: [{ ...list.groups[0], id: page }],
+    }));
+    renderDrawer();
+    await screen.findByText("/media/a.png");
+    await userEvent.click(screen.getByRole("button", { name: "下一页" }));
+    expect(await screen.findByLabelText("重复分组 2")).toBeTruthy();
+  });
+
+  it("uses the server ranking again after switching back from manual selection", async () => {
+    renderDrawer();
+    await screen.findByText("/media/a.png");
+    await userEvent.click(screen.getByText("引用最多优先"));
+    await userEvent.click(await screen.findByText("手动选择保留文件"));
+    await waitFor(() => expect(screen.queryByText("引用最多优先")).toBeNull());
+    await userEvent.click(await screen.findByText("改为保留"));
+    expect(screen.getByText("将保留").closest("li")?.textContent).toContain("/media/b.png");
+    await userEvent.click(screen.getByText("手动选择保留文件"));
+    await userEvent.click(await screen.findByText("引用最多优先"));
+    await waitFor(() => expect(screen.getByText("将保留").closest("li")?.textContent).toContain("/media/a.png"));
   });
 
   it("starts a scan from the toolbar", async () => {

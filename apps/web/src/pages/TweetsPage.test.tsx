@@ -709,6 +709,19 @@ it("keeps Enter on a focused bookmark button after navigating with J", async () 
   expect(screen.queryByRole("dialog")).toBeNull();
 });
 
+it("removes an unstarred second-page item from the starred feed", async () => {
+  window.history.replaceState(null, "", "/tweets?starred=true");
+  vi.mocked(setTweetStar).mockResolvedValue({ starred: false });
+  vi.mocked(getTweets).mockImplementation(async query => query.get("cursor") === "more"
+    ? { items: [{ ...tweet, starred: true, id: "2", text: "Second saved item" }], pagination: { page: 0, pageSize: 30, total: 0, totalPages: 0 }, hasMore: false }
+    : { items: [{ ...tweet, starred: true }], pagination: { page: 1, pageSize: 30, total: 2, totalPages: 2 }, nextCursor: "more", hasMore: true });
+  renderArchive();
+  const row = (await screen.findByText("Second saved item")).closest(".tweet-entry") as HTMLElement;
+  await userEvent.click(within(row).getByRole("button", { name: "取消收藏" }));
+  await waitFor(() => expect(screen.queryByText("Second saved item")).toBeNull());
+  expect(setTweetStar).toHaveBeenCalledWith("2", false);
+});
+
 it("can star again from the open detail after removing a tweet from starred-only results", async () => {
   const user = userEvent.setup();
   window.history.replaceState(null, "", "/tweets?starred=1");
@@ -766,6 +779,35 @@ it("supports multi-selecting tweets on the page and batch deleting with optional
   await user.click(dialog.getByRole("button", { name: "确认删除" }));
 
   await waitFor(() => expect(batchDeleteTweets).toHaveBeenCalledWith(["123", "124"], true));
+});
+
+it("deletes at most 500 IDs per request and retries only the failed remainder", async () => {
+  const items = Array.from({ length: 502 }, (_, i) => ({ ...tweet, id: String(i), text: "Batch " + i, related: [], downloads: [], media: [] }));
+  vi.mocked(getTweets).mockResolvedValue({ items, pagination: { page: 1, pageSize: 502, total: 502, totalPages: 1 } });
+  vi.mocked(batchDeleteTweets)
+    .mockResolvedValueOnce({ deletedRecords: 500, deletedFiles: 0, skippedFiles: 0 })
+    .mockRejectedValueOnce(new Error("busy"));
+  renderArchive();
+  await screen.findByText("Batch 0");
+  await userEvent.click(screen.getByRole("checkbox", { name: "选择本页" }));
+  await userEvent.click(screen.getByRole("button", { name: "批量删除" }));
+  await userEvent.click(screen.getByRole("button", { name: "确认删除" }));
+  await screen.findByText("确定删除已选中的 2 条归档推文？");
+  expect(vi.mocked(batchDeleteTweets).mock.calls[0][0]).toHaveLength(500);
+  expect(batchDeleteTweets).toHaveBeenLastCalledWith(["500", "501"], false);
+  await userEvent.click(screen.getByRole("button", { name: "确认删除" }));
+  await waitFor(() => expect(batchDeleteTweets).toHaveBeenCalledTimes(3));
+  expect(batchDeleteTweets).toHaveBeenLastCalledWith(["500", "501"], false);
+});
+
+it.each([["true", true], ["0", false], ["false", false]] as const)("preserves starred=%s in author batch deletion", async (raw, starred) => {
+  window.history.replaceState(null, "", "/tweets?author=alice&starred=" + raw);
+  renderArchive();
+  await userEvent.click(await screen.findByRole("button", { name: "删除该用户全部" }));
+  await userEvent.click(screen.getByRole("button", { name: "确认删除" }));
+  await waitFor(() => expect(batchDeleteTweetsByFilter).toHaveBeenCalledWith(
+    { author: "alice", starred }, { deleteFiles: false, deleteAll: false },
+  ));
 });
 
 it("supports selecting all matching tweets across pages and deleting by author filter", async () => {

@@ -136,11 +136,13 @@ const BATCH_DOWNLOAD_STAGGER_MS = 150;
 
 function VideoPoster({
   item,
+  offlineThumbnails,
   fileName,
   onOpen,
   fit,
 }: {
   item: DownloadRecord;
+  offlineThumbnails: boolean;
   fileName: string;
   onOpen: () => void;
   fit: "contain" | "cover";
@@ -151,11 +153,11 @@ function VideoPoster({
     if (item.id > 0) {
       list.push({ url: `/api/library/downloads/${item.id}/preview`, remote: false });
     }
-    if (item.previewUrl && !hasExtension(item.previewUrl, VIDEO_EXTENSIONS)) {
+    if (!offlineThumbnails && item.previewUrl && !hasExtension(item.previewUrl, VIDEO_EXTENSIONS)) {
       list.push({ url: smallTwimgUrl(item.previewUrl) ?? item.previewUrl, remote: true });
     }
     return list;
-  }, [item.previewUrl, item.id]);
+  }, [item.previewUrl, item.id, offlineThumbnails]);
   const [sourceIndex, setSourceIndex] = useState(0);
 
   return (
@@ -248,7 +250,7 @@ const GalleryCard = React.memo(function GalleryCard({
       cover={
         <div className="gallery-card-cover relative flex items-center justify-center overflow-hidden bg-surface-muted border-b border-line">
           {isVideo ? (
-            <VideoPoster key={`${item.id}:${item.previewUrl || ""}`} item={item} fileName={fileName} fit={thumbnailFit} onOpen={() => onOpen(entryKey(item))} />
+            <VideoPoster key={`${item.id}:${item.previewUrl || ""}:${offlineThumbnails}`} item={item} offlineThumbnails={offlineThumbnails} fileName={fileName} fit={thumbnailFit} onOpen={() => onOpen(entryKey(item))} />
           ) : isPreviewableImage ? (
             <div className="relative h-full w-full overflow-hidden">
               {imageFailed ? (
@@ -459,12 +461,13 @@ export function GalleryPage({ filter: controlledFilter, onFilterChange }: Galler
   const debouncedUsersSearch = useDebouncedValue(usersSearch, GALLERY_SEARCH_DEBOUNCE_MS);
   const [cachedUserOptions, setCachedUserOptions] = useState<{ value: string; label: string }[]>([]);
   const filter = controlledFilter ?? localFilter;
-  const { data: offlineThumbnails = false } = useQuery<AppConfig, Error, boolean>({
+  const configQuery = useQuery<AppConfig, Error, boolean>({
     queryKey: configQueryRoot,
     queryFn: ({ signal }) => getConfig(signal),
     enabled: false,
     select: (cfg) => Boolean(cfg?.offlineThumbnails),
   });
+  const offlineThumbnails = configQuery.data ?? (configQuery.isLoading || configQuery.isError);
   const [organizeOpen, setOrganizeOpen] = useState(false);
   const [organizeLoaded, setOrganizeLoaded] = useState(false);
   const [deletingIds, setDeletingIds] = useState<number[] | null>(null);

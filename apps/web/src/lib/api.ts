@@ -584,6 +584,7 @@ export interface DuplicateGroup {
   reclaimableBytes: number;
   status: DedupGroupStatus;
   keepPath: string;
+  keepByStrategy: Record<Exclude<DedupStrategy, "manual">, string>;
   freedBytes: number;
   error: string;
   files: DuplicateFile[];

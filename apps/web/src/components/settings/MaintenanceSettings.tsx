@@ -15,6 +15,7 @@ import {
   archiveScheduleQueryRoot,
   cleanupMaintenance,
   collectionsQueryRoot,
+  configQueryRoot,
   formatBytes,
   getMaintenanceStats,
   importConfigBundle,
@@ -99,6 +100,7 @@ export function MaintenanceSettings() {
   const importMutation = useMutation({
     mutationFn: importConfigBundle,
     onSuccess: (res) => {
+      void queryClient.invalidateQueries({ queryKey: configQueryRoot });
       void queryClient.invalidateQueries({ queryKey: archiveScheduleQueryRoot });
       void queryClient.invalidateQueries({ queryKey: tagsQueryRoot });
       void queryClient.invalidateQueries({ queryKey: collectionsQueryRoot });

@@ -62,7 +62,7 @@ import {
 } from "../lib/archive";
 import { t, useTranslation } from "../lib/i18n";
 import { useDebouncedValue } from "../lib/useDebouncedValue";
-import { copyToClipboard, formatDateTime, notifyError } from "../components/common/CommonUI";
+import { copyToClipboard, formatDateTime, getErrorMessage, notifyError } from "../components/common/CommonUI";
 import { Checkbox, Field, Select as ControlSelect } from "../components/semi/controls";
 import { Alert, Empty, ListSkeleton } from "../components/semi/feedback";
 import { Drawer, MediaModal, Modal, SimplePopover } from "../components/semi/overlays";
@@ -157,6 +157,11 @@ function patchFeedItems(data: FeedData | undefined, patch: (item: ArchivedTweet)
 
 function readFilters() { return new URLSearchParams(window.location.search); }
 
+function parseStarred(params: URLSearchParams) {
+  const value = params.get("starred");
+  return value ? value === "1" || value === "true" : undefined;
+}
+
 function sanitizeDateParam(value: string | null) {
   if (!value || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return "";
   const date = new Date(`${value}T00:00:00Z`);
@@ -243,12 +248,13 @@ export function TweetsPage({ realtimeConnected = true }: { realtimeConnected?: b
   const [activeTweetId, setActiveTweetId] = useState<string | null>(null);
   const debounced = useDebouncedValue(search, 300);
 
-  const { data: offlineThumbnails = false } = useQuery<AppConfig, Error, boolean>({
+  const configQuery = useQuery<AppConfig, Error, boolean>({
     queryKey: configQueryRoot,
     queryFn: ({ signal }) => getConfig(signal),
     enabled: false,
     select: (cfg) => Boolean(cfg?.offlineThumbnails),
   });
+  const offlineThumbnails = configQuery.data ?? (configQuery.isLoading || configQuery.isError);
 
   useEffect(() => { function restore() { const next = readFilters(); setFilters(next); setSearch(next.get("search") ?? ""); setAuthor(next.get("author") ?? ""); } window.addEventListener("popstate", restore); return () => window.removeEventListener("popstate", restore); }, []);
   const change = useCallback((patch: Record<string, string>, replace = false) => {
@@ -261,7 +267,7 @@ export function TweetsPage({ realtimeConnected = true }: { realtimeConnected?: b
   const clearAllFilters = useCallback(() => {
     setSearch("");
     setAuthor("");
-    change({ id: "", jobId: "", author: "", from: "", to: "", mediaType: "", search: "", retweets: "", starred: "", tagId: "", collectionId: "" });
+    change({ id: "", conversationId: "", jobId: "", author: "", from: "", to: "", mediaType: "", search: "", retweets: "", starred: "", tagId: "", collectionId: "" });
   }, [change]);
   useEffect(() => { if (debounced !== (readFilters().get("search") ?? "")) change({ search: debounced }, true); }, [debounced]);
   useEffect(() => { if (debouncedAuthor !== (readFilters().get("author") ?? "")) change({ author: debouncedAuthor }, true); }, [debouncedAuthor]);
@@ -285,12 +291,14 @@ export function TweetsPage({ realtimeConnected = true }: { realtimeConnected?: b
   const retweets = ["exclude", "only"].includes(filters.get("retweets") ?? "") ? filters.get("retweets")! : "";
   const fromDate = sanitizeDateParam(filters.get("from"));
   const toDate = sanitizeDateParam(filters.get("to"));
-  const starredOnly = filters.get("starred") === "1";
+  const starredFilter = parseStarred(filters);
+  const starredOnly = starredFilter === true;
   const tagIdFilter = filters.get("tagId") ?? "";
   const collectionIdFilter = filters.get("collectionId") ?? "";
   const sortValue = VALID_SORTS.has(filters.get("sort") ?? "") ? filters.get("sort")! : "desc";
   const hasActiveFilters = Boolean(
     filters.get("id") ||
+    filters.get("conversationId") ||
     filters.get("jobId") ||
     filters.get("author") ||
     fromDate ||
@@ -298,7 +306,7 @@ export function TweetsPage({ realtimeConnected = true }: { realtimeConnected?: b
     filters.get("mediaType") ||
     filters.get("search") ||
     retweets ||
-    starredOnly ||
+    starredFilter !== undefined ||
     tagIdFilter ||
     collectionIdFilter
   );
@@ -316,36 +324,18 @@ export function TweetsPage({ realtimeConnected = true }: { realtimeConnected?: b
   }, [filters, retweets, fromDate, toDate, sortValue]);
 
   const currentDeleteFilter = useMemo<TweetBatchDeleteFilter>(() => {
-    const f: TweetBatchDeleteFilter = {};
-    const searchVal = filters.get("search")?.trim();
-    if (searchVal) f.search = searchVal;
-    const authorVal = filters.get("author")?.trim();
-    if (authorVal) f.author = authorVal;
-    const mediaVal = filters.get("mediaType")?.trim();
-    if (mediaVal) f.mediaType = mediaVal;
-    const idVal = filters.get("id")?.trim();
-    if (idVal) f.id = idVal;
-    const convVal = filters.get("conversationId")?.trim();
-    if (convVal) f.conversationId = convVal;
-    if (retweets) f.retweets = retweets;
-    if (fromDate) f.from = fromDate;
-    if (toDate) f.to = toDate;
-    const jobIdRaw = filters.get("jobId");
-    if (jobIdRaw) {
-      const parsed = Number.parseInt(jobIdRaw, 10);
-      if (Number.isFinite(parsed) && parsed > 0) f.jobId = parsed;
+    const filter: TweetBatchDeleteFilter = {};
+    for (const key of ["search", "author", "mediaType", "id", "conversationId", "retweets", "from", "to"] as const) {
+      const value = query.get(key)?.trim();
+      if (value) filter[key] = value;
     }
-    if (starredOnly) f.starred = true;
-    if (tagIdFilter) {
-      const parsed = Number.parseInt(tagIdFilter, 10);
-      if (Number.isFinite(parsed) && parsed > 0) f.tagId = parsed;
+    for (const key of ["jobId", "tagId", "collectionId"] as const) {
+      const raw = query.get(key);
+      if (raw && /^\+?\d+$/.test(raw) && Number(raw) > 0) filter[key] = Number(raw);
     }
-    if (collectionIdFilter) {
-      const parsed = Number.parseInt(collectionIdFilter, 10);
-      if (Number.isFinite(parsed) && parsed > 0) f.collectionId = parsed;
-    }
-    return f;
-  }, [filters, retweets, fromDate, toDate, starredOnly, tagIdFilter, collectionIdFilter]);
+    if (starredFilter !== undefined) filter.starred = starredFilter;
+    return filter;
+  }, [query, starredFilter]);
 
   const shouldLoadOrganize = organizeLoaded || organizeOpen || Boolean(organizingTweet) || Boolean(tagIdFilter) || Boolean(collectionIdFilter);
   const tagsQuery = useQuery({ queryKey: tagsQueryRoot, queryFn: ({ signal }) => getTags(signal), enabled: shouldLoadOrganize, staleTime: 60_000 });
@@ -387,9 +377,9 @@ export function TweetsPage({ realtimeConnected = true }: { realtimeConnected?: b
   });
 
   // 收藏/标签/删除成功后原地改写所有已缓存的时间线与头部页，不触发整条时间线重拉。
-  const patchTweetCaches = useCallback((patch: (item: ArchivedTweet) => ArchivedTweet | null) => {
-    client.setQueriesData<FeedData>({ queryKey: tweetsFeedQueryRoot }, data => patchFeedItems(data, patch));
-    client.setQueriesData<TweetPage>({ queryKey: [...tweetsQueryKey, "head"] }, page => {
+  const patchTweetCaches = useCallback((patch: (item: ArchivedTweet) => ArchivedTweet | null, predicate?: (query: { queryKey: QueryKey }) => boolean) => {
+    client.setQueriesData<FeedData>({ queryKey: tweetsFeedQueryRoot, predicate }, data => patchFeedItems(data, patch));
+    client.setQueriesData<TweetPage>({ queryKey: [...tweetsQueryKey, "head"], predicate }, page => {
       if (!page) return page;
       return patchFeedItems({ pages: [page], pageParams: [""] }, patch)?.pages[0] ?? page;
     });
@@ -400,7 +390,9 @@ export function TweetsPage({ realtimeConnected = true }: { realtimeConnected?: b
     onSuccess: (_, { id, starred }) => {
       setDetailSnapshot(current => current?.id === id ? { ...current, starred } : current);
       patchTweetCaches(item => (item.id === id && item.starred !== starred ? { ...item, starred } : item));
-      const isStarredFilter = readFilters().get("starred") === "1";
+      patchTweetCaches(item => item.id === id ? null : item, ({ queryKey }) =>
+        parseStarred(new URLSearchParams(String(queryKey.at(-1)))) === !starred);
+      const isStarredFilter = parseStarred(readFilters()) !== undefined;
       void client.invalidateQueries({ queryKey: tweetsQueryKey, refetchType: isStarredFilter ? "active" : "none" });
     },
     onError: notifyError(t("操作失败")),
@@ -431,7 +423,7 @@ export function TweetsPage({ realtimeConnected = true }: { realtimeConnected?: b
     onError: notifyError(t("保存失败")),
   });
   const deleteMutation = useMutation({
-    mutationFn: ({ target, removeFiles }: {
+    mutationFn: async ({ target, removeFiles }: {
       target: NonNullable<typeof deleteTarget>;
       removeFiles: boolean;
     }) => {
@@ -439,9 +431,33 @@ export function TweetsPage({ realtimeConnected = true }: { realtimeConnected?: b
         return deleteTweet(target.tweetId, removeFiles);
       }
       if (target.kind === "ids") {
-        return target.ids.length === 1
-          ? deleteTweet(target.ids[0], removeFiles)
-          : batchDeleteTweets(target.ids, removeFiles);
+        if (target.ids.length === 1) return deleteTweet(target.ids[0], removeFiles);
+        const total = { deletedRecords: 0, deletedFiles: 0, skippedFiles: 0 };
+        for (let offset = 0; offset < target.ids.length; offset += 500) {
+          const ids = target.ids.slice(offset, offset + 500);
+          try {
+            const result = await batchDeleteTweets(ids, removeFiles);
+            total.deletedRecords += result.deletedRecords;
+            total.deletedFiles += result.deletedFiles;
+            total.skippedFiles += result.skippedFiles;
+          } catch (error) {
+            if (!offset) throw error;
+            const remaining = target.ids.slice(offset);
+            setSelectedIds(new Set(remaining));
+            setDeleteTarget({ kind: "ids", ids: remaining });
+            void client.invalidateQueries({ queryKey: tweetsQueryKey });
+            void client.invalidateQueries({ queryKey: tweetAuthorsQueryKey });
+            void client.invalidateQueries({ queryKey: collectionsQueryRoot });
+            if (removeFiles || total.deletedFiles) void client.invalidateQueries({ queryKey: libraryDownloadsQueryRoot });
+            throw new Error(t("已删除 {{count}} 条归档推文，剩余 {{remaining}} 条可重试", {
+              count: total.deletedRecords, remaining: remaining.length,
+            }) + " " + getErrorMessage(error));
+          }
+          const removed = new Set(ids);
+          patchTweetCaches(item => removed.has(item.id) ? null : item);
+          setDetailId(id => id && removed.has(id) ? null : id);
+        }
+        return total;
       }
       return batchDeleteTweetsByFilter(target.filter, { deleteFiles: removeFiles, deleteAll: target.deleteAll });
     },
@@ -458,7 +474,7 @@ export function TweetsPage({ realtimeConnected = true }: { realtimeConnected?: b
       if (target.kind === "filter") {
         // 按筛选批量删除影响范围未知，直接让所有时间线从第一页重建。
         void client.resetQueries({ queryKey: tweetsFeedQueryRoot });
-      } else {
+      } else if (target.kind === "single" || target.ids.length === 1) {
         const removed = new Set(target.kind === "single" ? [target.tweetId] : target.ids);
         patchTweetCaches(item => (removed.has(item.id) ? null : item));
       }
@@ -820,12 +836,12 @@ export function TweetsPage({ realtimeConnected = true }: { realtimeConnected?: b
   const rssUrl = useMemo(() => {
     const params = new URLSearchParams();
     if (filters.get("author")) params.set("author", filters.get("author")!);
-    if (starredOnly) params.set("starred", "1");
+    if (starredFilter !== undefined) params.set("starred", starredFilter ? "1" : "0");
     if (tagIdFilter) params.set("tagId", tagIdFilter);
     if (collectionIdFilter) params.set("collectionId", collectionIdFilter);
     const qs = params.toString();
     return `${window.location.origin}/api/rss/tweets${qs ? `?${qs}` : ""}`;
-  }, [filters, starredOnly, tagIdFilter, collectionIdFilter]);
+  }, [filters, starredFilter, tagIdFilter, collectionIdFilter]);
 
   const previewRecord = preview?.tweet.downloads[preview.index];
   const previewVideo = previewRecord ? /\.(mp4|webm|mov|m4v|ogv)$/i.test(previewRecord.filePath) : false;
@@ -970,7 +986,7 @@ export function TweetsPage({ realtimeConnected = true }: { realtimeConnected?: b
           </div>
         </div>
 
-        {hasActiveFilters && <div className="archive-active-filters active-filter-tags">{(["id", "jobId", "author", "from", "to", "mediaType", "search", "retweets", "starred", "tagId", "collectionId"] as const).map(key => [key, key === "from" ? fromDate : key === "to" ? toDate : key === "retweets" ? retweets : key === "starred" ? (starredOnly ? t("已收藏") : "") : key === "tagId" ? (tagsList.find(item => String(item.id) === tagIdFilter)?.name ?? tagIdFilter) : key === "collectionId" ? (collectionsList.find(item => String(item.id) === collectionIdFilter)?.name ?? collectionIdFilter) : filters.get(key) ?? ""] as const).filter(([, value]) => Boolean(value)).map(([key, value]) => <Button size="small" type="tertiary" className="filter-chip" icon={<X size={12} />} iconPosition="right" key={key} aria-label={`${t("移除筛选")} ${value}`} onClick={() => { if (key === "search") setSearch(""); if (key === "author") setAuthor(""); change({ [key]: "" }); }}>{t(({ id: "推文 ID", jobId: "来源任务", author: "archive.author", from: "开始日期", to: "结束日期", mediaType: "archive.mediaType", search: "archive.search", retweets: "archive.retweetFilter", starred: "仅收藏", tagId: "标签", collectionId: "合集" } as Record<string, string>)[key])}: {value}</Button>)}<Button size="small" theme="borderless" type="tertiary" onClick={clearAllFilters}>{t("archive.clearFilters")}</Button></div>}
+        {hasActiveFilters && <div className="archive-active-filters active-filter-tags">{(["id", "conversationId", "jobId", "author", "from", "to", "mediaType", "search", "retweets", "starred", "tagId", "collectionId"] as const).map(key => [key, key === "from" ? fromDate : key === "to" ? toDate : key === "retweets" ? retweets : key === "starred" ? (starredFilter === undefined ? "" : starredOnly ? t("已收藏") : t("未收藏")) : key === "tagId" ? (tagsList.find(item => String(item.id) === tagIdFilter)?.name ?? tagIdFilter) : key === "collectionId" ? (collectionsList.find(item => String(item.id) === collectionIdFilter)?.name ?? collectionIdFilter) : filters.get(key) ?? ""] as const).filter(([, value]) => Boolean(value)).map(([key, value]) => <Button size="small" type="tertiary" className="filter-chip" icon={<X size={12} />} iconPosition="right" key={key} aria-label={`${t("移除筛选")} ${value}`} onClick={() => { if (key === "search") setSearch(""); if (key === "author") setAuthor(""); change({ [key]: "" }); }}>{t(({ id: "推文 ID", conversationId: "对话 ID", jobId: "来源任务", author: "archive.author", from: "开始日期", to: "结束日期", mediaType: "archive.mediaType", search: "archive.search", retweets: "archive.retweetFilter", starred: "收藏状态", tagId: "标签", collectionId: "合集" } as Record<string, string>)[key])}: {value}</Button>)}<Button size="small" theme="borderless" type="tertiary" onClick={clearAllFilters}>{t("archive.clearFilters")}</Button></div>}
 
         <TweetDateTimeline
           tweets={feedItems}

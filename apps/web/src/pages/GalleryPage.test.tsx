@@ -388,6 +388,17 @@ it("加载失败展示错误并可重试", async () => {
   await waitFor(() => expect(screen.getByText("shared.jpg")).toBeTruthy());
 });
 
+it("never falls back to a remote video poster in offline mode", async () => {
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  client.setQueryData(configQueryRoot, { offlineThumbnails: true });
+  vi.stubGlobal("fetch", vi.fn(async () => pagedResponse([{ ...mediaRecords[0], previewUrl: "https://pbs.twimg.com/poster.jpg" }])));
+  render(<QueryClientProvider client={client}><TooltipProvider><GalleryPage /></TooltipProvider></QueryClientProvider>);
+  const poster = await screen.findByAltText("clip-a.mp4");
+  expect(poster.getAttribute("src")).toContain("/preview");
+  fireEvent.error(poster);
+  expect(screen.queryByAltText("clip-a.mp4")).toBeNull();
+});
+
 it("retries video posters when their source changes after a failed load", async () => {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   let previewUrl = "https://pbs.twimg.com/old.jpg";
