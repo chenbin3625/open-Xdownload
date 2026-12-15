@@ -14,6 +14,8 @@ import (
 	"github.com/tidwall/gjson"
 )
 
+var ErrTimelinePageLimit = errors.New("时间线达到本轮页数上限，需从游标继续")
+
 // ExtendedSource 扩展了 xapi.Source，提供书签、点赞、长串对话与关键词搜索能力。
 // 通过独立扩展接口保持对既有单测 mock 的零破坏性兼容。
 type ExtendedSource interface {
@@ -177,11 +179,12 @@ func walkGenericTweetTimeline(
 		seenCursors[next] = true
 		cursor = next
 	}
-	return nil
+	return ErrTimelinePageLimit
 }
 
 // WalkBookmarks 逐页抓取登录账号的书签（或指定书签文件夹）时间线。
 func WalkBookmarks(ctx context.Context, requester Requester, folderID string, options TweetTimelineOptions, save func(TweetTimelinePage) error) error {
+	options.StopID = ""
 	folderID = strings.TrimSpace(folderID)
 	if folderID != "" && !strings.EqualFold(folderID, "all") {
 		return walkGenericTweetTimeline(
@@ -207,6 +210,7 @@ func WalkBookmarks(ctx context.Context, requester Requester, folderID string, op
 
 // WalkLikes 逐页抓取用户点赞时间线。
 func WalkLikes(ctx context.Context, requester Requester, user User, options TweetTimelineOptions, save func(TweetTimelinePage) error) error {
+	options.StopID = ""
 	return walkGenericTweetTimeline(
 		ctx, requester, LikesPath,
 		func(cursor string) url.Values { return LikesValues(user.ID, cursor) },
@@ -220,6 +224,9 @@ func WalkLikes(ctx context.Context, requester Requester, user User, options Twee
 
 // WalkSearchTimeline 逐页抓取关键词或高级搜索时间线。
 func WalkSearchTimeline(ctx context.Context, requester Requester, rawQuery, product string, options TweetTimelineOptions, save func(TweetTimelinePage) error) error {
+	if product != "" && !strings.EqualFold(product, "Latest") {
+		options.StopID = ""
+	}
 	return walkGenericTweetTimeline(
 		ctx, requester, SearchTimelinePath,
 		func(cursor string) url.Values { return SearchTimelineValues(rawQuery, product, cursor) },
@@ -252,9 +259,6 @@ func FetchTweetThread(ctx context.Context, requester Requester, tweetID string, 
 		}
 		payload, err := requester.GraphQL(ctx, TweetDetailPath, TweetDetailValues(tweetID, cursor))
 		if err != nil {
-			if page > 0 && len(seen) > 0 {
-				break
-			}
 			return nil, err
 		}
 		rawTweets, next, err := extractGenericTimelineTweets(
@@ -263,16 +267,18 @@ func FetchTweetThread(ctx context.Context, requester Requester, tweetID string, 
 			"data.threaded_conversation_with_injections.instructions",
 		)
 		if err != nil {
-			if page > 0 && len(seen) > 0 {
-				break
-			}
 			return nil, err
 		}
-		added := 0
 		for _, res := range rawTweets {
 			tweet, err := parser.TweetFromGraphQLResultWithOptions("", "", "", res, options)
-			if err != nil || tweet.ID == "" {
+			if errors.Is(err, parser.ErrTweetUnavailable) {
 				continue
+			}
+			if err != nil {
+				return nil, err
+			}
+			if tweet.ID == "" {
+				return nil, errors.New("长串推文缺少 ID")
 			}
 			if tweet.ID == tweetID {
 				focalAuthorID = tweet.Author.ID
@@ -284,24 +290,26 @@ func FetchTweetThread(ctx context.Context, requester Requester, tweetID string, 
 			}
 			if _, ok := seen[tweet.ID]; !ok {
 				seen[tweet.ID] = tweet
-				added++
 			}
 		}
-		if next == "" || next == cursor || seenCursors[next] || added == 0 {
+		if next == "" || next == cursor || seenCursors[next] {
 			break
+		}
+		if page == 19 {
+			return nil, errors.New("长串超过 20 页，未能完整读取")
 		}
 		seenCursors[next] = true
 		cursor = next
 	}
-	if len(seen) == 0 {
-		return nil, errors.New("未在长串响应中解析到推文")
+	if _, ok := seen[tweetID]; !ok {
+		return nil, errors.New("未在长串响应中找到目标推文")
 	}
 	result := make([]parser.TweetData, 0, len(seen))
 	for _, tweet := range seen {
-		if focalConvID != "" && tweet.ConversationID != "" && tweet.ConversationID != focalConvID && tweet.ID != tweetID {
+		if tweet.ID != tweetID && tweet.ConversationID != focalConvID && tweet.ID != focalConvID {
 			continue
 		}
-		if !includeReplies && focalAuthorID != "" && tweet.Author.ID != "" && tweet.Author.ID != focalAuthorID && tweet.ID != tweetID {
+		if !includeReplies && tweet.ID != tweetID && (focalAuthorID == "" || tweet.Author.ID != focalAuthorID) {
 			continue
 		}
 		result = append(result, tweet)

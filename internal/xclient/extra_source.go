@@ -26,6 +26,22 @@ func (p *Pool) WalkLikes(ctx context.Context, user xapi.User, options xapi.Tweet
 	if primary == nil {
 		return errors.New("没有可用 X 主账号")
 	}
+	if user.ID == "" {
+		user.ID = primary.twidUserID()
+		if user.ID == "" {
+			name, err := primary.GetSelfScreenName(ctx)
+			if err != nil {
+				return err
+			}
+			user, err = primary.GetUserByScreenName(ctx, name)
+			if err != nil {
+				return err
+			}
+			if user.ID == "" {
+				return errors.New("无法确定 X 主账号用户 ID")
+			}
+		}
+	}
 	return xapi.WalkLikes(ctx, primary, user, options, save)
 }
 

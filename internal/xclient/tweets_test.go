@@ -14,6 +14,24 @@ import (
 	"github.com/chenbin3625/open-Xdownload/internal/xapi"
 )
 
+func TestLegacySelfLikesResolvePrimaryID(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.Contains(r.URL.Query().Get("variables"), `"userId":"42"`) {
+			t.Errorf("likes variables: %s", r.URL.Query().Get("variables"))
+		}
+		fmt.Fprint(w, `{"data":{"user":{"result":{"timeline_v2":{"timeline":{"instructions":[{"__typename":"TimelineAddEntries","entries":[`+fullTweetEntry("123", "alice")+`]}]}}}}}}`)
+	}))
+	defer server.Close()
+	client := newHeaderTestClient(server)
+	client.extraCookies = []*http.Cookie{{Name: "twid", Value: "u%3D42"}}
+	pool := &Pool{clients: []*Client{client}, hasPrimary: true}
+	var page xapi.TweetTimelinePage
+	err := pool.WalkLikes(t.Context(), xapi.User{}, xapi.TweetTimelineOptions{StopID: "999"}, func(p xapi.TweetTimelinePage) error { page = p; return nil })
+	if err != nil || len(page.Tweets) != 1 || page.Tweets[0].ID != "123" {
+		t.Fatalf("likes: %+v %v", page, err)
+	}
+}
+
 func TestPublicTweetRequestOmitsEmptyCookies(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Cookie") != "" || r.Header.Get("Authorization") != "Bearer "+xapi.GuestBearer() {
