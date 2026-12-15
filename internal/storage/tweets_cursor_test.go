@@ -199,6 +199,33 @@ func TestListTweetsCursorRespectsFilters(t *testing.T) {
 	assertSameIDs(t, "author filter", got, tweetIDs(all.Items))
 }
 
+func TestListTweetsSearchCursorMatchesPagedResults(t *testing.T) {
+	store, jobID := newCursorTestStore(t)
+	seedCursorTweets(t, store, jobID)
+	ctx := context.Background()
+	for _, order := range cursorTestSorts {
+		for _, search := range []string{"body", "01", "OWNER 01", "未命中"} {
+			filter := TweetFilter{Search: search, JobID: jobID, Sort: order, PageSize: 100}
+			want, err := store.ListTweets(ctx, filter)
+			if err != nil {
+				t.Fatal(err)
+			}
+			filter.CursorMode, filter.PageSize = true, 4
+			first, err := store.ListTweets(ctx, filter)
+			if err != nil {
+				t.Fatal(err)
+			}
+			n := len(want.Items)
+			if first.Pagination.Total != n || first.Pagination.TotalPages != max(1, (n+3)/4) || len(first.Items) != min(n, 4) || first.HasMore != (n > 4) {
+				t.Fatalf("%q %q: first page %+v, want %d matches", order, search, first.Pagination, n)
+			}
+			if n > 0 {
+				assertSameIDs(t, order+" "+search, walkCursor(t, store, filter, nil), tweetIDs(want.Items))
+			}
+		}
+	}
+}
+
 func TestListTweetsCursorRejectsInvalidCursor(t *testing.T) {
 	store, jobID := newCursorTestStore(t)
 	seedCursorTweets(t, store, jobID)

@@ -91,6 +91,8 @@ type Store struct {
 	// 同步失效，见 library_page.go。
 	librarySnapMu sync.RWMutex
 	librarySnap   *librarySnapshot
+	// 自上次构建以来写入的最小下载 ID。0 表示没有写入，-1 表示必须全量重建。
+	libraryMinChangedID int64
 	// libraryStale 表示缓存已被写入标记为过期，但真正的失效推迟到下一次读取时执行。
 	// 归档期间每条下载记录都落一次，若在写路径上直接清缓存（持锁 + 丢大切片引用），
 	// 会在没有读者的情况下产生大量无意义的 GC 压力。
@@ -260,7 +262,7 @@ ORDER BY rowid LIMIT 500`, lastTweetRowID); err != nil {
 // 返回 false 时查询可直接按 created_at 走索引排序；返回 true 时自动回退到 strftime 归一化。
 func (s *Store) hasLegacyDownloadCreatedAt(ctx context.Context) bool {
 	var exists bool
-	err := s.db.GetContext(ctx, &exists, `SELECT EXISTS(SELECT 1 FROM downloads WHERE `+legacyDownloadCreatedAtPredicate+`)`)
+	err := s.db.GetContext(ctx, &exists, `SELECT EXISTS(SELECT 1 FROM downloads INDEXED BY idx_downloads_legacy_created_at WHERE `+legacyDownloadCreatedAtPredicate+`)`)
 	return err != nil || exists
 }
 
@@ -3255,7 +3257,7 @@ RETURNING *`,
 func (s *Store) CreateDownload(ctx context.Context, record DownloadRecord) (DownloadRecord, error) {
 	created, err := createDownloadTx(ctx, s.db, record)
 	if err == nil {
-		s.markLibraryDownloadsCacheStale()
+		s.noteLibraryDownloadWrite(created.ID)
 	}
 	return created, err
 }
@@ -3592,8 +3594,12 @@ func (s *Store) cacheLibraryDownloads(items []DownloadRecord, limit int, truncat
 }
 
 func (s *Store) clearLibraryCachesOnly() {
+	s.librarySnapMu.Lock()
 	s.libraryStale.Store(false)
 	s.libraryCacheGen.Add(1)
+	s.librarySnap = nil
+	s.libraryMinChangedID = -1
+	s.librarySnapMu.Unlock()
 	s.libraryCacheMu.Lock()
 	s.libraryCache = nil
 	s.libraryCacheAt = time.Time{}
@@ -3606,9 +3612,6 @@ func (s *Store) clearLibraryCachesOnly() {
 	s.libraryUsersCacheOK = false
 	s.libraryUsersCacheGen = 0
 	s.libraryCacheMu.Unlock()
-	s.librarySnapMu.Lock()
-	s.librarySnap = nil
-	s.librarySnapMu.Unlock()
 }
 
 func (s *Store) invalidateLibraryDownloadsCache() {
@@ -3626,12 +3629,26 @@ func (s *Store) InvalidateLibraryDownloadsCache() {
 	s.invalidateLibraryDownloadsCache()
 }
 
+// 下载写入仍立即推进代数。只有全部 ID 都大于上次扫描的最大 ID 时，
+// 分页快照才可增量读取；ON CONFLICT 更新已有记录必须重新判断旧路径的归属。
+func (s *Store) noteLibraryDownloadWrite(id int64) {
+	s.librarySnapMu.Lock()
+	if s.libraryMinChangedID == 0 || id < s.libraryMinChangedID {
+		s.libraryMinChangedID = id
+	}
+	s.libraryCacheGen.Add(1)
+	s.librarySnapMu.Unlock()
+}
+
 // markLibraryDownloadsCacheStale 标记缓存待失效并推进代数。真正的清理在读取路径上执行
 // （见 invalidateStaleLibraryDownloadsCache），因此并发构造的旧快照不会覆盖新写入，
 // 下一次读取也一定会看到新数据。
 func (s *Store) markLibraryDownloadsCacheStale() {
+	s.librarySnapMu.Lock()
+	s.libraryMinChangedID = -1
 	s.libraryCacheGen.Add(1)
 	s.libraryStale.Store(true)
+	s.librarySnapMu.Unlock()
 }
 
 // invalidateStaleLibraryDownloadsCache 在读取路径上执行写路径推迟的失效。
@@ -3756,7 +3773,7 @@ func (s *Store) UpdateDownloadPreviewURL(ctx context.Context, id int64, previewU
 		return err
 	}
 	if changed, _ := result.RowsAffected(); changed > 0 {
-		s.markLibraryDownloadsCacheStale()
+		s.noteLibraryDownloadWrite(id)
 	}
 	return nil
 }

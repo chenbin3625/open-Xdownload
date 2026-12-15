@@ -213,6 +213,101 @@ func TestTweetAuthorsCacheAndInvalidationOnArchiveAndDelete(t *testing.T) {
 	}
 }
 
+func TestFullInvalidationDiscardsBaselineWithGeneration(t *testing.T) {
+	store := &Store{librarySnap: &librarySnapshot{maxDownloadID: 1}}
+	store.noteLibraryDownloadWrite(2)
+	gen := store.libraryCacheGen.Load()
+	// 阻塞普通缓存的清理，验证新代数对读者可见时，旧快照已经不可复用。
+	store.libraryCacheMu.Lock()
+	done := make(chan struct{})
+	go func() {
+		store.clearLibraryCachesOnly()
+		close(done)
+	}()
+	defer func() {
+		store.libraryCacheMu.Unlock()
+		<-done
+	}()
+	deadline := time.Now().Add(3 * time.Second)
+	for store.libraryCacheGen.Load() == gen {
+		if time.Now().After(deadline) {
+			t.Fatal("cache generation did not advance")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	store.librarySnapMu.RLock()
+	defer store.librarySnapMu.RUnlock()
+	if store.librarySnap != nil || store.libraryMinChangedID != -1 {
+		t.Fatal("old baseline still visible after full invalidation")
+	}
+}
+
+func TestLibrarySearchAfterAppendAndUpsert(t *testing.T) {
+	ctx := context.Background()
+	store, err := Open(filepath.Join(t.TempDir(), "search.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	root := t.TempDir()
+	if _, err := store.UpdateConfig(ctx, config.AppConfig{DownloadDir: root}); err != nil {
+		t.Fatal(err)
+	}
+	job, err := store.CreateJob(ctx, JobKindUser, "alice", "alice")
+	if err != nil {
+		t.Fatal(err)
+	}
+	save := func(id, path string) {
+		t.Helper()
+		if _, err := store.CreateDownload(ctx, DownloadRecord{
+			JobID: job.ID, TweetID: id, FilePath: filepath.Join(root, path), MediaURL: "https://pbs.twimg.com/" + id + ".jpg",
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check := func(search, wantID string, all int) {
+		t.Helper()
+		p, err := store.ListLibraryDownloadsPage(ctx, LibraryPageOptions{Filter: LibraryFilter{Search: search}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := 0
+		if wantID != "" {
+			want = 1
+		}
+		if p.Counts["all"] != all || p.Pagination.Total != want || len(p.Items) != want || (want == 1 && p.Items[0].TweetID != wantID) {
+			t.Fatalf("search %q: got %+v, want %q out of %d", search, p, wantID, all)
+		}
+	}
+	save("original", "shared.jpg")
+	check("original", "original", 1)
+	base := store.librarySnap
+	save("replacement", "shared.jpg")
+	save("extra", "风景.jpg")
+	check("original", "", 2)
+	check("SHARED", "replacement", 2)
+	check("风景", "extra", 2)
+	if store.librarySnap == base || !store.librarySnap.at.Equal(base.at) || base.entries[0].TweetID != "original" {
+		t.Fatal("appends must reuse the baseline without mutating it or extending its TTL")
+	}
+
+	// 更新已缓存的记录并追加新记录，旧路径的上一条下载应重新可见。
+	save("replacement", "moved.jpg")
+	save("latest", "latest.jpg")
+	check("shared", "original", 4)
+	check("moved", "replacement", 4)
+
+	// 超过阈值时的 SQL 路径也必须先去重再搜索。
+	old := librarySnapshotMaxEntries
+	librarySnapshotMaxEntries = 2
+	t.Cleanup(func() { librarySnapshotMaxEntries = old })
+	store.invalidateLibraryDownloadsCache()
+	save("newest", "shared.jpg")
+	check("original", "", 4)
+	check("shared", "newest", 4)
+	check("风景", "extra", 4)
+}
+
 func TestLibrarySnapshotOrphanCacheOmitUsersAndNoChurn(t *testing.T) {
 	root := t.TempDir()
 	store, err := Open(filepath.Join(t.TempDir(), "snap-opt.db"))
