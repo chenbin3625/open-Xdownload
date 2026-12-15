@@ -169,6 +169,30 @@ it("filters a chosen date range using API-compatible calendar dates and clears i
   await waitFor(() => expect(vi.mocked(getTweets).mock.calls.at(-1)?.[0].get("from")).toBeNull());
 });
 
+it("selects a loaded tweet date from the vertical timeline and clears it with pagination", async () => {
+  vi.mocked(getTweets).mockResolvedValue({
+    items: [
+      { ...tweet, id: "newer", createdAt: "2026-11-10T12:00:00Z", related: [] },
+      { ...tweet, id: "older", createdAt: "2026-11-09T12:00:00Z", related: [] },
+    ],
+    pagination: { page: 1, pageSize: 20, total: 2, totalPages: 1 },
+  });
+  window.history.replaceState(null, "", "/tweets?page=2&pageSize=50");
+  const user = userEvent.setup();
+  renderArchive();
+  const timeline = await screen.findByRole("region", { name: "推文时间线" });
+  const dates = await within(timeline).findAllByRole("button", { pressed: false });
+  expect(dates).toHaveLength(2);
+  await user.click(dates[0]);
+  await waitFor(() => expect(new URLSearchParams(window.location.search).get("from")).toBe("2026-11-10"));
+  expect(new URLSearchParams(window.location.search).get("to")).toBe("2026-11-10");
+  expect(new URLSearchParams(window.location.search).get("page")).toBeNull();
+  expect(new URLSearchParams(window.location.search).get("pageSize")).toBeNull();
+  await user.click(within(timeline).getByRole("button", { name: "清除时间筛选" }));
+  await waitFor(() => expect(new URLSearchParams(window.location.search).get("from")).toBeNull());
+  expect(new URLSearchParams(window.location.search).get("to")).toBeNull();
+});
+
 it("filters reposts and restores and clears the filter through the URL", async () => {
   window.history.replaceState(null, "", "/tweets?page=2");
   const user = userEvent.setup(); renderArchive();

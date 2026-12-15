@@ -123,6 +123,100 @@
   line-height: 18px;
 }
 
+.tweet-date-timeline {
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: var(--semi-border-radius-medium);
+  background: var(--surface);
+}
+
+.tweet-date-timeline-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.tweet-date-timeline-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--fg);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.tweet-date-timeline-list {
+  position: relative;
+  max-height: 340px;
+  margin: 0;
+  padding: 2px 0 2px 18px;
+  overflow-y: auto;
+  list-style: none;
+}
+
+.tweet-date-timeline-list::before {
+  position: absolute;
+  top: 8px;
+  bottom: 8px;
+  left: 5px;
+  width: 1px;
+  background: var(--line);
+  content: "";
+}
+
+.tweet-date-timeline-item {
+  position: relative;
+}
+
+.tweet-date-timeline-node {
+  position: absolute;
+  top: 15px;
+  left: -17px;
+  z-index: 1;
+  width: 9px;
+  height: 9px;
+  border: 2px solid var(--surface);
+  border-radius: 999px;
+  background: var(--fg-subtle);
+  box-shadow: 0 0 0 1px var(--line);
+}
+
+.tweet-date-timeline-item-selected .tweet-date-timeline-node {
+  background: var(--semi-color-primary);
+  box-shadow: 0 0 0 1px var(--semi-color-primary);
+}
+
+.tweet-date-timeline-date.semi-button {
+  display: flex;
+  width: 100%;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 8px;
+  color: var(--fg-muted);
+  font-size: 12px;
+  text-align: left;
+}
+
+.tweet-date-timeline-date.semi-button:hover,
+.tweet-date-timeline-item-selected .tweet-date-timeline-date.semi-button {
+  color: var(--fg);
+}
+
+.tweet-date-timeline-count {
+  color: var(--fg-subtle);
+  font-variant-numeric: tabular-nums;
+}
+
+.tweet-date-timeline-empty {
+  margin: 0;
+  color: var(--fg-subtle);
+  font-size: 12px;
+  line-height: 18px;
+}
+
 .tweet-shortcuts-title {
   margin-bottom: 8px;
   color: var(--fg);
@@ -204,6 +298,10 @@
 
   .tweet-shortcuts-card {
     display: none;
+  }
+
+  .tweet-date-timeline {
+    width: 100%;
   }
 }
 

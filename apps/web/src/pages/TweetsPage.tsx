@@ -69,6 +69,7 @@ import { Drawer, MediaModal, Modal, SimplePopover } from "../components/semi/ove
 import { Tag } from "../components/semi/data";
 import { toast } from "../components/semi/toast";
 import { ArticleCard, MediaGrid, PollCard, QuoteCard, TweetAvatar, TweetCard, TweetStatsBar, TweetText } from "../components/tweets/TweetCard";
+import { TweetDateTimeline } from "../components/tweets/TweetDateTimeline";
 import { mediaOfRecord, resolveTweetDisplay, splitRelatedDownloads } from "../lib/tweetDisplay";
 import { safeCollectionList, safeTagList } from "../components/organize/organizeUtils";
 
@@ -719,6 +720,12 @@ export function TweetsPage({ realtimeConnected = true }: { realtimeConnected?: b
     setOrganizeLoaded(true);
     change({ tagId: String(tagId) });
   }, [change]);
+  const handleSelectTimelineDate = useCallback((date: string) => {
+    change({ from: date, to: date });
+  }, [change]);
+  const clearTimelineDate = useCallback(() => {
+    change({ from: "", to: "" });
+  }, [change]);
   const handleRetryTweet = useCallback((id: string) => retry.mutate(id), [retry.mutate]);
   const handleToggleStar = useCallback((id: string, starred: boolean) => toggleStarMutation.mutate({ id, starred }), [toggleStarMutation.mutate]);
   const handleOpenOrganize = useCallback((tweetId: string) => {
@@ -931,6 +938,14 @@ export function TweetsPage({ realtimeConnected = true }: { realtimeConnected?: b
         </div>
 
         {hasActiveFilters && <div className="archive-active-filters active-filter-tags">{(["id", "jobId", "author", "from", "to", "mediaType", "search", "retweets", "starred", "tagId", "collectionId"] as const).map(key => [key, key === "from" ? fromDate : key === "to" ? toDate : key === "retweets" ? retweets : key === "starred" ? (starredOnly ? t("已收藏") : "") : key === "tagId" ? (tagsList.find(item => String(item.id) === tagIdFilter)?.name ?? tagIdFilter) : key === "collectionId" ? (collectionsList.find(item => String(item.id) === collectionIdFilter)?.name ?? collectionIdFilter) : filters.get(key) ?? ""] as const).filter(([, value]) => Boolean(value)).map(([key, value]) => <Button size="small" type="tertiary" className="filter-chip" icon={<X size={12} />} iconPosition="right" key={key} aria-label={`${t("移除筛选")} ${value}`} onClick={() => { if (key === "search") setSearch(""); if (key === "author") setAuthor(""); change({ [key]: "" }); }}>{t(({ id: "推文 ID", jobId: "来源任务", author: "archive.author", from: "开始日期", to: "结束日期", mediaType: "archive.mediaType", search: "archive.search", retweets: "archive.retweetFilter", starred: "仅收藏", tagId: "标签", collectionId: "合集" } as Record<string, string>)[key])}: {value}</Button>)}<Button size="small" theme="borderless" type="tertiary" onClick={clearAllFilters}>{t("archive.clearFilters")}</Button></div>}
+
+        <TweetDateTimeline
+          tweets={feedItems}
+          fromDate={fromDate}
+          toDate={toDate}
+          onSelectDate={handleSelectTimelineDate}
+          onClear={clearTimelineDate}
+        />
 
         <div className="tweet-shortcuts-card" aria-label={t("快捷键")}>
           <div className="tweet-shortcuts-title">{t("快捷键")}</div>
