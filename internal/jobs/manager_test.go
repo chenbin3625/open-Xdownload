@@ -112,6 +112,85 @@ func TestFollowingFailureRecoversAfterSQLiteWriterReleasesLock(t *testing.T) {
 	}
 }
 
+func TestFollowingRateLimitRequeueSurvivesSQLiteBusy(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "following.db")
+	store, err := storage.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	job, err := store.CreateJob(ctx, storage.JobKindFollowing, "owner", "following")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SaveJobCheckpoint(ctx, job.ID, []byte(`{"members":{"cursor":"next"}}`)); err != nil {
+		t.Fatal(err)
+	}
+	claimed, err := store.ClaimPendingJobs(ctx, 1)
+	if err != nil || len(claimed) != 1 {
+		t.Fatalf("claim: %+v %v", claimed, err)
+	}
+	other, err := sql.Open("sqlite", path+"?_txlock=immediate")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Close()
+	writer, err := other.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	manager := NewManager(store, parser.NewService(), NewEventBus())
+	retryAt := time.Now().Add(15 * time.Minute)
+	manager.fail(ctx, claimed[0], "", &xapi.RateLimitedError{Path: xapi.FollowingPath, RetryAt: retryAt})
+	if err := writer.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	manager.runOnce(ctx)
+	got, err := store.GetJob(ctx, job.ID)
+	if err != nil || got.Status != storage.JobPending || got.AvailableAt == nil || got.AvailableAt.Before(retryAt) ||
+		got.DeferredSeconds < 899 || got.DeferredSeconds > 900 || got.SQLiteBusySeconds != 0 {
+		t.Fatalf("rate limit after unlock: %+v, %v", got, err)
+	}
+	if _, ok, err := store.LoadJobCheckpoint(ctx, job.ID); err != nil || !ok {
+		t.Fatalf("checkpoint after rate limit: ok=%v err=%v", ok, err)
+	}
+}
+
+func TestPendingRequeueWriteFailureTerminatesJob(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "requeue.db")
+	store, err := storage.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	job, err := store.CreateJob(ctx, storage.JobKindFollowing, "owner", "following")
+	if err != nil {
+		t.Fatal(err)
+	}
+	claimed, err := store.ClaimPendingJobs(ctx, 1)
+	if err != nil || len(claimed) != 1 {
+		t.Fatalf("claim: %+v %v", claimed, err)
+	}
+	other, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Close()
+	if _, err := other.Exec(`CREATE TRIGGER reject_requeue BEFORE UPDATE OF deferred_seconds ON jobs
+		BEGIN SELECT RAISE(ABORT, 'cannot requeue'); END`); err != nil {
+		t.Fatal(err)
+	}
+	manager := NewManager(store, parser.NewService(), NewEventBus())
+	manager.pendingRequeue = &pendingJobRequeue{job: claimed[0], rateLimited: true, deferBy: time.Minute}
+	manager.runOnce(ctx)
+	got, err := store.GetJob(ctx, job.ID)
+	if err != nil || got.Status != storage.JobFailed || !strings.Contains(got.Error, "cannot requeue") {
+		t.Fatalf("after rejected requeue: %+v, %v", got, err)
+	}
+}
+
 func TestFollowingSQLiteBusyRequeuesAndPreservesCheckpoint(t *testing.T) {
 	ctx := t.Context()
 	path := filepath.Join(t.TempDir(), "jobs-busy.db")
@@ -127,14 +206,23 @@ func TestFollowingSQLiteBusyRequeuesAndPreservesCheckpoint(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := store.SaveJobCheckpoint(ctx, job.ID, []byte(`{"members":{"users":[{"id":"u1","screenName":"alice"}],"cursor":"next"}}`)); err != nil {
+	const checkpoint = `{"members":{"users":[{"id":"u1","screenName":"alice"}],"cursor":"next"}}`
+	if err := store.SaveJobCheckpoint(ctx, job.ID, []byte(checkpoint)); err != nil {
+		t.Fatal(err)
+	}
+	// 大列表曾因账号限流冷却过，恢复后第一次锁冲突仍应有完整的重试预算。
+	const rateLimitWait = 15 * time.Minute
+	if _, err := store.RequeueJobAtWithDefer(ctx, job.ID, time.Now().Add(-time.Second), "账号池限流", rateLimitWait); err != nil {
 		t.Fatal(err)
 	}
 
 	oldDelay, oldMax := sqliteBusyRequeueDelay, maxSQLiteBusyDefer
+	oldPageDelay := memberPageDelay
+	memberPageDelay = 0
 	sqliteBusyRequeueDelay = time.Second
-	maxSQLiteBusyDefer = 5 * time.Second
+	maxSQLiteBusyDefer = 2 * time.Second
 	defer func() {
+		memberPageDelay = oldPageDelay
 		sqliteBusyRequeueDelay, maxSQLiteBusyDefer = oldDelay, oldMax
 	}()
 
@@ -144,19 +232,25 @@ func TestFollowingSQLiteBusyRequeuesAndPreservesCheckpoint(t *testing.T) {
 	}
 	defer other.Close()
 
-	// 外部写连接锁住库，让 SaveJobCheckpoint 返回真实的 SQLITE_BUSY(5)。
+	// 按 Following 的每页 200 人翻页，在批量写入检查点前用外部连接锁住库。
 	var writer *sql.Tx
+	pages := 0
 	src := &followingLockSource{stubXSource: &stubXSource{}}
 	src.fetch = func() (xapi.UserPage, error) {
+		pages++
+		page := xapi.UserPage{Cursor: fmt.Sprintf("page-%d", pages)}
+		for i := 0; i < 200; i++ {
+			page.Users = append(page.Users, xapi.User{ID: fmt.Sprintf("u%d-%d", pages, i)})
+		}
+		if pages < memberCheckpointFlushInterval {
+			return page, nil
+		}
 		var lockErr error
 		writer, lockErr = other.BeginTx(ctx, nil)
 		if lockErr != nil {
-			t.Errorf("acquire write lock: %v", lockErr)
+			return xapi.UserPage{}, lockErr
 		}
-		// 返回 Complete（Cursor==""）触发 collectArchiveMembersWithRecheck 立即 flushCheckpoint -> SaveJobCheckpoint。
-		return xapi.UserPage{
-			Users: []xapi.User{{ID: "u2", ScreenName: "bob"}},
-		}, nil
+		return page, nil
 	}
 
 	manager := NewManager(store, parser.NewService(), NewEventBus())
@@ -184,13 +278,14 @@ func TestFollowingSQLiteBusyRequeuesAndPreservesCheckpoint(t *testing.T) {
 	if got.Status != storage.JobPending {
 		t.Fatalf("status after unlock = %s (err=%q), want pending", got.Status, got.Error)
 	}
-	if _, ok, err := store.LoadJobCheckpoint(ctx, job.ID); err != nil || !ok {
-		t.Fatalf("checkpoint lost after requeue: ok=%v err=%v", ok, err)
+	if got.DeferredSeconds != int64(rateLimitWait/time.Second) || got.SQLiteBusySeconds != 1 {
+		t.Fatalf("after pending requeue: rate limit=%d SQLite=%d", got.DeferredSeconds, got.SQLiteBusySeconds)
+	}
+	if payload, ok, err := store.LoadJobCheckpoint(ctx, job.ID); err != nil || !ok || string(payload) != checkpoint {
+		t.Fatalf("checkpoint after requeue: %s ok=%v err=%v", payload, ok, err)
 	}
 
-	// 累计推迟达到上限后再遇 SQLITE_BUSY，应明确进入 failed 而不是无限重排。
-	exhausted := got
-	exhausted.DeferredSeconds = int64(maxSQLiteBusyDefer / time.Second)
+	// 第二次冲突在重排前解锁，直接写入与调度器补写应使用相同的计数。
 	fastBusyConn, err := sql.Open("sqlite", path+"?_txlock=immediate&_pragma=busy_timeout(50)")
 	if err != nil {
 		t.Fatal(err)
@@ -200,15 +295,21 @@ func TestFollowingSQLiteBusyRequeuesAndPreservesCheckpoint(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, busyErr := fastBusyConn.ExecContext(ctx, `UPDATE jobs SET message = message WHERE id = ?`, exhausted.ID)
+	_, busyErr := fastBusyConn.ExecContext(ctx, `UPDATE jobs SET message = message WHERE id = ?`, job.ID)
 	if err := writer2.Rollback(); err != nil {
 		t.Fatal(err)
 	}
 	if !storage.IsSQLiteBusyError(busyErr) {
 		t.Fatalf("expected SQLITE_BUSY error, got %v", busyErr)
 	}
+	manager.fail(ctx, got, "", busyErr)
+	exhausted, err := store.GetJob(ctx, job.ID)
+	if err != nil || exhausted.Status != storage.JobPending || exhausted.SQLiteBusySeconds != 2 || exhausted.DeferredSeconds != int64(rateLimitWait/time.Second) {
+		t.Fatalf("after direct requeue: %+v, %v", exhausted, err)
+	}
+	// 累计推迟达到上限后再遇 SQLITE_BUSY，应明确进入 failed 而不是无限重排。
 	manager.fail(ctx, exhausted, "", busyErr)
-	failed, err := store.GetJob(ctx, exhausted.ID)
+	failed, err := store.GetJob(ctx, job.ID)
 	if err != nil {
 		t.Fatal(err)
 	}

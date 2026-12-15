@@ -80,11 +80,12 @@ type Manager struct {
 }
 
 type pendingJobRequeue struct {
-	jobID   int64
-	retryAt time.Time
-	message string
-	deferBy time.Duration
-	segment bool
+	job         storage.Job
+	retryAt     time.Time
+	message     string
+	deferBy     time.Duration
+	rateLimited bool
+	segment     bool
 }
 
 // checkpointTasksSnapshot 记录已写入检查点的任务快照身份（切片首元素指针 + 长度）。
@@ -490,7 +491,9 @@ func (m *Manager) runOnce(ctx context.Context) {
 		return
 	}
 	if requeue != nil {
-		m.flushPendingRequeue(ctx, *requeue)
+		if err := m.requeueOrDefer(ctx, *requeue); err != nil && ctx.Err() == nil {
+			m.fail(ctx, requeue.job, "", fmt.Errorf("任务重新入队失败: %w", err))
+		}
 		return
 	}
 	jobs, err := m.store.ClaimPendingJobs(ctx, available)
@@ -2058,7 +2061,7 @@ func (m *Manager) yieldJob(ctx context.Context, job storage.Job, message string)
 		if storage.IsSQLiteBusyError(err) {
 			m.mu.Lock()
 			m.pendingRequeue = &pendingJobRequeue{
-				jobID:   job.ID,
+				job:     job,
 				retryAt: time.Now().UTC(),
 				message: message,
 				segment: true,
@@ -3991,9 +3994,15 @@ func (m *Manager) fail(ctx context.Context, job storage.Job, mediaURL string, er
 	// SQLite 锁冲突（如外部进程短时锁库）属于可恢复的瞬态错误：保留检查点并短退避重排，
 	// 避免大关注列表等长任务因为一次锁超时直接失败并丢失进度。
 	if storage.IsSQLiteBusyError(err) {
-		if !m.sqliteBusyDeferExceeded(job) {
-			if m.requeueForSQLiteBusy(ctx, job, err) {
+		wait := max(sqliteBusyRequeueDelay, time.Second)
+		if time.Duration(job.SQLiteBusySeconds)*time.Second+wait <= maxSQLiteBusyDefer {
+			if requeueErr := m.requeueOrDefer(ctx, pendingJobRequeue{
+				job: job, retryAt: time.Now().Add(wait), deferBy: wait,
+				message: fmt.Sprintf("数据库暂时繁忙，约 %s 后继续", wait.Round(time.Second)),
+			}); requeueErr == nil {
 				return
+			} else {
+				err = fmt.Errorf("任务重新入队失败: %w", requeueErr)
 			}
 		} else {
 			err = fmt.Errorf("数据库长时间被锁定，已停止重试: %w", err)
@@ -4128,95 +4137,51 @@ func (m *Manager) requeueForRateLimit(ctx context.Context, job storage.Job, retr
 	if wait < time.Second {
 		wait = time.Second
 	}
-	retryAt = time.Now().Add(wait)
-	var updated *storage.Job
-	var err error
+	req := pendingJobRequeue{job: job, retryAt: time.Now().Add(wait), rateLimited: true}
 	if pacing {
-		message := fmt.Sprintf("接口配额匀速等待，约 %s 后继续", wait.Round(time.Second))
-		updated, err = m.store.RequeueJobAt(ctx, job.ID, retryAt, message)
+		req.message = fmt.Sprintf("接口配额匀速等待，约 %s 后继续", wait.Round(time.Second))
 	} else {
-		message := fmt.Sprintf("账号池限流，累计推迟约 %s，约 %s 后继续",
+		req.message = fmt.Sprintf("账号池限流，累计推迟约 %s，约 %s 后继续",
 			(time.Duration(job.DeferredSeconds)*time.Second + wait).Round(time.Second), wait.Round(time.Second))
-		updated, err = m.store.RequeueJobAtWithDefer(ctx, job.ID, retryAt, message, wait)
+		req.deferBy = wait
 	}
-	if err != nil {
-		log.Printf("requeue rate-limited job %d: %v", job.ID, err)
-		return false
-	}
-	if updated == nil {
-		// 已被取消或进入终态：不要把它改写成 failed。
-		return true
-	}
-	m.addJobMetrics(job.ID, jobMetrics{RateLimitYields: 1})
-	m.publishJob(ctx, "job.updated", *updated)
-	return true
+	return m.requeueOrDefer(ctx, req) == nil
 }
 
-func (m *Manager) sqliteBusyDeferExceeded(job storage.Job) bool {
-	wait := sqliteBusyRequeueDelay
-	if wait < time.Second {
-		wait = time.Second
-	}
-	return time.Duration(job.DeferredSeconds)*time.Second+wait > maxSQLiteBusyDefer
-}
-
-func (m *Manager) requeueForSQLiteBusy(ctx context.Context, job storage.Job, cause error) bool {
-	wait := sqliteBusyRequeueDelay
-	if wait < time.Second {
-		wait = time.Second
-	}
-	retryAt := time.Now().Add(wait)
-	message := fmt.Sprintf("数据库暂时繁忙，约 %s 后继续", wait.Round(time.Second))
-	updated, err := m.store.RequeueJobAtWithDefer(ctx, job.ID, retryAt, message, wait)
-	if err != nil {
-		if storage.IsSQLiteBusyError(err) {
-			m.mu.Lock()
-			m.pendingRequeue = &pendingJobRequeue{
-				jobID:   job.ID,
-				retryAt: retryAt,
-				message: message,
-				deferBy: wait,
-			}
-			m.mu.Unlock()
-			log.Printf("defer sqlite-busy requeue for job %d (cause=%v): %v", job.ID, cause, err)
-			return true
-		}
-		log.Printf("requeue sqlite-busy job %d: %v", job.ID, err)
-		return false
-	}
-	if updated != nil {
-		m.publishJob(ctx, "job.updated", *updated)
-	}
-	return true
-}
-
-func (m *Manager) flushPendingRequeue(ctx context.Context, req pendingJobRequeue) {
+// 重排写入本身也可能被锁住。保留原始恢复时间和推迟原因，解锁后仅在写入成功时计时一次。
+func (m *Manager) requeueOrDefer(ctx context.Context, req pendingJobRequeue) error {
 	var (
 		updated *storage.Job
 		err     error
 	)
-	if req.deferBy > 0 {
-		updated, err = m.store.RequeueJobAtWithDefer(ctx, req.jobID, req.retryAt, req.message, req.deferBy)
-	} else {
-		updated, err = m.store.RequeueJobAt(ctx, req.jobID, req.retryAt, req.message)
+	switch {
+	case req.rateLimited:
+		updated, err = m.store.RequeueJobAtWithDefer(ctx, req.job.ID, req.retryAt, req.message, req.deferBy)
+	case req.segment:
+		updated, err = m.store.RequeueJobAt(ctx, req.job.ID, req.retryAt, req.message)
+	default:
+		updated, err = m.store.RequeueJobForSQLiteBusy(ctx, req.job.ID, req.retryAt, req.message, req.deferBy)
 	}
 	if err != nil {
 		if storage.IsSQLiteBusyError(err) {
 			m.mu.Lock()
 			m.pendingRequeue = &req
 			m.mu.Unlock()
-			log.Printf("defer pending requeue for job %d: %v", req.jobID, err)
-			return
+			log.Printf("defer pending requeue for job %d: %v", req.job.ID, err)
+			return nil
 		}
-		log.Printf("flush pending requeue for job %d: %v", req.jobID, err)
-		return
+		log.Printf("requeue job %d: %v", req.job.ID, err)
+		return err
 	}
 	if updated != nil {
 		if req.segment {
-			m.addJobMetrics(req.jobID, jobMetrics{Segments: 1})
+			m.addJobMetrics(req.job.ID, jobMetrics{Segments: 1})
+		} else if req.rateLimited {
+			m.addJobMetrics(req.job.ID, jobMetrics{RateLimitYields: 1})
 		}
 		m.publishJob(ctx, "job.updated", *updated)
 	}
+	return nil
 }
 
 func (m *Manager) save(ctx context.Context, job storage.Job) {
