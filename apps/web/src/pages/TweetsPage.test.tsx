@@ -169,6 +169,19 @@ it("filters a chosen date range using API-compatible calendar dates and clears i
   await waitFor(() => expect(vi.mocked(getTweets).mock.calls.at(-1)?.[0].get("from")).toBeNull());
 });
 
+it("keeps the selected date when navigating authors and resets the page", async () => {
+  window.history.replaceState(null, "", "/tweets?from=2026-11-10&to=2026-11-10&page=2");
+  const user = userEvent.setup();
+  renderArchive();
+  const nav = within(screen.getByRole("complementary", { name: "推文库用户导航" }));
+  await user.click(await nav.findByRole("button", { name: "Bob" }));
+  await waitFor(() => expect(new URLSearchParams(window.location.search).get("author")).toBe("bob"));
+  expect(new URLSearchParams(window.location.search).get("from")).toBe("2026-11-10");
+  expect(new URLSearchParams(window.location.search).get("page")).toBeNull();
+  await user.click(nav.getByRole("button", { name: "全部用户" }));
+  await waitFor(() => expect(new URLSearchParams(window.location.search).get("author")).toBeNull());
+});
+
 it("selects a loaded tweet date from the vertical timeline and clears it with pagination", async () => {
   vi.mocked(getTweets).mockResolvedValue({
     items: [

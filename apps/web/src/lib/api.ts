@@ -333,6 +333,7 @@ export interface DownloadRecord {
   filePath: string;
   bytes: number;
   createdAt: string;
+  publishedAt?: string;
   userScreenName?: string;
   userName?: string;
   fileUrl?: string;

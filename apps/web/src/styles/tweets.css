@@ -2,14 +2,55 @@
    推文归档：X 时间线双栏布局、内容流、线程连接线与媒体
    ========================================================= */
 
-/* 默认（≥1100px）：X 风格双栏（左侧主时间线流 + 右侧粘性搜索/筛选栏） */
+/* 桌面端从左到右为作者导航、时间线和搜索筛选栏。 */
 .tweet-workspace-grid {
   display: grid;
-  grid-template-columns: minmax(0, 680px) 300px;
+  grid-template-columns: 188px minmax(0, 680px) 300px;
   justify-content: center;
   align-items: start;
   gap: 20px;
   min-width: 0;
+}
+
+.tweet-author-nav {
+  order: 0;
+  position: sticky;
+  top: 16px;
+  display: flex;
+  min-width: 0;
+  max-height: min(70dvh, 44rem);
+  flex-direction: column;
+  gap: 6px;
+  padding: 12px;
+  overflow: auto;
+  border: 1px solid var(--line);
+  border-radius: var(--semi-border-radius-medium);
+  background: var(--surface);
+}
+
+.tweet-author-nav-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 2px 4px 6px;
+  color: var(--fg);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.tweet-author-nav-list {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.tweet-author-nav-item.semi-button {
+  min-width: 0;
+  justify-content: flex-start;
+  overflow: hidden;
+  text-align: left;
 }
 
 .tweet-timeline-col {
@@ -250,12 +291,29 @@
   .tweet-workspace-grid {
     display: flex;
     flex-direction: column;
+    align-items: stretch;
     gap: 14px;
   }
 
   .tweet-sidebar-col {
     order: 0;
     position: static;
+  }
+
+  .tweet-author-nav {
+    order: 0;
+    position: static;
+    max-height: none;
+    overflow: hidden;
+  }
+
+  .tweet-author-nav-list {
+    flex-direction: row;
+    overflow-x: auto;
+  }
+
+  .tweet-author-nav-item.semi-button {
+    flex: 0 0 auto;
   }
 
   .tweet-timeline-col {

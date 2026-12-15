@@ -124,6 +124,29 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+it("从账号卡片返回指定用户，直接按标签筛选并按发布时间显示媒体时间线", async () => {
+  const publishedAt = "2025-03-04T00:00:00Z";
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+    if (String(input).includes("/api/tags")) return Response.json([{ id: 7, name: "风景" }]);
+    if (String(input).includes("/api/library/users")) return pagedResponse([]);
+    return pagedResponse([{ ...records[0], publishedAt }], { users: [{ value: "alice", label: "Alice (@alice)" }] });
+  }));
+  const { onFilterChange } = renderControlled();
+  const user = userEvent.setup();
+  const tags = await screen.findByRole("group", { name: "按标签浏览" });
+  await user.click(within(tags).getByRole("button", { name: "风景" }));
+  expect(onFilterChange.mock.calls.at(-1)?.[0]).toMatchObject({ tagId: "7", page: 1 });
+  const nav = within(screen.getByRole("complementary", { name: "媒体库用户导航" }));
+  await user.click(nav.getByRole("button", { name: "查看账号卡片" }));
+  await user.click(nav.getByRole("button", { name: "Alice" }));
+  expect(onFilterChange.mock.calls.at(-1)?.[0]).toMatchObject({ user: "alice", page: 1 });
+  await user.click(screen.getByRole("radio", { name: "瀑布流视图" }));
+  expect(document.querySelector(".gallery-masonry .gallery-entry")).toBeTruthy();
+  await user.click(screen.getByRole("radio", { name: "时间线视图" }));
+  expect(document.querySelector(".gallery-timeline-date")?.getAttribute("datetime")).toBe(publishedAt);
+  await user.click(screen.getByRole("radio", { name: "网格视图" }));
+});
+
 it("dedupes one card per saved file (server 已按 filePath 去重，前端再兜一层)", async () => {
   vi.stubGlobal("fetch", vi.fn(async () => pagedResponse(records)));
   renderGallery();
@@ -325,6 +348,7 @@ it("页码超出总页数时收敛到最后一页", async () => {
 it.each(["category", "search"])("does not clamp restored pagination using stale %s data", async (mode) => {
   let release!: () => void;
   const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+    if (String(input).includes("/api/tags")) return Response.json([]);
     const params = requestParams(input);
     const page = Number(params.get("page"));
     const oldFilter = mode === "category" ? params.get("kind") === "images" : params.get("search") === "needle";

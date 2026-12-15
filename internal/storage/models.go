@@ -148,7 +148,7 @@ type DownloadRecord struct {
 	FilePath       string                      `json:"filePath" db:"file_path"`
 	Bytes          int64                       `json:"bytes" db:"bytes"`
 	CreatedAt      time.Time                   `json:"createdAt" db:"created_at"`
-	PublishedAt    time.Time                   `json:"-" db:"published_at"`
+	PublishedAt    time.Time                   `json:"publishedAt,omitzero" db:"published_at"`
 	UserScreenName string                      `json:"userScreenName,omitempty" db:"user_screen_name"`
 	UserName       string                      `json:"userName,omitempty" db:"user_name"`
 	FileURL        string                      `json:"fileUrl,omitempty" db:"-"`
