@@ -64,9 +64,9 @@ PGID=1000
 
 | Tag | Description |
 | --- | --- |
-| `latest` | Latest build from the default branch (`main`). Recommended for normal use. |
-| `main` | Branch build of `main`; same source as `latest`, rebuilt on every push. |
-| `v*` | Release tags, e.g. `v1.2.3`, published from git tags. Pin one for a stable, reproducible deployment. |
+| `latest` | Latest stable release. Recommended for normal use. |
+| `v*` | Stable release tags, e.g. `v0.34.0`. Pin one for a reproducible deployment. |
+| `X.Y` | Minor release channel, e.g. `0.34`. |
 | `sha-<short>` | Immutable build of a specific commit, e.g. `sha-1a2b3c4`. Useful for rollbacks. |
 
 Images are multi-platform: `linux/amd64` and `linux/arm64`.
@@ -74,15 +74,18 @@ Images are multi-platform: `linux/amd64` and `linux/arm64`.
 ## Key Features
 
 - Single-post parsing & download: paste an `x.com` or `twitter.com` post link to parse its text, author, and media list, then download the best available version of each image, video, or GIF.
-- User media archiving: archive media from a user's media timeline by username, `@username`, or user ID.
-- List archiving: enter an X list ID to automatically fetch its members and archive media posted by them.
-- Followed-account archiving: enter an account to fetch the accounts it follows and archive media posted by those accounts.
-- Batch tasks: users, lists, and followed accounts can be entered one per line — up to 200 tasks per batch, with automatic deduplication.
-- Scheduled plans: save targets as automatic archiving plans with enable, disable, run now, and delete; intervals from 5 to 43200 minutes.
-- Failure retry: retryable failed posts go into a failure queue that can be retried manually in a dedicated drawer, or automatically when a task finishes.
-- Cookie pool: a primary cookie plus multiple backup cookie groups, rotated during batch archiving to work around API rate limits.
-- Media library: browse downloaded media by image, video, or GIF, with counts per tab and search across file names, media URLs, and post IDs.
-- Local-directory storage: the download directory can be browsed, typed in, or created in the configuration UI.
+- Multiple archive sources: archive users, lists, followed accounts, long threads, bookmarks, likes, and search results. Single posts and direct media URLs are also supported.
+- Batch tasks: enter targets separated by new lines, commas, Chinese commas, semicolons, or spaces. Up to 200 targets can be submitted per batch, with validation, deduplication, and per-target filters.
+- Task center: follow live progress, following-archive user progress, per-user archive counts, errors, and downloaded files. Pin failed retries or batch-cancel, retry, and delete tasks.
+- Scheduled plans: run at fixed intervals from 5 to 43200 minutes or with a cron expression and IANA timezone. Each target keeps its own filters when edited.
+- Duplicate skipping and reuse: match the same media across retweets, quotes, cards, and quality variants. Existing readable files and SHA-256-identical assets are reused across storage policies.
+- Tweet archive: browse by user, vertical date timeline, tags, collections, media type, date, favorites, and full-text search. Includes compact and comfortable layouts, J/K shortcuts, thread view, infinite scrolling, Markdown and offline HTML export, and RSS subscriptions.
+- Media library: switch between grid, masonry, timeline, and list views. Filter by user, tags, type, date, and favorites, with published-time sorting by default and preview zoom, keyboard navigation, batch download, and export.
+- Duplicate cleanup: scan trusted local and NAS targets, group identical files, verify contents byte by byte, update references first, and delete only selected redundant copies. S3 targets are not scanned.
+- Cookie pool: distribute requests across enabled accounts and promote an enabled backup when the primary account is confirmed invalid.
+- Flexible storage: use local directories, NAS mounts, or S3/R2/MinIO targets with custom directory and filename templates, per-media rules, historical-file migration, metadata sidecars/XMP, and offline-first thumbnails.
+- Automation and alerts: create Personal API Tokens for browser scripts, shortcuts, automation, and RSS. Send task, schedule, and X account alerts to Telegram, Discord, Bark, Feishu, WeCom, DingTalk, or a generic webhook.
+- Chinese and English interface, following the browser language by default.
 
 ## Configuration
 
@@ -97,7 +100,6 @@ The container listens on port **8787** and sets `OPEN_XDOWNLOAD_ADDR=0.0.0.0:878
 | `TZ` | — | Container timezone, e.g. `Asia/Shanghai`. |
 | `PUID` / `PGID` | `1000` / `1000` | UID/GID the service runs as inside the container. |
 | `OPEN_XDOWNLOAD_FORCE_CHOWN` | `0` | Set to `1` to force a recursive `chown` of the data and download directories at startup. |
-| `OPEN_XDOWNLOAD_ALLOWED_HOSTS` | empty | Comma-separated `Host` allowlist that blocks DNS rebinding. Empty accepts only IP addresses and `localhost`, so `http://127.0.0.1:8787` and LAN access by IP keep working. If you reach the service through a domain name (reverse proxy, `nas.local`, …), list it here, e.g. `nas.local,xdl.example.com`; other hosts get HTTP 421. |
 
 | Port | Purpose |
 | --- | --- |
@@ -108,7 +110,7 @@ The container listens on port **8787** and sets `OPEN_XDOWNLOAD_ADDR=0.0.0.0:878
 | `/data` | SQLite database (config, tasks, download records, users, lists, scheduled plans, failure queue). |
 | `/downloads` | Downloaded media files. |
 
-**First-time setup** — open the Web UI and go to the "Configuration" page: set the download directory (`/downloads` for Docker), optionally set a proxy for X API requests and media downloads, adjust concurrency, filename pattern and max filename length, then fill in your X Cookie (`auth_token` and `ct0`) and click "Verify login". A cookie is required for user, list, and followed-account archiving; single-post parsing usually works without one.
+**First-time setup** — open the Web UI and create a local account with a password of at least 8 characters. This account protects your instance and is separate from your X account. Then go to **Settings**: set the download directory (`/downloads` for Docker), optionally configure a proxy, concurrency, filename pattern, and max filename length, then import an X Cookie (`auth_token` and `ct0`) in **X account pool** and click **Check**. A cookie is required for user, list, and followed-account archiving; single-post parsing usually works without one.
 
 **Getting the cookie** — log in to `https://x.com` in a desktop browser, open the developer tools (`F12`), then go to **Application** (Firefox: **Storage**) → **Cookies** → `https://x.com` and copy the **Value** of the `auth_token` row and of the `ct0` row. Both must come from the same browser and the same account, because X rejects a `ct0` that doesn't match its `auth_token`. `auth_token` is `HttpOnly`, so `document.cookie` in the console won't show it. Copy the pair again if logging out or changing the password invalidates it, and for the backup pool log the other account in through a private window or a second browser profile. A cookie is equivalent to the account password — never share it.
 
@@ -123,13 +125,13 @@ data/open-xdownload.db     # config, tasks, download records, users, lists, plan
 downloads/                 # the actual media files
 ```
 
-Media is stored under `downloads/users/username-or-display-name/`; list archiving creates `downloads/lists/list-name(list-id)/` containing links to user directories, so the same user's media isn't copied multiple times.
+The default storage policy uses `downloads/image/<username>/` for images and `downloads/video/<username>/` for videos and GIFs. Folder and filename templates, per-media rules, and additional local, NAS, or S3/R2/MinIO targets can be configured in **Settings > Storage settings**. Existing files stay in their original locations until you run historical-file migration.
 
 At startup the entrypoint recursively fixes ownership of `/data`. `/downloads` is only auto-fixed when the top-level directory owner mismatches, so a large directory isn't fully scanned on every start; if old files or subdirectories inside it still have permission issues, start once with `OPEN_XDOWNLOAD_FORCE_CHOWN=1`.
 
 ## Security Notes
 
-open-Xdownload targets personal, local archiving; **the service itself has no built-in user login or access control**. It binds to the loopback address `127.0.0.1:8787` by default. LAN access requires explicitly opting in with `-addr 0.0.0.0:8787` or `OPEN_XDOWNLOAD_ADDR=0.0.0.0:8787`.
+open-Xdownload targets personal or family archiving and protects the Web UI with a single local account. Create the account before exposing the service, use a strong password, and keep the `data/` directory private because it contains cookies, API tokens, and archived records. The binary binds to `127.0.0.1:8787` by default. LAN access requires `-addr 0.0.0.0:8787` or `OPEN_XDOWNLOAD_ADDR=0.0.0.0:8787`.
 
 The Docker image sets `0.0.0.0` by default for port mapping — restrict the published port accordingly. The Compose example maps it as:
 
@@ -138,7 +140,7 @@ ports:
   - "127.0.0.1:8787:8787"
 ```
 
-This means only the host machine can reach it. To expose it to a LAN or the public internet, configure a reverse proxy, access control, and HTTPS first.
+This means only the host machine can reach it. To expose it to a LAN or the public internet, configure HTTPS, a reverse proxy, firewall rules, and additional access control first. X Cookies are equivalent to account passwords and should never be shared.
 
 Please make sure you have the right to download and keep the content, and comply with X / Twitter's terms of service, the rules of the target sites, and applicable local laws.
 
@@ -215,9 +217,9 @@ PGID=1000
 
 | 标签 | 说明 |
 | --- | --- |
-| `latest` | 默认分支（`main`）的最新构建，日常使用推荐。 |
-| `main` | `main` 分支构建，来源与 `latest` 相同，每次推送都会重新构建。 |
-| `v*` | 发布标签，例如 `v1.2.3`，由 git tag 触发。需要稳定可复现的部署时可固定使用。 |
+| `latest` | 最新稳定版本，日常使用推荐。 |
+| `v*` | 稳定版本标签，例如 `v0.34.0`。需要可复现部署时可固定使用。 |
+| `X.Y` | 次版本通道，例如 `0.34`。 |
 | `sha-<短哈希>` | 对应具体提交的不可变构建，例如 `sha-1a2b3c4`，便于回滚。 |
 
 镜像为多平台构建：`linux/amd64` 与 `linux/arm64`。
@@ -225,15 +227,18 @@ PGID=1000
 ## 功能概览
 
 - 单条推文解析与下载：输入 `x.com` 或 `twitter.com` 推文链接，解析正文、作者和媒体列表，下载图片、视频、GIF 的最佳可用版本。
-- 用户媒体归档：按用户名、`@用户名` 或用户 ID 归档该用户媒体时间线中的推文媒体。
-- 列表归档：输入 X 列表 ID，自动获取列表成员并归档成员发布的媒体。
-- 关注归档：输入某个账号，自动获取它关注的账号并归档这些账号发布的媒体。
-- 批量任务：用户、列表、关注目标可以一次输入多行，单次最多创建 200 个任务，并会自动去重。
-- 定时计划：可把目标保存为自动归档计划，支持启用、停用、立即运行和删除；执行间隔为 5 到 43200 分钟。
-- 失败重试：批量归档中可重试的失败推文会进入失败队列，可在独立抽屉中手动重试，也可在任务结束时自动重试。
-- Cookie 池：支持主 Cookie 和多组备用 Cookie，用于批量归档时轮换，规避 API 限流。
-- 媒体归档库：按图片、视频、GIF 分类查看已下载媒体，顶部显示各分类数量，并支持文件名、媒体地址和推文号搜索。
-- 本地目录存储：可在配置界面中浏览、直接输入或创建下载目录。
+- 多种归档来源：支持用户、列表、关注关系、长串对话、书签、点赞和搜索结果，也支持单条推文与媒体直链。
+- 批量任务：目标支持换行、逗号、中文逗号、分号和空格分隔，单次最多 200 个，支持目标校验、自动去重和每个目标的过滤规则。
+- 任务中心：查看实时进度、关注用户进度、单用户归档数量、失败原因和入库文件，支持置顶失败重试以及批量取消、重试和删除。
+- 定时计划：支持 5 到 43200 分钟的固定间隔，或使用 Cron 表达式和 IANA 时区。编辑计划时会保留每个目标的过滤规则。
+- 去重与复用：转推、引用、卡片和质量版本会识别为同一媒体。可读的历史文件和 SHA-256 相同的资产会跨存储策略复用。
+- 推文归档：支持按用户导航、竖直日期时间线、标签与合集、媒体类型、日期、收藏和全文搜索，并提供紧凑 / 舒适布局、J/K 快捷键、对话视图、无限滚动、Markdown / 离线 HTML 导出和 RSS 订阅。
+- 媒体归档库：支持网格、瀑布流、时间线和列表视图，可按用户、标签、类型、日期和收藏筛选，默认按推文发布时间排序，支持预览缩放、键盘切换、批量下载和导出清单。
+- 重复媒体清理：扫描可信的本地与 NAS 目标，对相同文件分组并逐字节校验，先更新引用再删除选中的副本。S3 目标不在扫描范围内。
+- Cookie 池：按近期请求量和最近使用时间分配请求，主账号确认失效后会自动提升启用的备用账号。
+- 多目标存储：支持本地目录、NAS 挂载路径和 S3 / R2 / MinIO，可自定义目录与文件命名模板、按媒体类型设置规则、迁移历史文件、写入元数据 Sidecar / XMP，并启用离线优先缩略图。
+- 自动化与通知：可创建 Personal API Token 用于浏览器脚本、快捷指令、自动化程序和 RSS，也可把任务、计划与 X 账号异常推送到 Telegram、Discord、Bark、飞书、企业微信、钉钉或通用 Webhook。
+- 中文 / English 界面，默认跟随浏览器语言。
 
 ## 配置说明
 
@@ -248,7 +253,6 @@ PGID=1000
 | `TZ` | — | 容器时区，例如 `Asia/Shanghai`。 |
 | `PUID` / `PGID` | `1000` / `1000` | 容器内服务运行使用的 UID/GID。 |
 | `OPEN_XDOWNLOAD_FORCE_CHOWN` | `0` | 设为 `1` 时在启动阶段强制递归修正数据目录和下载目录的归属。 |
-| `OPEN_XDOWNLOAD_ALLOWED_HOSTS` | 空 | 逗号分隔的 `Host` 白名单，用于阻断 DNS rebinding。为空时只放行 IP 地址和 `localhost`，`http://127.0.0.1:8787` 与局域网按 IP 访问不受影响；通过域名访问（反向代理、`nas.local` 等）时需把域名填进来，如 `nas.local,xdl.example.com`，其他 Host 返回 HTTP 421。 |
 
 | 端口 | 用途 |
 | --- | --- |
@@ -259,7 +263,7 @@ PGID=1000
 | `/data` | SQLite 数据库（配置、任务、下载记录、用户、列表、定时计划、失败队列）。 |
 | `/downloads` | 下载的媒体文件。 |
 
-**首次配置** —— 打开 Web UI 进入「配置」页面：设置下载目录（Docker 部署通常保持 `/downloads`），如需访问 X 或下载媒体要经过代理则填写代理地址，调整并发、文件名命名方式和最大文件名长度，然后填写 X Cookie（`auth_token` 和 `ct0`）并点击「校验登录」。用户、列表、关注归档需要 Cookie；单条推文解析通常不需要。
+**首次配置** —— 打开 Web UI 后先创建一个至少 8 位密码的本地账号，它只用于保护你自己的实例，不是 X 账号。然后进入「系统配置」：设置下载目录（Docker 部署通常保持 `/downloads`），按需填写代理、并发、命名方式和最大文件名长度，再在「X 账号池」中导入 `auth_token` 和 `ct0` 并点击「检测」。用户、列表、关注归档需要 Cookie；单条推文解析通常不需要。
 
 **获取 Cookie** —— 在桌面浏览器中登录 `https://x.com`，打开开发者工具（`F12`），进入「应用」（Firefox 为「存储」）→「Cookies」→ `https://x.com`，复制 `auth_token` 和 `ct0` 两行的 **Value**。两个值必须来自同一个浏览器、同一个账号，`ct0` 与 `auth_token` 不匹配时 X 会按 CSRF 校验失败拒绝请求。`auth_token` 是 `HttpOnly` Cookie，控制台执行 `document.cookie` 看不到。退出登录或修改密码后 Cookie 会失效，按同样步骤重新复制即可；备用 Cookie 需在无痕窗口或另一个浏览器配置中登录其他账号后获取。Cookie 等同于账号密码，请勿分享。
 
@@ -274,13 +278,13 @@ data/open-xdownload.db     # 配置、任务、下载记录、用户、列表、
 downloads/                 # 实际媒体文件
 ```
 
-媒体保存在 `downloads/users/用户名或昵称/`；列表归档会创建 `downloads/lists/列表名(列表ID)/`，其中包含指向用户目录的链接，避免同一用户媒体被复制多份。
+默认策略会把图片保存在 `downloads/image/<用户名>/`，把视频和 GIF 保存在 `downloads/video/<用户名>/`。目录与文件命名模板、按媒体类型设置的规则，以及本地、NAS 或 S3 / R2 / MinIO 目标，都可以在「系统配置 > 存储设置」中配置。已有文件会保留在原位置，直到执行历史文件整理。
 
 启动时入口脚本会递归修正 `/data` 的归属。`/downloads` 只在顶层目录所有者不匹配时自动修正，避免大目录每次启动都被完整扫描；如果其中旧文件或子目录仍有权限问题，可临时加 `OPEN_XDOWNLOAD_FORCE_CHOWN=1` 启动一次。
 
 ## 安全说明
 
-open-Xdownload 面向个人本地归档场景，**服务本身没有内置用户登录和访问鉴权**。默认只监听本机回环地址 `127.0.0.1:8787`；如需局域网访问，需通过 `-addr 0.0.0.0:8787` 或 `OPEN_XDOWNLOAD_ADDR=0.0.0.0:8787` 显式放开。
+open-Xdownload 面向个人或家庭归档，Web 界面使用单个本地账号保护。对外开放前请先创建账号并设置强密码，同时妥善保护 `data/` 目录，因为其中包含 Cookie、API 令牌和归档记录。二进制默认只监听本机回环地址 `127.0.0.1:8787`，局域网访问需通过 `-addr 0.0.0.0:8787` 或 `OPEN_XDOWNLOAD_ADDR=0.0.0.0:8787` 显式放开。
 
 Docker 镜像为便于端口映射默认设置了 `0.0.0.0`，发布端口时请自行限制。Compose 示例中的端口映射为：
 
@@ -289,7 +293,7 @@ ports:
   - "127.0.0.1:8787:8787"
 ```
 
-这表示只有宿主机本机可以访问。如需暴露到局域网或公网，请先配置反向代理、访问控制和 HTTPS。
+这表示只有宿主机本机可以访问。如需暴露到局域网或公网，请先配置 HTTPS、反向代理、防火墙和额外的访问控制。X Cookie 等同于账号密码，请勿分享或粘贴到其他网站。
 
 请确认你有权下载和保存相关内容，并遵守 X / Twitter 的服务条款、目标站点规则以及所在地法律法规。
 
