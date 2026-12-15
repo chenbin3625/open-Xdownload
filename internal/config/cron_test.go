@@ -5,6 +5,23 @@ import (
 	"time"
 )
 
+func TestCronSpringForward(t *testing.T) {
+	loc, err := time.LoadLocation("America/New_York")
+	if err != nil {
+		t.Fatal(err)
+	}
+	from := time.Date(2027, 3, 14, 1, 0, 0, 0, loc)
+	for expr, want := range map[string]time.Time{
+		"0 3 * * *": time.Date(2027, 3, 14, 3, 0, 0, 0, loc),
+		"0 2 * * *": time.Date(2027, 3, 15, 2, 0, 0, 0, loc),
+	} {
+		got, err := NextCronRun(expr, loc.String(), from)
+		if err != nil || !got.Equal(want) {
+			t.Fatalf("%s got %v, %v, want %v", expr, got, err, want)
+		}
+	}
+}
+
 func TestCronScheduleNext(t *testing.T) {
 	base := time.Date(2026, 11, 24, 2, 15, 0, 0, time.UTC)
 	next, err := NextCronRun("0 3 * * *", "UTC", base)

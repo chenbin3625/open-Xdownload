@@ -97,20 +97,12 @@ func NextCronRun(expr, tz string, from time.Time) (time.Time, error) {
 
 // Next 返回严格晚于 from 的下一次触发时刻（保持 from 的时区）。
 func (s *CronSchedule) Next(from time.Time) (time.Time, bool) {
-	loc := from.Location()
 	t := from.Truncate(time.Minute).Add(time.Minute)
 	limit := t.AddDate(5, 0, 0)
 	for !t.After(limit) {
-		if !s.months[int(t.Month())] {
-			t = time.Date(t.Year(), t.Month()+1, 1, 0, 0, 0, 0, loc)
-			continue
-		}
-		if !s.matchesDay(t) {
-			t = time.Date(t.Year(), t.Month(), t.Day()+1, 0, 0, 0, 0, loc)
-			continue
-		}
-		if !s.hours[t.Hour()] {
-			t = time.Date(t.Year(), t.Month(), t.Day(), t.Hour()+1, 0, 0, 0, loc)
+		if !s.months[int(t.Month())] || !s.matchesDay(t) || !s.hours[t.Hour()] {
+			// 按实际时间前进，避免构造夏令时跳过的本地时刻后退回当前小时。
+			t = t.Add(time.Duration(60-t.Minute()) * time.Minute)
 			continue
 		}
 		if !s.minutes[t.Minute()] {

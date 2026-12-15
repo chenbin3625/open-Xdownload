@@ -18,6 +18,38 @@ func newTestSchedule(name string, interval int, inputs ...string) ArchiveSchedul
 	return ArchiveSchedule{Name: name, Enabled: true, IntervalMinutes: interval, Items: items}
 }
 
+func TestScheduleClaimAcrossSpringForward(t *testing.T) {
+	store, err := Open(filepath.Join(t.TempDir(), "schedule.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	ctx := t.Context()
+	loc, err := time.LoadLocation("America/New_York")
+	if err != nil {
+		t.Fatal(err)
+	}
+	runAt := time.Date(2027, 3, 14, 1, 0, 0, 0, loc)
+	for expr, want := range map[string]time.Time{
+		"0 3 * * *": time.Date(2027, 3, 14, 3, 0, 0, 0, loc),
+		"0 2 * * *": time.Date(2027, 3, 15, 2, 0, 0, 0, loc),
+	} {
+		schedule := newTestSchedule(expr, 0, "alice")
+		schedule.CronExpr, schedule.Timezone = expr, loc.String()
+		schedule, err = store.CreateArchiveSchedule(ctx, schedule)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.CreateScheduledArchiveJobs(ctx, schedule, runAt); err != nil {
+			t.Fatal(err)
+		}
+		saved, err := store.GetArchiveSchedule(ctx, schedule.ID)
+		if err != nil || !saved.NextRunAt.Equal(want) {
+			t.Fatalf("%s next=%v want=%v err=%v", expr, saved.NextRunAt, want, err)
+		}
+	}
+}
+
 // TestArchiveScheduleCRUD 覆盖定时归档计划的增删改查：创建后能按 id / 列表读回，
 // 更新会按开关与间隔的变化重算 next_run_at，Reschedule 只挪时间，Delete 之后读不到。
 func TestArchiveScheduleCRUD(t *testing.T) {
