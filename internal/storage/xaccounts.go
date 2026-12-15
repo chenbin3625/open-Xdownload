@@ -442,6 +442,14 @@ func (s *Store) UpdateXAccount(ctx context.Context, id int64, patch XAccountPatc
 		}
 		return XAccount{}, err
 	}
+	if !current.Active && updated.Active && !updated.IsPrimary {
+		if err := ensureXAccountPrimary(ctx, tx, now); err != nil {
+			return XAccount{}, err
+		}
+		if err := tx.GetContext(ctx, &updated, `SELECT * FROM x_accounts WHERE id = ?`, id); err != nil {
+			return XAccount{}, err
+		}
+	}
 	if authTokenChanged {
 		// auth_token 变更代表换了 X 账号，旧账号的按 queue 限流锁与 '*' 冷却锁一并清除。
 		if _, err := tx.ExecContext(ctx, `DELETE FROM x_account_locks WHERE account_id = ?`, id); err != nil {
@@ -577,12 +585,16 @@ func upsertEnvXAccount(ctx context.Context, tx *sqlx.Tx, account EnvXAccount, no
 		ID     int64  `db:"id"`
 		CT0    string `db:"ct0"`
 		Source string `db:"source"`
+		Failed bool   `db:"failed"`
 	}
-	prevErr := tx.GetContext(ctx, &prev, `SELECT id, ct0, source FROM x_accounts WHERE auth_token = ?`, authToken)
+	prevErr := tx.GetContext(ctx, &prev, `SELECT id, ct0, source, (active = 0 AND error_msg <> '') AS failed FROM x_accounts WHERE auth_token = ?`, authToken)
 	if prevErr != nil && !errors.Is(prevErr, sql.ErrNoRows) {
 		return prevErr
 	}
 	credentialsChanged := prevErr == nil && (prev.CT0 != ct0 || prev.Source != xAccountSourceEnv)
+	if prev.Failed && !credentialsChanged {
+		account.Primary = false
+	}
 
 	if _, err := tx.ExecContext(ctx, `
 INSERT INTO x_accounts (
@@ -616,6 +628,10 @@ ON CONFLICT(auth_token) DO UPDATE SET
 
 // ensureXAccountPrimary 在没有主账号时把 id 最小的 active 账号设为主账号。
 func ensureXAccountPrimary(ctx context.Context, tx *sqlx.Tx, now time.Time) error {
+	// 升级前已被系统停用的主账号允许接管，手动停用的主账号仍保留用户选择。
+	if _, err := tx.ExecContext(ctx, `UPDATE x_accounts SET is_primary = 0, updated_at = ? WHERE is_primary = 1 AND active = 0 AND error_msg <> ''`, now); err != nil {
+		return err
+	}
 	var primaries int
 	if err := tx.GetContext(ctx, &primaries, `SELECT COUNT(*) FROM x_accounts WHERE is_primary = 1`); err != nil {
 		return err
@@ -765,12 +781,15 @@ func (s *Store) DeactivateXAccount(ctx context.Context, id int64, msg string) er
 	if strings.TrimSpace(msg) == "" {
 		msg = "账号已被系统停用"
 	}
-	return s.updateXAccountState(ctx, `UPDATE x_accounts SET active = 0, error_msg = ?, updated_at = ? WHERE id = ?`, msg, time.Now().UTC(), id)
+	_, err := s.ApplyXAccountCheck(ctx, id, XAccountCheck{Unauthorized: true, Err: msg}, time.Now())
+	return err
 }
 
 // ActivateXAccount 启用账号并清空 error_msg。
 func (s *Store) ActivateXAccount(ctx context.Context, id int64) error {
-	return s.updateXAccountState(ctx, `UPDATE x_accounts SET active = 1, error_msg = '', updated_at = ? WHERE id = ?`, time.Now().UTC(), id)
+	active := true
+	_, err := s.UpdateXAccount(ctx, id, XAccountPatch{Active: &active})
+	return err
 }
 
 // MarkXAccountVerified 记录一次成功校验；screenName 为空时保留原值。
@@ -875,6 +894,14 @@ func xAccountCredentialsChanged(a, b XAccount) bool {
 }
 
 func applyXAccountCheckTx(ctx context.Context, tx *sqlx.Tx, id int64, check XAccountCheck, at time.Time) (XAccount, error) {
+	var current XAccount
+	if err := tx.GetContext(ctx, &current, `SELECT * FROM x_accounts WHERE id = ?`, id); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return XAccount{}, ErrNotFound("账号不存在", err)
+		}
+		return XAccount{}, err
+	}
+	systemDisabled := !current.Active && current.ErrorMsg != ""
 	updated := XAccount{}
 	var err error
 	switch {
@@ -885,9 +912,13 @@ func applyXAccountCheckTx(ctx context.Context, tx *sqlx.Tx, id int64, check XAcc
 UPDATE x_accounts SET
 	error_msg = CASE WHEN active = 1 OR error_msg <> '' THEN ? ELSE error_msg END,
 	active = 0,
+	is_primary = CASE WHEN active = 1 AND is_primary = 1 THEN 0 ELSE is_primary END,
 	updated_at = ?
 WHERE id = ?
 RETURNING *`, xAccountCheckError(check.Err, "X 拒绝了这个账号"), at, id)
+		if err == nil && current.Active && current.IsPrimary {
+			err = ensureXAccountPrimary(ctx, tx, at)
+		}
 	case check.Err == "":
 		screenName := strings.TrimSpace(check.ScreenName)
 		err = tx.GetContext(ctx, &updated, `
@@ -901,6 +932,12 @@ WHERE id = ?
 RETURNING *`, at, screenName, screenName, at, id)
 		if err == nil {
 			_, err = tx.ExecContext(ctx, `DELETE FROM x_account_locks WHERE account_id = ? AND queue = '*'`, id)
+		}
+		if err == nil && systemDisabled {
+			err = ensureXAccountPrimary(ctx, tx, at)
+			if err == nil {
+				err = tx.GetContext(ctx, &updated, `SELECT * FROM x_accounts WHERE id = ?`, id)
+			}
 		}
 	default:
 		err = tx.GetContext(ctx, &updated, `
