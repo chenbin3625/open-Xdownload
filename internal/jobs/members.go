@@ -148,13 +148,14 @@ func (m *Manager) collectArchiveMembersWithRecheck(ctx, saveCtx context.Context,
 			if err := flushCheckpoint(); err != nil {
 				return nil, err
 			}
-			if job.Kind == storage.JobKindFollowing && !state.Complete {
-				job.Message = fmt.Sprintf("%s已获取 %d 个关注用户", followingProgressPrefix(job), len(state.Users))
-				m.save(saveCtx, job)
-			}
+		}
+		// 人数随分页更新，不必等整份成员快照落盘。
+		if job.Kind == storage.JobKindFollowing && !state.Complete && len(state.Users) > before {
+			job.Message = fmt.Sprintf("%s已获取 %d 个关注用户", followingProgressPrefix(job), len(state.Users))
+			m.save(saveCtx, job)
 		}
 		if shouldYield {
-			return nil, errYieldExecution
+			return state.Users, errYieldExecution
 		}
 	}
 	return state.Users, nil

@@ -2373,7 +2373,7 @@ func (s *Store) ClaimPendingJobs(ctx context.Context, limit int) ([]Job, error) 
 	rows, err := s.db.QueryxContext(ctx, `
 	UPDATE jobs SET
 		status = ?,
-		progress = ?,
+		progress = CASE WHEN kind = 'following' THEN progress ELSE ? END,
 		message = ?,
 		error = '',
 		available_at = NULL,

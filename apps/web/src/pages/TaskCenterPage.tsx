@@ -1322,20 +1322,26 @@ const JobProgress = React.memo(function JobProgress({ job }: { job: Job }) {
   const percent = clampPercent(job.progress);
   const meta = getJobStatusPresentation(job.status);
   const { displayMsg, tooltip, hasError } = getJobProgressDisplay(job);
+  const active = job.status === "resolving" || job.status === "downloading";
+  const countOnly = job.kind === "user" && active;
+  const showBar = job.kind === "following" ? active : job.kind !== "user" && job.status === "downloading";
+  const archive = job.kind === "following" || job.kind === "user";
+  const showSummary = archive && hasError && (job.status === "completed" || job.status === "completed_with_errors") && job.message && job.message !== displayMsg;
   return (
     <Tooltip content={
       <div className="task-progress-tooltip">
         <div className="flex items-center justify-between gap-4 font-medium">
-          <span>{meta.label}</span><span className="tabular-nums">{percent}%</span>
+          <span>{meta.label}</span>{!countOnly && <span className="tabular-nums">{percent}%</span>}
         </div>
         <div className={cn("mt-2", hasError && "font-medium")}>{displayMsg}</div>
         {tooltip !== displayMsg && <div className="mt-2 whitespace-pre-wrap">{tooltip}</div>}
       </div>
     }>
-      <div className="task-progress" aria-label={`${meta.label} · ${percent}%`}>
-        <div className="flex items-center justify-between gap-2"><Tag tone={meta.tone} icon={meta.icon}>{meta.label}</Tag>{job.status === "downloading" && <span className="text-xs tabular-nums">{percent}%</span>}</div>
-        {job.status === "downloading" && <Progress percent={percent} showInfo={false} aria-label={t("下载进度")} />}
-        <span className={cn("task-progress-message", hasError && "text-danger")}>{displayMsg}</span>
+      <div className="task-progress" aria-label={countOnly ? meta.label : `${meta.label} · ${percent}%`}>
+        <div className="flex items-center justify-between gap-2"><Tag tone={meta.tone} icon={meta.icon}>{meta.label}</Tag>{showBar && <span className="text-xs tabular-nums">{percent}%</span>}</div>
+        {showBar && <Progress percent={percent} showInfo={false} aria-label={job.kind === "following" ? t("执行进度") : t("下载进度")} />}
+        {showSummary && <span className="task-progress-message task-archive-message">{job.message}</span>}
+        <span className={cn("task-progress-message", archive && !hasError && "task-archive-message", hasError && "text-danger")}>{displayMsg}</span>
       </div>
     </Tooltip>
   );

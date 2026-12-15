@@ -963,7 +963,7 @@ func (m *Manager) processUser(ctx context.Context, saveCtx context.Context, job 
 	stats, err := m.archiveUsers(ctx, saveCtx, job, cfg, pool, []xapi.User{user}, nil, 0.12, 0.94)
 	if err != nil {
 		if errors.Is(err, errYieldExecution) {
-			m.yieldJob(saveCtx, job, "分段执行中，稍后继续")
+			m.yieldJob(saveCtx, job, singleArchiveCount(job.ArchiveMode, stats)+"，稍后继续")
 			return
 		}
 		if isCancellation(ctx, err) {
@@ -1144,21 +1144,20 @@ func (m *Manager) processFollowing(ctx context.Context, saveCtx context.Context,
 	if cp, ok, checkpointErr := m.loadArchiveCheckpoint(saveCtx, job.ID); checkpointErr != nil {
 		m.fail(saveCtx, job, "", checkpointErr)
 		return
-	} else if ok && len(cp.Tasks) > 0 {
-		// 关注列表可能很大：恢复时直接使用检查点里的用户快照，不再重新翻页拉取。
-		job.Message = "从检查点继续归档"
-		job.Progress = 0.18
-		m.save(saveCtx, job)
-	} else {
+	} else if !ok || len(cp.Tasks) == 0 {
+		// 已有任务快照时由 archiveUsers 直接恢复，避免重复拉取关注列表。
 		job.Message = "正在获取关注用户"
-		job.Progress = 0.12
+		if cp.Members != nil {
+			job.Message = fmt.Sprintf("%s已获取 %d 个关注用户，继续获取中", followingProgressPrefix(job), len(cp.Members.Users))
+		}
+		job.Progress = 0
 		m.save(saveCtx, job)
 		members, err = m.collectArchiveMembersWithRecheck(ctx, saveCtx, job, pool.RecheckDisabledClients, func(cursor, viewer string) (xapi.UserPage, error) {
 			return pool.GetFollowingPage(ctx, owner, cursor, viewer)
 		})
 		if err != nil {
 			if errors.Is(err, errYieldExecution) {
-				m.yieldJob(saveCtx, job, "关注列表分段获取中，稍后继续")
+				m.yieldJob(saveCtx, job, fmt.Sprintf("%s已获取 %d 个关注用户，稍后继续", followingProgressPrefix(job), len(members)))
 				return
 			}
 			if isCancellation(ctx, err) {
@@ -1171,13 +1170,12 @@ func (m *Manager) processFollowing(ctx context.Context, saveCtx context.Context,
 	}
 	if len(members) > 0 {
 		job.Message = fmt.Sprintf("关注 @%s：已获取 %d 个关注用户，准备归档", fallbackUserName(owner), len(members))
-		job.Progress = 0.18
 		m.save(saveCtx, job)
 	}
-	stats, err := m.archiveUsers(ctx, saveCtx, job, cfg, pool, members, &followingEntity, 0.18, 0.94)
+	stats, err := m.archiveUsers(ctx, saveCtx, job, cfg, pool, members, &followingEntity, 0, 1)
 	if err != nil {
 		if errors.Is(err, errYieldExecution) {
-			m.yieldJob(saveCtx, job, "分段执行中，稍后继续剩余用户")
+			m.yieldJob(saveCtx, job, followingProgressPrefix(job)+stats.followingProgress(stats.Users)+"，稍后继续")
 			return
 		}
 		if isCancellation(ctx, err) {
@@ -1639,6 +1637,8 @@ type archiveStats struct {
 	SkippedUsers int
 	SkippedMedia int
 	// 关注归档的正常统计，预览只保留前五个重叠用户，避免检查点过大。
+	FollowingCount   int      `json:"followingCount,omitempty"`
+	FollowingTotal   int      `json:"-"` // 由当前批次的任务快照确定。
 	OverlapCount     int      `json:"overlapCount,omitempty"`
 	OverlapNames     []string `json:"overlapNames,omitempty"`
 	IncrementalUsers int      `json:"incrementalUsers,omitempty"`
@@ -2037,6 +2037,11 @@ func (m *Manager) yieldJob(ctx context.Context, job storage.Job, message string)
 	}
 }
 
+type archiveProgress struct {
+	downloading func(string)
+	archived    func(archiveStats)
+}
+
 func (m *Manager) archiveUsers(ctx context.Context, saveCtx context.Context, job storage.Job, cfg config.AppConfig, pool xapi.Source, users []xapi.User, listEntity *storage.ListEntity, start float64, end float64) (archiveStats, error) {
 	stats := archiveStats{}
 	var tasks []archiveUserTask
@@ -2063,6 +2068,7 @@ func (m *Manager) archiveUsers(ctx context.Context, saveCtx context.Context, job
 		}
 		var overlapIDs map[string]bool
 		if job.Kind == storage.JobKindFollowing {
+			stats.FollowingCount = len(users)
 			inputs, err := m.store.UserArchiveInputs(saveCtx)
 			if err != nil {
 				return stats, err
@@ -2160,6 +2166,11 @@ func (m *Manager) archiveUsers(ctx context.Context, saveCtx context.Context, job
 	}
 
 	progressJob := job
+	prefix := followingProgressPrefix(job)
+	if job.Kind == storage.JobKindFollowing {
+		stats.FollowingTotal = len(tasks)
+		stats.Users = completed
+	}
 
 	addStats := func(delta archiveStats) {
 		stats.IncrementalUsers += delta.IncrementalUsers
@@ -2174,34 +2185,57 @@ func (m *Manager) archiveUsers(ctx context.Context, saveCtx context.Context, job
 		stats.mergeIssues(delta.Issues, delta.DroppedIssues)
 	}
 
-	lastProgressWrite := time.Time{}
-	// saveProgress 用于进度类中间状态，按 progressWriteInterval 节流（P1），丢弃中间
-	// 更新不会影响正确性：终态由 finishTask/completeArchive 即时写入。
+	// 切换用户时立即发布，避免上个用户的更新节流掩盖当前用户。
 	saveProgress := func(status storage.JobStatus, message string) {
-		if now := time.Now(); now.Sub(lastProgressWrite) < progressWriteInterval {
-			return
-		} else {
-			lastProgressWrite = now
-		}
 		progressJob.Status = status
 		progressJob.Progress = start + (end-start)*float64(completed)/float64(len(tasks))
-		progressJob.Message = followingProgressPrefix(job) + message
+		progressJob.Message = prefix + message
 		progressJob.Error = ""
 		m.save(saveCtx, progressJob)
+	}
+	lastProgressWrite := time.Time{}
+	progress := &archiveProgress{}
+	progress.downloading = func(activity string) {
+		if job.Kind != storage.JobKindList {
+			// 开始下载媒体时，保留当前用户或已归档数量。
+			if progressJob.Status != storage.JobDownloading {
+				progressJob.Status = storage.JobDownloading
+				m.save(saveCtx, progressJob)
+			}
+			return
+		}
+		if time.Since(lastProgressWrite) >= progressWriteInterval {
+			lastProgressWrite = time.Now()
+			saveProgress(storage.JobDownloading, activity)
+		}
+	}
+	if job.Kind == storage.JobKindUser {
+		progress.archived = func(part archiveStats) {
+			// 这里的 part 只包含本次切片已提交的内容。
+			part.Tweets += stats.Tweets
+			part.Downloaded += stats.Downloaded
+			message := singleArchiveCount(job.ArchiveMode, part)
+			if progressJob.Message != message && time.Since(lastProgressWrite) >= progressWriteInterval {
+				lastProgressWrite = time.Now()
+				saveProgress(storage.JobDownloading, message)
+			}
+		}
 	}
 	// finishTask 每完成一个用户即时写入：写放大主要来自"每个媒体"的进度保存；
 	// 每用户的完成事件频率低，即时写入可让进度条保持准确。
 	finishTask := func(done int) error {
 		completed = done
 		stats.Users++
-		progressJob.Status = storage.JobResolving
-		progressJob.Progress = start + (end-start)*float64(completed)/float64(len(tasks))
-		progressJob.Message = fmt.Sprintf("%s已同步用户 %d/%d", followingProgressPrefix(job), completed, len(tasks))
-		if stats.IncrementalUsers > 0 {
-			progressJob.Message += fmt.Sprintf("，增量同步 %d", stats.IncrementalUsers)
+		message := fmt.Sprintf("已同步用户 %d/%d", completed, len(tasks))
+		if job.Kind == storage.JobKindUser {
+			message = singleArchiveCount(job.ArchiveMode, stats)
+		} else if job.Kind == storage.JobKindFollowing {
+			message = stats.followingProgress(completed)
 		}
-		progressJob.Error = ""
-		m.save(saveCtx, progressJob)
+		if stats.IncrementalUsers > 0 {
+			message += fmt.Sprintf("，增量同步 %d", stats.IncrementalUsers)
+		}
+		saveProgress(storage.JobResolving, message)
 		return m.saveArchiveCheckpoint(saveCtx, job.ID, tasks, done, stats)
 	}
 
@@ -2252,10 +2286,21 @@ func (m *Manager) archiveUsers(ctx context.Context, saveCtx context.Context, job
 			return stats, err
 		}
 		message := fmt.Sprintf("同步用户 %d/%d @%s", task.order+1, len(tasks), fallbackUserName(task.user))
+		switch job.Kind {
+		case storage.JobKindFollowing:
+			message = stats.followingProgress(completed) + "，正在采集 @" + fallbackUserName(task.user)
+		case storage.JobKindUser:
+			message = singleArchiveCount(job.ArchiveMode, stats)
+		}
 		if task.overlap {
 			message += "（与单用户归档重叠）"
 		}
-		saveProgress(storage.JobResolving, message)
+		if job.Kind != storage.JobKindList || time.Since(lastProgressWrite) >= progressWriteInterval {
+			saveProgress(storage.JobResolving, message)
+			if job.Kind == storage.JobKindList {
+				lastProgressWrite = time.Now()
+			}
+		}
 		if task.user.Protected && task.user.ID != "" && pool != nil && pool.HasPrimary() {
 			// 私密时间线固定使用主账号；在主循环内按用户惰性刷新关系，支持检查点断点续跑。
 			refreshed, err := pool.GetUserByIDAsPrimary(ctx, task.user.ID)
@@ -2293,6 +2338,12 @@ func (m *Manager) archiveUsers(ctx context.Context, saveCtx context.Context, job
 						log.Printf("touch tweet sync for @%s: %v", fallbackUserName(task.user), touchErr)
 					}
 				}
+				if job.Kind == storage.JobKindFollowing {
+					if err := finishTask(index + 1); err != nil {
+						return stats, err
+					}
+					continue
+				}
 				completed = index + 1
 				if err := m.saveArchiveCheckpoint(saveCtx, job.ID, tasks, index+1, stats); err != nil {
 					return stats, err
@@ -2300,9 +2351,7 @@ func (m *Manager) archiveUsers(ctx context.Context, saveCtx context.Context, job
 				continue
 			}
 		}
-		delta, err := m.archiveUserWithBudget(ctx, saveCtx, job, cfg, pool, task.user, listEntity, func(message string) {
-			saveProgress(storage.JobDownloading, message)
-		}, func() bool { return time.Since(sliceStart) >= archiveSliceBudget })
+		delta, err := m.archiveUserWithBudget(ctx, saveCtx, job, cfg, pool, task.user, listEntity, progress, func() bool { return time.Since(sliceStart) >= archiveSliceBudget })
 		addStats(delta)
 		if err != nil {
 			if _, limited := xapi.RateLimitRetryAt(err); limited && canDeferPrimaryRateLimit(index, task) {
@@ -2356,6 +2405,29 @@ func followingProgressPrefix(job storage.Job) string {
 		return ""
 	}
 	return fmt.Sprintf("关注 @%s：", strings.TrimPrefix(strings.TrimSpace(job.Input), "@"))
+}
+
+func (s archiveStats) followingProgress(completed int) string {
+	if s.FollowingTotal == 0 {
+		return fmt.Sprintf("已获取 %d 个关注用户，待处理用户 0", s.FollowingCount)
+	}
+	message := fmt.Sprintf("已处理用户 %d/%d", completed, s.FollowingTotal)
+	// 旧检查点没有过滤前的关注人数，不能用本批任务数代替。
+	if s.FollowingCount > 0 {
+		message = fmt.Sprintf("已获取 %d 个关注用户，", s.FollowingCount) + message
+	}
+	return message
+}
+
+func singleArchiveCount(mode storage.ArchiveMode, stats archiveStats) string {
+	switch mode {
+	case storage.ArchiveTweets:
+		return fmt.Sprintf("已归档 %d 条推文", stats.Tweets)
+	case storage.ArchiveBoth:
+		return fmt.Sprintf("已归档 %d 条推文，已下载 %d 个媒体文件", stats.Tweets, stats.Downloaded)
+	default:
+		return fmt.Sprintf("已归档 %d 个媒体文件", stats.Downloaded)
+	}
 }
 
 // archiveUserTasks 过滤/去重待归档用户，返回任务列表、被跳过的用户数以及跳过的原因
@@ -2421,14 +2493,14 @@ func (m *Manager) archiveUserTasksWithPrimary(ctx context.Context, cfg config.Ap
 	return tasks, skipped, issues, nil
 }
 
-func (m *Manager) archiveUser(ctx context.Context, saveCtx context.Context, job storage.Job, cfg config.AppConfig, pool xapi.Source, user xapi.User, listEntity *storage.ListEntity, updateDownloading func(message string)) (archiveStats, error) {
-	return m.archiveUserWithBudget(ctx, saveCtx, job, cfg, pool, user, listEntity, updateDownloading, nil)
+func (m *Manager) archiveUser(ctx context.Context, saveCtx context.Context, job storage.Job, cfg config.AppConfig, pool xapi.Source, user xapi.User, listEntity *storage.ListEntity, progress *archiveProgress) (archiveStats, error) {
+	return m.archiveUserWithBudget(ctx, saveCtx, job, cfg, pool, user, listEntity, progress, nil)
 }
 
 // archiveUserWithBudget 是 archiveUser 的带时间预算版本。shouldYield 非空时，媒体
 // 时间线每处理完一页就检查一次；到预算后在页边界保存游标并返回 errYieldExecution，
 // 让大账号不必一次占满唯一执行槽。
-func (m *Manager) archiveUserWithBudget(ctx context.Context, saveCtx context.Context, job storage.Job, cfg config.AppConfig, pool xapi.Source, user xapi.User, listEntity *storage.ListEntity, updateDownloading func(message string), shouldYield func() bool) (archiveStats, error) {
+func (m *Manager) archiveUserWithBudget(ctx context.Context, saveCtx context.Context, job storage.Job, cfg config.AppConfig, pool xapi.Source, user xapi.User, listEntity *storage.ListEntity, progress *archiveProgress, shouldYield func() bool) (archiveStats, error) {
 	stats := archiveStats{}
 	release, waited, err := m.lockUser(ctx, user.ID)
 	if err != nil {
@@ -2489,7 +2561,7 @@ func (m *Manager) archiveUserWithBudget(ctx context.Context, saveCtx context.Con
 		return stats, nil
 	}
 	if job.ArchiveMode.IncludesTweets() {
-		part, err := m.archiveFullTimeline(ctx, saveCtx, job, cfg, pool, user, entity, dir, updateDownloading, shouldYield)
+		part, err := m.archiveFullTimeline(ctx, saveCtx, job, cfg, pool, user, entity, dir, progress, shouldYield)
 		stats.merge(part)
 		if err != nil {
 			var databaseError interface{ Code() int }
@@ -2527,7 +2599,7 @@ func (m *Manager) archiveUserWithBudget(ctx context.Context, saveCtx context.Con
 		opts.StopAtTweetID = entity.LastSeenTweetID
 	}
 
-	downloaded, err := m.archiveMediaTimeline(ctx, saveCtx, job, cfg, pool, user, entity, dir, opts, updateDownloading, shouldYield)
+	downloaded, err := m.archiveMediaTimeline(ctx, saveCtx, job, cfg, pool, user, entity, dir, opts, progress, shouldYield)
 	stats.merge(downloaded)
 	if err != nil {
 		var databaseError interface{ Code() int }
@@ -2586,8 +2658,11 @@ func mediaFullScanStagger(userID string) time.Duration {
 // archiveMediaTimeline 按页抓取 UserMedia 时间线：每页媒体处理完（可重试失败已写入
 // 失败队列）才保存下一页游标；整轮成功结束后才推进 user_entities.last_seen_tweet_id。
 // 限流/分段让出最多丢掉尚未处理的那一页，恢复时从保存的页继续。
-func (m *Manager) archiveMediaTimeline(ctx context.Context, saveCtx context.Context, job storage.Job, cfg config.AppConfig, pool xapi.Source, user xapi.User, entity storage.UserEntity, dir string, opts parser.ParseOptions, update func(string), shouldYield func() bool) (archiveStats, error) {
+func (m *Manager) archiveMediaTimeline(ctx context.Context, saveCtx context.Context, job storage.Job, cfg config.AppConfig, pool xapi.Source, user xapi.User, entity storage.UserEntity, dir string, opts parser.ParseOptions, progress *archiveProgress, shouldYield func() bool) (archiveStats, error) {
 	stats := archiveStats{}
+	if progress == nil {
+		progress = &archiveProgress{}
+	}
 	state, err := m.store.GetMediaSync(saveCtx, user.ID)
 	if err != nil {
 		return stats, err
@@ -2617,11 +2692,11 @@ func (m *Manager) archiveMediaTimeline(ctx context.Context, saveCtx context.Cont
 			StopID: stopID,
 			Parse:  opts,
 		}, func(page xapi.UserMediaTimelinePage) error {
-			if update != nil {
-				update(fmt.Sprintf("媒体归档 @%s：%d", fallbackUserName(user), state.Count+len(page.Tweets)))
+			if progress.downloading != nil && job.Kind == storage.JobKindList {
+				progress.downloading(fmt.Sprintf("媒体归档 @%s：%d", fallbackUserName(user), state.Count+len(page.Tweets)))
 			}
 			downloadStarted := time.Now()
-			delta, err := m.archiveTweetsBatch(ctx, saveCtx, job, cfg, user, entity, dir, page.Tweets, update)
+			delta, err := m.archiveTweetsBatch(ctx, saveCtx, job, cfg, user, entity, dir, page.Tweets, progress.downloading)
 			attemptDownloads += time.Since(downloadStarted)
 			if err != nil {
 				return err
@@ -2648,6 +2723,9 @@ func (m *Manager) archiveMediaTimeline(ctx context.Context, saveCtx context.Cont
 			}
 			if err := m.store.SaveMediaSync(saveCtx, state); err != nil {
 				return err
+			}
+			if progress.archived != nil {
+				progress.archived(runStats)
 			}
 			pagesSaved++
 			if !page.Complete && shouldYield != nil && shouldYield() {
@@ -2903,7 +2981,16 @@ func (m *Manager) archiveTweetsBatch(ctx context.Context, saveCtx context.Contex
 			})
 		}
 	}
+	if job.Kind == storage.JobKindUser && job.ArchiveMode.IncludesTweets() {
+		// 续跑或重扫可能再次遇到已提交的推文。仍刷新内容，但不重复累计归档数。
+		existing, err := m.store.CountArchivedBatchTweets(saveCtx, job.ID, batchItems)
+		if err != nil {
+			return stats, err
+		}
+		stats.Tweets -= existing
+	}
 	if err := m.store.PrepareArchiveTweetsBatch(saveCtx, job.ID, batchItems); err != nil {
+		stats.Tweets = 0
 		return stats, err
 	}
 
@@ -3822,7 +3909,7 @@ func (m *Manager) completeArchive(ctx context.Context, job storage.Job, stats ar
 		job.Status = storage.JobCompleted
 	}
 	job.Progress = 1
-	job.Message = followingProgressPrefix(job) + completionMessage(stats, retried)
+	job.Message = followingProgressPrefix(job) + completionMessage(job, stats, retried)
 	job.Error = archiveStatsIssueSummary(stats)
 	m.save(ctx, job)
 	if job.Status == storage.JobCompletedWithErrors {
@@ -4225,11 +4312,16 @@ func fallbackUserName(user xapi.User) string {
 	return user.ID
 }
 
-func completionMessage(stats archiveStats, retried int) string {
+func completionMessage(job storage.Job, stats archiveStats, retried int) string {
 	parts := []string{
 		fmt.Sprintf("用户 %d", stats.Users),
 		fmt.Sprintf("推文 %d", stats.Tweets),
 		fmt.Sprintf("下载 %d", stats.Downloaded),
+	}
+	if job.Kind == storage.JobKindUser {
+		parts = []string{singleArchiveCount(job.ArchiveMode, stats)}
+	} else if job.Kind == storage.JobKindFollowing {
+		parts[0] = stats.followingProgress(stats.Users)
 	}
 	if total := stats.skipped(); total > 0 {
 		parts = append(parts, fmt.Sprintf("跳过 %d", total))

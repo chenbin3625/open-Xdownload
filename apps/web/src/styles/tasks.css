@@ -190,6 +190,11 @@
   white-space: nowrap;
 }
 
+.task-archive-message {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
 .task-progress .semi-tag {
   white-space: nowrap;
 }
