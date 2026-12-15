@@ -644,10 +644,15 @@ type ArchiveTweetBatchItem struct {
 	MediaStatus string
 }
 
-func (s *Store) ArchivedTweetIDsForJob(ctx context.Context, jobID int64) ([]string, error) {
-	var ids []string
-	err := s.db.SelectContext(ctx, &ids, `SELECT tweet_id FROM tweet_jobs WHERE job_id = ? AND body_status = 'archived'`, jobID)
-	return ids, err
+func (s *Store) CountArchivedPageTweets(ctx context.Context, jobID int64, tweets []parser.TweetData) (int, error) {
+	args := make([]any, 1, len(tweets)+1)
+	args[0] = jobID
+	for _, tweet := range tweets {
+		args = append(args, tweet.ID)
+	}
+	var count int
+	err := s.db.GetContext(ctx, &count, `SELECT COUNT(*) FROM tweet_jobs WHERE job_id = ? AND body_status = 'archived' AND tweet_id IN (`+sqlPlaceholders(len(tweets))+`)`, args...)
+	return count, err
 }
 
 // PrepareArchiveTweetsBatch 在单个写事务内批量写入一页推文的 media_context 与推文正文/索引，
