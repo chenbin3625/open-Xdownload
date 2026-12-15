@@ -33,7 +33,7 @@ ON CONFLICT(job_id) DO UPDATE SET payload = excluded.payload, updated_at = exclu
 // LoadJobCheckpoint 读取任务检查点；不存在时返回 (nil, false, nil)。
 func (s *Store) LoadJobCheckpoint(ctx context.Context, jobID int64) ([]byte, bool, error) {
 	var payload string
-	err := s.db.GetContext(ctx, &payload, `SELECT payload FROM job_checkpoints WHERE job_id = ?`, jobID)
+	err := s.reader().GetContext(ctx, &payload, `SELECT payload FROM job_checkpoints WHERE job_id = ?`, jobID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, false, nil
 	}
@@ -57,7 +57,7 @@ ON CONFLICT(job_id) DO UPDATE SET payload = excluded.payload, updated_at = exclu
 // LoadJobCheckpointTasks 读取检查点里的任务快照；不存在时返回 (nil, false, nil)。
 func (s *Store) LoadJobCheckpointTasks(ctx context.Context, jobID int64) ([]byte, bool, error) {
 	var payload string
-	err := s.db.GetContext(ctx, &payload, `SELECT payload FROM job_checkpoint_tasks WHERE job_id = ?`, jobID)
+	err := s.reader().GetContext(ctx, &payload, `SELECT payload FROM job_checkpoint_tasks WHERE job_id = ?`, jobID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, false, nil
 	}

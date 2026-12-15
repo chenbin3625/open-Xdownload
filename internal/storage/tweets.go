@@ -96,7 +96,7 @@ func (s *Store) hasLegacyTweetPublishedAt(ctx context.Context) bool {
 	// 未运行 ANALYZE 时 SQLite 可能选择扫描完整的 idx_tweets_starred。
 	// 这里仅需判断旧时间戳部分索引是否为空。
 	var exists bool
-	err := s.db.GetContext(ctx, &exists, `SELECT EXISTS(SELECT 1 FROM tweets INDEXED BY idx_tweets_legacy_published_at WHERE `+legacyTweetPublishedAtPredicate+`)`)
+	err := s.reader().GetContext(ctx, &exists, `SELECT EXISTS(SELECT 1 FROM tweets INDEXED BY idx_tweets_legacy_published_at WHERE `+legacyTweetPublishedAtPredicate+`)`)
 	return err != nil || exists
 }
 
@@ -105,7 +105,7 @@ func (s *Store) hasLegacyTweetTimestamps(ctx context.Context) bool {
 		return true
 	}
 	var exists bool
-	err := s.db.GetContext(ctx, &exists, `SELECT EXISTS(SELECT 1 FROM tweets WHERE `+legacyTweetUpdatedAtPredicate+`)`)
+	err := s.reader().GetContext(ctx, &exists, `SELECT EXISTS(SELECT 1 FROM tweets WHERE `+legacyTweetUpdatedAtPredicate+`)`)
 	return err != nil || exists
 }
 
@@ -153,7 +153,7 @@ func (s *Store) noteArchivedTweetAuthors(ctx context.Context, authors []archived
 	s.tweetAuthorsMu.Unlock()
 
 	var maxRowID int64
-	if err := s.db.GetContext(ctx, &maxRowID, `SELECT COALESCE(MAX(rowid), 0) FROM tweets`); err != nil {
+	if err := s.reader().GetContext(ctx, &maxRowID, `SELECT COALESCE(MAX(rowid), 0) FROM tweets`); err != nil {
 		return
 	}
 	s.tweetAuthorsMu.Lock()
@@ -172,7 +172,7 @@ func (s *Store) anyTweetHasDownload(ctx context.Context, tweetIDs []string) bool
 		return true
 	}
 	var exists bool
-	if err := s.db.GetContext(ctx, &exists, s.db.Rebind(query), args...); err != nil {
+	if err := s.reader().GetContext(ctx, &exists, s.db.Rebind(query), args...); err != nil {
 		return true
 	}
 	return exists
@@ -180,7 +180,7 @@ func (s *Store) anyTweetHasDownload(ctx context.Context, tweetIDs []string) bool
 
 func (s *Store) ListTweetAuthors(ctx context.Context) ([]TweetAuthor, error) {
 	var maxRowID int64
-	if err := s.db.GetContext(ctx, &maxRowID, `SELECT COALESCE(MAX(rowid), 0) FROM tweets`); err != nil {
+	if err := s.reader().GetContext(ctx, &maxRowID, `SELECT COALESCE(MAX(rowid), 0) FROM tweets`); err != nil {
 		return nil, err
 	}
 	gen := s.tweetAuthorsGen.Load()
@@ -245,7 +245,7 @@ FROM (
 WHERE rn = 1
 ORDER BY lower(screen_name), screen_name`
 	}
-	if err := s.db.SelectContext(ctx, &rows, query); err != nil {
+	if err := s.reader().SelectContext(ctx, &rows, query); err != nil {
 		return nil, err
 	}
 	authors := make([]TweetAuthor, len(rows))
@@ -257,7 +257,7 @@ ORDER BY lower(screen_name), screen_name`
 	}
 
 	var afterMaxRowID int64
-	if err := s.db.GetContext(ctx, &afterMaxRowID, `SELECT COALESCE(MAX(rowid), 0) FROM tweets`); err == nil && afterMaxRowID == maxRowID && s.tweetAuthorsGen.Load() == gen {
+	if err := s.reader().GetContext(ctx, &afterMaxRowID, `SELECT COALESCE(MAX(rowid), 0) FROM tweets`); err == nil && afterMaxRowID == maxRowID && s.tweetAuthorsGen.Load() == gen {
 		s.tweetAuthorsMu.Lock()
 		if s.tweetAuthorsGen.Load() == gen {
 			s.tweetAuthorsCache = append([]TweetAuthor(nil), authors...)
@@ -651,7 +651,7 @@ func (s *Store) CountArchivedPageTweets(ctx context.Context, jobID int64, tweets
 		args = append(args, tweet.ID)
 	}
 	var count int
-	err := s.db.GetContext(ctx, &count, `SELECT COUNT(*) FROM tweet_jobs WHERE job_id = ? AND body_status = 'archived' AND tweet_id IN (`+sqlPlaceholders(len(tweets))+`)`, args...)
+	err := s.reader().GetContext(ctx, &count, `SELECT COUNT(*) FROM tweet_jobs WHERE job_id = ? AND body_status = 'archived' AND tweet_id IN (`+sqlPlaceholders(len(tweets))+`)`, args...)
 	return count, err
 }
 
@@ -1057,15 +1057,15 @@ func hydrateArchivedTweetRow(row tweetRow, jobIDs []int64, bodyStatus, mediaStat
 
 func (s *Store) getTweet(ctx context.Context, id string, jobID int64) (ArchivedTweet, error) {
 	var row tweetRow
-	if err := s.db.GetContext(ctx, &row, `SELECT id,author_id,screen_name,author_name,body,published_at,payload,archived_at,starred FROM tweets WHERE id=?`, id); err != nil {
+	if err := s.reader().GetContext(ctx, &row, `SELECT id,author_id,screen_name,author_name,body,published_at,payload,archived_at,starred FROM tweets WHERE id=?`, id); err != nil {
 		return ArchivedTweet{}, err
 	}
 	var jobIDs []int64
-	if err := s.db.SelectContext(ctx, &jobIDs, `SELECT job_id FROM tweet_jobs WHERE tweet_id=? ORDER BY job_id DESC`, id); err != nil {
+	if err := s.reader().SelectContext(ctx, &jobIDs, `SELECT job_id FROM tweet_jobs WHERE tweet_id=? ORDER BY job_id DESC`, id); err != nil {
 		return ArchivedTweet{}, err
 	}
 	var bodyStatus, mediaStatus, mediaError string
-	if err := s.db.QueryRowContext(ctx, `
+	if err := s.reader().QueryRowContext(ctx, `
 SELECT
   CASE WHEN EXISTS(SELECT 1 FROM tweet_jobs WHERE tweet_id=? AND body_status='archived') THEN 'archived' ELSE 'not_requested' END,
   COALESCE((SELECT media_status FROM tweet_jobs WHERE tweet_id=? AND (?=0 OR job_id=?) ORDER BY job_id DESC LIMIT 1), 'not_requested'),
@@ -1076,7 +1076,7 @@ SELECT
 	// `WHERE tweet_id <> ''` 的部分索引，只写 tweet_id=? 时 SQLite 无法证明谓词成立，
 	// 会退化为整表扫描（10 万行约 8ms/次，而 ListTweets 与资产下载路径都会逐条调用）。
 	var downloads []DownloadRecord
-	if err := s.db.SelectContext(ctx, &downloads, `SELECT d.*, '' AS user_screen_name, '' AS user_name FROM downloads d WHERE tweet_id=? AND tweet_id<>'' ORDER BY id`, id); err != nil {
+	if err := s.reader().SelectContext(ctx, &downloads, `SELECT d.*, '' AS user_screen_name, '' AS user_name FROM downloads d WHERE tweet_id=? AND tweet_id<>'' ORDER BY id`, id); err != nil {
 		return ArchivedTweet{}, err
 	}
 	tagsByTweet, _ := s.ListTagsForTweets(ctx, []string{id})
@@ -1433,7 +1433,7 @@ func (s *Store) ListTweets(ctx context.Context, f TweetFilter) (TweetPage, error
 	result := TweetPage{Items: []ArchivedTweet{}, Pagination: Pagination{Page: f.Page, PageSize: f.PageSize}}
 	searchCursor := f.CursorMode && strings.TrimSpace(f.Search) != ""
 	if !f.CursorMode || (after == nil && !searchCursor) {
-		if err := s.db.GetContext(ctx, &result.Pagination.Total, `SELECT COUNT(*) FROM tweets t WHERE `+clause, args...); err != nil {
+		if err := s.reader().GetContext(ctx, &result.Pagination.Total, `SELECT COUNT(*) FROM tweets t WHERE `+clause, args...); err != nil {
 			return result, err
 		}
 		result.Pagination.TotalPages = max(1, (result.Pagination.Total+f.PageSize-1)/f.PageSize)
@@ -1491,7 +1491,7 @@ func (s *Store) ListTweets(ctx context.Context, f TweetFilter) (TweetPage, error
 				` ORDER BY ` + orderClause + ` LIMIT ?
 			) SELECT ` + cols + `,page.total FROM page JOIN tweets t ON t.rowid=page.rid ORDER BY ` + orderClause
 		}
-		if err := s.db.SelectContext(ctx, &keyed, query, args...); err != nil {
+		if err := s.reader().SelectContext(ctx, &keyed, query, args...); err != nil {
 			return result, err
 		}
 		if searchCursor && after == nil {
@@ -1516,7 +1516,7 @@ func (s *Store) ListTweets(ctx context.Context, f TweetFilter) (TweetPage, error
 		}
 	} else {
 		args = append(args, f.PageSize, (result.Pagination.Page-1)*f.PageSize)
-		if err := s.db.SelectContext(ctx, &rows, `SELECT t.id,t.author_id,t.screen_name,t.author_name,t.body,t.published_at,t.payload,t.archived_at,t.starred FROM tweets t WHERE `+clause+
+		if err := s.reader().SelectContext(ctx, &rows, `SELECT t.id,t.author_id,t.screen_name,t.author_name,t.body,t.published_at,t.payload,t.archived_at,t.starred FROM tweets t WHERE `+clause+
 			` ORDER BY `+orderClause+` LIMIT ? OFFSET ?`, args...); err != nil {
 			return result, err
 		}
@@ -1539,7 +1539,7 @@ func (s *Store) ListTweets(ctx context.Context, f TweetFilter) (TweetPage, error
 		MediaError  string `db:"media_error"`
 	}
 	var jobRows []tweetJobRow
-	if err := s.db.SelectContext(ctx, &jobRows, `SELECT tweet_id, job_id, body_status, media_status, media_error FROM tweet_jobs WHERE tweet_id IN (`+placeholders+`) ORDER BY tweet_id ASC, job_id DESC`, idArgs...); err != nil {
+	if err := s.reader().SelectContext(ctx, &jobRows, `SELECT tweet_id, job_id, body_status, media_status, media_error FROM tweet_jobs WHERE tweet_id IN (`+placeholders+`) ORDER BY tweet_id ASC, job_id DESC`, idArgs...); err != nil {
 		return result, err
 	}
 	type tweetJobAgg struct {
@@ -1569,7 +1569,7 @@ func (s *Store) ListTweets(ctx context.Context, f TweetFilter) (TweetPage, error
 
 	// 保持部分索引谓词 d.tweet_id <> ''，避免 downloads 整表扫描。
 	var downloadRows []DownloadRecord
-	if err := s.db.SelectContext(ctx, &downloadRows, `SELECT d.*, '' AS user_screen_name, '' AS user_name FROM downloads d WHERE d.tweet_id IN (`+placeholders+`) AND d.tweet_id<>'' ORDER BY d.id`, idArgs...); err != nil {
+	if err := s.reader().SelectContext(ctx, &downloadRows, `SELECT d.*, '' AS user_screen_name, '' AS user_name FROM downloads d WHERE d.tweet_id IN (`+placeholders+`) AND d.tweet_id<>'' ORDER BY d.id`, idArgs...); err != nil {
 		return result, err
 	}
 	downloadsByTweet := make(map[string][]DownloadRecord, len(rows))
@@ -1609,7 +1609,7 @@ func (s *Store) ListTweetReplay(ctx context.Context, authorID, afterID string, a
 		limit = 100
 	}
 	var payloads []string
-	if err := s.db.SelectContext(ctx, &payloads, `SELECT payload FROM tweets WHERE author_id=? AND archived_at<=? AND id>? ORDER BY id LIMIT ?`, authorID, archivedBefore.UTC(), afterID, limit); err != nil {
+	if err := s.reader().SelectContext(ctx, &payloads, `SELECT payload FROM tweets WHERE author_id=? AND archived_at<=? AND id>? ORDER BY id LIMIT ?`, authorID, archivedBefore.UTC(), afterID, limit); err != nil {
 		return nil, err
 	}
 	items := make([]parser.TweetData, 0, len(payloads))
@@ -1630,7 +1630,7 @@ func (s *Store) ListTweetReplayPending(ctx context.Context, authorID, afterID st
 		limit = 100
 	}
 	var payloads []string
-	if err := s.db.SelectContext(ctx, &payloads, `
+	if err := s.reader().SelectContext(ctx, &payloads, `
 SELECT t.payload FROM tweets t
 WHERE t.author_id = ?
   AND t.archived_at <= ?
@@ -1660,7 +1660,7 @@ func (s *Store) GetTweetSync(ctx context.Context, userID string) (TweetSync, err
 		return TweetSync{}, err
 	}
 	var state TweetSync
-	err := s.db.GetContext(ctx, &state, `SELECT * FROM tweet_sync WHERE user_id=?`, userID)
+	err := s.reader().GetContext(ctx, &state, `SELECT * FROM tweet_sync WHERE user_id=?`, userID)
 	return state, err
 }
 
@@ -1681,7 +1681,7 @@ func (s *Store) ListTweetSyncUpdatedAt(ctx context.Context) (map[string]time.Tim
 		UserID    string    `db:"user_id"`
 		UpdatedAt time.Time `db:"updated_at"`
 	}{}
-	if err := s.db.SelectContext(ctx, &rows, `SELECT user_id, updated_at FROM tweet_sync`); err != nil {
+	if err := s.reader().SelectContext(ctx, &rows, `SELECT user_id, updated_at FROM tweet_sync`); err != nil {
 		return nil, err
 	}
 	result := make(map[string]time.Time, len(rows))
@@ -1709,7 +1709,7 @@ ON CONFLICT(user_id) DO UPDATE SET
 
 func (s *Store) ListTweetSync(ctx context.Context) ([]TweetSync, error) {
 	items := []TweetSync{}
-	err := s.db.SelectContext(ctx, &items, `SELECT * FROM tweet_sync ORDER BY COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ', updated_at), updated_at) DESC, updated_at DESC, user_id ASC LIMIT 200`)
+	err := s.reader().SelectContext(ctx, &items, `SELECT * FROM tweet_sync ORDER BY COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ', updated_at), updated_at) DESC, updated_at DESC, user_id ASC LIMIT 200`)
 	return items, err
 }
 

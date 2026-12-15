@@ -51,7 +51,11 @@ func ErrValidation(msg string) *UserFacingError {
 }
 
 type Store struct {
-	db *sqlx.DB
+	// db 是单连接写池（MaxOpenConns=1），由 database/sql 串行排队进程内全部写事务，
+	// 消除多连接争抢 SQLite 唯一写锁导致的 SQLITE_BUSY(5)。
+	// readDB 是独立只读池（MaxOpenConns=8，query_only=1），承担 WAL 模式下的并发读查询。
+	db     *sqlx.DB
+	readDB *sqlx.DB
 
 	// dataDir 是 SQLite 数据库文件所在目录；fallbackDownloadDir 是旧库 download_dir
 	// 不可用（文件系统根/家目录）时的安全降级目录（<dataDir>/downloads）。
@@ -262,7 +266,7 @@ ORDER BY rowid LIMIT 500`, lastTweetRowID); err != nil {
 // 返回 false 时查询可直接按 created_at 走索引排序；返回 true 时自动回退到 strftime 归一化。
 func (s *Store) hasLegacyDownloadCreatedAt(ctx context.Context) bool {
 	var exists bool
-	err := s.db.GetContext(ctx, &exists, `SELECT EXISTS(SELECT 1 FROM downloads INDEXED BY idx_downloads_legacy_created_at WHERE `+legacyDownloadCreatedAtPredicate+`)`)
+	err := s.reader().GetContext(ctx, &exists, `SELECT EXISTS(SELECT 1 FROM downloads INDEXED BY idx_downloads_legacy_created_at WHERE `+legacyDownloadCreatedAtPredicate+`)`)
 	return err != nil || exists
 }
 
@@ -272,7 +276,33 @@ func (s *Store) hasLegacyDownloadCreatedAt(ctx context.Context) bool {
 // 而不是等待。开头就取写锁后，冲突走 busy_timeout 排队。
 // _texttotime 让 modernc 把 DATE/DATETIME/TIMESTAMP 文本列交给 time.Time
 // 扫描器解析；否则新版驱动会返回原始字符串，SELECT * 到模型时直接报 Scan 错误。
-const sqliteOpenOptions = "?_txlock=immediate&_texttotime=1&_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)&_pragma=synchronous(NORMAL)&_pragma=temp_store(MEMORY)&_pragma=cache_size(-16000)&_pragma=mmap_size(268435456)"
+// analysis_limit(400) 限制 PRAGMA optimize 触发 ANALYZE 时的单索引扫描行数，
+// 防止大库归档期间全表分析长时间霸占 SQLite 写锁。
+const sqliteOpenOptions = "?_txlock=immediate&_texttotime=1&_pragma=busy_timeout(10000)&_pragma=foreign_keys(1)&_pragma=synchronous(NORMAL)&_pragma=temp_store(MEMORY)&_pragma=cache_size(-16000)&_pragma=mmap_size(268435456)&_pragma=analysis_limit(400)"
+
+// sqliteReadOpenOptions 供独立只读连接池使用：启用 _query_only=1 在引擎层禁止任何写入。
+const sqliteReadOpenOptions = "?_texttotime=1&_pragma=busy_timeout(10000)&_pragma=temp_store(MEMORY)&_pragma=cache_size(-16000)&_pragma=mmap_size(268435456)&_query_only=1"
+
+// IsSQLiteBusyError 判断错误是否为 SQLite 锁冲突（SQLITE_BUSY=5 / SQLITE_LOCKED=6，含扩展错误码）。
+func IsSQLiteBusyError(err error) bool {
+	var sqliteErr interface{ Code() int }
+	if !errors.As(err, &sqliteErr) {
+		return false
+	}
+	switch sqliteErr.Code() & 0xff {
+	case 5, 6:
+		return true
+	default:
+		return false
+	}
+}
+
+func (s *Store) reader() *sqlx.DB {
+	if s.readDB != nil {
+		return s.readDB
+	}
+	return s.db
+}
 
 // schemaVersion 是当前二进制认识的库结构版本，迁移完成后写入 PRAGMA user_version。
 // 向前迁移是可加、幂等的，但没有版本闸门时，回滚镜像会让旧二进制打开新库并正常启动，
@@ -324,11 +354,12 @@ func Open(path string) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	// WAL 允许并发读者 + 单写者。保留 8 条连接，避免浏览器并发拉取一页媒体缩略图
-	// 与 API 请求时在后台写入期间排队；busy_timeout(5000) 在写锁冲突时等待而不是 SQLITE_BUSY。
-	db.SetMaxOpenConns(8)
-	db.SetMaxIdleConns(8)
-	db.SetConnMaxIdleTime(5 * time.Minute)
+	// SQLite 即使在 WAL 模式下也只允许单写者。写池固定为 1 条长驻连接，由 database/sql
+	// 以 FIFO 队列串行调度进程内所有写操作，彻底消除同进程多连接竞争写锁导致的 SQLITE_BUSY(5)；
+	// 并发读交给独立的 readDB 只读池（8 连接，query_only=1）。
+	db.SetMaxOpenConns(1)
+	db.SetMaxIdleConns(1)
+	db.SetConnMaxIdleTime(0)
 	if err := db.Ping(); err != nil {
 		_ = db.Close()
 		return nil, err
@@ -365,7 +396,31 @@ func Open(path string) (*Store, error) {
 		_ = db.Close()
 		return nil, err
 	}
-	// 启动时补齐新建索引的查询计划统计（仅分析缺少统计的表，开销极低）。
+	if isMemorySQLitePath(path) {
+		store.readDB = db
+	} else {
+		readDSN, err := sqliteReadDSN(path)
+		if err != nil {
+			_ = db.Close()
+			return nil, err
+		}
+		readDB, err := sqlx.Open("sqlite", readDSN)
+		if err != nil {
+			_ = db.Close()
+			return nil, err
+		}
+		// WAL 允许并发读者与单写者并行，8 条只读连接避免前端并发拉取缩略图/列表时排队。
+		readDB.SetMaxOpenConns(8)
+		readDB.SetMaxIdleConns(8)
+		readDB.SetConnMaxIdleTime(5 * time.Minute)
+		if err := readDB.Ping(); err != nil {
+			_ = readDB.Close()
+			_ = db.Close()
+			return nil, err
+		}
+		store.readDB = readDB
+	}
+	// 启动时补齐新建索引的查询计划统计（仅分析缺少统计的表，受 analysis_limit 约束）。
 	_, _ = db.Exec(`PRAGMA optimize`)
 	return store, nil
 }
@@ -421,12 +476,16 @@ func (s *Store) Optimize(ctx context.Context) error {
 }
 
 func (s *Store) Close() error {
-	// PRAGMA optimize 让 SQLite 按需要 ANALYZE 关键索引（幂等、开销很低）；它必须在
+	var readCloseErr error
+	if s.readDB != nil && s.readDB != s.db {
+		readCloseErr = s.readDB.Close()
+	}
+	// PRAGMA optimize 让 SQLite 按需要 ANALYZE 关键索引（受 analysis_limit 约束）；它必须在
 	// 关闭前执行。失败只记录日志，不影响 Close 的结果。
 	if _, err := s.db.ExecContext(context.Background(), `PRAGMA optimize`); err != nil {
 		log.Printf("storage: PRAGMA optimize: %v", err)
 	}
-	return s.db.Close()
+	return errors.Join(readCloseErr, s.db.Close())
 }
 
 // ensureWALMode 在启动时把库切到 WAL。journal_mode 是持久化的库属性，只需设置一次，
@@ -1645,7 +1704,7 @@ func (s *Store) GetStoredConfig(ctx context.Context) (config.AppConfig, error) {
 		return *s.cachedStored, nil
 	}
 	cfg := config.AppConfig{}
-	err := s.db.GetContext(ctx, &cfg, storedConfigQuery)
+	err := s.reader().GetContext(ctx, &cfg, storedConfigQuery)
 	if errors.Is(err, sql.ErrNoRows) {
 		cfg = s.guardStoredDownloadDir(config.Default())
 		s.cachedStored = &cfg
@@ -1882,7 +1941,7 @@ func (s *Store) DownloadRoots(ctx context.Context) ([]string, error) {
 
 	gen := s.downloadRootsGen.Load()
 	raw := []string{}
-	if err := s.db.SelectContext(ctx, &raw, `SELECT path FROM download_roots`); err != nil {
+	if err := s.reader().SelectContext(ctx, &raw, `SELECT path FROM download_roots`); err != nil {
 		return nil, err
 	}
 	roots := make([]string, 0, len(raw))
@@ -2225,7 +2284,7 @@ func hydrateJobs(jobs []Job) []Job {
 
 func (s *Store) GetJob(ctx context.Context, id int64) (Job, error) {
 	job := Job{}
-	err := s.db.GetContext(ctx, &job, `SELECT * FROM jobs WHERE id = ?`, id)
+	err := s.reader().GetContext(ctx, &job, `SELECT * FROM jobs WHERE id = ?`, id)
 	return hydrateJob(job), err
 }
 
@@ -2233,7 +2292,7 @@ func (s *Store) GetJob(ctx context.Context, id int64) (Job, error) {
 // 关注归档用它标识潜在重叠，默认只提示，不改变既有归档行为。
 func (s *Store) UserArchiveInputs(ctx context.Context) ([]string, error) {
 	var inputs []string
-	err := s.db.SelectContext(ctx, &inputs, `
+	err := s.reader().SelectContext(ctx, &inputs, `
 SELECT DISTINCT input FROM jobs
 WHERE kind = ? AND status IN (?, ?, ?, ?, ?)
 `, JobKindUser, JobPending, JobResolving, JobDownloading, JobCompleted, JobCompletedWithErrors)
@@ -2245,7 +2304,7 @@ func (s *Store) ListJobs(ctx context.Context, limit int) ([]Job, error) {
 		limit = 100
 	}
 	jobs := []Job{}
-	err := s.db.SelectContext(ctx, &jobs, `SELECT * FROM jobs ORDER BY created_at DESC, id DESC LIMIT ?`, limit)
+	err := s.reader().SelectContext(ctx, &jobs, `SELECT * FROM jobs ORDER BY created_at DESC, id DESC LIMIT ?`, limit)
 	return hydrateJobs(jobs), err
 }
 
@@ -2257,7 +2316,7 @@ func (s *Store) ListJobsPage(ctx context.Context, limit int, offset int) ([]Job,
 		offset = 0
 	}
 	jobs := []Job{}
-	err := s.db.SelectContext(ctx, &jobs, `
+	err := s.reader().SelectContext(ctx, &jobs, `
 SELECT * FROM jobs
 ORDER BY created_at DESC, id DESC
 LIMIT ? OFFSET ?`, limit, offset)
@@ -2294,7 +2353,7 @@ func (s *Store) ListJobsPageFiltered(ctx context.Context, limit int, page int, f
 	COALESCE(SUM(CASE WHEN status = '%s' THEN 1 ELSE 0 END), 0),
 	COALESCE(SUM(CASE WHEN status IN (%s) THEN 1 ELSE 0 END), 0)
 	FROM jobs WHERE `+countWhere, activeJobStatusesSQL, JobCompleted, failedJobStatusesSQL)
-		if err := s.db.QueryRowContext(ctx, countSQL, countArgs...).Scan(&result.Counts.All, &result.Counts.Active, &result.Counts.Completed, &result.Counts.Failed); err != nil {
+		if err := s.reader().QueryRowContext(ctx, countSQL, countArgs...).Scan(&result.Counts.All, &result.Counts.Active, &result.Counts.Completed, &result.Counts.Failed); err != nil {
 			return JobListPage{}, err
 		}
 	}
@@ -2316,7 +2375,7 @@ func (s *Store) ListJobsPageFiltered(ctx context.Context, limit int, page int, f
 	if offset >= result.Total {
 		return result, nil
 	}
-	if err := s.db.SelectContext(ctx, &result.Items, `
+	if err := s.reader().SelectContext(ctx, &result.Items, `
 SELECT * FROM jobs
 WHERE `+baseWhere+`
 ORDER BY created_at DESC, id DESC
@@ -2926,7 +2985,7 @@ RETURNING *`,
 
 func (s *Store) GetArchiveSchedule(ctx context.Context, id int64) (ArchiveSchedule, error) {
 	schedule := ArchiveSchedule{}
-	err := s.db.GetContext(ctx, &schedule, `SELECT * FROM archive_schedules WHERE id = ?`, id)
+	err := s.reader().GetContext(ctx, &schedule, `SELECT * FROM archive_schedules WHERE id = ?`, id)
 	if err != nil {
 		return ArchiveSchedule{}, err
 	}
@@ -2938,7 +2997,7 @@ func (s *Store) GetArchiveSchedule(ctx context.Context, id int64) (ArchiveSchedu
 
 func (s *Store) ListArchiveSchedules(ctx context.Context) ([]ArchiveSchedule, error) {
 	items := []ArchiveSchedule{}
-	if err := s.db.SelectContext(ctx, &items, `
+	if err := s.reader().SelectContext(ctx, &items, `
 SELECT * FROM archive_schedules
 ORDER BY enabled DESC, next_run_at ASC, updated_at DESC, id ASC`); err != nil {
 		return nil, err
@@ -2955,7 +3014,7 @@ func (s *Store) ListDueArchiveSchedules(ctx context.Context, now time.Time, limi
 		limit = 10
 	}
 	items := []ArchiveSchedule{}
-	if err := s.db.SelectContext(ctx, &items, `
+	if err := s.reader().SelectContext(ctx, &items, `
 SELECT * FROM archive_schedules
 WHERE enabled = 1 AND next_run_at <= ?
 ORDER BY next_run_at ASC, id ASC
@@ -3001,7 +3060,7 @@ func (s *Store) enrichArchiveScheduleRunStatuses(ctx context.Context, schedules 
 			return nil, err
 		}
 		var rows []scheduleJobRunSummary
-		if err := s.db.SelectContext(ctx, &rows, s.db.Rebind(query), args...); err != nil {
+		if err := s.reader().SelectContext(ctx, &rows, s.db.Rebind(query), args...); err != nil {
 			return nil, err
 		}
 		for _, row := range rows {
@@ -3107,7 +3166,7 @@ WHERE id IN (?) AND status IN (`+activeJobStatusesSQL+`)`, ids)
 		return false, err
 	}
 	var count int
-	err = s.db.GetContext(ctx, &count, s.db.Rebind(query), args...)
+	err = s.reader().GetContext(ctx, &count, s.db.Rebind(query), args...)
 	return count > 0, err
 }
 
@@ -3271,7 +3330,7 @@ func (s *Store) ListDownloads(ctx context.Context, limit int) ([]DownloadRecord,
 	if s.hasLegacyDownloadCreatedAt(ctx) {
 		query = `SELECT * FROM downloads ORDER BY COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ', created_at), created_at) DESC, created_at DESC, id DESC LIMIT ?`
 	}
-	err := s.db.SelectContext(ctx, &items, query, limit)
+	err := s.reader().SelectContext(ctx, &items, query, limit)
 	return items, err
 }
 
@@ -3328,7 +3387,7 @@ SELECT d.*, COALESCE(t.screen_name, '') AS user_screen_name, COALESCE(t.author_n
 FROM downloads d LEFT JOIN tweets t ON t.id = d.tweet_id
 ORDER BY COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ', d.created_at), d.created_at) DESC, d.created_at DESC, d.id DESC LIMIT ?`
 	}
-	err := s.db.SelectContext(ctx, &items, listQuery, limit+1)
+	err := s.reader().SelectContext(ctx, &items, listQuery, limit+1)
 	if err != nil {
 		return nil, false, err
 	}
@@ -3360,7 +3419,7 @@ ORDER BY COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ', d.created_at), d.created_at) DE
 	// 范围谓词直接命中 idx_downloads_file_path，避免 LIKE 通配符与全表扫描。
 	prefix, upper := pathPrefixRange(root)
 	var recordedPaths []string
-	if err := s.db.SelectContext(ctx, &recordedPaths, `SELECT file_path FROM downloads WHERE file_path >= ? AND file_path < ?`, prefix, upper); err != nil {
+	if err := s.reader().SelectContext(ctx, &recordedPaths, `SELECT file_path FROM downloads WHERE file_path >= ? AND file_path < ?`, prefix, upper); err != nil {
 		return nil, false, err
 	}
 	known := make(map[string]struct{}, len(recordedPaths))
@@ -3454,7 +3513,7 @@ func (s *Store) ListLibraryUsers(ctx context.Context) ([]LibraryUserSummary, err
 	generation := snap.gen
 
 	users := []User{}
-	if err := s.db.SelectContext(ctx, &users, `SELECT * FROM users ORDER BY updated_at ASC, id ASC`); err != nil {
+	if err := s.reader().SelectContext(ctx, &users, `SELECT * FROM users ORDER BY updated_at ASC, id ASC`); err != nil {
 		return nil, err
 	}
 	byScreenName := make(map[string]User, len(users))
@@ -3540,7 +3599,7 @@ func (s *Store) attributeLibraryUsers(ctx context.Context, items []DownloadRecor
 		Prefix     string `db:"prefix"` // 小写、正斜杠化的 "parent_dir/name/" 前缀
 	}
 	entities := []entityPrefix{}
-	err := s.db.SelectContext(ctx, &entities, `
+	err := s.reader().SelectContext(ctx, &entities, `
 SELECT COALESCE(u.screen_name, '') AS screen_name, COALESCE(u.name, '') AS user_name,
   REPLACE(ue.parent_dir, char(92), '/') || '/' || REPLACE(ue.name, char(92), '/') || '/' AS prefix
 FROM user_entities ue JOIN users u ON u.id = ue.user_id
@@ -3841,7 +3900,7 @@ func (s *Store) GetDownloadsByIDs(ctx context.Context, ids []int64) ([]DownloadR
 			args[i] = id
 		}
 		var rows []DownloadRecord
-		if err := s.db.SelectContext(ctx, &rows, `SELECT * FROM downloads WHERE id IN (`+sqlPlaceholders(len(chunk))+`)`, args...); err != nil {
+		if err := s.reader().SelectContext(ctx, &rows, `SELECT * FROM downloads WHERE id IN (`+sqlPlaceholders(len(chunk))+`)`, args...); err != nil {
 			return nil, err
 		}
 		for _, row := range rows {
@@ -3865,7 +3924,7 @@ func (s *Store) GetDownload(ctx context.Context, id int64) (*DownloadRecord, err
 		return nil, nil
 	}
 	var record DownloadRecord
-	if err := s.db.GetContext(ctx, &record, `SELECT * FROM downloads WHERE id = ?`, id); err != nil {
+	if err := s.reader().GetContext(ctx, &record, `SELECT * FROM downloads WHERE id = ?`, id); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, nil
 		}
@@ -3901,7 +3960,7 @@ func (s *Store) JobFiles(ctx context.Context, jobID int64) ([]DownloadRecord, []
 	}
 	// 两个明细分支各自限流，而不是给整条 UNION ALL 加一个 LIMIT：后者在下载记录超额时
 	// 会把 failed_media 整段挤掉（排序键 sort_order 让 downloads 永远排在 failed 之前）。
-	err := s.db.SelectContext(ctx, &rows, `
+	err := s.reader().SelectContext(ctx, &rows, `
 SELECT * FROM (
 	SELECT * FROM (
 		SELECT 1 AS sort_order, 'download' AS record_kind, id, job_id,
@@ -3992,7 +4051,7 @@ ORDER BY `+orderBy, jobIDs)
 		return nil, err
 	}
 	items := []DownloadRecord{}
-	err = s.db.SelectContext(ctx, &items, s.db.Rebind(query), args...)
+	err = s.reader().SelectContext(ctx, &items, s.db.Rebind(query), args...)
 	return items, err
 }
 
@@ -4025,7 +4084,7 @@ func getDownloadByTweetMediaTx(ctx context.Context, getter sqlxContextGetter, tw
 }
 
 func (s *Store) GetDownloadByTweetMedia(ctx context.Context, tweetID string, mediaURL string) (*DownloadRecord, error) {
-	return getDownloadByTweetMediaTx(ctx, s.db, tweetID, mediaURL)
+	return getDownloadByTweetMediaTx(ctx, s.reader(), tweetID, mediaURL)
 }
 
 // MaxMediaCopyLookup 是单页上限；调用方可继续翻页查找仍存在的副本。
@@ -4057,7 +4116,7 @@ func (s *Store) FindDownloadsByMediaKeyPage(ctx context.Context, mediaKey string
 		offset = 0
 	}
 	items := []DownloadRecord{}
-	err := s.db.SelectContext(ctx, &items, `
+	err := s.reader().SelectContext(ctx, &items, `
 SELECT * FROM downloads
 WHERE id IN (
 	SELECT MIN(id) FROM downloads
@@ -4085,7 +4144,7 @@ func (s *Store) FindDownloadsByContentHashPage(ctx context.Context, contentHash 
 		offset = 0
 	}
 	items := []DownloadRecord{}
-	err := s.db.SelectContext(ctx, &items, `
+	err := s.reader().SelectContext(ctx, &items, `
 SELECT * FROM downloads
 WHERE id IN (
 	SELECT MIN(id) FROM downloads
@@ -4136,7 +4195,7 @@ func (s *Store) GetMediaDownloadState(ctx context.Context, tweetID string, media
 	if tweetID == "" {
 		query, args = mediaDownloadStateByMediaURLQuery, []any{mediaURL}
 	}
-	err := s.db.GetContext(ctx, &row, query, args...)
+	err := s.reader().GetContext(ctx, &row, query, args...)
 	if err != nil {
 		return nil, false, err
 	}
@@ -4177,7 +4236,7 @@ VALUES (?, ?, ?, ?)`, failed.JobID, failed.MediaURL, failed.Error, now)
 // 用于 unavailable_media 的两次确认逻辑：只有之前已经观察到过失败才标记为永久不可用。
 func (s *Store) HasFailedMediaForURL(ctx context.Context, mediaURL string) (bool, error) {
 	var exists bool
-	err := s.db.GetContext(ctx, &exists, `SELECT EXISTS(SELECT 1 FROM failed_media WHERE media_url = ?)`, mediaURL)
+	err := s.reader().GetContext(ctx, &exists, `SELECT EXISTS(SELECT 1 FROM failed_media WHERE media_url = ?)`, mediaURL)
 	return exists, err
 }
 
@@ -4185,7 +4244,7 @@ func (s *Store) HasFailedMediaForURL(ctx context.Context, mediaURL string) (bool
 // （HTTP 404 / 410 或 403 DMCA），用于区分瞬态网络抖动与真实的永久不可用二次确认。
 func (s *Store) HasPermanentFailedMediaForURL(ctx context.Context, mediaURL string) (bool, error) {
 	var errs []string
-	if err := s.db.SelectContext(ctx, &errs, `SELECT error FROM failed_media WHERE media_url = ?`, mediaURL); err != nil {
+	if err := s.reader().SelectContext(ctx, &errs, `SELECT error FROM failed_media WHERE media_url = ?`, mediaURL); err != nil {
 		return false, err
 	}
 	for _, errMsg := range errs {
@@ -4203,7 +4262,7 @@ func (s *Store) ListFailedMedia(ctx context.Context, limit int) ([]FailedMedia, 
 		limit = 100
 	}
 	items := []FailedMedia{}
-	err := s.db.SelectContext(ctx, &items, `SELECT * FROM failed_media ORDER BY created_at DESC, id DESC LIMIT ?`, limit)
+	err := s.reader().SelectContext(ctx, &items, `SELECT * FROM failed_media ORDER BY created_at DESC, id DESC LIMIT ?`, limit)
 	return items, err
 }
 
@@ -4219,13 +4278,13 @@ ORDER BY job_id DESC, created_at DESC, id DESC`, jobIDs)
 		return nil, err
 	}
 	items := []FailedMedia{}
-	err = s.db.SelectContext(ctx, &items, s.db.Rebind(query), args...)
+	err = s.reader().SelectContext(ctx, &items, s.db.Rebind(query), args...)
 	return items, err
 }
 
 func (s *Store) RecentAutomaticMediaRetryErrors(ctx context.Context, mediaURL string, since time.Time, limit int) ([]string, error) {
 	var messages []string
-	err := s.db.SelectContext(ctx, &messages, `
+	err := s.reader().SelectContext(ctx, &messages, `
 SELECT f.error FROM failed_media f JOIN jobs j ON j.id = f.job_id
 WHERE f.media_url = ? AND f.created_at >= ? AND j.kind = ? AND j.input = ?
 ORDER BY f.id DESC LIMIT ?`, mediaURL, since.UTC(), JobKindFailedRetry, AutomaticFailedRetryInput, limit)
@@ -4239,7 +4298,7 @@ func (s *Store) DeleteUnavailableMediaIfReason(ctx context.Context, mediaURL, re
 
 func (s *Store) GetUnavailableMedia(ctx context.Context, mediaURL string) (*UnavailableMedia, error) {
 	item := UnavailableMedia{}
-	err := s.db.GetContext(ctx, &item, `SELECT * FROM unavailable_media WHERE media_url = ?`, mediaURL)
+	err := s.reader().GetContext(ctx, &item, `SELECT * FROM unavailable_media WHERE media_url = ?`, mediaURL)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -4296,7 +4355,7 @@ RETURNING *`,
 
 func (s *Store) GetUser(ctx context.Context, id string) (User, error) {
 	user := User{}
-	err := s.db.GetContext(ctx, &user, `SELECT * FROM users WHERE id = ?`, id)
+	err := s.reader().GetContext(ctx, &user, `SELECT * FROM users WHERE id = ?`, id)
 	return user, err
 }
 
@@ -4306,7 +4365,7 @@ func (s *Store) LocateUserEntity(ctx context.Context, userID string, parentDir s
 		return nil, err
 	}
 	entity := UserEntity{}
-	err = s.db.GetContext(ctx, &entity, `SELECT * FROM user_entities WHERE user_id = ? AND parent_dir = ?`, userID, parentDir)
+	err = s.reader().GetContext(ctx, &entity, `SELECT * FROM user_entities WHERE user_id = ? AND parent_dir = ?`, userID, parentDir)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -4322,7 +4381,7 @@ func (s *Store) UserEntityDirectoryShared(ctx context.Context, userID, parentDir
 		return false, err
 	}
 	var shared bool
-	err = s.db.GetContext(ctx, &shared, `SELECT EXISTS (
+	err = s.reader().GetContext(ctx, &shared, `SELECT EXISTS (
 		SELECT 1 FROM user_entities WHERE parent_dir = ? AND name = ? COLLATE NOCASE AND user_id <> ?
 	)`, parentDir, name, userID)
 	return shared, err
@@ -4363,7 +4422,7 @@ WHERE parent_dir = ? AND user_id IN (?)`, parentDir, uniqueIDs[start:end])
 			return nil, err
 		}
 		items := []UserEntity{}
-		if err := s.db.SelectContext(ctx, &items, s.db.Rebind(query), args...); err != nil {
+		if err := s.reader().SelectContext(ctx, &items, s.db.Rebind(query), args...); err != nil {
 			return nil, err
 		}
 		for _, entity := range items {
@@ -4409,7 +4468,7 @@ GROUP BY user_id`, uniqueIDs[start:end])
 			return nil, err
 		}
 		items := []row{}
-		if err := s.db.SelectContext(ctx, &items, s.db.Rebind(query), args...); err != nil {
+		if err := s.reader().SelectContext(ctx, &items, s.db.Rebind(query), args...); err != nil {
 			return nil, err
 		}
 		for _, item := range items {
@@ -4443,7 +4502,7 @@ RETURNING *`, userID, name, parentDir, now)
 
 func (s *Store) GetUserEntity(ctx context.Context, id int64) (UserEntity, error) {
 	entity := UserEntity{}
-	err := s.db.GetContext(ctx, &entity, `SELECT * FROM user_entities WHERE id = ?`, id)
+	err := s.reader().GetContext(ctx, &entity, `SELECT * FROM user_entities WHERE id = ?`, id)
 	return entity, err
 }
 
@@ -4491,7 +4550,7 @@ RETURNING *`,
 
 func (s *Store) GetList(ctx context.Context, id string) (List, error) {
 	list := List{}
-	err := s.db.GetContext(ctx, &list, `SELECT * FROM twitter_lists WHERE id = ?`, id)
+	err := s.reader().GetContext(ctx, &list, `SELECT * FROM twitter_lists WHERE id = ?`, id)
 	return list, err
 }
 
@@ -4501,7 +4560,7 @@ func (s *Store) LocateListEntity(ctx context.Context, listID string, parentDir s
 		return nil, err
 	}
 	entity := ListEntity{}
-	err = s.db.GetContext(ctx, &entity, `SELECT * FROM list_entities WHERE list_id = ? AND parent_dir = ?`, listID, parentDir)
+	err = s.reader().GetContext(ctx, &entity, `SELECT * FROM list_entities WHERE list_id = ? AND parent_dir = ?`, listID, parentDir)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -4530,7 +4589,7 @@ RETURNING *`, listID, name, parentDir, now)
 
 func (s *Store) GetListEntity(ctx context.Context, id int64) (ListEntity, error) {
 	entity := ListEntity{}
-	err := s.db.GetContext(ctx, &entity, `SELECT * FROM list_entities WHERE id = ?`, id)
+	err := s.reader().GetContext(ctx, &entity, `SELECT * FROM list_entities WHERE id = ?`, id)
 	return entity, err
 }
 
@@ -4553,13 +4612,13 @@ RETURNING *`,
 
 func (s *Store) GetUserLinks(ctx context.Context, userID string) ([]UserLink, error) {
 	items := []UserLink{}
-	err := s.db.SelectContext(ctx, &items, `SELECT * FROM user_links WHERE user_id = ?`, userID)
+	err := s.reader().SelectContext(ctx, &items, `SELECT * FROM user_links WHERE user_id = ?`, userID)
 	return items, err
 }
 
 func (s *Store) GetUserLinkTargets(ctx context.Context, userID string) ([]UserLinkTarget, error) {
 	items := []UserLinkTarget{}
-	err := s.db.SelectContext(ctx, &items, `
+	err := s.reader().SelectContext(ctx, &items, `
 SELECT
 	ul.id, ul.user_id, ul.name, ul.list_entity_id, ul.updated_at,
 	le.list_id AS list_id,
@@ -4585,7 +4644,7 @@ func (s *Store) HasDownload(ctx context.Context, tweetID string, mediaURL string
 	if tweetID == "" {
 		query, args = hasDownloadByMediaURLQuery, []any{mediaURL}
 	}
-	err := s.db.GetContext(ctx, &count, query, args...)
+	err := s.reader().GetContext(ctx, &count, query, args...)
 	return count > 0, err
 }
 
@@ -4775,11 +4834,11 @@ func (s *Store) ListFailedTweetsForRetry(ctx context.Context, limit int, force b
 	}
 	items := []FailedTweet{}
 	if force {
-		err := s.db.SelectContext(ctx, &items, `SELECT * FROM failed_tweets ORDER BY COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ', updated_at), updated_at) ASC, updated_at ASC, id ASC LIMIT ?`, limit)
+		err := s.reader().SelectContext(ctx, &items, `SELECT * FROM failed_tweets ORDER BY COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ', updated_at), updated_at) ASC, updated_at ASC, id ASC LIMIT ?`, limit)
 		return items, err
 	}
 	now := time.Now().UTC()
-	err := s.db.SelectContext(ctx, &items, `SELECT * FROM failed_tweets WHERE (next_retry_at IS NULL OR next_retry_at <= ?) ORDER BY COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ', updated_at), updated_at) ASC, updated_at ASC, id ASC LIMIT ?`, now, limit)
+	err := s.reader().SelectContext(ctx, &items, `SELECT * FROM failed_tweets WHERE (next_retry_at IS NULL OR next_retry_at <= ?) ORDER BY COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ', updated_at), updated_at) ASC, updated_at ASC, id ASC LIMIT ?`, now, limit)
 	return items, err
 }
 
@@ -4788,12 +4847,12 @@ func (s *Store) ListFailedTweetsRetryRange(ctx context.Context, limit int, after
 		limit = 200
 	}
 	if upperID == 0 {
-		if err := s.db.GetContext(ctx, &upperID, `SELECT COALESCE(MAX(id), 0) FROM failed_tweets`); err != nil {
+		if err := s.reader().GetContext(ctx, &upperID, `SELECT COALESCE(MAX(id), 0) FROM failed_tweets`); err != nil {
 			return nil, 0, err
 		}
 	}
 	items := []FailedTweet{}
-	err := s.db.SelectContext(ctx, &items, `SELECT * FROM failed_tweets WHERE id > ? AND id <= ? ORDER BY id LIMIT ?`, afterID, upperID, limit)
+	err := s.reader().SelectContext(ctx, &items, `SELECT * FROM failed_tweets WHERE id > ? AND id <= ? ORDER BY id LIMIT ?`, afterID, upperID, limit)
 	return items, upperID, err
 }
 
@@ -4817,7 +4876,7 @@ func (s *Store) ListFailedTweetViewsPage(ctx context.Context, limit int, offset 
 	rows := []FailedTweetView{}
 	// 先在子查询中完成 failed_tweets 的排序与分页，再对当前页做三表 LEFT JOIN，
 	// 避免失败表较大时为非当前页行做多余连接；总数直接取触发器维护的物化计数器。
-	err := s.db.SelectContext(ctx, &rows, `
+	err := s.reader().SelectContext(ctx, &rows, `
 SELECT
 	ft.id, ft.job_id, ft.entity_id, ft.tweet_id, ft.error, ft.created_at, ft.updated_at,
 	COALESCE(j.title, '') AS job_title,
@@ -4856,7 +4915,7 @@ func (s *Store) CountFailedTweets(ctx context.Context) (int, error) {
 
 func (s *Store) CountFailedTweetsForJob(ctx context.Context, jobID int64) (int, error) {
 	var count int
-	err := s.db.GetContext(ctx, &count, `SELECT COUNT(*) FROM failed_tweets WHERE job_id = ?`, jobID)
+	err := s.reader().GetContext(ctx, &count, `SELECT COUNT(*) FROM failed_tweets WHERE job_id = ?`, jobID)
 	return count, err
 }
 

@@ -103,7 +103,7 @@ VALUES (?, ?, ?, ?, ?, ?) RETURNING *`,
 // ListAPITokens 列出所有个人 API Token（不含明文与哈希）。
 func (s *Store) ListAPITokens(ctx context.Context) ([]APIToken, error) {
 	rows := []APIToken{}
-	if err := s.db.SelectContext(ctx, &rows, `SELECT * FROM api_tokens ORDER BY id DESC`); err != nil {
+	if err := s.reader().SelectContext(ctx, &rows, `SELECT * FROM api_tokens ORDER BY id DESC`); err != nil {
 		return nil, err
 	}
 	for i := range rows {
@@ -130,7 +130,7 @@ func (s *Store) ValidateAPIToken(ctx context.Context, raw string, now time.Time,
 		return false, nil
 	}
 	var token APIToken
-	err := s.db.GetContext(ctx, &token, `SELECT * FROM api_tokens WHERE token_hash = ?`, hashAPIToken(raw))
+	err := s.reader().GetContext(ctx, &token, `SELECT * FROM api_tokens WHERE token_hash = ?`, hashAPIToken(raw))
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}

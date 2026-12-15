@@ -199,13 +199,13 @@ ON CONFLICT(job_id) DO NOTHING`, jobID, DedupScanRunning, DedupPhaseListing, str
 
 func (s *Store) GetDedupScan(ctx context.Context, jobID int64) (DedupScan, error) {
 	var scan DedupScan
-	err := s.db.GetContext(ctx, &scan, `SELECT * FROM media_dedup_scans WHERE job_id=?`, jobID)
+	err := s.reader().GetContext(ctx, &scan, `SELECT * FROM media_dedup_scans WHERE job_id=?`, jobID)
 	return scan, err
 }
 
 func (s *Store) LatestDedupScan(ctx context.Context) (*DedupScan, error) {
 	var scan DedupScan
-	err := s.db.GetContext(ctx, &scan, `SELECT * FROM media_dedup_scans ORDER BY started_at DESC, job_id DESC LIMIT 1`)
+	err := s.reader().GetContext(ctx, &scan, `SELECT * FROM media_dedup_scans ORDER BY started_at DESC, job_id DESC LIMIT 1`)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -267,13 +267,13 @@ SELECT size FROM media_dedup_candidates WHERE job_id=? GROUP BY size HAVING COUN
 
 func (s *Store) ListDedupCandidates(ctx context.Context, jobID int64) ([]DedupCandidate, error) {
 	items := []DedupCandidate{}
-	err := s.db.SelectContext(ctx, &items, `SELECT path,size,mod_ns,hash FROM media_dedup_candidates WHERE job_id=? ORDER BY path`, jobID)
+	err := s.reader().SelectContext(ctx, &items, `SELECT path,size,mod_ns,hash FROM media_dedup_candidates WHERE job_id=? ORDER BY path`, jobID)
 	return items, err
 }
 
 func (s *Store) CountDedupCandidates(ctx context.Context, jobID int64) (int, error) {
 	var count int
-	err := s.db.GetContext(ctx, &count, `SELECT COUNT(*) FROM media_dedup_candidates WHERE job_id=?`, jobID)
+	err := s.reader().GetContext(ctx, &count, `SELECT COUNT(*) FROM media_dedup_candidates WHERE job_id=?`, jobID)
 	return count, err
 }
 
@@ -282,7 +282,7 @@ func (s *Store) ListUnhashedDedupCandidates(ctx context.Context, jobID int64, li
 		limit = 200
 	}
 	items := []DedupCandidate{}
-	err := s.db.SelectContext(ctx, &items, `SELECT path,size,mod_ns,hash FROM media_dedup_candidates WHERE job_id=? AND hash='' ORDER BY size DESC,path LIMIT ?`, jobID, limit)
+	err := s.reader().SelectContext(ctx, &items, `SELECT path,size,mod_ns,hash FROM media_dedup_candidates WHERE job_id=? AND hash='' ORDER BY size DESC,path LIMIT ?`, jobID, limit)
 	return items, err
 }
 
@@ -315,7 +315,7 @@ func (s *Store) DeleteDedupCandidate(ctx context.Context, jobID int64, path stri
 
 func (s *Store) ListDedupHashGroups(ctx context.Context, jobID int64) ([]DedupCandidate, error) {
 	items := []DedupCandidate{}
-	err := s.db.SelectContext(ctx, &items, `
+	err := s.reader().SelectContext(ctx, &items, `
 SELECT MIN(path) AS path,size,COUNT(*) AS mod_ns,hash FROM media_dedup_candidates
 WHERE job_id=? AND hash<>'' GROUP BY hash,size HAVING COUNT(*)>1 ORDER BY size DESC,hash`, jobID)
 	return items, err
@@ -323,7 +323,7 @@ WHERE job_id=? AND hash<>'' GROUP BY hash,size HAVING COUNT(*)>1 ORDER BY size D
 
 func (s *Store) DedupCandidatesByHash(ctx context.Context, jobID int64, hash string) ([]DedupCandidate, error) {
 	items := []DedupCandidate{}
-	err := s.db.SelectContext(ctx, &items, `SELECT path,size,mod_ns,hash FROM media_dedup_candidates WHERE job_id=? AND hash=? ORDER BY path`, jobID, hash)
+	err := s.reader().SelectContext(ctx, &items, `SELECT path,size,mod_ns,hash FROM media_dedup_candidates WHERE job_id=? AND hash=? ORDER BY path`, jobID, hash)
 	return items, err
 }
 
@@ -335,7 +335,7 @@ func (s *Store) ClearDedupCandidates(ctx context.Context, jobID int64) error {
 // GetDedupFileHash 读取哈希缓存。调用方必须同时核对 size/mod_ns；任一变化都视为缓存失效。
 func (s *Store) GetDedupFileHash(ctx context.Context, path string) (DedupCandidate, bool, error) {
 	var item DedupCandidate
-	err := s.db.GetContext(ctx, &item, `SELECT path,size,mod_ns,hash FROM media_file_hashes WHERE path=?`, path)
+	err := s.reader().GetContext(ctx, &item, `SELECT path,size,mod_ns,hash FROM media_file_hashes WHERE path=?`, path)
 	if errors.Is(err, sql.ErrNoRows) {
 		return DedupCandidate{}, false, nil
 	}
@@ -357,7 +357,7 @@ func (s *Store) GetDedupFileHashes(ctx context.Context, paths []string) (map[str
 			args[i] = p
 		}
 		var rows []DedupCandidate
-		if err := s.db.SelectContext(ctx, &rows, `SELECT path,size,mod_ns,hash FROM media_file_hashes WHERE path IN (`+dedupPlaceholders(len(chunk))+`)`, args...); err != nil {
+		if err := s.reader().SelectContext(ctx, &rows, `SELECT path,size,mod_ns,hash FROM media_file_hashes WHERE path IN (`+dedupPlaceholders(len(chunk))+`)`, args...); err != nil {
 			return nil, err
 		}
 		for _, row := range rows {
@@ -484,11 +484,11 @@ func (s *Store) ListDedupGroups(ctx context.Context, jobID int64, openOnly bool,
 		where += ` AND status IN ('pending','planned')`
 	}
 	var total int
-	if err := s.db.GetContext(ctx, &total, `SELECT COUNT(*) FROM media_dedup_groups WHERE `+where, jobID); err != nil {
+	if err := s.reader().GetContext(ctx, &total, `SELECT COUNT(*) FROM media_dedup_groups WHERE `+where, jobID); err != nil {
 		return nil, 0, err
 	}
 	groups := []DedupGroup{}
-	if err := s.db.SelectContext(ctx, &groups, `SELECT * FROM media_dedup_groups WHERE `+where+` ORDER BY reclaimable_bytes DESC,size DESC,id ASC LIMIT ? OFFSET ?`, jobID, limit, offset); err != nil {
+	if err := s.reader().SelectContext(ctx, &groups, `SELECT * FROM media_dedup_groups WHERE `+where+` ORDER BY reclaimable_bytes DESC,size DESC,id ASC LIMIT ? OFFSET ?`, jobID, limit, offset); err != nil {
 		return nil, 0, err
 	}
 	if err := s.loadDedupFiles(ctx, groups); err != nil {
@@ -504,7 +504,7 @@ func (s *Store) DedupGroupCounts(ctx context.Context, jobID int64) (map[string]i
 		Count  int    `db:"count"`
 	}
 	rows := []row{}
-	if err := s.db.SelectContext(ctx, &rows, `SELECT status,COUNT(*) AS count FROM media_dedup_groups WHERE job_id=? GROUP BY status`, jobID); err != nil {
+	if err := s.reader().SelectContext(ctx, &rows, `SELECT status,COUNT(*) AS count FROM media_dedup_groups WHERE job_id=? GROUP BY status`, jobID); err != nil {
 		return nil, err
 	}
 	counts := map[string]int{}
@@ -514,7 +514,15 @@ func (s *Store) DedupGroupCounts(ctx context.Context, jobID int64) (map[string]i
 	return counts, nil
 }
 
+type sqlxContextSelector interface {
+	SelectContext(ctx context.Context, dest any, query string, args ...any) error
+}
+
 func (s *Store) loadDedupFiles(ctx context.Context, groups []DedupGroup) error {
+	return loadDedupFilesWith(ctx, s.reader(), groups)
+}
+
+func loadDedupFilesWith(ctx context.Context, q sqlxContextSelector, groups []DedupGroup) error {
 	if len(groups) == 0 {
 		return nil
 	}
@@ -526,7 +534,7 @@ func (s *Store) loadDedupFiles(ctx context.Context, groups []DedupGroup) error {
 		byID[groups[i].ID] = &groups[i]
 	}
 	files := []DedupFile{}
-	if err := s.db.SelectContext(ctx, &files, `SELECT * FROM media_dedup_files WHERE group_id IN (`+dedupPlaceholders(len(ids))+`) ORDER BY id`, ids...); err != nil {
+	if err := q.SelectContext(ctx, &files, `SELECT * FROM media_dedup_files WHERE group_id IN (`+dedupPlaceholders(len(ids))+`) ORDER BY id`, ids...); err != nil {
 		return err
 	}
 	for _, file := range files {
@@ -540,7 +548,7 @@ func (s *Store) loadDedupFiles(ctx context.Context, groups []DedupGroup) error {
 // PlannedDedupGroups 返回清理任务要处理的分组快照。
 func (s *Store) PlannedDedupGroups(ctx context.Context, jobID int64) ([]DedupGroup, error) {
 	groups := []DedupGroup{}
-	if err := s.db.SelectContext(ctx, &groups, `SELECT * FROM media_dedup_groups WHERE job_id=? AND status=? ORDER BY reclaimable_bytes DESC,id ASC`, jobID, DedupGroupPlanned); err != nil {
+	if err := s.reader().SelectContext(ctx, &groups, `SELECT * FROM media_dedup_groups WHERE job_id=? AND status=? ORDER BY reclaimable_bytes DESC,id ASC`, jobID, DedupGroupPlanned); err != nil {
 		return nil, err
 	}
 	if err := s.loadDedupFiles(ctx, groups); err != nil {
@@ -633,7 +641,7 @@ func (s *Store) PlanDedupCleanup(ctx context.Context, jobID int64, groupIDs []in
 	if err := tx.SelectContext(ctx, &groups, query, args...); err != nil {
 		return 0, 0, err
 	}
-	if err := s.loadDedupFiles(ctx, groups); err != nil {
+	if err := loadDedupFilesWith(ctx, tx, groups); err != nil {
 		return 0, 0, err
 	}
 	planned, bytes := 0, int64(0)
@@ -821,7 +829,7 @@ func (s *Store) DedupDownloadRefs(ctx context.Context, paths []string) ([]DedupD
 			args[i] = path
 		}
 		rows := []DedupDownloadRef{}
-		if err := s.db.SelectContext(ctx, &rows, `
+		if err := s.reader().SelectContext(ctx, &rows, `
 SELECT d.id AS id,d.tweet_id AS tweet_id,d.file_path AS file_path,COALESCE(t.screen_name,'') AS username
 FROM downloads d LEFT JOIN tweets t ON t.id=d.tweet_id
 WHERE d.file_path IN (`+dedupPlaceholders(len(chunk))+`) ORDER BY d.id`, args...); err != nil {
@@ -855,7 +863,7 @@ func (s *Store) LocalAssets(ctx context.Context) ([]LocalAsset, error) {
 		Document string `db:"document"`
 	}
 	rows := []versionRow{}
-	if err := s.db.SelectContext(ctx, &rows, `SELECT version,document FROM storage_versions ORDER BY version`); err != nil {
+	if err := s.reader().SelectContext(ctx, &rows, `SELECT version,document FROM storage_versions ORDER BY version`); err != nil {
 		return nil, err
 	}
 	documents := make(map[int64]config.StorageDocument, len(rows))
@@ -868,7 +876,7 @@ func (s *Store) LocalAssets(ctx context.Context) ([]LocalAsset, error) {
 		documents[row.Version] = document
 	}
 	assets := []Asset{}
-	if err := s.db.SelectContext(ctx, &assets, `SELECT * FROM assets ORDER BY created_at,id`); err != nil {
+	if err := s.reader().SelectContext(ctx, &assets, `SELECT * FROM assets ORDER BY created_at,id`); err != nil {
 		return nil, err
 	}
 	result := make([]LocalAsset, 0, len(assets))
@@ -897,7 +905,7 @@ func (s *Store) AllStorageTargetRoots(ctx context.Context) ([]string, error) {
 		Document string `db:"document"`
 	}
 	rows := []versionRow{}
-	if err := s.db.SelectContext(ctx, &rows, `SELECT document FROM storage_versions ORDER BY version`); err != nil {
+	if err := s.reader().SelectContext(ctx, &rows, `SELECT document FROM storage_versions ORDER BY version`); err != nil {
 		return nil, err
 	}
 	var roots []string

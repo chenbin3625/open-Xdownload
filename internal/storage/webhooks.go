@@ -139,7 +139,7 @@ CREATE TABLE IF NOT EXISTS webhooks (
 
 func (s *Store) ListWebhooks(ctx context.Context) ([]Webhook, error) {
 	items := []Webhook{}
-	if err := s.db.SelectContext(ctx, &items, `SELECT * FROM webhooks ORDER BY id ASC`); err != nil {
+	if err := s.reader().SelectContext(ctx, &items, `SELECT * FROM webhooks ORDER BY id ASC`); err != nil {
 		return nil, err
 	}
 	for i := range items {
@@ -150,7 +150,7 @@ func (s *Store) ListWebhooks(ctx context.Context) ([]Webhook, error) {
 
 func (s *Store) GetWebhook(ctx context.Context, id int64) (Webhook, error) {
 	var item Webhook
-	err := s.db.GetContext(ctx, &item, `SELECT * FROM webhooks WHERE id = ?`, id)
+	err := s.reader().GetContext(ctx, &item, `SELECT * FROM webhooks WHERE id = ?`, id)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Webhook{}, ErrNotFound("通知通道不存在", err)
 	}

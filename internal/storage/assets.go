@@ -75,7 +75,7 @@ func (s *Store) GetStorageDocument(ctx context.Context) (config.StorageDocument,
 		Version  int64  `db:"version"`
 		Document string `db:"document"`
 	}
-	err := s.db.GetContext(ctx, &row, `SELECT version,document FROM storage_versions ORDER BY version DESC LIMIT 1`)
+	err := s.reader().GetContext(ctx, &row, `SELECT version,document FROM storage_versions ORDER BY version DESC LIMIT 1`)
 	if errors.Is(err, sql.ErrNoRows) {
 		cfg, err := s.GetConfig(ctx)
 		return config.DefaultStorage(cfg.DownloadDir), err
@@ -112,7 +112,7 @@ func (s *Store) GetStorageVersion(ctx context.Context, version int64) (config.St
 	s.storageVerMu.RUnlock()
 
 	var raw string
-	if err := s.db.GetContext(ctx, &raw, `SELECT document FROM storage_versions WHERE version=?`, version); err != nil {
+	if err := s.reader().GetContext(ctx, &raw, `SELECT document FROM storage_versions WHERE version=?`, version); err != nil {
 		return config.StorageDocument{}, err
 	}
 	var d config.StorageDocument
@@ -213,7 +213,7 @@ func (s *Store) SaveStorageDocument(ctx context.Context, next config.StorageDocu
 // The first execution fixes the strategy. Recovery of the same job reuses it.
 func (s *Store) FreezeJobStorage(ctx context.Context, jobID int64) (config.StorageDocument, error) {
 	var version int64
-	err := s.db.GetContext(ctx, &version, `SELECT policy_version FROM job_storage WHERE job_id=?`, jobID)
+	err := s.reader().GetContext(ctx, &version, `SELECT policy_version FROM job_storage WHERE job_id=?`, jobID)
 	if err == nil {
 		return s.GetStorageVersion(ctx, version)
 	}
@@ -240,7 +240,7 @@ func (s *Store) FreezeJobStorage(ctx context.Context, jobID int64) (config.Stora
 	if _, err := s.db.ExecContext(ctx, `INSERT INTO job_storage VALUES(?,?) ON CONFLICT(job_id) DO NOTHING`, jobID, d.Version); err != nil {
 		return d, err
 	}
-	if err := s.db.GetContext(ctx, &version, `SELECT policy_version FROM job_storage WHERE job_id=?`, jobID); err != nil {
+	if err := s.reader().GetContext(ctx, &version, `SELECT policy_version FROM job_storage WHERE job_id=?`, jobID); err != nil {
 		return d, err
 	}
 	return s.GetStorageVersion(ctx, version)
@@ -362,12 +362,12 @@ func (s *Store) RecordDownloadedAsset(ctx context.Context, in RecordDownloadedAs
 }
 func (s *Store) GetAsset(ctx context.Context, id string) (Asset, error) {
 	var a Asset
-	err := s.db.GetContext(ctx, &a, `SELECT * FROM assets WHERE id=?`, id)
+	err := s.reader().GetContext(ctx, &a, `SELECT * FROM assets WHERE id=?`, id)
 	return a, err
 }
 func (s *Store) FindAssetHash(ctx context.Context, hash string, kind config.AssetKind, target config.StorageTarget, policyVersion int64) (*Asset, error) {
 	var a Asset
-	err := s.db.GetContext(ctx, &a, `SELECT * FROM assets WHERE content_hash=? AND kind=? AND target_id=? AND target_version=?
+	err := s.reader().GetContext(ctx, &a, `SELECT * FROM assets WHERE content_hash=? AND kind=? AND target_id=? AND target_version=?
 ORDER BY (policy_version = ?) DESC, COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ', created_at), created_at) ASC, created_at ASC, id ASC LIMIT 1`,
 		hash, kind, target.ID, target.Version, policyVersion)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -380,12 +380,12 @@ ORDER BY (policy_version = ?) DESC, COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ', crea
 // 下载路径用它避免"同一个媒体在不同策略版本下各存一份"。
 func (s *Store) FindAssetsByHash(ctx context.Context, hash string, kind config.AssetKind) ([]Asset, error) {
 	items := []Asset{}
-	err := s.db.SelectContext(ctx, &items, `SELECT * FROM assets WHERE content_hash=? AND kind=? ORDER BY created_at ASC, id ASC LIMIT 32`, hash, kind)
+	err := s.reader().SelectContext(ctx, &items, `SELECT * FROM assets WHERE content_hash=? AND kind=? ORDER BY created_at ASC, id ASC LIMIT 32`, hash, kind)
 	return items, err
 }
 func (s *Store) GetMediaAsset(ctx context.Context, key string, kind config.AssetKind) (*Asset, error) {
 	var a Asset
-	err := s.db.GetContext(ctx, &a, `SELECT a.* FROM assets a JOIN media_assets m ON m.asset_id=a.id WHERE m.media_key=? AND m.kind=? AND m.status='ready'`, key, kind)
+	err := s.reader().GetContext(ctx, &a, `SELECT a.* FROM assets a JOIN media_assets m ON m.asset_id=a.id WHERE m.media_key=? AND m.kind=? AND m.status='ready'`, key, kind)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -402,7 +402,7 @@ func (s *Store) LinkDownloadAsset(ctx context.Context, downloadID int64, kind co
 	return err
 }
 func (s *Store) DownloadAssets(ctx context.Context, id int64) (map[config.AssetKind]string, error) {
-	rows, err := s.db.QueryxContext(ctx, `SELECT kind,asset_id FROM download_assets WHERE download_id=?`, id)
+	rows, err := s.reader().QueryxContext(ctx, `SELECT kind,asset_id FROM download_assets WHERE download_id=?`, id)
 	if err != nil {
 		return nil, err
 	}
@@ -433,7 +433,7 @@ func (s *Store) DownloadAssetsBatch(ctx context.Context, ids []int64) (map[int64
 		for i, id := range chunk {
 			args[i] = id
 		}
-		rows, err := s.db.QueryxContext(ctx, `SELECT download_id,kind,asset_id FROM download_assets WHERE download_id IN (`+placeholders+`)`, args...)
+		rows, err := s.reader().QueryxContext(ctx, `SELECT download_id,kind,asset_id FROM download_assets WHERE download_id IN (`+placeholders+`)`, args...)
 		if err != nil {
 			return nil, err
 		}
@@ -485,7 +485,7 @@ func (s *Store) RememberMediaContext(ctx context.Context, tweet parser.TweetData
 func (s *Store) AssetContext(ctx context.Context, key string) (parser.TweetData, parser.Media, int, error) {
 	var raw string
 	var index int
-	err := s.db.QueryRowxContext(ctx, `SELECT payload,position FROM media_context WHERE media_key=?`, key).Scan(&raw, &index)
+	err := s.reader().QueryRowxContext(ctx, `SELECT payload,position FROM media_context WHERE media_key=?`, key).Scan(&raw, &index)
 	if errors.Is(err, sql.ErrNoRows) {
 		return parser.TweetData{CreatedAt: time.Now().UTC()}, parser.Media{ID: key}, 0, nil
 	}
@@ -516,7 +516,7 @@ func (s *Store) GetAssetMigrationProgress(ctx context.Context, jobID int64) (Ass
 		return AssetMigrationProgress{}, err
 	}
 	var progress AssetMigrationProgress
-	err := s.db.GetContext(ctx, &progress, `SELECT * FROM asset_migration_progress WHERE job_id=?`, jobID)
+	err := s.reader().GetContext(ctx, &progress, `SELECT * FROM asset_migration_progress WHERE job_id=?`, jobID)
 	return progress, err
 }
 
@@ -527,6 +527,6 @@ func (s *Store) SaveAssetMigrationProgress(ctx context.Context, progress AssetMi
 
 func (s *Store) AssetMigrationDownloads(ctx context.Context, after, maxID int64) ([]DownloadRecord, error) {
 	items := []DownloadRecord{}
-	err := s.db.SelectContext(ctx, &items, `SELECT * FROM downloads WHERE id>? AND id<=? ORDER BY id LIMIT 100`, after, maxID)
+	err := s.reader().SelectContext(ctx, &items, `SELECT * FROM downloads WHERE id>? AND id<=? ORDER BY id LIMIT 100`, after, maxID)
 	return items, err
 }

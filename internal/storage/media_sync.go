@@ -27,7 +27,7 @@ type MediaSync struct {
 // GetMediaSync 读取用户媒体时间线游标；不存在时返回空状态且不写入数据库。
 func (s *Store) GetMediaSync(ctx context.Context, userID string) (MediaSync, error) {
 	state := MediaSync{}
-	err := s.db.GetContext(ctx, &state, `SELECT * FROM media_sync WHERE user_id = ?`, userID)
+	err := s.reader().GetContext(ctx, &state, `SELECT * FROM media_sync WHERE user_id = ?`, userID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return MediaSync{UserID: userID}, nil
 	}

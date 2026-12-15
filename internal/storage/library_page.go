@@ -356,7 +356,7 @@ func (s *Store) resolveLibraryAllowedDownloadIDs(ctx context.Context, filter Lib
 	var allowed map[int64]bool
 	if filter.TagID > 0 {
 		var ids []int64
-		if err := s.db.SelectContext(ctx, &ids, `SELECT download_id FROM download_tags WHERE tag_id = ?`, filter.TagID); err != nil {
+		if err := s.reader().SelectContext(ctx, &ids, `SELECT download_id FROM download_tags WHERE tag_id = ?`, filter.TagID); err != nil {
 			return nil, false, err
 		}
 		allowed = make(map[int64]bool, len(ids))
@@ -366,7 +366,7 @@ func (s *Store) resolveLibraryAllowedDownloadIDs(ctx context.Context, filter Lib
 	}
 	if filter.CollectionID > 0 {
 		var rawIDs []string
-		if err := s.db.SelectContext(ctx, &rawIDs, `SELECT item_id FROM collection_items WHERE collection_id = ? AND item_type = 'download'`, filter.CollectionID); err != nil {
+		if err := s.reader().SelectContext(ctx, &rawIDs, `SELECT item_id FROM collection_items WHERE collection_id = ? AND item_type = 'download'`, filter.CollectionID); err != nil {
 			return nil, false, err
 		}
 		colSet := make(map[int64]bool, len(rawIDs))
@@ -450,7 +450,7 @@ func (s *Store) listLibraryDownloadsPageSQL(ctx context.Context, snap *librarySn
 	if !needsGoFilter {
 		var dbTotal int
 		countQuery := baseCTE + ` SELECT COUNT(*) FROM ranked WHERE rn = 1` + whereClause
-		if err := s.db.GetContext(ctx, &dbTotal, countQuery, args...); err != nil {
+		if err := s.reader().GetContext(ctx, &dbTotal, countQuery, args...); err != nil {
 			return LibraryPage{}, err
 		}
 		total := dbTotal + len(orphans)
@@ -471,7 +471,7 @@ func (s *Store) listLibraryDownloadsPageSQL(ctx context.Context, snap *librarySn
 			dbItems := []DownloadRecord{}
 			selectQuery := baseCTE + libraryEntriesSelectColsSQL + whereClause + ` ORDER BY ` + orderBy + ` LIMIT ? OFFSET ?`
 			selectArgs := append(append([]any{}, args...), pageSize, offset)
-			if err := s.db.SelectContext(ctx, &dbItems, selectQuery, selectArgs...); err != nil {
+			if err := s.reader().SelectContext(ctx, &dbItems, selectQuery, selectArgs...); err != nil {
 				return LibraryPage{}, err
 			}
 			return buildLibraryPageResponse(snap, dbItems, page, pageSize, total, totalPages, false, omitUsers), nil
@@ -480,7 +480,7 @@ func (s *Store) listLibraryDownloadsPageSQL(ctx context.Context, snap *librarySn
 		dbItems := []DownloadRecord{}
 		selectQuery := baseCTE + libraryEntriesSelectColsSQL + whereClause + ` ORDER BY ` + orderBy + ` LIMIT ? OFFSET ?`
 		selectArgs := append(append([]any{}, args...), dbLimit, dbStart)
-		if err := s.db.SelectContext(ctx, &dbItems, selectQuery, selectArgs...); err != nil {
+		if err := s.reader().SelectContext(ctx, &dbItems, selectQuery, selectArgs...); err != nil {
 			return LibraryPage{}, err
 		}
 		pageItems := mergeLibraryWindowPage(dbItems, dbStart, orphans, offset, pageSize, order)
@@ -500,7 +500,7 @@ func (s *Store) listLibraryDownloadsPageSQL(ctx context.Context, snap *librarySn
 			dbLimit = reqOffset + pageSize
 		}
 		selectQuery := baseCTE + libraryEntriesSelectColsSQL + whereClause + ` ORDER BY ` + orderBy
-		rows, err := s.db.QueryxContext(ctx, selectQuery, args...)
+		rows, err := s.reader().QueryxContext(ctx, selectQuery, args...)
 		if err != nil {
 			return 0, nil, 0, err
 		}
@@ -1121,7 +1121,7 @@ func (s *Store) buildLibrarySnapshot(ctx context.Context, gen uint64, base *libr
 		EntityName string `db:"entity_name"`
 	}
 	entities := []entityRow{}
-	if err := s.db.SelectContext(ctx, &entities, `
+	if err := s.reader().SelectContext(ctx, &entities, `
 SELECT COALESCE(u.screen_name, '') AS screen_name, COALESCE(u.name, '') AS user_name,
 	ue.parent_dir AS parent_dir, ue.name AS entity_name
 FROM user_entities ue JOIN users u ON u.id = ue.user_id
@@ -1200,7 +1200,7 @@ LEFT JOIN tweets t ON t.id = d.tweet_id`
 		args = append(args, base.maxDownloadID)
 		capacity += len(base.entries)
 	}
-	rows, err := s.db.QueryContext(ctx, query, args...)
+	rows, err := s.reader().QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}

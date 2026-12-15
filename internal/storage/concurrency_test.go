@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/chenbin3625/open-Xdownload/internal/config"
+	"github.com/chenbin3625/open-Xdownload/internal/parser"
 )
 
 // TestUpdateConfigSurvivesConcurrentWriters 覆盖"事务里先读后写"的锁升级问题：
@@ -334,5 +335,189 @@ func TestConcurrentLibraryPageDuringWrites(t *testing.T) {
 	}
 	if final.Pagination.Total != iterations {
 		t.Fatalf("final total = %d, want %d", final.Pagination.Total, iterations)
+	}
+}
+
+// TestConcurrentArchiveWritesAndReadsNoSQLiteBusy 模拟大关注列表归档期间的多协程并发写
+// （4 路媒体下载写 + 4 路头像缓存写 + 主任务推文/检查点/账号统计写 + 后台维护 Optimize）
+// 与多路并发读，验证单写池 + 独立读池下零 SQLITE_BUSY(5)。
+func TestConcurrentArchiveWritesAndReadsNoSQLiteBusy(t *testing.T) {
+	store, err := Open(filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer store.Close()
+
+	ctx := context.Background()
+	root := t.TempDir()
+	if _, err := store.UpdateConfig(ctx, config.AppConfig{DownloadDir: root}); err != nil {
+		t.Fatal(err)
+	}
+	account, err := store.CreateXAccount(ctx, XAccount{
+		ScreenName: "owner",
+		AuthToken:  "tok-owner",
+		CSRFToken:  "ct0-owner",
+		Active:     true,
+		IsPrimary:  true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	job, err := store.CreateJob(ctx, JobKindFollowing, "owner", "following")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const (
+		mediaWorkers  = 4
+		avatarWorkers = 4
+		readers       = 4
+		rounds        = 25
+	)
+	var (
+		wg    sync.WaitGroup
+		errMu sync.Mutex
+		first error
+	)
+	recordErr := func(label string, err error) {
+		if err == nil {
+			return
+		}
+		errMu.Lock()
+		if first == nil {
+			first = fmt.Errorf("%s: %w", label, err)
+		}
+		errMu.Unlock()
+	}
+
+	for w := 0; w < mediaWorkers; w++ {
+		wg.Add(1)
+		go func(w int) {
+			defer wg.Done()
+			for i := 0; i < rounds; i++ {
+				tweetID := fmt.Sprintf("tw-%d-%d", w, i)
+				mediaURL := fmt.Sprintf("https://pbs.twimg.com/media/%d_%d.jpg", w, i)
+				filePath := filepath.Join(root, fmt.Sprintf("m-%d-%d.jpg", w, i))
+				if _, err := store.CreateDownload(ctx, DownloadRecord{
+					JobID:    job.ID,
+					TweetID:  tweetID,
+					MediaURL: mediaURL,
+					FilePath: filePath,
+					Bytes:    128,
+				}); err != nil {
+					recordErr("CreateDownload", err)
+					return
+				}
+				if i%5 == 0 {
+					if err := store.UpsertUnavailableMedia(ctx, UnavailableMedia{
+						MediaURL: mediaURL + "?missing=1",
+						TweetID:  tweetID,
+						Error:    "http 404",
+					}); err != nil {
+						recordErr("UpsertUnavailableMedia", err)
+						return
+					}
+				}
+			}
+		}(w)
+	}
+
+	for w := 0; w < avatarWorkers; w++ {
+		wg.Add(1)
+		go func(w int) {
+			defer wg.Done()
+			for i := 0; i < rounds; i++ {
+				if err := store.UpsertAvatarCache(ctx, AvatarCache{
+					UserID:      fmt.Sprintf("u-%d-%d", w, i),
+					ScreenName:  fmt.Sprintf("user_%d_%d", w, i),
+					SourceURL:   fmt.Sprintf("https://pbs.twimg.com/profile_images/%d_%d.jpg", w, i),
+					FilePath:    filepath.Join(root, fmt.Sprintf("av-%d-%d.jpg", w, i)),
+					ContentType: "image/jpeg",
+				}); err != nil {
+					recordErr("UpsertAvatarCache", err)
+					return
+				}
+			}
+		}(w)
+	}
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < rounds; i++ {
+			tweet := parser.TweetData{
+				ID:        fmt.Sprintf("main-tw-%d", i),
+				Text:      fmt.Sprintf("following batch tweet %d", i),
+				CreatedAt: time.Now().UTC(),
+				Author:    parser.Author{ID: fmt.Sprintf("author-%d", i%10), ScreenName: fmt.Sprintf("author_%d", i%10), Name: "Author"},
+				Media:     []parser.Media{{ID: fmt.Sprintf("med-%d", i), Type: parser.MediaPhoto, URL: fmt.Sprintf("https://pbs.twimg.com/media/main_%d.jpg", i)}},
+			}
+			if err := store.PrepareArchiveTweetsBatch(ctx, job.ID, []ArchiveTweetBatchItem{{
+				Tweet:       tweet,
+				BodyStatus:  "archived",
+				MediaStatus: "pending",
+			}}); err != nil {
+				recordErr("PrepareArchiveTweetsBatch", err)
+				return
+			}
+			if err := store.SaveJobCheckpoint(ctx, job.ID, []byte(fmt.Sprintf(`{"next":%d}`, i))); err != nil {
+				recordErr("SaveJobCheckpoint", err)
+				return
+			}
+			if err := store.IncrementXAccountStat(ctx, account.ID, "UserMedia", time.Now().UTC()); err != nil {
+				recordErr("IncrementXAccountStat", err)
+				return
+			}
+			job.Message = fmt.Sprintf("已处理 %d", i)
+			if _, err := store.UpdateJobAndGet(ctx, job); err != nil {
+				recordErr("UpdateJobAndGet", err)
+				return
+			}
+		}
+	}()
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 5; i++ {
+			if err := store.Optimize(ctx); err != nil {
+				recordErr("Optimize", err)
+				return
+			}
+			if _, err := store.PruneFailedRecords(ctx, time.Now().UTC().Add(-24*time.Hour)); err != nil {
+				recordErr("PruneFailedRecords", err)
+				return
+			}
+		}
+	}()
+
+	for r := 0; r < readers; r++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < rounds; i++ {
+				if _, _, err := store.DashboardMeta(ctx); err != nil {
+					recordErr("DashboardMeta", err)
+					return
+				}
+				if _, err := store.ListJobs(ctx, 20); err != nil {
+					recordErr("ListJobs", err)
+					return
+				}
+				if _, err := store.ListTweets(ctx, TweetFilter{Page: 1, PageSize: 20}); err != nil {
+					recordErr("ListTweets", err)
+					return
+				}
+				if _, _, err := store.LoadJobCheckpoint(ctx, job.ID); err != nil {
+					recordErr("LoadJobCheckpoint", err)
+					return
+				}
+			}
+		}()
+	}
+
+	wg.Wait()
+	if first != nil {
+		t.Fatalf("concurrent archive writes/reads failed: %v", first)
 	}
 }

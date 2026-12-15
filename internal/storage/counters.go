@@ -129,7 +129,7 @@ func (s *Store) DashboardMeta(ctx context.Context) (JobStats, int, error) {
 		Failed           int `db:"failed"`
 		FailedTweetCount int `db:"failed_tweet_count"`
 	}
-	err := s.db.GetContext(ctx, &row, dashboardCountersQuery)
+	err := s.reader().GetContext(ctx, &row, dashboardCountersQuery)
 	if errors.Is(err, sql.ErrNoRows) {
 		return JobStats{}, 0, nil
 	}

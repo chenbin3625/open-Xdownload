@@ -224,14 +224,14 @@ func xAccountTokenExists(exec migrationExecutor, token string) (bool, error) {
 // ListXAccounts 返回全部账号，primary 在前，其余按 id 升序。
 func (s *Store) ListXAccounts(ctx context.Context) ([]XAccount, error) {
 	accounts := []XAccount{}
-	err := s.db.SelectContext(ctx, &accounts, `SELECT * FROM x_accounts ORDER BY is_primary DESC, id ASC`)
+	err := s.reader().SelectContext(ctx, &accounts, `SELECT * FROM x_accounts ORDER BY is_primary DESC, id ASC`)
 	return accounts, err
 }
 
 // GetXAccount 按 id 读取账号；不存在返回 ErrNotFound。
 func (s *Store) GetXAccount(ctx context.Context, id int64) (XAccount, error) {
 	account := XAccount{}
-	err := s.db.GetContext(ctx, &account, `SELECT * FROM x_accounts WHERE id = ?`, id)
+	err := s.reader().GetContext(ctx, &account, `SELECT * FROM x_accounts WHERE id = ?`, id)
 	if errors.Is(err, sql.ErrNoRows) {
 		return XAccount{}, ErrNotFound("账号不存在", err)
 	}
@@ -739,7 +739,7 @@ WHERE a.active = 1
 	query += ` GROUP BY l.account_id ORDER BY unlock_at ASC LIMIT 1`
 
 	var until sql.NullTime
-	err := s.db.GetContext(ctx, &until, query, args...)
+	err := s.reader().GetContext(ctx, &until, query, args...)
 	if errors.Is(err, sql.ErrNoRows) {
 		return time.Time{}, false, nil
 	}
@@ -1022,7 +1022,7 @@ ON CONFLICT(account_id, queue, day) DO UPDATE SET requests = requests + 1`,
 // ListXAccountLocks 返回所有未过期的锁。
 func (s *Store) ListXAccountLocks(ctx context.Context, now time.Time) ([]XAccountLock, error) {
 	locks := []XAccountLock{}
-	err := s.db.SelectContext(ctx, &locks, `
+	err := s.reader().SelectContext(ctx, &locks, `
 SELECT account_id, queue, reason, until FROM x_account_locks
 WHERE until > ?
 ORDER BY until ASC, account_id ASC, queue ASC`, formatSortableTime(now))
@@ -1032,7 +1032,7 @@ ORDER BY until ASC, account_id ASC, queue ASC`, formatSortableTime(now))
 // ListXAccountStats 返回指定 UTC 天（YYYY-MM-DD）的账号请求计数。
 func (s *Store) ListXAccountStats(ctx context.Context, day string) ([]XAccountStat, error) {
 	stats := []XAccountStat{}
-	err := s.db.SelectContext(ctx, &stats, `
+	err := s.reader().SelectContext(ctx, &stats, `
 SELECT account_id, queue, day, requests FROM x_account_stats
 WHERE day = ?
 ORDER BY account_id ASC, queue ASC`, day)

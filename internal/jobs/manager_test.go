@@ -112,6 +112,111 @@ func TestFollowingFailureRecoversAfterSQLiteWriterReleasesLock(t *testing.T) {
 	}
 }
 
+func TestFollowingSQLiteBusyRequeuesAndPreservesCheckpoint(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "jobs-busy.db")
+	store, err := storage.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if _, err := store.UpdateConfig(ctx, config.AppConfig{DownloadDir: t.TempDir()}); err != nil {
+		t.Fatal(err)
+	}
+	job, err := store.CreateJob(ctx, storage.JobKindFollowing, "owner", "following")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SaveJobCheckpoint(ctx, job.ID, []byte(`{"members":{"users":[{"id":"u1","screenName":"alice"}],"cursor":"next"}}`)); err != nil {
+		t.Fatal(err)
+	}
+
+	oldDelay, oldMax := sqliteBusyRequeueDelay, maxSQLiteBusyDefer
+	sqliteBusyRequeueDelay = time.Second
+	maxSQLiteBusyDefer = 5 * time.Second
+	defer func() {
+		sqliteBusyRequeueDelay, maxSQLiteBusyDefer = oldDelay, oldMax
+	}()
+
+	other, err := sql.Open("sqlite", path+"?_txlock=immediate")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Close()
+
+	// 外部写连接锁住库，让 SaveJobCheckpoint 返回真实的 SQLITE_BUSY(5)。
+	var writer *sql.Tx
+	src := &followingLockSource{stubXSource: &stubXSource{}}
+	src.fetch = func() (xapi.UserPage, error) {
+		var lockErr error
+		writer, lockErr = other.BeginTx(ctx, nil)
+		if lockErr != nil {
+			t.Errorf("acquire write lock: %v", lockErr)
+		}
+		// 返回 Complete（Cursor==""）触发 collectArchiveMembersWithRecheck 立即 flushCheckpoint -> SaveJobCheckpoint。
+		return xapi.UserPage{
+			Users: []xapi.User{{ID: "u2", ScreenName: "bob"}},
+		}, nil
+	}
+
+	manager := NewManager(store, parser.NewService(), NewEventBus())
+	manager.SetXSourceFactory(func(context.Context, config.AppConfig) (xapi.Source, error) { return src, nil })
+	manager.runOnce(ctx)
+	manager.wg.Wait()
+
+	if writer == nil || manager.availableSlots(1) != 1 {
+		t.Fatal("busy job did not run and release its execution slot")
+	}
+	// 锁释放前先验证检查点未被删除，且 pendingRequeue 已登记。
+	if _, ok, err := store.LoadJobCheckpoint(ctx, job.ID); err != nil || !ok {
+		t.Fatalf("checkpoint must be preserved on SQLITE_BUSY: ok=%v err=%v", ok, err)
+	}
+	if err := writer.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+
+	// 解锁后 runOnce 优先补写待重排状态：任务回到 pending 且检查点完整保留。
+	manager.runOnce(ctx)
+	got, err := store.GetJob(ctx, job.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Status != storage.JobPending {
+		t.Fatalf("status after unlock = %s (err=%q), want pending", got.Status, got.Error)
+	}
+	if _, ok, err := store.LoadJobCheckpoint(ctx, job.ID); err != nil || !ok {
+		t.Fatalf("checkpoint lost after requeue: ok=%v err=%v", ok, err)
+	}
+
+	// 累计推迟达到上限后再遇 SQLITE_BUSY，应明确进入 failed 而不是无限重排。
+	exhausted := got
+	exhausted.DeferredSeconds = int64(maxSQLiteBusyDefer / time.Second)
+	fastBusyConn, err := sql.Open("sqlite", path+"?_txlock=immediate&_pragma=busy_timeout(50)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fastBusyConn.Close()
+	writer2, err := other.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, busyErr := fastBusyConn.ExecContext(ctx, `UPDATE jobs SET message = message WHERE id = ?`, exhausted.ID)
+	if err := writer2.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	if !storage.IsSQLiteBusyError(busyErr) {
+		t.Fatalf("expected SQLITE_BUSY error, got %v", busyErr)
+	}
+	manager.fail(ctx, exhausted, "", busyErr)
+	failed, err := store.GetJob(ctx, exhausted.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if failed.Status != storage.JobFailed || !strings.Contains(failed.Error, "数据库长时间被锁定") {
+		t.Fatalf("exhausted SQLITE_BUSY job = %+v, want failed with lock message", failed)
+	}
+}
+
 func TestSafeNameRejectsControlCharacters(t *testing.T) {
 	if got := safeName("a\x00\x01\x1fb\x7f"); got != "ab" {
 		t.Fatalf("control characters survived: %q", got)

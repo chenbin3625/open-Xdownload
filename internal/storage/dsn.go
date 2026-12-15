@@ -31,12 +31,24 @@ func sqliteDSN(path string) (string, error) {
 	return sqliteDSNForOS(path, runtime.GOOS)
 }
 
+func sqliteReadDSN(path string) (string, error) {
+	return sqliteReadDSNForOS(path, runtime.GOOS)
+}
+
 func sqliteDSNForOS(path, goos string) (string, error) {
+	return sqliteDSNForOSWithOptions(path, goos, sqliteOpenOptions)
+}
+
+func sqliteReadDSNForOS(path, goos string) (string, error) {
+	return sqliteDSNForOSWithOptions(path, goos, sqliteReadOpenOptions)
+}
+
+func sqliteDSNForOSWithOptions(path, goos, options string) (string, error) {
 	if isWindowsStylePathForOS(path, goos) {
 		if !strings.ContainsAny(path, "#?%") {
-			return path + sqliteOpenOptions, nil
+			return path + options, nil
 		}
-		return windowsURIDSN(path), nil
+		return windowsURIDSNWithOptions(path, options), nil
 	}
 	absPath, err := filepath.Abs(path)
 	if err != nil {
@@ -48,27 +60,36 @@ func sqliteDSNForOS(path, goos string) (string, error) {
 		uriPath = "/" + uriPath
 	}
 	uri := (&url.URL{Scheme: "file", Path: uriPath}).String()
-	return uri + sqliteOpenOptions, nil
+	return uri + options, nil
 }
 
 // windowsURIDSN encodes a Windows path containing '#', '?', or '%' as a SQLite file: URI
 // without introducing a non-empty URI authority (which modernc.org/sqlite rejects).
 func windowsURIDSN(path string) string {
+	return windowsURIDSNWithOptions(path, sqliteOpenOptions)
+}
+
+func windowsURIDSNWithOptions(path, options string) string {
 	slashPath := strings.ReplaceAll(path, "\\", "/")
 	switch {
 	case len(slashPath) >= 2 && slashPath[1] == ':' && isASCIIAlpha(slashPath[0]):
 		// Drive letter path: prefix '/' so url.URL renders file:///C:/... with empty authority.
 		uri := (&url.URL{Scheme: "file", Path: "/" + slashPath}).String()
-		return uri + sqliteOpenOptions
+		return uri + options
 	case strings.HasPrefix(slashPath, "/"):
 		// Rooted or UNC path (e.g. //server/share/... -> file:////server/share/...).
 		uri := (&url.URL{Scheme: "file", Path: slashPath}).String()
-		return uri + sqliteOpenOptions
+		return uri + options
 	default:
 		// Relative path: omit host to produce file:rel/path%231.db.
 		uri := (&url.URL{Scheme: "file", OmitHost: true, Path: slashPath}).String()
-		return uri + sqliteOpenOptions
+		return uri + options
 	}
+}
+
+func isMemorySQLitePath(path string) bool {
+	trimmed := strings.TrimSpace(path)
+	return trimmed == ":memory:" || strings.HasPrefix(strings.ToLower(trimmed), "file::memory:")
 }
 
 // isWindowsStylePath 判断路径是否走 Windows 分支。仅在 Windows 运行时生效，

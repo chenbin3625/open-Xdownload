@@ -77,7 +77,7 @@ func (s *Store) GetAvatarCache(ctx context.Context, screenName string) (*AvatarC
 		return nil, nil
 	}
 	var entry AvatarCache
-	err := s.db.GetContext(ctx, &entry, `SELECT * FROM avatar_cache WHERE screen_name = ?`, screenName)
+	err := s.reader().GetContext(ctx, &entry, `SELECT * FROM avatar_cache WHERE screen_name = ?`, screenName)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}

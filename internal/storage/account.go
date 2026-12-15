@@ -25,7 +25,7 @@ type Account struct {
 
 func (s *Store) GetAccount(ctx context.Context) (*Account, error) {
 	var account Account
-	err := s.db.GetContext(ctx, &account, `SELECT username, password_hash, session_key FROM app_account WHERE id = 1`)
+	err := s.reader().GetContext(ctx, &account, `SELECT username, password_hash, session_key FROM app_account WHERE id = 1`)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -100,7 +100,7 @@ func (s *Store) SessionValid(ctx context.Context, token string, now time.Time) (
 	// 先做只读查询：只有 last_seen_at 已超过刷新间隔时才获取 SQLite 写锁刷新，
 	// 避免每次已认证的读请求都触发一次写事务（即使 0 行匹配也会走写路径）。
 	var lastSeenAt int64
-	err := s.db.GetContext(ctx, &lastSeenAt, `SELECT last_seen_at FROM app_sessions
+	err := s.reader().GetContext(ctx, &lastSeenAt, `SELECT last_seen_at FROM app_sessions
 		WHERE token_hash=? AND created_at<=? AND expires_at>? AND last_seen_at>?`,
 		hash[:], nowMS, nowMS, idleCutoffMS)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -132,7 +132,7 @@ func (s *Store) SessionValid(ctx context.Context, token string, now time.Time) (
 func (s *Store) SessionValidReadOnly(ctx context.Context, token string, now time.Time) (bool, error) {
 	hash := sha256.Sum256([]byte(token))
 	var exists int
-	err := s.db.GetContext(ctx, &exists, `SELECT 1 FROM app_sessions
+	err := s.reader().GetContext(ctx, &exists, `SELECT 1 FROM app_sessions
 		WHERE token_hash=? AND created_at<=? AND expires_at>? AND last_seen_at>?`,
 		hash[:], now.UnixMilli(), now.UnixMilli(), now.Add(-SessionIdleTimeout).UnixMilli())
 	if errors.Is(err, sql.ErrNoRows) {

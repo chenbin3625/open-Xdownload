@@ -900,8 +900,36 @@ func TestOpenAppliesPerformancePragmas(t *testing.T) {
 	if err := store.db.Get(&busyTimeout, `PRAGMA busy_timeout`); err != nil {
 		t.Fatalf("busy_timeout: %v", err)
 	}
-	if busyTimeout != 5000 {
-		t.Fatalf("busy_timeout = %d, want 5000", busyTimeout)
+	if busyTimeout != 10000 {
+		t.Fatalf("busy_timeout = %d, want 10000", busyTimeout)
+	}
+
+	var analysisLimit int
+	if err := store.db.Get(&analysisLimit, `PRAGMA analysis_limit`); err != nil {
+		t.Fatalf("analysis_limit: %v", err)
+	}
+	if analysisLimit != 400 {
+		t.Fatalf("analysis_limit = %d, want 400", analysisLimit)
+	}
+
+	if got := store.db.Stats().MaxOpenConnections; got != 1 {
+		t.Fatalf("write pool MaxOpenConnections = %d, want 1", got)
+	}
+	if store.readDB == nil || store.readDB == store.db {
+		t.Fatal("expected dedicated readDB pool for file-backed store")
+	}
+	if got := store.readDB.Stats().MaxOpenConnections; got != 8 {
+		t.Fatalf("read pool MaxOpenConnections = %d, want 8", got)
+	}
+	var queryOnly int
+	if err := store.readDB.Get(&queryOnly, `PRAGMA query_only`); err != nil {
+		t.Fatalf("readDB query_only: %v", err)
+	}
+	if queryOnly != 1 {
+		t.Fatalf("readDB query_only = %d, want 1", queryOnly)
+	}
+	if _, err := store.readDB.Exec(`DELETE FROM jobs WHERE id = -1`); err == nil {
+		t.Fatal("expected readDB to reject write statement")
 	}
 
 	// 唯一索引必须在 Open 之后存在：CreateDownload 的 ON CONFLICT 依赖它，

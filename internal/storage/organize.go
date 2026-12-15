@@ -80,7 +80,7 @@ CREATE INDEX IF NOT EXISTS idx_collection_items_lookup ON collection_items(item_
 
 func (s *Store) ListTags(ctx context.Context) ([]Tag, error) {
 	items := []Tag{}
-	err := s.db.SelectContext(ctx, &items, `SELECT * FROM tags ORDER BY lower(name) ASC, id ASC`)
+	err := s.reader().SelectContext(ctx, &items, `SELECT * FROM tags ORDER BY lower(name) ASC, id ASC`)
 	return items, err
 }
 
@@ -253,7 +253,7 @@ func (s *Store) ListTagsForTweets(ctx context.Context, tweetIDs []string) (map[s
 		Tag
 	}
 	rows := []row{}
-	if err := s.db.SelectContext(ctx, &rows, `
+	if err := s.reader().SelectContext(ctx, &rows, `
 SELECT tt.tweet_id, t.id, t.name, t.color, t.created_at
 FROM tweet_tags tt JOIN tags t ON t.id = tt.tag_id
 WHERE tt.tweet_id IN (`+sqlPlaceholders(len(tweetIDs))+`)
@@ -280,7 +280,7 @@ func (s *Store) ListTagsForDownloads(ctx context.Context, downloadIDs []int64) (
 		Tag
 	}
 	rows := []row{}
-	if err := s.db.SelectContext(ctx, &rows, `
+	if err := s.reader().SelectContext(ctx, &rows, `
 SELECT dt.download_id, t.id, t.name, t.color, t.created_at
 FROM download_tags dt JOIN tags t ON t.id = dt.tag_id
 WHERE dt.download_id IN (`+sqlPlaceholders(len(downloadIDs))+`)
@@ -295,7 +295,7 @@ ORDER BY lower(t.name) ASC`, args...); err != nil {
 
 func (s *Store) ListCollections(ctx context.Context) ([]Collection, error) {
 	items := []Collection{}
-	err := s.db.SelectContext(ctx, &items, `
+	err := s.reader().SelectContext(ctx, &items, `
 SELECT c.id, c.name, c.description, c.created_at, c.updated_at,
   COALESCE((SELECT COUNT(*) FROM collection_items ci WHERE ci.collection_id = c.id AND ci.item_type = 'tweet'), 0) AS tweet_count,
   COALESCE((SELECT COUNT(*) FROM collection_items ci WHERE ci.collection_id = c.id AND ci.item_type = 'download'), 0) AS download_count
@@ -370,7 +370,7 @@ func (s *Store) AddCollectionItems(ctx context.Context, collectionID int64, item
 		return ErrValidation("无效的合集条目类型")
 	}
 	var exists int
-	if err := s.db.GetContext(ctx, &exists, `SELECT COUNT(*) FROM collections WHERE id = ?`, collectionID); err != nil {
+	if err := s.reader().GetContext(ctx, &exists, `SELECT COUNT(*) FROM collections WHERE id = ?`, collectionID); err != nil {
 		return err
 	}
 	if exists == 0 {
@@ -540,7 +540,7 @@ func (s *Store) DeleteTweets(ctx context.Context, tweetIDs []string, deleteFiles
 			}
 			ph := sqlPlaceholders(len(chunk))
 			var chunkDownloadIDs []int64
-			if err := s.db.SelectContext(ctx, &chunkDownloadIDs, `SELECT id FROM downloads WHERE tweet_id IN (`+ph+`) AND tweet_id <> ''`, args...); err != nil {
+			if err := s.reader().SelectContext(ctx, &chunkDownloadIDs, `SELECT id FROM downloads WHERE tweet_id IN (`+ph+`) AND tweet_id <> ''`, args...); err != nil {
 				return result, err
 			}
 			downloadIDs = append(downloadIDs, chunkDownloadIDs...)
@@ -611,7 +611,7 @@ func (s *Store) DeleteTweets(ctx context.Context, tweetIDs []string, deleteFiles
 func (s *Store) DeleteTweetsByFilter(ctx context.Context, filter TweetFilter, deleteFiles bool) (DeleteResult, error) {
 	clause, args, _ := s.buildTweetWhere(ctx, filter)
 	var ids []string
-	if err := s.db.SelectContext(ctx, &ids, `SELECT t.id FROM tweets t WHERE `+clause, args...); err != nil {
+	if err := s.reader().SelectContext(ctx, &ids, `SELECT t.id FROM tweets t WHERE `+clause, args...); err != nil {
 		return DeleteResult{}, err
 	}
 	if len(ids) == 0 {

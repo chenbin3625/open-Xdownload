@@ -32,7 +32,7 @@ func TestSQLiteDSN(t *testing.T) {
 			goos:        "linux",
 			path:        "/tmp/archive?#.db",
 			wantPrefix:  "file:///tmp/archive%3F%23.db?",
-			wantContain: []string{"%3F", "%23", "_pragma=busy_timeout(5000)"},
+			wantContain: []string{"%3F", "%23", "_pragma=busy_timeout(10000)", "_pragma=analysis_limit(400)"},
 		},
 		{
 			name:        "posix path starting with drive-like prefix stays file uri",
@@ -146,5 +146,20 @@ func TestIsWindowsStylePath(t *testing.T) {
 	}
 	if runtime.GOOS != "windows" && isWindowsStylePath("C:/data.db") {
 		t.Fatal("isWindowsStylePath must return false on non-Windows")
+	}
+}
+
+func TestSQLiteReadDSN(t *testing.T) {
+	dsn, err := sqliteReadDSNForOS("/tmp/archive?#.db", "linux")
+	if err != nil {
+		t.Fatalf("sqliteReadDSNForOS: %v", err)
+	}
+	for _, want := range []string{"_query_only=1", "_pragma=busy_timeout(10000)", "_texttotime=1"} {
+		if !strings.Contains(dsn, want) {
+			t.Fatalf("read dsn = %q, want to contain %q", dsn, want)
+		}
+	}
+	if strings.Contains(dsn, "_txlock=immediate") {
+		t.Fatalf("read dsn = %q must not contain _txlock=immediate", dsn)
 	}
 }

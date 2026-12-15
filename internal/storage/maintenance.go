@@ -99,7 +99,7 @@ func (s *Store) GetStorageStats(ctx context.Context) (StorageStats, error) {
 	if info, err := os.Stat(filepath.Join(s.dataDir, "open-xdownload.db")); err == nil {
 		stats.DatabaseBytes = info.Size()
 	}
-	_ = s.db.GetContext(ctx, &stats.TotalTweets, `SELECT COUNT(*) FROM tweets`)
+	_ = s.reader().GetContext(ctx, &stats.TotalTweets, `SELECT COUNT(*) FROM tweets`)
 	snap, snapErr := s.librarySnapshot(ctx)
 	if snapErr == nil && !snap.entriesTruncated {
 		stats.TotalDownloads = len(snap.entries)
@@ -128,7 +128,7 @@ func (s *Store) GetStorageStats(ctx context.Context) (StorageStats, error) {
 			Bytes    int64  `db:"bytes"`
 		}
 		rows := []dlMeta{}
-		if err := s.db.SelectContext(ctx, &rows, `
+		if err := s.reader().SelectContext(ctx, &rows, `
 SELECT file_path, MAX(bytes) AS bytes FROM downloads WHERE file_path <> '' GROUP BY file_path`); err != nil {
 			return stats, err
 		}
@@ -149,7 +149,7 @@ SELECT file_path, MAX(bytes) AS bytes FROM downloads WHERE file_path <> '' GROUP
 		Bytes int64  `db:"bytes"`
 	}
 	dups := []dupRow{}
-	if err := s.db.SelectContext(ctx, &dups, `
+	if err := s.reader().SelectContext(ctx, &dups, `
 SELECT content_hash, COUNT(DISTINCT file_path) AS paths, MAX(bytes) AS bytes
 FROM downloads
 WHERE content_hash <> '' AND file_path <> ''
@@ -214,7 +214,7 @@ func (s *Store) scanMaintenance(ctx context.Context, scanOrphans bool) (Maintena
 		ContentHash string `db:"content_hash"`
 	}
 	rows := []dlRow{}
-	if err := s.db.SelectContext(ctx, &rows, `SELECT id, tweet_id, file_path, bytes, content_hash FROM downloads ORDER BY id DESC`); err != nil {
+	if err := s.reader().SelectContext(ctx, &rows, `SELECT id, tweet_id, file_path, bytes, content_hash FROM downloads ORDER BY id DESC`); err != nil {
 		return res, err
 	}
 	trackedPaths := make(map[string]bool, len(rows))
