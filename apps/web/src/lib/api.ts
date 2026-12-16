@@ -964,6 +964,19 @@ export const deleteArchiveSchedule = (id: number) =>
 export const runArchiveSchedule = (id: number) =>
   api<Job[]>(`/api/archive-schedules/${id}/run`, { method: "POST", timeoutMs: LONG_TIMEOUT_MS });
 
+export interface FollowingPreview {
+  input: string;
+  id: string;
+  screenName: string;
+  name: string;
+  protected: boolean;
+  followingCount: number;
+}
+
+/** 创建关注归档前读取目标账号的关注数，用于提示大列表的首轮耗时。 */
+export const previewFollowing = (input: string, signal?: AbortSignal) =>
+  api<FollowingPreview>(`/api/following/preview?input=${encodeURIComponent(input)}`, { signal, timeoutMs: 15_000 });
+
 export const retryJob = (id: number) =>
   api<Job>(`/api/jobs/${id}/retry`, { method: "POST" });
 
