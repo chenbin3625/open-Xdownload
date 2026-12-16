@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"errors"
 	"time"
+
+	"github.com/jmoiron/sqlx"
 )
 
 // JobCheckpoint 是长任务（列表/关注归档、失败批次重试等）在用户/批次边界保存的
@@ -72,11 +74,16 @@ func (s *Store) DeleteJobCheckpoint(ctx context.Context, jobID int64) error {
 		return err
 	}
 	defer tx.Rollback()
-	if _, err := tx.ExecContext(ctx, `DELETE FROM job_checkpoints WHERE job_id = ?`, jobID); err != nil {
-		return err
-	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM job_checkpoint_tasks WHERE job_id = ?`, jobID); err != nil {
+	if err := deleteJobCheckpointTx(ctx, tx, jobID); err != nil {
 		return err
 	}
 	return tx.Commit()
+}
+
+func deleteJobCheckpointTx(ctx context.Context, tx *sqlx.Tx, jobID int64) error {
+	if _, err := tx.ExecContext(ctx, `DELETE FROM job_checkpoints WHERE job_id = ?`, jobID); err != nil {
+		return err
+	}
+	_, err := tx.ExecContext(ctx, `DELETE FROM job_checkpoint_tasks WHERE job_id = ?`, jobID)
+	return err
 }

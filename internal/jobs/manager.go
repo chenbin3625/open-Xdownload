@@ -59,6 +59,8 @@ type Manager struct {
 	xSourceKey     string
 	cachedSource   xapi.Source
 	xSourceFactory XSourceFactory
+	// pendingTerminal 由 mu 保护，保存唯一执行槽退出时未能写入的终态。
+	pendingTerminal *storage.Job
 	// autoRetryPausedUntil：用户取消自动重试任务后的暂停窗口，避免 rollOnce 每 2s
 	// 把它重建出来（尊重"取消"语义，直到下个调度周期/窗口结束）。
 	autoRetryPausedUntil time.Time
@@ -451,8 +453,20 @@ func (m *Manager) runOnce(ctx context.Context) {
 	if available <= 0 {
 		return
 	}
+	// 只有一个执行槽。先补写上一任务因 SQLite 锁冲突未提交的终态，再领取新任务。
+	m.mu.Lock()
+	pending := m.pendingTerminal
+	m.pendingTerminal = nil
+	m.mu.Unlock()
+	if pending != nil {
+		m.save(ctx, *pending)
+		return
+	}
 	jobs, err := m.store.ClaimPendingJobs(ctx, available)
-	if err != nil || len(jobs) == 0 {
+	if err != nil {
+		if ctx.Err() == nil {
+			log.Printf("claim pending jobs: %v", err)
+		}
 		return
 	}
 	for _, job := range jobs {
@@ -521,6 +535,10 @@ func (m *Manager) shouldCheckAutomaticRetry() bool {
 	now := time.Now()
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	// 补写完成前不能复用原任务行，否则旧终态可能覆盖新一轮排队状态。
+	if m.pendingTerminal != nil {
+		return false
+	}
 	if now.Before(m.autoRetryPausedUntil) || now.Before(m.autoRetryFailedUntil) {
 		return false
 	}
@@ -3801,7 +3819,6 @@ func (m *Manager) syncUserMediaCount(ctx context.Context, entityID int64, mediaC
 }
 
 func (m *Manager) completeArchive(ctx context.Context, job storage.Job, stats archiveStats, retried int) {
-	_ = m.store.DeleteJobCheckpoint(ctx, job.ID)
 	m.clearCheckpointTasksCache(job.ID)
 	remainingFailedTweets, err := m.store.CountFailedTweetsForJob(ctx, job.ID)
 	if stats.Failed > 0 || err != nil || remainingFailedTweets > 0 {
@@ -3855,7 +3872,6 @@ func (m *Manager) fail(ctx context.Context, job storage.Job, mediaURL string, er
 		}
 	}
 	err = queryIDStaleHint(err)
-	_ = m.store.DeleteJobCheckpoint(ctx, job.ID)
 	m.clearCheckpointTasksCache(job.ID)
 	if mediaURL != "" {
 		_, _ = m.store.CreateFailedMedia(ctx, storage.FailedMedia{JobID: job.ID, MediaURL: mediaURL, Error: err.Error()})
@@ -4010,8 +4026,8 @@ func (m *Manager) requeueForRateLimit(ctx context.Context, job storage.Job, retr
 
 func (m *Manager) save(ctx context.Context, job storage.Job) {
 	terminal := storage.IsTerminalJobStatus(job.Status)
-	// 终态写入必须落库：一旦失败，该任务会永久卡在中间状态（重启才能恢复）。
-	// 短退避重试最多 3 次；非终态写入仍只尝试一次（下次进度更新会自然重试）。
+	// SQLite 锁冲突已等过 busy_timeout，交还调度器，避免占着执行槽反复等待。
+	// 其他终态写入错误短退避重试最多 3 次，进度更新只尝试一次。
 	maxAttempts := 1
 	if terminal {
 		maxAttempts = 3
@@ -4023,6 +4039,17 @@ func (m *Manager) save(ctx context.Context, job storage.Job) {
 		}
 		updated, err := m.store.UpdateJobAndGet(ctx, job)
 		if err != nil {
+			var sqliteErr interface{ Code() int }
+			if terminal && errors.As(err, &sqliteErr) {
+				switch sqliteErr.Code() & 0xff {
+				case 5, 6: // SQLITE_BUSY / SQLITE_LOCKED，含扩展错误码
+					m.mu.Lock()
+					m.pendingTerminal = &job
+					m.mu.Unlock()
+					log.Printf("defer terminal update for job %d: %v", job.ID, err)
+					return
+				}
+			}
 			lastErr = err
 			continue
 		}
@@ -4040,7 +4067,6 @@ func (m *Manager) save(ctx context.Context, job storage.Job) {
 }
 
 func (m *Manager) cancel(ctx context.Context, job storage.Job) {
-	_ = m.store.DeleteJobCheckpoint(ctx, job.ID)
 	m.clearCheckpointTasksCache(job.ID)
 	job.Status = storage.JobCanceled
 	job.Progress = 1

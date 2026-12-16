@@ -2448,28 +2448,39 @@ func (s *Store) UpdateJob(ctx context.Context, job Job) error {
 // UpdateJobAndGet returns the stored row, or nil when a terminal state rejected
 // the update. Event publishers must use this result rather than their stale copy.
 func (s *Store) UpdateJobAndGet(ctx context.Context, job Job) (*Job, error) {
-	job.UpdatedAt = time.Now().UTC()
-	rows, err := s.db.NamedQueryContext(ctx, `
-UPDATE jobs SET
-	status = :status,
-	title = :title,
-	progress = :progress,
-	message = :message,
-	error = :error,
-	updated_at = :updated_at
-WHERE id = :id
-  AND (status NOT IN (`+terminalStatusesSQL+`) OR status = :status)
-RETURNING *`, job)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	if !rows.Next() {
-		return nil, rows.Err()
+	// 终态和检查点一起提交。写锁超时或进程中断时，仍可从原检查点恢复。
+	var getter sqlxContextGetter = s.db
+	var tx *sqlx.Tx
+	if IsTerminalJobStatus(job.Status) {
+		var err error
+		tx, err = s.db.BeginTxx(ctx, nil)
+		if err != nil {
+			return nil, err
+		}
+		defer tx.Rollback()
+		getter = tx
 	}
 	var updated Job
-	if err := rows.StructScan(&updated); err != nil {
+	err := getter.GetContext(ctx, &updated, `
+UPDATE jobs SET
+	status = ?, title = ?, progress = ?, message = ?, error = ?, updated_at = ?
+WHERE id = ?
+  AND (status NOT IN (`+terminalStatusesSQL+`) OR status = ?)
+RETURNING *`, job.Status, job.Title, job.Progress, job.Message, job.Error, time.Now().UTC(), job.ID, job.Status)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return nil, err
+	}
+	if tx != nil {
+		// 取消可能抢先写入终态，退出中的 worker 仍需清理最后一次保存的检查点。
+		if err := deleteJobCheckpointTx(ctx, tx, job.ID); err != nil {
+			return nil, err
+		}
+		if err := tx.Commit(); err != nil {
+			return nil, err
+		}
+	}
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
 	}
 	return &updated, nil
 }

@@ -183,6 +183,54 @@ func TestJobCheckpointRoundTrip(t *testing.T) {
 	}
 }
 
+func TestTerminalJobRollbackReleasesWriterAndRespectsCancellation(t *testing.T) {
+	store, err := Open(filepath.Join(t.TempDir(), "jobs.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	ctx := t.Context()
+	job, err := store.CreateJob(ctx, JobKindFollowing, "owner", "following")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SaveJobCheckpoint(ctx, job.ID, []byte(`{"next":5}`)); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SaveJobCheckpointTasks(ctx, job.ID, []byte(`[]`)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.db.Exec(`CREATE TRIGGER fail_cleanup BEFORE DELETE ON job_checkpoint_tasks
+BEGIN SELECT RAISE(ABORT, 'cleanup failed'); END`); err != nil {
+		t.Fatal(err)
+	}
+	job.Status = JobFailed
+	if err := store.UpdateJob(ctx, job); err == nil {
+		t.Fatal("expected checkpoint cleanup to fail")
+	}
+	if got, err := store.GetJob(ctx, job.ID); err != nil || got.Status != JobPending {
+		t.Fatalf("job update was not rolled back: %+v, %v", got, err)
+	}
+	if _, ok, err := store.LoadJobCheckpoint(ctx, job.ID); err != nil || !ok {
+		t.Fatalf("checkpoint was not rolled back: present=%t err=%v", ok, err)
+	}
+	if _, err := store.db.Exec(`DROP TRIGGER fail_cleanup`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.CancelJob(ctx, job.ID); err != nil {
+		t.Fatal(err)
+	}
+	if updated, err := store.UpdateJobAndGet(ctx, job); err != nil || updated != nil {
+		t.Fatalf("late failure overwrote cancellation: %+v, %v", updated, err)
+	}
+	if _, ok, err := store.LoadJobCheckpointTasks(ctx, job.ID); err != nil || ok {
+		t.Fatalf("task snapshot after cancellation: present=%t err=%v", ok, err)
+	}
+	if _, err := store.RetryJob(ctx, job.ID); err != nil {
+		t.Fatalf("retry canceled job: %v", err)
+	}
+}
+
 // TestClaimPendingJobsAgesBackgroundSources 覆盖 P0 优先级老化：后台任务刚入队时
 // 让手动任务先跑；等待超过偏移量后，后台任务能越过新入队任务被领取。
 func TestClaimPendingJobsAgesBackgroundSources(t *testing.T) {

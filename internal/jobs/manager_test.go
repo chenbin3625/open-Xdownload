@@ -23,6 +23,7 @@ import (
 	"github.com/chenbin3625/open-Xdownload/internal/httpx"
 	"github.com/chenbin3625/open-Xdownload/internal/parser"
 	"github.com/chenbin3625/open-Xdownload/internal/storage"
+	"github.com/chenbin3625/open-Xdownload/internal/xapi"
 	"github.com/chenbin3625/open-Xdownload/internal/xclient"
 	_ "modernc.org/sqlite"
 )
@@ -33,6 +34,82 @@ func TestSchedulerRecoversFromPanic(t *testing.T) {
 	manager := NewManager(nil, nil, nil)
 	manager.runOnce(context.Background())
 	manager.runOnce(context.Background()) // 第二次仍应正常返回（恢复后循环继续）
+}
+
+type followingLockSource struct {
+	*stubXSource
+	fetch func() (xapi.UserPage, error)
+}
+
+func (s *followingLockSource) GetUserByInput(context.Context, string) (xapi.User, error) {
+	return xapi.User{ID: "42", ScreenName: "owner"}, nil
+}
+
+func (s *followingLockSource) GetFollowingPage(context.Context, xapi.User, string, string) (xapi.UserPage, error) {
+	return s.fetch()
+}
+
+func TestFollowingFailureRecoversAfterSQLiteWriterReleasesLock(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "jobs.db")
+	store, err := storage.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if _, err := store.UpdateConfig(ctx, config.AppConfig{DownloadDir: t.TempDir()}); err != nil {
+		t.Fatal(err)
+	}
+	job, err := store.CreateJob(ctx, storage.JobKindFollowing, "owner", "following")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SaveJobCheckpoint(ctx, job.ID, []byte(`{"members":{"cursor":"next"}}`)); err != nil {
+		t.Fatal(err)
+	}
+	other, err := sql.Open("sqlite", path+"?_txlock=immediate")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Close()
+	var writer *sql.Tx
+	src := &followingLockSource{stubXSource: &stubXSource{}}
+	src.fetch = func() (xapi.UserPage, error) {
+		var lockErr error
+		writer, lockErr = other.BeginTx(ctx, nil)
+		if lockErr != nil {
+			t.Errorf("acquire write lock: %v", lockErr)
+		}
+		return xapi.UserPage{}, errors.New("following page failed")
+	}
+	manager := NewManager(store, parser.NewService(), NewEventBus())
+	manager.SetXSourceFactory(func(context.Context, config.AppConfig) (xapi.Source, error) { return src, nil })
+	manager.runOnce(ctx)
+	manager.wg.Wait()
+	if writer == nil || manager.availableSlots(1) != 1 {
+		t.Fatal("failed job did not run and release its slot")
+	}
+	if err := writer.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	manager.runOnce(ctx)
+	got, err := store.GetJob(ctx, job.ID)
+	if err != nil || got.Status != storage.JobFailed || !strings.Contains(got.Error, "following page failed") {
+		t.Fatalf("failure after unlock: %+v, %v", got, err)
+	}
+	if _, ok, err := store.LoadJobCheckpoint(ctx, job.ID); err != nil || ok {
+		t.Fatalf("failed job checkpoint: present=%t err=%v", ok, err)
+	}
+	retry, err := store.RetryJob(ctx, job.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	src.fetch = func() (xapi.UserPage, error) { return xapi.UserPage{}, nil }
+	manager.runOnce(ctx)
+	manager.wg.Wait()
+	if got, err := store.GetJob(ctx, retry.ID); err != nil || got.Status != storage.JobCompleted {
+		t.Fatalf("retry after unlock: %+v, %v", got, err)
+	}
 }
 
 func TestSafeNameRejectsControlCharacters(t *testing.T) {
