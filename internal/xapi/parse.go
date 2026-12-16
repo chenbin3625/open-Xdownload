@@ -21,6 +21,9 @@ const (
 
 const MaxErrorPayloadBytes = 8 << 10
 
+// ErrTargetSuspended 只表示被查询的用户已冻结，不包括登录账号被停用或访问受限。
+var ErrTargetSuspended = errors.New("用户已被冻结（Suspended）")
+
 type APIError struct {
 	Code int
 	Raw  string
@@ -239,7 +242,10 @@ func unavailableUserError(raw gjson.Result) error {
 	} else {
 		switch strings.ToLower(reason) {
 		case "suspended":
-			label = "用户已被冻结（Suspended）"
+			if message != "" {
+				return fmt.Errorf("%w；X 返回: %s；提示: 请在 X 上确认目标账户状态", ErrTargetSuspended, message)
+			}
+			return ErrTargetSuspended
 		case "deactivated", "deleted":
 			label = "用户已注销或被删除（" + reason + "）"
 		case "nsfwloggedout", "nsfw":

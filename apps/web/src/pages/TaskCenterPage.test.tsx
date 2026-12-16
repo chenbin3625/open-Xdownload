@@ -162,6 +162,28 @@ describe("TaskCenterPage 移动端", () => {
     await waitFor(() => expect(screen.queryByText("pic1.jpg")).toBeNull());
   });
 
+  it.each([
+    ["user", "@alice", "suspended", "已封禁"],
+    ["following", "bob", "available", "资料可访问"],
+    ["likes", "42", "suspended", "已封禁"],
+    ["user", "@failed_user", undefined, "未知"],
+    ["likes", "self", undefined, null],
+    ["list", "42", undefined, null],
+  ] as const)("任务详情按目标展示账户状态 %s %s", async (kind, input, targetStatus, label) => {
+    const user = userEvent.setup();
+    vi.mocked(api.getJobFiles).mockResolvedValue({ downloads: [], failed: [] });
+    const job = { ...(targetStatus ? mockJobs[0] : mockJobs[1]), kind, input, targetStatus };
+    renderWithClient(<TaskCenterPage {...props} jobs={[job]} />);
+    await user.click(screen.getByRole("button", { name: "查看任务详情" }));
+    const dialog = within(await screen.findByRole("dialog"));
+    if (label) {
+      expect(dialog.getByText("目标账户状态")).toBeTruthy();
+      expect(dialog.getByText(label)).toBeTruthy();
+    } else {
+      expect(dialog.queryByText("目标账户状态")).toBeNull();
+    }
+  });
+
   it("在任务列表里区分用户归档与关注归档", () => {
     const jobs: Job[] = [
       { ...mockJobs[1], id: 21, kind: "user", title: "用户 alice", input: "@alice" },

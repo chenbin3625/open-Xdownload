@@ -331,7 +331,8 @@ func (s *Store) reader() *sqlx.DB {
 // v15: FTS5 tweets_fts, tweet metrics/star/conversation/alt_texts, downloads.starred,
 // archive filter rules, cron schedules, personal API tokens, webhooks, tags/collections, avatar cache.
 // v16: 媒体库去重（扫描/分组/哈希缓存表）。
-const schemaVersion = 16
+// v17: 归档目标封禁记录与任务执行时的目标账户状态。
+const schemaVersion = 17
 
 // ErrSchemaTooNew 表示库由更新版本写入，当前二进制不认识。
 var ErrSchemaTooNew = errors.New("数据库结构版本高于当前程序")
@@ -576,6 +577,16 @@ CREATE TABLE IF NOT EXISTS jobs (
 
 CREATE INDEX IF NOT EXISTS idx_jobs_status_created_at ON jobs (status, created_at);
 CREATE INDEX IF NOT EXISTS idx_jobs_created_at_id ON jobs (created_at DESC, id DESC);
+
+-- 查询失败时可能只有用户名或数字 ID；标记独立于任务历史和登录账号池。
+CREATE TABLE IF NOT EXISTS suspended_targets (
+	user_id TEXT NOT NULL,
+	screen_name TEXT NOT NULL COLLATE NOCASE,
+	PRIMARY KEY(user_id, screen_name),
+	CHECK (user_id <> '' OR screen_name <> '')
+);
+CREATE INDEX IF NOT EXISTS idx_suspended_targets_name ON suspended_targets(screen_name);
+
 -- job_checkpoints 保存长任务的分段进度（用户边界等）。payload 为 JSON，随任务删除。
 CREATE TABLE IF NOT EXISTS job_checkpoints (
 	job_id INTEGER PRIMARY KEY,
@@ -936,6 +947,7 @@ func (s *Store) addMissingColumns() error {
 		{"app_config", "write_metadata_sidecar", `ALTER TABLE app_config ADD COLUMN write_metadata_sidecar BOOLEAN NOT NULL DEFAULT 0`},
 		{"app_config", "offline_thumbnails", `ALTER TABLE app_config ADD COLUMN offline_thumbnails BOOLEAN NOT NULL DEFAULT 0`},
 		{"jobs", "filter_json", `ALTER TABLE jobs ADD COLUMN filter_json TEXT NOT NULL DEFAULT ''`},
+		{"jobs", "target_status", `ALTER TABLE jobs ADD COLUMN target_status TEXT NOT NULL DEFAULT ''`},
 		{"archive_schedules", "cron_expr", `ALTER TABLE archive_schedules ADD COLUMN cron_expr TEXT NOT NULL DEFAULT ''`},
 		{"archive_schedules", "timezone", `ALTER TABLE archive_schedules ADD COLUMN timezone TEXT NOT NULL DEFAULT ''`},
 		{"downloads", "starred", `ALTER TABLE downloads ADD COLUMN starred BOOLEAN NOT NULL DEFAULT 0`},
@@ -2524,10 +2536,10 @@ func (s *Store) UpdateJobAndGet(ctx context.Context, job Job) (*Job, error) {
 	var updated Job
 	err := getter.GetContext(ctx, &updated, `
 UPDATE jobs SET
-	status = ?, title = ?, progress = ?, message = ?, error = ?, updated_at = ?
+	status = ?, title = ?, progress = ?, message = ?, error = ?, target_status = ?, updated_at = ?
 WHERE id = ?
   AND (status NOT IN (`+terminalStatusesSQL+`) OR status = ?)
-RETURNING *`, job.Status, job.Title, job.Progress, job.Message, job.Error, time.Now().UTC(), job.ID, job.Status)
+RETURNING *`, job.Status, job.Title, job.Progress, job.Message, job.Error, job.TargetStatus, time.Now().UTC(), job.ID, job.Status)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return nil, err
 	}
@@ -4319,6 +4331,38 @@ ON CONFLICT(media_url) DO UPDATE SET
 	updated_at = excluded.updated_at`,
 		item.MediaURL, item.TweetID, item.Error, now, now)
 	return err
+}
+
+func (s *Store) MarkTargetSuspended(ctx context.Context, id, screenName string) error {
+	_, err := s.db.ExecContext(ctx, `INSERT INTO suspended_targets(user_id, screen_name)
+		VALUES (?, ?) ON CONFLICT DO NOTHING`, id, screenName)
+	return err
+}
+
+func (s *Store) IsTargetSuspended(ctx context.Context, id, screenName string) (bool, error) {
+	var suspended bool
+	err := s.reader().GetContext(ctx, &suspended, `SELECT EXISTS (
+		SELECT 1 FROM suspended_targets WHERE (user_id = ? AND user_id <> '')
+			OR (screen_name = ? AND screen_name <> '' AND (user_id = '' OR ? = ''))
+	)`, id, screenName, id)
+	return suspended, err
+}
+
+// SuspendedMembers 一次读取批次过滤所需的标记。已有 ID 时按 ID 匹配，避免同名的新账户被跳过。
+func (s *Store) SuspendedMembers(ctx context.Context) (map[string]bool, map[string]bool, error) {
+	var targets []User
+	if err := s.reader().SelectContext(ctx, &targets, `SELECT user_id AS id, screen_name FROM suspended_targets`); err != nil {
+		return nil, nil, err
+	}
+	ids, names := map[string]bool{}, map[string]bool{}
+	for _, target := range targets {
+		if target.ID != "" {
+			ids[target.ID] = true
+		} else {
+			names[strings.ToLower(target.ScreenName)] = true
+		}
+	}
+	return ids, names, nil
 }
 
 func (s *Store) UpsertUser(ctx context.Context, user User) (User, error) {

@@ -90,6 +90,8 @@ type Job struct {
 	BatchSize  int                   `json:"batchSize,omitempty" db:"batch_size"`
 	FilterJSON string                `json:"-" db:"filter_json"`
 	Filter     *config.ArchiveFilter `json:"filter,omitempty" db:"-"`
+	// TargetStatus 是本次查询到的目标账户状态，空值表示尚未确认。
+	TargetStatus string `json:"targetStatus,omitempty" db:"target_status"`
 }
 
 type JobDraft struct {

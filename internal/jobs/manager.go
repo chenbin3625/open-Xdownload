@@ -687,12 +687,43 @@ func (m *Manager) finishJob(id int64) {
 	m.Notify()
 }
 
+// archiveTarget 只解析以单个账户为输入的任务。列表 ID、搜索词和当前登录账号不参与匹配。
+func archiveTarget(job storage.Job) (xapi.User, bool) {
+	input := strings.TrimSpace(job.Input)
+	switch job.Kind {
+	case storage.JobKindUser, storage.JobKindFollowing:
+	case storage.JobKindLikes:
+		if strings.EqualFold(input, "self") {
+			return xapi.User{}, false
+		}
+	default:
+		return xapi.User{}, false
+	}
+	input = strings.TrimSpace(strings.TrimPrefix(input, "@"))
+	if _, err := strconv.ParseUint(input, 10, 64); err == nil {
+		return xapi.User{ID: input}, true
+	}
+	return xapi.User{ScreenName: input}, input != ""
+}
+
 func (m *Manager) process(ctx context.Context, saveCtx context.Context, job storage.Job) {
 	if m.jobCanceled(ctx, saveCtx, job.ID) {
 		m.handleInterrupt(ctx, saveCtx, job)
 		return
 	}
 	m.save(saveCtx, job)
+	if target, ok := archiveTarget(job); ok {
+		suspended, err := m.store.IsTargetSuspended(saveCtx, target.ID, target.ScreenName)
+		if err != nil {
+			m.fail(saveCtx, job, "", err)
+			return
+		}
+		if suspended {
+			job.TargetStatus = "suspended"
+			m.completeArchive(saveCtx, job, archiveStats{SkippedUsers: 1}, 0)
+			return
+		}
+	}
 	if _, err := m.store.FreezeJobStorage(saveCtx, job.ID); err != nil {
 		m.fail(saveCtx, job, "", err)
 		return
@@ -991,6 +1022,7 @@ func (m *Manager) processUser(ctx context.Context, saveCtx context.Context, job 
 		m.fail(saveCtx, job, "", err)
 		return
 	}
+	job.TargetStatus = "available"
 	stats, err := m.archiveUsers(ctx, saveCtx, job, cfg, pool, []xapi.User{user}, nil, 0.12, 0.94)
 	if err != nil {
 		if errors.Is(err, errYieldExecution) {
@@ -1161,6 +1193,7 @@ func (m *Manager) processFollowing(ctx context.Context, saveCtx context.Context,
 		m.fail(saveCtx, job, "", err)
 		return
 	}
+	job.TargetStatus = "available"
 	if _, err := m.store.UpsertUser(saveCtx, storageUser(owner)); err != nil {
 		m.fail(saveCtx, job, "", err)
 		return
@@ -1665,8 +1698,10 @@ type archiveStats struct {
 	// SkippedUsers / SkippedMedia 分开统计：前者是"没有被归档的用户"（重复、blocked/muted、
 	// 等待中的 list 成员），后者是"没有重新下载的媒体"（本地已有）。对外文案仍只展示合计，
 	// 保持 Job.Message 的 "跳过 N" 形状不变，避免破坏前端展示契约。
-	SkippedUsers int
-	SkippedMedia int
+	SkippedUsers   int
+	SkippedMedia   int
+	SuspendedUsers int      `json:"suspendedUsers,omitempty"`
+	SuspendedNames []string `json:"suspendedNames,omitempty"`
 	// 关注归档的正常统计，预览只保留前五个重叠用户，避免检查点过大。
 	FollowingCount   int      `json:"followingCount,omitempty"`
 	FollowingTotal   int      `json:"-"` // 由当前批次的任务快照确定。
@@ -2104,6 +2139,21 @@ func (m *Manager) archiveUsers(ctx context.Context, saveCtx context.Context, job
 		resumed = true
 	}
 
+	// 新批次先过滤，避免封禁用户占满批次名额。恢复快照时保留原下标，逐项跳过。
+	suspendedIDs, suspendedNames, err := m.store.SuspendedMembers(saveCtx)
+	if err != nil {
+		return stats, err
+	}
+	isSuspended := func(user xapi.User) bool {
+		return suspendedIDs[user.ID] || suspendedNames[strings.ToLower(user.ScreenName)]
+	}
+	recordSuspended := func(user xapi.User) {
+		stats.SkippedUsers++
+		stats.SuspendedUsers++
+		if len(stats.SuspendedNames) < 5 {
+			stats.SuspendedNames = append(stats.SuspendedNames, "@"+fallbackUserName(user))
+		}
+	}
 	hasPrimary := pool != nil && pool.HasPrimary()
 	if !resumed {
 		if len(users) == 0 {
@@ -2139,6 +2189,17 @@ func (m *Manager) archiveUsers(ctx context.Context, saveCtx context.Context, job
 						stats.SkippedUsers++
 						continue
 					}
+				}
+				eligible = append(eligible, user)
+			}
+			users = eligible
+		}
+		if len(suspendedIDs)+len(suspendedNames) > 0 {
+			eligible := make([]xapi.User, 0, len(users))
+			for _, user := range users {
+				if isSuspended(user) {
+					recordSuspended(user)
+					continue
 				}
 				eligible = append(eligible, user)
 			}
@@ -2282,6 +2343,15 @@ func (m *Manager) archiveUsers(ctx context.Context, saveCtx context.Context, job
 		return m.saveArchiveCheckpoint(saveCtx, job.ID, tasks, done, stats)
 	}
 
+	finishSuspended := func(index int, user xapi.User) error {
+		if !isSuspended(user) {
+			if err := m.store.MarkTargetSuspended(saveCtx, user.ID, user.ScreenName); err != nil {
+				return err
+			}
+		}
+		recordSuspended(user)
+		return finishTask(index + 1)
+	}
 	deferredPrimary := map[string]bool{}
 	canDeferPrimaryRateLimit := func(idx int, task archiveUserTask) bool {
 		if (!task.primaryOnly && !task.user.Protected) || deferredPrimary[task.user.ID] || pool == nil {
@@ -2328,6 +2398,12 @@ func (m *Manager) archiveUsers(ctx context.Context, saveCtx context.Context, job
 			_ = m.saveArchiveCheckpoint(saveCtx, job.ID, tasks, index, stats)
 			return stats, err
 		}
+		if resumed && isSuspended(task.user) {
+			if err := finishSuspended(index, task.user); err != nil {
+				return stats, err
+			}
+			continue
+		}
 		message := fmt.Sprintf("同步用户 %d/%d @%s", task.order+1, len(tasks), fallbackUserName(task.user))
 		switch job.Kind {
 		case storage.JobKindFollowing:
@@ -2348,6 +2424,12 @@ func (m *Manager) archiveUsers(ctx context.Context, saveCtx context.Context, job
 			// 私密时间线固定使用主账号；在主循环内按用户惰性刷新关系，支持检查点断点续跑。
 			refreshed, err := pool.GetUserByIDAsPrimary(ctx, task.user.ID)
 			if err != nil {
+				if errors.Is(err, xapi.ErrTargetSuspended) {
+					if err := finishSuspended(index, task.user); err != nil {
+						return stats, err
+					}
+					continue
+				}
 				_, limited := xapi.RateLimitRetryAt(err)
 				if limited && canDeferPrimaryRateLimit(index, task) {
 					if cpErr := deferPrimaryTask(index); cpErr != nil {
@@ -2397,6 +2479,12 @@ func (m *Manager) archiveUsers(ctx context.Context, saveCtx context.Context, job
 		delta, err := m.archiveUserWithBudget(ctx, saveCtx, job, cfg, pool, task.user, listEntity, progress, func() bool { return time.Since(sliceStart) >= archiveSliceBudget })
 		addStats(delta)
 		if err != nil {
+			if errors.Is(err, xapi.ErrTargetSuspended) {
+				if err := finishSuspended(index, task.user); err != nil {
+					return stats, err
+				}
+				continue
+			}
 			if _, limited := xapi.RateLimitRetryAt(err); limited && canDeferPrimaryRateLimit(index, task) {
 				if cpErr := deferPrimaryTask(index); cpErr != nil {
 					return stats, cpErr
@@ -2608,7 +2696,7 @@ func (m *Manager) archiveUserWithBudget(ctx context.Context, saveCtx context.Con
 		stats.merge(part)
 		if err != nil {
 			var databaseError interface{ Code() int }
-			if isCancellation(ctx, err) || shouldAbortArchiveUsers(err) || errors.Is(err, errYieldExecution) || errors.As(err, &databaseError) || xapi.IsUnauthorized(err) {
+			if isCancellation(ctx, err) || shouldAbortArchiveUsers(err) || errors.Is(err, xapi.ErrTargetSuspended) || errors.Is(err, errYieldExecution) || errors.As(err, &databaseError) || xapi.IsUnauthorized(err) {
 				return stats, err
 			}
 			if _, limited := xapi.RateLimitRetryAt(err); limited {
@@ -2646,7 +2734,7 @@ func (m *Manager) archiveUserWithBudget(ctx context.Context, saveCtx context.Con
 	stats.merge(downloaded)
 	if err != nil {
 		var databaseError interface{ Code() int }
-		if isCancellation(ctx, err) || shouldAbortArchiveUsers(err) || errors.Is(err, errYieldExecution) || errors.As(err, &databaseError) || xapi.IsUnauthorized(err) {
+		if isCancellation(ctx, err) || shouldAbortArchiveUsers(err) || errors.Is(err, xapi.ErrTargetSuspended) || errors.Is(err, errYieldExecution) || errors.As(err, &databaseError) || xapi.IsUnauthorized(err) {
 			return stats, err
 		}
 		// 单个用户的时间线错误（解析失败/游标异常等）不拖垮整个批次；分页游标已按
@@ -3936,6 +4024,9 @@ func (m *Manager) syncUserMediaCount(ctx context.Context, entityID int64, mediaC
 }
 
 func (m *Manager) completeArchive(ctx context.Context, job storage.Job, stats archiveStats, retried int) {
+	if job.Kind == storage.JobKindUser && stats.SuspendedUsers > 0 {
+		job.TargetStatus = "suspended"
+	}
 	m.clearCheckpointTasksCache(job.ID)
 	remainingFailedTweets, err := m.store.CountFailedTweetsForJob(ctx, job.ID)
 	if stats.Failed > 0 || err != nil || remainingFailedTweets > 0 {
@@ -3967,6 +4058,16 @@ func (m *Manager) completeArchive(ctx context.Context, job storage.Job, stats ar
 }
 
 func (m *Manager) fail(ctx context.Context, job storage.Job, mediaURL string, err error) {
+	// 成员的封禁在 archiveUsers 内处理；到这里的封禁只对应任务自身的目标。
+	if target, ok := archiveTarget(job); ok && errors.Is(err, xapi.ErrTargetSuspended) {
+		job.TargetStatus = "suspended"
+		if saveErr := m.store.MarkTargetSuspended(ctx, target.ID, target.ScreenName); saveErr == nil {
+			m.completeArchive(ctx, job, archiveStats{SkippedUsers: 1}, 0)
+			return
+		} else {
+			err = fmt.Errorf("保存目标账户封禁状态失败: %w", saveErr)
+		}
+	}
 	// 账号池全部限流不是任务失败：把任务放回队列并设置冷却时间，立即释放执行槽。
 	// 限额恢复后同一任务会从已提交的进度/检查点继续。
 	if retryAt, ok := xapi.RateLimitRetryAt(err); ok {
@@ -4422,6 +4523,9 @@ func fallbackUserName(user xapi.User) string {
 }
 
 func completionMessage(job storage.Job, stats archiveStats, retried int) string {
+	if job.TargetStatus == "suspended" {
+		return "目标账户已封禁，已跳过"
+	}
 	parts := []string{
 		fmt.Sprintf("用户 %d", stats.Users),
 		fmt.Sprintf("推文 %d", stats.Tweets),
@@ -4434,6 +4538,9 @@ func completionMessage(job storage.Job, stats archiveStats, retried int) string 
 	}
 	if total := stats.skipped(); total > 0 {
 		parts = append(parts, fmt.Sprintf("跳过 %d", total))
+	}
+	if stats.SuspendedUsers > 0 {
+		parts = append(parts, fmt.Sprintf("已封禁 %d（%s）", stats.SuspendedUsers, strings.Join(stats.SuspendedNames, "、")))
 	}
 	if stats.IncrementalUsers > 0 {
 		parts = append(parts, fmt.Sprintf("增量同步 %d", stats.IncrementalUsers))

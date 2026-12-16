@@ -204,6 +204,7 @@ func (m *Manager) processLikes(ctx context.Context, saveCtx context.Context, job
 			return
 		}
 		target = resolved
+		job.TargetStatus = "available"
 	}
 	syncKey := "likes:self"
 	if target.ID != "" {

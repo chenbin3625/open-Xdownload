@@ -90,6 +90,9 @@ func extractGenericTimelineTweets(payload []byte, instructionPaths ...string) ([
 		}
 		return tweets, next, nil
 	}
+	if result := root.Get("data.user.result"); result.Get("__typename").String() == "UserUnavailable" {
+		return nil, "", unavailableUserError(result)
+	}
 	return nil, "", errors.New("未在 X 接口响应中找到有效时间线结构")
 }
 
