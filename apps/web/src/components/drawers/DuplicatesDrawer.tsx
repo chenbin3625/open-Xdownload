@@ -218,7 +218,7 @@ export function DuplicatesDrawer({ open, onClose }: DuplicatesDrawerProps) {
               {scan ? t("重新扫描") : t("扫描重复媒体")}
             </Button>
             <label id="dedup-strategy-label" className="sr-only">{t("保留策略")}</label>
-            <Select aria-labelledby="dedup-strategy-label" value={strategy} onChange={value => setStrategy(value as DedupStrategy)} optionList={strategyOptions} className="dedup-strategy" />
+            <Select aria-labelledby="dedup-strategy-label" motion={false} value={strategy} onChange={value => setStrategy(value as DedupStrategy)} optionList={strategyOptions} className="dedup-strategy" />
           </div>
           <Button theme="borderless" type="tertiary" size="small" onClick={() => { setShowResolved(value => !value); setPage(1); }} aria-pressed={showResolved}>
             {showResolved ? t("隐藏已处理") : t("显示已处理")}
