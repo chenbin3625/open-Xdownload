@@ -1,14 +1,71 @@
 /* =========================================================
    媒体库：工具栏、卡片网格、范围选择、预览与下载
-   只保留布局；颜色、字体、边框等视觉样式交给 Semi 原生。
+   颜色、字体、边框等外观沿用 Semi 变量与统一 token。
    ========================================================= */
 
-.gallery-grid {
-  display: grid;
-  min-width: 0;
-  grid-template-columns: repeat(auto-fill, minmax(min(100%, 208px), 1fr));
-  gap: 14px;
+body {
+  /* 页面内的变量必须挂在 body 上，弹窗/预览通过 Portal 挂载到 body 时也能取到。 */
+  --gallery-card-radius: var(--semi-border-radius-medium);
+  --gallery-ease: cubic-bezier(0.2, 0, 0, 1);
+  --gallery-card-shadow-hover: 0 10px 24px -16px rgba(0, 0, 0, 0.32);
+  --gallery-card-shadow-selected: 0 0 0 2px var(--semi-color-primary), 0 10px 24px -16px rgba(0, 0, 0, 0.32);
 }
+
+/* ---------------- 页头与视图控制 ---------------- */
+
+.gallery-heading {
+  align-items: center;
+}
+
+.gallery-heading-actions {
+  gap: 8px;
+}
+
+.gallery-heading-actions .semi-select {
+  min-width: 112px;
+}
+
+.gallery-scope-switch.semi-radioGroup,
+.gallery-view-switch.semi-radioGroup {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px;
+  border-radius: var(--semi-border-radius-medium);
+  background: var(--surface-muted);
+}
+
+.gallery-view-switch.semi-radioGroup {
+  gap: 1px;
+}
+
+.gallery-scope-switch .semi-radio-addon-buttonRadio,
+.gallery-view-switch .semi-radio-addon-buttonRadio {
+  transition: background-color 0.15s ease, color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.gallery-view-switch .semi-radio-addon-buttonRadio {
+  display: inline-flex;
+  min-width: 30px;
+  align-items: center;
+  justify-content: center;
+  padding-inline: 8px;
+}
+
+.gallery-scope-switch .semi-radio-addon-buttonRadio-checked,
+.gallery-view-switch .semi-radio-addon-buttonRadio-checked {
+  background: var(--surface);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.14);
+}
+
+@media (hover: hover) {
+  .gallery-scope-switch .semi-radio-buttonRadioGroup:hover:not(.semi-radio-checked) .semi-radio-addon-buttonRadio,
+  .gallery-view-switch .semi-radio-buttonRadioGroup:hover:not(.semi-radio-checked) .semi-radio-addon-buttonRadio {
+    background: var(--surface-hover);
+  }
+}
+
+/* ---------------- 工作区与用户导航 ---------------- */
 
 .gallery-workspace {
   display: grid;
@@ -32,12 +89,14 @@
   min-width: 0;
   max-height: min(70dvh, 44rem);
   flex-direction: column;
-  gap: 6px;
-  padding: 12px;
+  gap: 8px;
+  padding: 14px 12px 12px;
   overflow: auto;
   border: 1px solid var(--line);
-  border-radius: var(--semi-border-radius-medium);
+  border-radius: var(--gallery-card-radius);
   background: var(--surface);
+  scrollbar-width: thin;
+  scrollbar-color: var(--line) transparent;
 }
 
 .gallery-user-nav-heading {
@@ -45,7 +104,34 @@
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding: 2px 4px 6px;
+  padding: 0 4px 8px;
+  border-bottom: 1px solid var(--line);
+}
+
+.gallery-user-nav-title {
+  letter-spacing: 0.01em;
+}
+
+.gallery-user-nav-count {
+  display: inline-flex;
+  min-width: 22px;
+  height: 20px;
+  align-items: center;
+  justify-content: center;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: var(--surface-muted);
+  color: var(--fg-muted);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+}
+
+.gallery-user-nav-scroll {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 2px;
 }
 
 .gallery-user-nav-list {
@@ -57,16 +143,161 @@
 
 .gallery-user-nav-item.semi-button {
   min-width: 0;
+  height: 32px;
   justify-content: flex-start;
   overflow: hidden;
+  padding-inline: 10px;
+  border-radius: var(--semi-border-radius-small);
+  color: var(--fg-body);
   text-align: left;
+  transition: background-color 0.15s ease, color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.gallery-user-nav-item.semi-button .semi-button-content {
+  min-width: 0;
+  overflow: hidden;
+}
+
+.gallery-user-nav-item.semi-button:hover {
+  background: var(--surface-hover);
+  color: var(--fg);
+}
+
+.gallery-user-nav-item-active.semi-button,
+.gallery-user-nav-item-active.semi-button:hover {
+  background: var(--semi-color-primary-light-default);
+  box-shadow: inset 2px 0 0 var(--semi-color-primary);
+  color: var(--semi-color-primary);
+  font-weight: 600;
 }
 
 .gallery-user-nav-more.semi-button {
+  width: 100%;
+  min-height: 30px;
   justify-content: flex-start;
-  margin-top: 4px;
+  margin-top: 0;
+  padding-inline: 10px;
+  border-radius: var(--semi-border-radius-small);
+  color: var(--fg-muted);
+  font-size: 12px;
+  transition: background-color 0.15s ease, color 0.15s ease;
+}
+
+.gallery-user-nav-more.semi-button:hover {
+  background: var(--surface-hover);
+  color: var(--fg);
+}
+
+.gallery-user-nav-accounts.semi-button {
+  height: auto;
+  min-height: 36px;
+  margin-top: 2px;
+  padding-top: 8px;
   border-top: 1px solid var(--line);
-  border-radius: 0;
+  border-radius: var(--semi-border-radius-small);
+  color: var(--semi-color-link, var(--semi-color-primary));
+  white-space: normal;
+}
+
+/* ---------------- 工具栏 ---------------- */
+
+.gallery-toolbar.page-toolbar {
+  gap: 12px;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: var(--gallery-card-radius);
+  background: var(--surface);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.03);
+}
+
+.gallery-toolbar .toolbar-status {
+  max-width: 100%;
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.gallery-toolbar .toolbar-status::-webkit-scrollbar {
+  display: none;
+}
+
+.gallery-toolbar .toolbar-status .semi-radioGroup {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px;
+  border-radius: var(--semi-border-radius-medium);
+  background: var(--surface-muted);
+  white-space: nowrap;
+}
+
+.gallery-toolbar .toolbar-status .semi-radio-addon-buttonRadio {
+  padding: 4px 14px;
+  border-radius: var(--semi-border-radius-small);
+  color: var(--fg-body);
+  transition: background-color 0.15s ease, color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.gallery-toolbar .toolbar-status .semi-radio-addon-buttonRadio-checked {
+  background: var(--surface);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.14);
+  color: var(--semi-color-primary);
+}
+
+@media (hover: hover) {
+  .gallery-toolbar .toolbar-status .semi-radio-buttonRadioGroup:hover:not(.semi-radio-checked) .semi-radio-addon-buttonRadio {
+    background: var(--surface-hover);
+  }
+}
+
+.gallery-toolbar .toolbar-filters {
+  gap: 8px;
+}
+
+.gallery-toolbar .toolbar-search {
+  flex: 1 1 260px;
+}
+
+.gallery-toolbar .toolbar-options {
+  gap: 6px;
+}
+
+.gallery-toolbar .toolbar-options .semi-button {
+  min-width: 32px;
+}
+
+.gallery-users-toolbar .toolbar-filters {
+  align-items: center;
+}
+
+.gallery-users-count {
+  flex: none;
+  padding: 3px 10px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--surface-muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.gallery-page .active-filter-tags {
+  gap: 6px;
+}
+
+.gallery-page .active-filter-tags .filter-chip.semi-button {
+  min-height: 26px;
+  padding: 2px 10px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--surface);
+  color: var(--fg-body);
+  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+
+.gallery-page .active-filter-tags .filter-chip.semi-button:hover {
+  border-color: var(--semi-color-primary-light-active, var(--line));
+  background: var(--semi-color-primary-light-default);
+  color: var(--semi-color-primary);
 }
 
 .gallery-tag-nav {
@@ -74,14 +305,104 @@
   flex-wrap: wrap;
   align-items: center;
   gap: 6px;
-  padding: 4px 0 8px;
+  padding: 0;
 }
 
 .gallery-tag-nav-label {
+  margin-right: 2px;
   color: var(--fg-muted);
   font-size: 12px;
   font-weight: 600;
-  margin-right: 2px;
+}
+
+.gallery-tag-nav .semi-button {
+  height: 26px;
+  padding-inline: 10px;
+  border-radius: 999px;
+}
+
+/* ---------------- 结果栏与批量操作 ---------------- */
+
+.gallery-result-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  min-height: 40px;
+  padding: 6px 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--gallery-card-radius);
+  background: var(--surface);
+  transition: background-color 0.15s ease, border-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.gallery-result-bar-active {
+  position: sticky;
+  top: 8px;
+  z-index: 8;
+  border-color: var(--semi-color-primary-light-active, var(--semi-color-primary));
+  background: var(--semi-color-primary-light-default);
+  box-shadow: 0 6px 18px -12px rgba(0, 0, 0, 0.35);
+  backdrop-filter: blur(8px);
+}
+
+.gallery-result-count {
+  font-variant-numeric: tabular-nums;
+}
+
+.gallery-batch-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+}
+
+.gallery-selected-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--fg-body);
+  font-weight: 600;
+}
+
+.gallery-selected-count {
+  display: inline-flex;
+  min-width: 22px;
+  height: 20px;
+  align-items: center;
+  justify-content: center;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: var(--semi-color-primary);
+  color: var(--semi-color-white);
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+}
+
+.gallery-batch-actions .semi-button {
+  border-radius: 999px;
+}
+
+.gallery-batch-actions .semi-button:not(.semi-button-danger):not(.semi-button-borderless) {
+  border: 1px solid var(--line);
+  background: var(--surface);
+}
+
+.gallery-batch-actions .semi-button:not(.semi-button-danger):not(.semi-button-borderless):hover {
+  border-color: var(--line-strong);
+  background: var(--surface-hover);
+}
+
+/* ---------------- 视图容器 ---------------- */
+
+.gallery-grid {
+  display: grid;
+  min-width: 0;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 208px), 1fr));
+  gap: 16px;
 }
 
 .gallery-grid.gallery-density-standard {
@@ -93,13 +414,41 @@
   gap: 12px;
 }
 
+/* 网格内卡片等高：正文撑满，元信息与操作固定在底部。 */
+.gallery-grid .gallery-entry {
+  display: flex;
+  flex-direction: column;
+}
+
+.gallery-grid .gallery-card {
+  display: flex;
+  flex: 1;
+  height: 100%;
+  flex-direction: column;
+}
+
+.gallery-grid .gallery-card > .semi-card-body {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+}
+
+.gallery-grid .gallery-card-body {
+  flex: 1;
+}
+
+.gallery-grid .gallery-card .gallery-card-meta:not(.gallery-user-card-meta) {
+  margin-top: auto;
+}
+
 .gallery-entry {
   position: relative;
   min-width: 0;
 }
 
-.gallery-entry-selected .gallery-card {
-  box-shadow: 0 0 0 2px var(--semi-color-primary);
+.gallery-entry-selected .gallery-card.gallery-card {
+  border-color: var(--semi-color-primary);
+  box-shadow: var(--gallery-card-shadow-selected);
 }
 
 .gallery-entry > .gallery-entry-checkbox {
@@ -108,63 +457,38 @@
   left: 8px;
   z-index: 25;
   display: inline-flex;
-  width: 26px;
-  height: 26px;
+  width: 24px;
+  height: 24px;
   margin: 0;
   align-items: center;
   justify-content: center;
   padding: 2px;
+  border: 1px solid var(--line);
   border-radius: var(--semi-border-radius-small);
   background: var(--surface);
   box-shadow: 0 1px 4px rgba(0, 0, 0, 0.24);
-  transition: opacity 0.15s ease, transform 0.15s ease;
+  transition: opacity 0.15s ease, transform 0.15s ease, background-color 0.15s ease;
 }
 
 @media (hover: hover) {
-  .gallery-grid:not(.gallery-selecting) .gallery-entry:not(.gallery-entry-selected) > .gallery-entry-checkbox {
+  .gallery-grid:not(.gallery-selecting) .gallery-entry:not(.gallery-entry-selected) > .gallery-entry-checkbox,
+  .gallery-masonry:not(.gallery-selecting) .gallery-entry:not(.gallery-entry-selected) > .gallery-entry-checkbox {
     opacity: 0;
   }
 
   .gallery-grid:not(.gallery-selecting) .gallery-entry:hover > .gallery-entry-checkbox,
-  .gallery-grid:not(.gallery-selecting) .gallery-entry:focus-within > .gallery-entry-checkbox {
+  .gallery-grid:not(.gallery-selecting) .gallery-entry:focus-within > .gallery-entry-checkbox,
+  .gallery-masonry:not(.gallery-selecting) .gallery-entry:hover > .gallery-entry-checkbox,
+  .gallery-masonry:not(.gallery-selecting) .gallery-entry:focus-within > .gallery-entry-checkbox {
     opacity: 1;
   }
 }
 
-.gallery-result-bar,
-.gallery-batch-actions {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 12px;
-}
-
-.gallery-result-bar {
-  padding: 6px 0;
-  border-radius: var(--semi-border-radius-medium);
-  transition: background-color 0.15s ease, border-color 0.15s ease, padding 0.15s ease;
-}
-
-.gallery-result-bar-active {
-  padding: 8px 12px;
-  border: 1px solid var(--semi-color-primary-light-active, var(--line));
-  background: var(--semi-color-primary-light-default);
-}
-
-.gallery-batch-actions {
-  margin-left: auto;
-}
-
-.gallery-list {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
+/* 瀑布流 */
 .gallery-masonry {
   column-width: 208px;
   column-count: 3;
-  column-gap: 14px;
+  column-gap: 16px;
 }
 
 .gallery-masonry.gallery-density-standard {
@@ -179,8 +503,12 @@
 .gallery-masonry .gallery-entry {
   display: inline-block;
   width: 100%;
-  margin: 0 0 14px;
+  margin: 0 0 16px;
   break-inside: avoid;
+}
+
+.gallery-masonry.gallery-density-compact .gallery-entry {
+  margin-bottom: 12px;
 }
 
 .gallery-masonry .gallery-card-cover:has(button img) {
@@ -193,22 +521,33 @@
   max-height: 70vh;
 }
 
+/* 时间线 */
 .gallery-timeline {
   position: relative;
   display: flex;
   flex-direction: column;
-  gap: 12px;
-  padding: 4px 0 4px 24px;
+  gap: 14px;
+  padding: 4px 0 4px 26px;
 }
 
 .gallery-timeline::before {
   position: absolute;
-  top: 0;
-  bottom: 0;
+  top: 6px;
+  bottom: 6px;
   left: 8px;
   width: 2px;
+  border-radius: 999px;
   content: "";
-  background: var(--line);
+  background: linear-gradient(
+    to bottom,
+    var(--semi-color-primary-light-active, var(--line)),
+    var(--line) 55%,
+    transparent
+  );
+}
+
+.gallery-timeline .gallery-entry {
+  max-width: 760px;
 }
 
 .gallery-timeline .gallery-entry > .gallery-entry-checkbox {
@@ -216,29 +555,50 @@
 }
 
 .gallery-timeline .gallery-card-cover {
-  max-height: 55vh;
+  max-height: min(55vh, 440px);
 }
 
 .gallery-timeline .gallery-entry::before {
   position: absolute;
-  top: 8px;
+  top: 9px;
   left: -24px;
   z-index: 1;
-  width: 16px;
-  height: 16px;
+  width: 14px;
+  height: 14px;
   border: 3px solid var(--surface);
   border-radius: 999px;
   content: "";
   background: var(--semi-color-primary);
-  box-shadow: 0 0 0 1px var(--semi-color-primary);
+  box-shadow: 0 0 0 1.5px var(--semi-color-primary), 0 0 0 4px var(--semi-color-primary-light-default);
+  transition: transform 0.15s var(--gallery-ease);
+}
+
+.gallery-timeline .gallery-entry:hover::before {
+  transform: scale(1.12);
 }
 
 .gallery-timeline-date {
-  display: block;
-  line-height: 28px;
+  display: flex;
+  width: fit-content;
+  min-height: 24px;
+  align-items: center;
+  margin-bottom: 4px;
+  padding: 0 10px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--surface);
   color: var(--fg-muted);
-  font-size: 13px;
+  font-size: 12px;
   font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  line-height: 22px;
+}
+
+/* 列表 */
+.gallery-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
 }
 
 .gallery-list .gallery-entry {
@@ -251,136 +611,88 @@
 .gallery-list .gallery-entry > .gallery-entry-checkbox {
   position: static;
   flex-shrink: 0;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 0;
   background: transparent;
   box-shadow: none;
   opacity: 1;
 }
 
-.gallery-list .gallery-card {
+.gallery-list .gallery-card.gallery-card {
   display: grid;
-  grid-template-columns: 104px minmax(0, 1fr);
-  align-items: center;
+  grid-template-columns: 112px minmax(0, 1fr);
+  align-items: stretch;
   contain-intrinsic-block-size: auto 96px;
 }
 
-.gallery-list .semi-card-body {
-  min-width: 0;
+.gallery-list .gallery-card > :first-child {
+  height: 100%;
 }
 
 .gallery-list .gallery-card-cover {
-  aspect-ratio: 4 / 3;
+  aspect-ratio: auto;
+  height: 100%;
+  min-height: 84px;
+  border-right: 1px solid var(--line);
+  border-bottom: 0;
 }
 
-.gallery-list .gallery-card-cover > span {
+.gallery-list .gallery-card-badge {
   top: auto;
   right: 4px;
   bottom: 4px;
   max-width: calc(100% - 8px);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 
-.gallery-list .gallery-card .semi-card-body > div > div:first-child {
-  white-space: normal;
-  overflow-wrap: anywhere;
-}
-
-.gallery-preview-details {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px 16px;
-  padding: 10px 16px;
-  font-size: 12px;
-  color: var(--fg-muted);
-}
-
-.gallery-preview-details a {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-}
-
-.gallery-preview-details code {
-  flex-basis: 100%;
-  overflow-wrap: anywhere;
-  color: var(--fg-subtle);
-}
-
-.gallery-preview-frame button:disabled {
-  cursor: default;
-  opacity: 0.3;
-}
-
-@media (max-width: 767.98px) {
-  .gallery-workspace {
-    grid-template-columns: 1fr;
-  }
-
-  .gallery-user-nav {
-    position: static;
-    max-height: none;
-    overflow: hidden;
-  }
-
-  .gallery-user-nav-list {
-    flex-direction: row;
-    overflow-x: auto;
-    padding-bottom: 2px;
-  }
-
-  .gallery-user-nav-item.semi-button {
-    flex: 0 0 auto;
-  }
-
-  .gallery-user-nav-more.semi-button {
-    align-self: flex-start;
-    border-top: 0;
-  }
-
-  .gallery-masonry {
-    column-count: 2;
-  }
-
-  .gallery-grid.gallery-density-standard,
-  .gallery-grid.gallery-density-compact {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-
-  .gallery-list .gallery-card {
-    grid-template-columns: 92px minmax(0, 1fr);
-  }
-}
-
-.gallery-card {
-  overflow: hidden;
-  content-visibility: auto;
-  contain-intrinsic-block-size: auto 280px;
-  transition: border-color 0.15s ease, box-shadow 0.15s ease;
-}
-
-.gallery-card-body {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
+.gallery-list .gallery-card .semi-card-body {
   min-width: 0;
+  padding: 10px 14px;
 }
 
 .gallery-list .gallery-card-body {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 148px minmax(320px, 1.1fr);
+  min-height: 84px;
+  grid-template-columns: minmax(0, 1fr) minmax(150px, 190px);
+  grid-template-areas:
+    "title meta"
+    "user meta"
+    "tags meta";
   align-items: center;
-  gap: 16px;
+  column-gap: 16px;
+  row-gap: 2px;
+}
+
+.gallery-list .gallery-card-title {
+  grid-area: title;
+  align-self: end;
+  overflow: visible;
+  text-overflow: clip;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.gallery-list .gallery-card-user {
+  grid-area: user;
+  align-self: start;
+}
+
+.gallery-list .gallery-card-tags {
+  grid-area: tags;
+  margin-top: 4px;
 }
 
 .gallery-list .gallery-card-meta {
+  grid-area: meta;
   display: flex;
-  flex-direction: row;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  padding: 0;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 4px;
+  margin-top: 0;
+  padding-top: 0;
+  border-top: 0;
+  text-align: right;
 }
 
 .gallery-list .gallery-card-meta > a {
@@ -388,65 +700,376 @@
 }
 
 .gallery-list .gallery-card-meta time {
-  text-align: left;
+  text-align: right;
 }
 
 .gallery-list .gallery-card-actions {
-  flex-shrink: 0;
+  flex-wrap: nowrap;
+  justify-content: flex-end;
+  margin-top: 2px;
+  margin-left: 0;
 }
 
-@media (max-width: 1099.98px) {
-  .gallery-list .gallery-card-body {
-    grid-template-columns: minmax(0, 1fr);
-    gap: 4px;
-  }
+/* ---------------- 媒体卡片 ---------------- */
 
-  .gallery-list .gallery-card-meta {
-    flex-wrap: wrap;
-    justify-content: flex-start;
-    gap: 4px 12px;
-  }
+.gallery-card.gallery-card {
+  overflow: hidden;
+  border: 1px solid var(--line);
+  border-radius: var(--gallery-card-radius);
+  background: var(--surface);
+  box-shadow: none;
+  content-visibility: auto;
+  contain-intrinsic-block-size: auto 280px;
+  transition: transform 0.2s var(--gallery-ease), border-color 0.2s ease, box-shadow 0.2s ease;
+}
 
-  .gallery-list .gallery-card-actions {
-    margin-left: auto;
-  }
+.gallery-card.gallery-card:hover {
+  border-color: var(--semi-color-primary-light-active, var(--line));
+  box-shadow: var(--gallery-card-shadow-hover);
+  transform: translateY(-2px);
+}
+
+.gallery-entry-selected .gallery-card.gallery-card:hover {
+  border-color: var(--semi-color-primary);
+  box-shadow: var(--gallery-card-shadow-selected);
+}
+
+.gallery-list .gallery-card.gallery-card:hover {
+  transform: none;
+}
+
+.gallery-card .semi-card-body {
+  padding: 12px;
 }
 
 .gallery-card-cover {
+  position: relative;
   aspect-ratio: 4 / 3;
+  overflow: hidden;
+  background: radial-gradient(circle at 50% 38%, var(--semi-color-fill-1), var(--surface-muted));
+}
+
+.gallery-card-cover::after {
+  position: absolute;
+  inset: 0;
+  z-index: 15;
+  content: "";
+  background: linear-gradient(to top, rgba(0, 0, 0, 0.16), transparent 45%);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.2s ease;
+}
+
+.gallery-card:hover .gallery-card-cover::after {
+  opacity: 1;
+}
+
+.gallery-card-cover button:focus-visible {
+  outline: 2px solid var(--semi-color-focus-border, var(--semi-color-primary));
+  outline-offset: -3px;
+}
+
+.gallery-card-fallback {
+  width: 100%;
+  height: 100%;
+  padding: 12px;
+  text-align: center;
+}
+
+.gallery-card-retry {
+  padding: 2px 8px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  cursor: pointer;
+}
+
+.gallery-card-retry:hover {
+  background: var(--semi-color-primary-light-default);
+}
+
+.gallery-card-retry:focus-visible {
+  outline: 2px solid var(--semi-color-focus-border, var(--semi-color-primary));
+  outline-offset: 1px;
+}
+
+.gallery-card-badge {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  z-index: 20;
+  display: inline-flex;
+  max-width: calc(100% - 16px);
+  align-items: center;
+  padding: 2px 7px;
+  overflow: hidden;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  border-radius: 999px;
+  background: rgba(16, 17, 20, 0.72);
+  color: #fff;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  line-height: 16px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  pointer-events: none;
+  backdrop-filter: blur(6px);
+}
+
+.gallery-card-body {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.gallery-card-title {
+  line-height: 20px;
+  transition: color 0.15s ease;
+}
+
+.gallery-card:hover .gallery-card-title {
+  color: var(--semi-color-primary);
+}
+
+.gallery-card-user {
+  line-height: 16px;
+}
+
+.gallery-card-tags {
+  margin-top: 2px;
+}
+
+.gallery-card-tags .semi-tag {
+  max-width: 100%;
+}
+
+.gallery-card-tags .semi-tag-content {
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .gallery-card-meta {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
   min-width: 0;
-  gap: 6px;
-  padding-top: 4px;
+  grid-template-columns: minmax(0, auto) minmax(0, 1fr);
+  align-items: center;
+  gap: 4px 8px;
+  margin-top: 4px;
+  padding-top: 8px;
+  border-top: 1px solid var(--line);
   color: var(--fg-muted);
-  font-size: 12px;
+  font-size: 11px;
   line-height: 16px;
 }
 
-.gallery-card-meta a {
-  color: var(--semi-color-link);
+.gallery-card-meta > a {
+  display: inline-flex;
+  max-width: 100%;
+  align-items: center;
+  justify-self: start;
+  padding: 1px 7px;
+  overflow: hidden;
+  border-radius: 999px;
+  background: var(--surface-muted);
+  color: var(--semi-color-primary);
+  font-weight: 500;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  transition: background-color 0.15s ease;
 }
 
-.gallery-card-meta a:hover {
-  text-decoration: underline;
+.gallery-card-meta > a:hover {
+  background: var(--semi-color-primary-light-default);
+  text-decoration: none;
 }
 
 .gallery-card-meta time {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--fg-muted);
+  font-variant-numeric: tabular-nums;
   text-align: right;
-  overflow-wrap: anywhere;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .gallery-card-actions {
   grid-column: 1 / -1;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: flex-end;
-  gap: 4px;
+  gap: 2px;
+  margin-top: 2px;
 }
+
+.gallery-card-actions .semi-button,
+.gallery-card-actions .gallery-download,
+.gallery-card-actions .gallery-source-link {
+  width: 28px;
+  height: 28px;
+  min-width: 28px;
+  padding: 0;
+  border-radius: var(--semi-border-radius-small);
+  transition: background-color 0.15s ease, color 0.15s ease;
+}
+
+.gallery-card-actions .gallery-download,
+.gallery-card-actions .gallery-source-link {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.gallery-card-actions .semi-button:hover,
+.gallery-card-actions .gallery-download:hover,
+.gallery-card-actions .gallery-source-link:hover {
+  background: var(--surface-hover);
+}
+
+.gallery-card-actions .semi-button-danger:hover {
+  background: var(--semi-color-danger-light-default);
+}
+
+.gallery-card-actions .semi-button-warning:hover {
+  background: var(--semi-color-warning-light-default);
+}
+
+.gallery-download:focus-visible,
+.gallery-source-link:focus-visible {
+  outline: 2px solid var(--semi-color-focus-border, var(--semi-color-primary));
+  outline-offset: -2px;
+  border-radius: var(--semi-border-radius-small);
+}
+
+.gallery-density-compact .gallery-card .semi-card-body {
+  padding: 10px;
+}
+
+.gallery-density-compact .gallery-card-actions .semi-button,
+.gallery-density-compact .gallery-card-actions .gallery-download,
+.gallery-density-compact .gallery-card-actions .gallery-source-link {
+  width: 24px;
+  height: 24px;
+  min-width: 24px;
+}
+
+/* 账号卡片 */
+.gallery-user-card .semi-card-body {
+  padding: 14px;
+}
+
+.gallery-user-card-trigger {
+  min-width: 0;
+  border-radius: var(--semi-border-radius-small);
+}
+
+.gallery-user-card-trigger:focus-visible {
+  outline: 2px solid var(--semi-color-focus-border, var(--semi-color-primary));
+  outline-offset: 3px;
+}
+
+.gallery-user-card-avatar {
+  transition: box-shadow 0.2s ease;
+}
+
+.gallery-user-card:hover .gallery-user-card-avatar {
+  box-shadow: 0 0 0 2px var(--surface), 0 0 0 4px var(--semi-color-primary-light-active, var(--line));
+}
+
+.gallery-user-card:hover .gallery-user-card-name {
+  color: var(--semi-color-primary);
+}
+
+.gallery-user-card-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px 8px;
+  margin-top: 12px;
+  padding-top: 8px;
+  border-top: 1px solid var(--line);
+  font-size: 11px;
+}
+
+.gallery-user-card-meta > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 加载占位 */
+.gallery-skeleton-card.gallery-card:hover {
+  border-color: var(--line);
+  box-shadow: none;
+  transform: none;
+}
+
+.gallery-skeleton-card .semi-card-body {
+  padding: 12px;
+}
+
+/* ---------------- 空状态与分页 ---------------- */
+
+.gallery-empty-state {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  padding: 48px 24px;
+  border: 1px dashed var(--line);
+  border-radius: var(--gallery-card-radius);
+  background: radial-gradient(circle at 50% 0%, var(--surface-muted), transparent 70%), var(--surface);
+  text-align: center;
+}
+
+.gallery-empty-art {
+  display: inline-flex;
+  width: 56px;
+  height: 56px;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  background: var(--semi-color-primary-light-default);
+  color: var(--semi-color-primary);
+}
+
+.gallery-empty-state .semi-empty {
+  padding: 0;
+}
+
+.gallery-empty-state .semi-empty .semi-empty-image {
+  display: none;
+}
+
+.gallery-empty-state .semi-empty .semi-empty-content {
+  margin-top: 12px;
+}
+
+.gallery-empty-state .semi-empty-description {
+  max-width: 46ch;
+  color: var(--fg-muted);
+  font-size: 13px;
+  line-height: 20px;
+}
+
+.gallery-pagination {
+  display: flex;
+  justify-content: center;
+  padding-top: 4px;
+  border-top: 1px solid var(--line);
+}
+
+.gallery-pagination .semi-pagination-bar {
+  width: 100%;
+  padding: 10px 0 2px;
+}
+
+/* ---------------- 范围筛选面板 ---------------- */
 
 .gallery-range-panel {
   width: min(340px, calc(100vw - 48px));
@@ -469,9 +1092,12 @@
   min-width: 0;
 }
 
+/* ---------------- 灯箱预览 ---------------- */
+
 .gallery-preview-frame {
   height: min(64dvh, 640px);
   flex: none;
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.06);
 }
 
 .gallery-preview-frame-zoomed {
@@ -487,10 +1113,263 @@
   margin: auto;
 }
 
+.gallery-preview-frame button:disabled {
+  cursor: default;
+  opacity: 0.3;
+}
+
+.gallery-preview-frame .gallery-preview-nav {
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  background: rgba(12, 13, 16, 0.62);
+  backdrop-filter: blur(8px);
+  transition: background-color 0.15s ease, opacity 0.15s ease;
+}
+
+.gallery-preview-frame .gallery-preview-nav:hover:not(:disabled) {
+  background: rgba(12, 13, 16, 0.88);
+}
+
+.gallery-preview-details {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 14px;
+  padding: 10px 16px;
+  background: var(--surface);
+  color: var(--fg-muted);
+  font-size: 12px;
+  line-height: 18px;
+}
+
+.gallery-preview-details > span:first-child {
+  color: var(--fg);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.gallery-preview-details a {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 8px;
+  border-radius: 999px;
+  background: var(--surface-muted);
+  color: var(--semi-color-primary);
+  font-weight: 500;
+  text-decoration: none;
+  transition: background-color 0.15s ease;
+}
+
+.gallery-preview-details a:hover {
+  background: var(--semi-color-primary-light-default);
+}
+
+.gallery-preview-details code {
+  flex-basis: 100%;
+  padding: 5px 8px;
+  border-radius: var(--semi-border-radius-small);
+  background: var(--surface-muted);
+  color: var(--fg-subtle);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 11px;
+  line-height: 16px;
+  overflow-wrap: anywhere;
+}
+
+.gallery-preview-bar {
+  gap: 12px;
+  background: var(--surface);
+}
+
+.gallery-preview-bar .semi-button,
+.gallery-preview-bar .gallery-download,
+.gallery-preview-bar .gallery-source-link {
+  width: 32px;
+  height: 32px;
+  min-width: 32px;
+  padding: 0;
+  border-radius: var(--semi-border-radius-small);
+  transition: background-color 0.15s ease, color 0.15s ease;
+}
+
+.gallery-preview-bar .gallery-download,
+.gallery-preview-bar .gallery-source-link {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.gallery-preview-bar .semi-button:hover,
+.gallery-preview-bar .gallery-download:hover,
+.gallery-preview-bar .gallery-source-link:hover {
+  background: var(--surface-hover);
+}
+
+/* ---------------- 弹窗与标签/合集管理 ---------------- */
+
+.gallery-dialog-body {
+  min-width: 0;
+}
+
+.gallery-dialog-lead {
+  margin: 0;
+  color: var(--fg);
+  font-weight: 500;
+}
+
+.gallery-dialog-option {
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--gallery-card-radius);
+  background: var(--surface-muted);
+}
+
+.gallery-dialog-options {
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--gallery-card-radius);
+  background: var(--surface-muted);
+}
+
+.gallery-dialog-hint {
+  margin: 0;
+  padding: 12px;
+  border: 1px dashed var(--line);
+  border-radius: var(--gallery-card-radius);
+  background: var(--surface-muted);
+  text-align: center;
+}
+
+/* ---------------- 响应式 ---------------- */
+
+@media (max-width: 1099.98px) {
+  .gallery-workspace {
+    grid-template-columns: 176px minmax(0, 1fr);
+    gap: 14px;
+  }
+
+  .gallery-list .gallery-card-body {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-areas:
+      "title"
+      "user"
+      "tags"
+      "meta";
+    row-gap: 2px;
+  }
+
+  .gallery-list .gallery-card-title {
+    align-self: auto;
+  }
+
+  .gallery-list .gallery-card-user {
+    align-self: auto;
+  }
+
+  .gallery-list .gallery-card-meta {
+    flex-direction: row;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: flex-start;
+    gap: 4px 12px;
+    text-align: left;
+  }
+
+  .gallery-list .gallery-card-meta time {
+    text-align: left;
+  }
+
+  .gallery-list .gallery-card-actions {
+    flex-wrap: wrap;
+    margin-left: auto;
+  }
+}
+
 @media (max-width: 767.98px) {
-  /* 媒体库工具栏与网格 */
+  .gallery-workspace {
+    grid-template-columns: 1fr;
+    gap: 12px;
+  }
+
+  .gallery-heading {
+    align-items: flex-start;
+  }
+
+  .gallery-heading-actions {
+    width: 100%;
+  }
+
+  .gallery-heading-actions .gallery-density-select,
+  .gallery-heading-actions .gallery-fit-select {
+    flex: 1 1 120px;
+    width: auto;
+    min-width: 0;
+  }
+
+  .gallery-user-nav {
+    position: static;
+    max-height: none;
+    gap: 8px;
+    padding: 10px 12px;
+    overflow: visible;
+  }
+
+  .gallery-user-nav-heading {
+    padding-bottom: 0;
+    border-bottom: 0;
+  }
+
+  .gallery-user-nav-scroll {
+    flex-direction: row;
+    align-items: center;
+    gap: 6px;
+    overflow-x: auto;
+    padding-bottom: 2px;
+    scrollbar-width: none;
+  }
+
+  .gallery-user-nav-scroll::-webkit-scrollbar {
+    display: none;
+  }
+
+  .gallery-user-nav-list {
+    flex: none;
+    flex-direction: row;
+    gap: 6px;
+  }
+
+  .gallery-user-nav-item.semi-button {
+    flex: 0 0 auto;
+    height: 30px;
+    padding-inline: 12px;
+    border-radius: 999px;
+  }
+
+  .gallery-user-nav-item-active.semi-button,
+  .gallery-user-nav-item-active.semi-button:hover {
+    box-shadow: inset 0 0 0 1px var(--semi-color-primary-light-active, var(--line));
+  }
+
+  .gallery-user-nav-more.semi-button {
+    flex: 0 0 auto;
+    width: auto;
+    min-height: 30px;
+    align-self: flex-start;
+    margin-top: 0;
+    padding-inline: 10px;
+    border-top: 0;
+    border-radius: 999px;
+  }
+
+  .gallery-user-nav-accounts.semi-button {
+    padding-top: 0;
+    border: 1px solid var(--line);
+    border-radius: 999px;
+  }
+
   .gallery-toolbar .toolbar-status {
     flex-basis: 100%;
+    overflow: visible;
   }
 
   .gallery-toolbar .toolbar-status .semi-radioGroup {
@@ -504,28 +1383,158 @@
     text-align: center;
   }
 
+  .gallery-toolbar .toolbar-status .semi-radio-addon-buttonRadio {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding-inline: 6px;
+  }
+
+  .gallery-result-bar-active {
+    position: static;
+  }
+
+  .gallery-masonry,
+  .gallery-masonry.gallery-density-standard,
+  .gallery-masonry.gallery-density-compact {
+    column-width: 140px;
+    column-count: 2;
+    column-gap: 10px;
+  }
+
+  .gallery-masonry .gallery-entry,
+  .gallery-masonry.gallery-density-compact .gallery-entry {
+    margin-bottom: 10px;
+  }
+
   .gallery-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 12px;
+  }
+
+  .gallery-grid.gallery-density-standard,
+  .gallery-grid.gallery-density-compact {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .gallery-grid.gallery-density-compact {
+    gap: 10px;
+  }
+
+  .gallery-list .gallery-card {
+    grid-template-columns: 92px minmax(0, 1fr);
+  }
+
+  .gallery-list .gallery-card-cover {
+    min-height: 72px;
+  }
+
+  .gallery-empty-state {
+    padding: 36px 16px;
   }
 }
 
 @media (max-width: 639.98px) {
   .gallery-toolbar .toolbar-filters {
     display: grid;
-    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    gap: 8px;
   }
 
   .gallery-toolbar .toolbar-search {
     grid-column: 1 / -1;
+    width: 100%;
+    min-width: 0;
+    flex: none;
   }
 
   .gallery-toolbar .toolbar-user-select,
   .gallery-toolbar .toolbar-select {
-    width: auto;
+    width: 100%;
+    min-width: 0;
+    flex: none;
   }
 
   .gallery-toolbar .toolbar-options {
-    flex-wrap: nowrap;
+    grid-column: 1 / -1;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  .gallery-users-toolbar .toolbar-filters {
+    display: flex;
+  }
+
+  .gallery-users-count {
+    margin-left: auto;
+  }
+}
+
+@media (max-width: 479.98px) {
+  .gallery-grid,
+  .gallery-grid.gallery-density-standard {
+    gap: 10px;
+  }
+
+  .gallery-card-actions {
+    column-gap: 0;
+  }
+
+  .gallery-density-compact .gallery-card .semi-card-body {
+    padding: 8px;
+  }
+
+  .gallery-card-actions .semi-button,
+  .gallery-card-actions .gallery-download,
+  .gallery-card-actions .gallery-source-link {
+    width: 24px;
+    height: 24px;
+    min-width: 24px;
+  }
+
+  .gallery-card .semi-card-body {
+    padding: 10px;
+  }
+
+  .gallery-result-bar {
+    padding: 6px 10px;
+  }
+
+  .gallery-batch-actions {
+    width: 100%;
+    margin-left: 0;
+  }
+
+  .gallery-preview-details {
+    padding: 8px 12px;
+  }
+
+  .organize-form-row {
+    align-items: stretch;
+  }
+
+  .organize-color-field {
+    flex: 1 1 120px;
+    width: auto;
+  }
+
+  .organize-submit {
+    width: 100%;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .gallery-card.gallery-card,
+  .gallery-card-cover::after,
+  .gallery-timeline .gallery-entry::before,
+  .gallery-entry > .gallery-entry-checkbox,
+  .gallery-user-card-avatar,
+  .gallery-preview-nav {
+    transition: none;
+  }
+
+  .gallery-card.gallery-card:hover,
+  .gallery-timeline .gallery-entry:hover::before {
+    transform: none;
   }
 }
