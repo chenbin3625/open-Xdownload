@@ -26,6 +26,12 @@ export const getStorage = async (signal?: AbortSignal) => {
 };
 export const saveStorage = (document: StorageDocument) => api<StorageDocument>("/api/storage", { method: "PUT", body: JSON.stringify(document) });
 export const getTweets = (query: URLSearchParams, signal?: AbortSignal) => api<TweetPage>(`/api/archive/tweets?${query}`, { signal });
+// 时间导航：与列表相同筛选条件下每个发布年月（UTC，YYYY-MM）的推文数，按年月倒序。
+export interface TweetMonth { month: string; count: number }
+export const getTweetMonths = async (query: URLSearchParams, signal?: AbortSignal) => {
+  const data = await api<{ items?: TweetMonth[] }>(`/api/archive/tweets/months?${query}`, { signal });
+  return Array.isArray(data?.items) ? data.items : [];
+};
 export const getTweetAuthors = (signal?: AbortSignal) => api<TweetAuthor[]>("/api/archive/authors", { signal });
 export const getTweetProgress = (signal?: AbortSignal) => api<{ items: TweetSync[] }>("/api/archive/progress", { signal });
 export const retryTweetMedia = (id: string) => api<Job>(`/api/archive/tweets/${encodeURIComponent(id)}/retry-media`, { method: "POST" });

@@ -150,6 +150,15 @@ func (s *Server) listTweets(w http.ResponseWriter, r *http.Request) {
 	if q := r.URL.Query(); q.Has("cursor") {
 		filter.CursorMode = true
 		filter.Cursor = q.Get("cursor")
+		// at=YYYY-MM：时间导航跳转，从该年月开始返回第一页；带 cursor 的后续页忽略它。
+		if raw := strings.TrimSpace(q.Get("at")); raw != "" && filter.Cursor == "" {
+			month, err := time.Parse("2006-01", raw)
+			if err != nil {
+				writeError(w, http.StatusBadRequest, storage.ErrValidation("无效的年月"))
+				return
+			}
+			filter.AnchorMonth = month
+		}
 	}
 	page, err := s.store.ListTweets(r.Context(), filter)
 	if err != nil {
@@ -167,6 +176,21 @@ func (s *Server) listTweets(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, 200, page)
+}
+
+// listTweetMonths 按与列表相同的筛选条件返回每个发布年月的推文数，供时间导航使用。
+func (s *Server) listTweetMonths(w http.ResponseWriter, r *http.Request) {
+	filter, err := parseTweetFilterFromRequest(r)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	months, err := s.store.ListTweetMonths(r.Context(), filter)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": months})
 }
 
 // cursorTweetPage 是游标模式的响应：在 {items, pagination} 之上增加 nextCursor/hasMore。
