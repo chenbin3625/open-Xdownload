@@ -126,6 +126,31 @@ describe("DuplicatesDrawer", () => {
     expect(await screen.findByLabelText("重复分组 2")).toBeTruthy();
   });
 
+  it("keeps explicit exclusions across pages when selecting all on another page", async () => {
+    vi.mocked(api.getDuplicates).mockImplementation(async ({ page }) => ({
+      ...list, page, total: 21, groups: [{ ...list.groups[0], id: page }],
+    }));
+    renderDrawer();
+    await screen.findByLabelText("重复分组 1");
+    const pageOneGroup = screen.getByRole("checkbox", { name: "选择该分组" }) as HTMLInputElement;
+    await userEvent.click(pageOneGroup);
+    expect(pageOneGroup.checked).toBe(false);
+
+    await userEvent.click(screen.getByRole("button", { name: "下一页" }));
+    await screen.findByLabelText("重复分组 2");
+    const pageTwoGroup = screen.getByRole("checkbox", { name: "选择该分组" }) as HTMLInputElement;
+    await userEvent.click(pageTwoGroup);
+    expect(pageTwoGroup.checked).toBe(false);
+
+    const selectAll = screen.getByRole("checkbox", { name: "全选本页" }) as HTMLInputElement;
+    await userEvent.click(selectAll);
+    expect(pageTwoGroup.checked).toBe(true);
+
+    await userEvent.click(screen.getByRole("button", { name: "上一页" }));
+    await screen.findByLabelText("重复分组 1");
+    expect((screen.getByRole("checkbox", { name: "选择该分组" }) as HTMLInputElement).checked).toBe(false);
+  });
+
   it("uses the server ranking again after switching back from manual selection", async () => {
     renderDrawer();
     await screen.findByText("/media/a.png");

@@ -552,13 +552,12 @@ export function TweetsPage({ realtimeConnected = true }: { realtimeConnected?: b
   const newRecords = useMemo(() => {
     if (!feedReady || !head.data || feedItems.length === 0) return 0;
     const known = new Set(feedItems.map(item => item.id));
-    const newestTime = Date.parse(feedItems[0].createdAt);
-    return head.data.items.filter(item => {
-      if (known.has(item.id)) return false;
-      const time = Date.parse(item.createdAt);
-      return !Number.isFinite(newestTime) || !Number.isFinite(time) || time >= newestTime;
-    }).length;
-  }, [feedReady, head.data, feedItems]);
+    // 头部首页里未出现在已加载时间线中的记录都可能是新补档（包括比最旧条目更早的），
+    // 总数增加但记录落在已加载范围外时也提示刷新。
+    const unknownHead = head.data.items.filter(item => !known.has(item.id)).length;
+    const totalDelta = Math.max(0, (head.data.pagination?.total ?? 0) - (feedFirstPage?.pagination?.total ?? 0));
+    return Math.max(unknownHead, totalDelta);
+  }, [feedReady, head.data, feedItems, feedFirstPage]);
   const authorOptions = useMemo(() => {
     const options = authors.data ?? [];
     const needle = author.trim().replace(/^@/, "").toLowerCase();
