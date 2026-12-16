@@ -39,14 +39,17 @@ func mergeRefreshedMedia(original, fresh []parser.Media) []parser.Media {
 	return result
 }
 
-func (m *Manager) archiveFullTimeline(ctx, saveCtx context.Context, job storage.Job, cfg config.AppConfig, pool xapi.Source, user xapi.User, entity storage.UserEntity, dir string, update func(string), shouldYield func() bool) (archiveStats, error) {
+func (m *Manager) archiveFullTimeline(ctx, saveCtx context.Context, job storage.Job, cfg config.AppConfig, pool xapi.Source, user xapi.User, entity storage.UserEntity, dir string, progress *archiveProgress, shouldYield func() bool) (archiveStats, error) {
 	stats := archiveStats{}
+	if progress == nil {
+		progress = &archiveProgress{}
+	}
 	cp, _, err := m.loadArchiveCheckpointProgress(saveCtx, job.ID)
 	if err != nil {
 		return stats, err
 	}
 	if job.ArchiveMode == storage.ArchiveBoth && cp.Replay != nil && cp.Replay.UserID == user.ID {
-		return m.replayArchivedTweetMedia(ctx, saveCtx, job, cfg, user, entity, dir, update, shouldYield, cp, stats, nil)
+		return m.replayArchivedTweetMedia(ctx, saveCtx, job, cfg, user, entity, dir, progress, shouldYield, cp, stats, nil)
 	}
 	state, err := m.store.GetTweetSync(saveCtx, user.ID)
 	if err != nil {
@@ -69,21 +72,19 @@ func (m *Manager) archiveFullTimeline(ctx, saveCtx context.Context, job storage.
 	parseOptions.RequireRelated = true
 	collected := map[string]bool{}
 	savePage := func(page xapi.TweetTimelinePage) error {
-		if update != nil {
-			update(fmt.Sprintf("全文归档 @%s：%d", user.ScreenName, state.Count+len(page.Tweets)))
+		if progress.downloading != nil && job.Kind == storage.JobKindList {
+			progress.downloading(fmt.Sprintf("全文归档 @%s：%d", user.ScreenName, state.Count+len(page.Tweets)))
 		}
 		tweets := make([]parser.TweetData, 0, len(page.Tweets))
 		for _, tweet := range page.Tweets {
 			if !collected[tweet.ID] {
 				tweets = append(tweets, tweet)
+				collected[tweet.ID] = true
 			}
 		}
-		part, err := m.archiveTweetsWithSeen(ctx, saveCtx, job, cfg, user, entity, dir, tweets, update, "")
+		part, err := m.archiveTweetsWithSeen(ctx, saveCtx, job, cfg, user, entity, dir, tweets, progress.downloading, "")
 		if err != nil {
 			return err
-		}
-		for _, tweet := range page.Tweets {
-			collected[tweet.ID] = true
 		}
 		stats.merge(part)
 		state.Count += len(page.Tweets)
@@ -99,6 +100,9 @@ func (m *Manager) archiveFullTimeline(ctx, saveCtx context.Context, job storage.
 		}
 		if err := m.store.SaveTweetSync(saveCtx, state); err != nil {
 			return err
+		}
+		if progress.archived != nil {
+			progress.archived(stats)
 		}
 		if !page.Complete && shouldYield != nil && shouldYield() {
 			return errYieldExecution
@@ -155,7 +159,7 @@ func (m *Manager) archiveFullTimeline(ctx, saveCtx context.Context, job storage.
 		if err := m.store.SaveJobCheckpoint(saveCtx, job.ID, payload); err != nil {
 			return stats, err
 		}
-		return m.replayArchivedTweetMedia(ctx, saveCtx, job, cfg, user, entity, dir, update, shouldYield, cp, stats, collected)
+		return m.replayArchivedTweetMedia(ctx, saveCtx, job, cfg, user, entity, dir, progress, shouldYield, cp, stats, collected)
 	}
 	return stats, nil
 }
@@ -167,7 +171,7 @@ type tweetMediaReplay struct {
 	Complete       bool      `json:"complete"`
 }
 
-func (m *Manager) replayArchivedTweetMedia(ctx, saveCtx context.Context, job storage.Job, cfg config.AppConfig, user xapi.User, entity storage.UserEntity, dir string, update func(string), shouldYield func() bool, cp archiveCheckpoint, stats archiveStats, collected map[string]bool) (archiveStats, error) {
+func (m *Manager) replayArchivedTweetMedia(ctx, saveCtx context.Context, job storage.Job, cfg config.AppConfig, user xapi.User, entity storage.UserEntity, dir string, progress *archiveProgress, shouldYield func() bool, cp archiveCheckpoint, stats archiveStats, collected map[string]bool) (archiveStats, error) {
 	state := cp.Replay
 	for !state.Complete {
 		if err := ctx.Err(); err != nil {
@@ -187,7 +191,7 @@ func (m *Manager) replayArchivedTweetMedia(ctx, saveCtx context.Context, job sto
 			if len(archived.Media) == 0 || collected[archived.ID] {
 				continue
 			}
-			part, err := m.archiveTweetsWithSeen(ctx, saveCtx, job, cfg, user, entity, dir, []parser.TweetData{archived}, update, "")
+			part, err := m.archiveTweetsWithSeen(ctx, saveCtx, job, cfg, user, entity, dir, []parser.TweetData{archived}, progress.downloading, "")
 			if err != nil {
 				return stats, err
 			}
@@ -198,6 +202,9 @@ func (m *Manager) replayArchivedTweetMedia(ctx, saveCtx context.Context, job sto
 			stats.SkippedPersistent += part.SkippedPersistent
 			stats.Failed += part.Failed
 			stats.mergeIssues(part.Issues, part.DroppedIssues)
+			if progress.archived != nil {
+				progress.archived(stats)
+			}
 		}
 		if len(local) > 0 {
 			state.AfterID = local[len(local)-1].ID

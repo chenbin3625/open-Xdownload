@@ -179,6 +179,41 @@ describe("TaskCenterPage 移动端", () => {
     expect(screen.getByText("关注归档")).toBeTruthy();
   });
 
+  it("关注归档切换用户时同步更新列表和已打开的详情，单用户归档只展示实际计数", async () => {
+    const user = userEvent.setup();
+    vi.mocked(api.getJobFiles).mockResolvedValue({ downloads: [], failed: [] });
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } });
+    const following: Job = {
+      ...mockJobs[0], kind: "following", input: "owner", title: "关注 owner", status: "resolving",
+      progress: 0, message: "关注 @owner：已获取 3 个关注用户，已处理用户 0/2，正在采集 @alice",
+    };
+    const single: Job = {
+      ...mockJobs[0], id: 4, kind: "user", input: "carol", title: "用户 carol", status: "downloading",
+      progress: 0.12, message: "已归档 1 条推文",
+    };
+    const page = (jobs: Job[]) => (
+      <QueryClientProvider client={client}>
+        <TooltipProvider><TaskCenterPage {...props} jobs={jobs} /></TooltipProvider>
+      </QueryClientProvider>
+    );
+    const { rerender } = render(page([following, single]));
+    expect(screen.getByRole("progressbar").getAttribute("aria-valuenow")).toBe("0");
+    expect(screen.getByText(single.message)).toBeTruthy();
+    await user.click(screen.getAllByRole("button", { name: "查看任务详情" })[0]);
+    const dialog = await screen.findByRole("dialog");
+    const next = "关注 @owner：已获取 3 个关注用户，已处理用户 1/2，正在采集 @bob";
+    rerender(page([
+      { ...following, status: "downloading", progress: 0.5, message: next },
+      { ...single, message: "已归档 2 条推文" },
+    ]));
+    for (const container of [screen.getByRole("list", { name: "任务列表" }), dialog]) {
+      expect(within(container).getAllByText(next).length).toBeGreaterThan(0);
+      expect(within(container).getByRole("progressbar").getAttribute("aria-valuenow")).toBe("50");
+    }
+    expect(screen.queryByText(following.message)).toBeNull();
+    expect(screen.getByText("已归档 2 条推文")).toBeTruthy();
+  });
+
   it("保留取消、重试与搜索操作", async () => {
     const user = userEvent.setup();
     const activeJob = { ...mockJobs[0], id: 4, status: "downloading" as const };
@@ -535,6 +570,7 @@ describe("TaskCenterPage", () => {
     );
 
     expect(screen.getByText("X 客户端暂时全部限流，请稍后重试 (31项)")).toBeTruthy();
+    expect(screen.getByText(mockAggregatedJob.message)).toBeTruthy();
 
     // 查看任务详情
     const expandBtn = screen.getByLabelText("查看任务详情");
