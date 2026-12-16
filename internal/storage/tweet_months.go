@@ -12,9 +12,87 @@ type TweetMonth struct {
 	Count int    `json:"count"`
 }
 
+// tweetSummary 计算并缓存无筛选推文总数与按月分布，供 ListTweets 首页 COUNT 与
+// ListTweetMonths 共用；并发冷读通过 tweetSummaryBuildMu 合并为单次覆盖索引扫描。
+func (s *Store) tweetSummary(ctx context.Context) (int, []TweetMonth, error) {
+	var maxRowID int64
+	if err := s.reader().GetContext(ctx, &maxRowID, `SELECT COALESCE(MAX(rowid), 0) FROM tweets`); err != nil {
+		return 0, nil, err
+	}
+	legacyTS := s.hasLegacyTweetPublishedAt(ctx)
+	gen := s.tweetSummaryGen.Load()
+	s.tweetSummaryMu.RLock()
+	if s.tweetSummaryOK && s.tweetSummaryGenBuilt == gen && s.tweetSummaryMaxRowID == maxRowID && s.tweetSummaryLegacy == legacyTS {
+		total := s.tweetSummaryTotal
+		months := append([]TweetMonth(nil), s.tweetSummaryMonths...)
+		s.tweetSummaryMu.RUnlock()
+		return total, months, nil
+	}
+	s.tweetSummaryMu.RUnlock()
+
+	s.tweetSummaryBuildMu.Lock()
+	defer s.tweetSummaryBuildMu.Unlock()
+
+	if err := s.reader().GetContext(ctx, &maxRowID, `SELECT COALESCE(MAX(rowid), 0) FROM tweets`); err != nil {
+		return 0, nil, err
+	}
+	legacyTS = s.hasLegacyTweetPublishedAt(ctx)
+	gen = s.tweetSummaryGen.Load()
+	s.tweetSummaryMu.RLock()
+	if s.tweetSummaryOK && s.tweetSummaryGenBuilt == gen && s.tweetSummaryMaxRowID == maxRowID && s.tweetSummaryLegacy == legacyTS {
+		total := s.tweetSummaryTotal
+		months := append([]TweetMonth(nil), s.tweetSummaryMonths...)
+		s.tweetSummaryMu.RUnlock()
+		return total, months, nil
+	}
+	s.tweetSummaryMu.RUnlock()
+
+	expr := `substr(CAST(t.published_at AS TEXT),1,7)`
+	if legacyTS {
+		expr = `substr(CAST(` + legacyTweetPublishedAtSortExpr + ` AS TEXT),1,7)`
+	}
+	type monthRow struct {
+		Month string `db:"month"`
+		Count int    `db:"count"`
+	}
+	var rows []monthRow
+	if err := s.reader().SelectContext(ctx, &rows, `SELECT hex(`+expr+`) AS month, COUNT(*) AS count FROM tweets t GROUP BY 1 ORDER BY 1 DESC`); err != nil {
+		return 0, nil, err
+	}
+	total := 0
+	months := make([]TweetMonth, 0, len(rows))
+	for _, row := range rows {
+		total += row.Count
+		month, ok := decodeHexMonth(row.Month)
+		if !ok || row.Count <= 0 {
+			continue
+		}
+		months = append(months, TweetMonth{Month: month, Count: row.Count})
+	}
+
+	var afterMaxRowID int64
+	if err := s.reader().GetContext(ctx, &afterMaxRowID, `SELECT COALESCE(MAX(rowid), 0) FROM tweets`); err == nil && afterMaxRowID == maxRowID && s.tweetSummaryGen.Load() == gen {
+		s.tweetSummaryMu.Lock()
+		if s.tweetSummaryGen.Load() == gen {
+			s.tweetSummaryTotal = total
+			s.tweetSummaryMonths = append([]TweetMonth(nil), months...)
+			s.tweetSummaryOK = true
+			s.tweetSummaryLegacy = legacyTS
+			s.tweetSummaryGenBuilt = gen
+			s.tweetSummaryMaxRowID = maxRowID
+		}
+		s.tweetSummaryMu.Unlock()
+	}
+	return total, months, nil
+}
+
 // ListTweetMonths 按当前筛选条件统计每个发布年月（UTC）的推文数，按年月倒序返回。
 // 只读取 published_at，SQLite 可沿任一包含该列的覆盖索引扫描，不回表读取正文与 payload。
 func (s *Store) ListTweetMonths(ctx context.Context, f TweetFilter) ([]TweetMonth, error) {
+	if !f.HasAnyFilter() {
+		_, months, err := s.tweetSummary(ctx)
+		return months, err
+	}
 	clause, args, legacyTS := s.buildTweetWhere(ctx, f)
 	expr := `substr(CAST(t.published_at AS TEXT),1,7)`
 	if legacyTS {

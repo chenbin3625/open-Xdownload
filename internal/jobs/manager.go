@@ -1447,14 +1447,9 @@ func (m *Manager) downloadLegacyMedia(ctx, saveCtx context.Context, job storage.
 	if skipRemote.unavailable {
 		return skipRemote, nil
 	}
-	mediaProxyURL, err := m.selectMediaProxy(cfg)
-	if err != nil {
-		return mediaDownloadResult{}, err
-	}
 	options := downloader.Options{
 		ModTime:           modTime,
 		LargePhoto:        largePhoto,
-		ProxyURL:          mediaProxyURL,
 		MaxFilenameLength: cfg.MaxFilenameLength,
 	}
 	if existing != nil {
@@ -1478,7 +1473,11 @@ func (m *Manager) downloadLegacyMedia(ctx, saveCtx context.Context, job storage.
 			return valid
 		}
 	}
-	result, err := target.SaveMedia(ctx, m.downloader, mediaURL, dir, filenameHint, options)
+	result, err := m.runWithMediaProxyFailover(cfg, func(proxyURL string) (downloader.Result, error) {
+		attemptOptions := options
+		attemptOptions.ProxyURL = proxyURL
+		return target.SaveMedia(ctx, m.downloader, mediaURL, dir, filenameHint, attemptOptions)
+	})
 	if err != nil {
 		if isPermanentlyUnavailableMediaError(err) {
 			// 需要两次独立观察才标记为永久不可用：CDN 瞬时 404 不应让媒体半年不重试。
@@ -1976,12 +1975,50 @@ func (m *Manager) SetProxyPool(pool ProxyPool) {
 }
 
 // selectMediaProxy 为一次媒体下载选择代理 URL：注入了代理池时按 media 用途选路
-// （默认代理优先、超限自动切换、全部不可用时返回明确错误）；否则回退 cfg.ProxyURL。
+// （在可用代理间轮询负载均衡、超限或停用自动跳过、全部不可用时返回明确错误）；否则回退 cfg.ProxyURL。
 func (m *Manager) selectMediaProxy(cfg config.AppConfig) (string, error) {
 	if m.proxyPool != nil {
 		return m.proxyPool.SelectMedia()
 	}
 	return cfg.ProxyURL, nil
+}
+
+// isSingleProxyUnavailableError 报告错误是否表示本次选中的单个代理刚变得不可用
+// （流量超限或刚被停用），此时应尝试向代理池切换其他可用代理。
+func isSingleProxyUnavailableError(err error) bool {
+	return errors.Is(err, httpx.ErrProxyQuotaExceeded) || errors.Is(err, httpx.ErrProxyDisabled)
+}
+
+// runWithMediaProxyFailover 为单次媒体下载选择代理；若选中的代理在并发请求期间刚触达上限或被停用，
+// 自动向代理池重新选路切换其他未失败的代理重试，直到成功或代理池无其他可用代理。
+func (m *Manager) runWithMediaProxyFailover(cfg config.AppConfig, fn func(proxyURL string) (downloader.Result, error)) (downloader.Result, error) {
+	const maxProxyAttempts = 8
+	var tried map[string]struct{}
+	var lastErr error
+	for attempt := 0; attempt < maxProxyAttempts; attempt++ {
+		proxyURL, err := m.selectMediaProxy(cfg)
+		if err != nil {
+			return downloader.Result{}, err
+		}
+		if tried != nil {
+			if _, seen := tried[proxyURL]; seen {
+				return downloader.Result{}, lastErr
+			}
+		}
+		result, err := fn(proxyURL)
+		if err == nil {
+			return result, nil
+		}
+		lastErr = err
+		if m.proxyPool == nil || proxyURL == "" || !isSingleProxyUnavailableError(err) || attempt+1 >= maxProxyAttempts {
+			return downloader.Result{}, err
+		}
+		if tried == nil {
+			tried = make(map[string]struct{}, maxProxyAttempts)
+		}
+		tried[proxyURL] = struct{}{}
+	}
+	return downloader.Result{}, lastErr
 }
 
 // resolveAPIProxy 为未绑定账号的全局 API 出口选路，并写回 cfg.ProxyURL 供数据源使用。

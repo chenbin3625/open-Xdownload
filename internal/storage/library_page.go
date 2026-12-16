@@ -125,7 +125,8 @@ type librarySnapshot struct {
 	entryOrder       []int            // 按原始去重顺序访问 entries，保持同一账号首次出现的展示名
 	entries          []DownloadRecord // 去重并按 published_desc 排序后的下载记录（已按目录前缀补全归属），最多 librarySnapshotMaxEntries 条
 	entriesTruncated bool
-	publishedIDs     []int64 // 超限快照的默认排序。正数为下载 ID，负数为 -(孤儿文件下标+1)。
+	publishedIDs     []int64         // 超限快照的默认排序。正数为下载 ID，负数为 -(孤儿文件下标+1)。
+	topPublishedKey  *DownloadRecord // 超限快照 publishedIDs[0] 对应的排序键，用于判定新下载是否可直接增量前插
 	storageByKind    map[string]KindStat
 	duplicateBytes   map[string]int64 // 仅重复路径保存历史最大值，供增量快照超过上限时统计。
 	sortMu           sync.Mutex
@@ -1104,14 +1105,17 @@ type librarySnapshotFlight struct {
 	err      error
 }
 
-// librarySnapshot 返回当前快照；失效（代数变化）或超过 TTL 时重建。同一时刻只运行
-// 一次重建，需要不早于 startGen 的并发调用方共享同一份结果，避免画廊/统计/账号视图
-// 在归档写入期间排队各自重跑全表扫描与目录遍历。
+// librarySnapshot 返回当前快照；失效（代数变化）时同步重建，仅 TTL 到期（数据库未变）
+// 时立即返回当前快照并在后台异步刷新孤儿文件与快照，避免浏览器关闭一段时间后再打开媒体归档
+// 同步阻塞在全表扫描与目录遍历上。同一时刻只运行一次重建，并发调用方共享同一份结果。
 func (s *Store) librarySnapshot(ctx context.Context) (*librarySnapshot, error) {
 	s.invalidateStaleLibraryDownloadsCache()
 	needGen := s.libraryCacheGen.Load()
 	for {
-		if snap := s.peekLibrarySnapshot(needGen); snap != nil {
+		if snap, ttlExpired := s.peekLibrarySnapshotState(needGen); snap != nil {
+			if ttlExpired {
+				s.triggerBackgroundLibraryRefresh()
+			}
 			return snap, nil
 		}
 		if err := ctx.Err(); err != nil {
@@ -1132,6 +1136,30 @@ func (s *Store) librarySnapshot(ctx context.Context) (*librarySnapshot, error) {
 		// 共享到的构建在本次读取要求之前就已开始，可能看不到期间已提交的写入；
 		// 等它结束后循环再发起一次新构建。
 	}
+}
+
+func (s *Store) triggerBackgroundLibraryRefresh() {
+	s.libraryFlightMu.Lock()
+	if s.libraryFlight != nil {
+		s.libraryFlightMu.Unlock()
+		return
+	}
+	bgCtx := s.bgCtx
+	if bgCtx == nil {
+		bgCtx = context.Background()
+	}
+	if bgCtx.Err() != nil {
+		s.libraryFlightMu.Unlock()
+		return
+	}
+	f := &librarySnapshotFlight{startGen: s.libraryCacheGen.Load(), done: make(chan struct{})}
+	s.libraryFlight = f
+	s.bgWG.Add(1)
+	s.libraryFlightMu.Unlock()
+	go func() {
+		defer s.bgWG.Done()
+		s.runLibrarySnapshotFlight(bgCtx, f)
+	}()
 }
 
 func (s *Store) joinOrStartLibrarySnapshotFlight(ctx context.Context, needGen uint64) *librarySnapshotFlight {
@@ -1179,7 +1207,7 @@ func (s *Store) rebuildLibrarySnapshot(ctx context.Context) (*librarySnapshot, e
 	}
 	s.librarySnapMu.Lock()
 	base := s.librarySnap
-	if base != nil && (base.entriesTruncated || time.Since(base.at) >= libraryDownloadsCacheTTL || s.libraryMinChangedID <= base.maxDownloadID) {
+	if base != nil && (time.Since(base.at) >= libraryDownloadsCacheTTL || s.libraryMinChangedID <= base.maxDownloadID) {
 		base = nil
 	}
 	gen := s.libraryCacheGen.Load()
@@ -1190,6 +1218,7 @@ func (s *Store) rebuildLibrarySnapshot(ctx context.Context) (*librarySnapshot, e
 	if err != nil {
 		return nil, err
 	}
+	s.libraryLikelyTruncated.Store(snap.entriesTruncated)
 	s.librarySnapMu.Lock()
 	// 构建期间追加的下载使 gen 过期，快照仅用作下次增量读取的起点。
 	// 若写入与刚扫描的范围重叠，保留更早的 base，下次重读整个增量。
@@ -1200,14 +1229,22 @@ func (s *Store) rebuildLibrarySnapshot(ctx context.Context) (*librarySnapshot, e
 	return snap, nil
 }
 
-func (s *Store) peekLibrarySnapshot(gen uint64) *librarySnapshot {
+func (s *Store) peekLibrarySnapshotState(gen uint64) (*librarySnapshot, bool) {
 	if s.libraryStale.Load() {
-		return nil
+		return nil, false
 	}
 	s.librarySnapMu.RLock()
 	defer s.librarySnapMu.RUnlock()
 	snap := s.librarySnap
-	if snap == nil || snap.gen != gen || time.Since(snap.at) >= libraryDownloadsCacheTTL {
+	if snap == nil || snap.gen != gen {
+		return nil, false
+	}
+	return snap, time.Since(snap.at) >= libraryDownloadsCacheTTL
+}
+
+func (s *Store) peekLibrarySnapshot(gen uint64) *librarySnapshot {
+	snap, ttlExpired := s.peekLibrarySnapshotState(gen)
+	if snap == nil || ttlExpired {
 		return nil
 	}
 	return snap
@@ -1221,7 +1258,310 @@ SELECT d.id, d.job_id, d.tweet_id, d.media_url, d.preview_url, d.file_path, d.by
 FROM downloads d
 LEFT JOIN tweets t ON t.id = d.tweet_id`
 
+// libraryDownloadsCompactSQL 供超限大库（> librarySnapshotMaxEntries）全量/增量扫描使用：
+// 跳过 media_url / preview_url / media_key / content_hash 等大字符串列，显著降低 I/O 与堆分配。
+const libraryDownloadsCompactSQL = `
+SELECT d.id, d.tweet_id, d.file_path, d.bytes, d.created_at,
+	COALESCE(t.screen_name, '') AS user_screen_name, COALESCE(t.author_name, '') AS user_name,
+	CASE WHEN t.published_at IS NULL OR t.published_at = '' OR t.published_at LIKE '0001-%' THEN d.created_at ELSE t.published_at END AS published_at
+FROM downloads d
+LEFT JOIN tweets t ON t.id = d.tweet_id`
+
+type compactSnapEntry struct {
+	id             int64
+	tweetID        string
+	publishedAt    time.Time
+	filePath       string
+	bytes          int64
+	createdAt      time.Time
+	userScreenName string
+	userName       string
+}
+
+func compactSnapBetter(a, b compactSnapEntry) bool {
+	if !a.createdAt.Equal(b.createdAt) {
+		return a.createdAt.After(b.createdAt)
+	}
+	if a.id != b.id {
+		return a.id > b.id
+	}
+	return a.filePath < b.filePath
+}
+
+func compactEntryToSortRecord(c compactSnapEntry) DownloadRecord {
+	return DownloadRecord{
+		ID:          c.id,
+		TweetID:     c.tweetID,
+		PublishedAt: c.publishedAt,
+		CreatedAt:   c.createdAt,
+		FilePath:    c.filePath,
+	}
+}
+
+func cleanAbsPath(p string) (string, bool) {
+	if p == "" {
+		return "", false
+	}
+	if filepath.IsAbs(p) {
+		return filepath.Clean(p), true
+	}
+	abs, err := filepath.Abs(p)
+	if err != nil {
+		return "", false
+	}
+	return filepath.Clean(abs), true
+}
+
+// tryIncrementalTruncatedSnapshot 尝试对超限大库快照执行 O(Δ) 增量追加，避免每次新下载几张媒体就
+// 重新全表扫描数十万行 downloads。仅当新增记录无历史路径冲突、不覆盖孤儿文件且均排在当前最新记录
+// 之前时采用增量合并；其余情况返回 ok=false，由调用方安全回退到轻量 SQL 全量重建。
+func (s *Store) tryIncrementalTruncatedSnapshot(ctx context.Context, gen uint64, base *librarySnapshot) (*librarySnapshot, bool, error) {
+	const maxIncrementalRows = 5000
+	rows, err := s.reader().QueryContext(ctx, libraryDownloadsCompactSQL+` WHERE d.id > ?`, base.maxDownloadID)
+	if err != nil {
+		return nil, false, err
+	}
+	maxID := base.maxDownloadID
+	byKey := make(map[string]int, 64)
+	added := make([]compactSnapEntry, 0, 64)
+	maxBytesByPath := map[string]int64{}
+	tooMany := false
+	for rows.Next() {
+		var c compactSnapEntry
+		if err := rows.Scan(
+			&c.id, &c.tweetID, &c.filePath, &c.bytes, &c.createdAt,
+			&c.userScreenName, &c.userName, &c.publishedAt,
+		); err != nil {
+			rows.Close()
+			return nil, false, err
+		}
+		if c.id > maxID {
+			maxID = c.id
+		}
+		key := c.filePath
+		if key == "" {
+			key = "record:" + strconv.FormatInt(c.id, 10)
+		}
+		if idx, exists := byKey[key]; exists {
+			if c.filePath != "" {
+				prev := maxBytesByPath[key]
+				if prev == 0 {
+					prev = added[idx].bytes
+				}
+				maxBytesByPath[key] = max(prev, c.bytes)
+			}
+			if compactSnapBetter(c, added[idx]) {
+				added[idx] = c
+			}
+			continue
+		}
+		if len(added) >= maxIncrementalRows {
+			tooMany = true
+			break
+		}
+		byKey[key] = len(added)
+		added = append(added, c)
+	}
+	rowsErr := rows.Err()
+	rows.Close()
+	if rowsErr != nil {
+		return nil, false, rowsErr
+	}
+	if tooMany {
+		return nil, false, nil
+	}
+	if len(added) == 0 {
+		clone := *base
+		clone.gen = gen
+		clone.maxDownloadID = maxID
+		return &clone, true, nil
+	}
+
+	// 检查排序边界与孤儿/历史路径冲突。
+	orphanPaths := make(map[string]struct{}, len(base.orphans))
+	for _, o := range base.orphans {
+		if cleaned, ok := cleanAbsPath(o.FilePath); ok {
+			orphanPaths[libraryMatchPath(cleaned)] = struct{}{}
+		}
+	}
+	uniquePaths := make([]string, 0, len(added))
+	for i := range added {
+		c := &added[i]
+		if base.topPublishedKey != nil && !libraryEntryLess(compactEntryToSortRecord(*c), *base.topPublishedKey, "published_desc") {
+			return nil, false, nil
+		}
+		if c.filePath != "" {
+			if len(orphanPaths) > 0 {
+				if cleaned, ok := cleanAbsPath(c.filePath); ok {
+					if _, hit := orphanPaths[libraryMatchPath(cleaned)]; hit {
+						return nil, false, nil
+					}
+				}
+			}
+			uniquePaths = append(uniquePaths, c.filePath)
+		}
+	}
+	// 利用 idx_downloads_file_path 分块检查新增路径是否已存在于历史记录中。
+	const pathChunkSize = 500
+	for start := 0; start < len(uniquePaths); start += pathChunkSize {
+		chunk := uniquePaths[start:min(start+pathChunkSize, len(uniquePaths))]
+		args := make([]any, 1+len(chunk))
+		args[0] = base.maxDownloadID
+		for i, p := range chunk {
+			args[i+1] = p
+		}
+		var exists bool
+		if err := s.reader().GetContext(ctx, &exists,
+			`SELECT EXISTS(SELECT 1 FROM downloads WHERE id <= ? AND file_path IN (`+sqlPlaceholders(len(chunk))+`))`,
+			args...); err != nil {
+			return nil, false, err
+		}
+		if exists {
+			return nil, false, nil
+		}
+	}
+
+	sort.Slice(added, func(i, j int) bool {
+		a, b := &added[i], &added[j]
+		if !a.publishedAt.Equal(b.publishedAt) {
+			return a.publishedAt.After(b.publishedAt)
+		}
+		if a.tweetID != b.tweetID {
+			return a.tweetID > b.tweetID
+		}
+		return compactSnapBetter(*a, *b)
+	})
+
+	snap := &librarySnapshot{
+		gen:              gen,
+		at:               base.at,
+		maxDownloadID:    maxID,
+		entriesTruncated: true,
+		prefixes:         base.prefixes,
+		prefixIndex:      base.prefixIndex,
+		orphans:          base.orphans,
+		unknownEntries:   base.unknownEntries,
+		counts:           base.counts,
+		storageByKind:    maps.Clone(base.storageByKind),
+		userAggregates:   make(map[string]*libraryUserAggregate, len(base.userAggregates)+len(added)),
+	}
+	if snap.storageByKind == nil {
+		snap.storageByKind = make(map[string]KindStat, 4)
+	}
+	for k, agg := range base.userAggregates {
+		copied := *agg
+		snap.userAggregates[k] = &copied
+	}
+	userByScreen := make(map[string]LibraryUserOption, len(base.users)+len(added))
+	for _, u := range base.users {
+		userByScreen[strings.ToLower(u.Value)] = u
+	}
+	usersDirty := false
+	addUser := func(screen, name string) {
+		if screen == "" {
+			return
+		}
+		value := screen
+		if value == libraryKindAll || value == libraryUserUnknown {
+			value = "@" + value
+		}
+		key := strings.ToLower(value)
+		if _, exists := userByScreen[key]; exists {
+			return
+		}
+		label := name
+		if label == "" {
+			label = screen
+		}
+		userByScreen[key] = LibraryUserOption{Value: value, Label: label + " (@" + screen + ")"}
+		usersDirty = true
+	}
+
+	newIDs := make([]int64, len(added))
+	for i := range added {
+		c := &added[i]
+		newIDs[i] = c.id
+		snap.counts.all++
+		switch libraryCategory(c.filePath) {
+		case libraryKindImages:
+			snap.counts.images++
+		case libraryKindVideos:
+			snap.counts.videos++
+		case libraryKindGifs:
+			snap.counts.gifs++
+		}
+		userScreen, userName := c.userScreenName, c.userName
+		if userScreen != "" {
+			addUser(userScreen, userName)
+		} else if prefix, ok := snap.matchUser(c.filePath); ok {
+			userScreen = prefix.screen
+			userName = prefix.name
+			addUser(prefix.screen, prefix.name)
+		} else {
+			if snap.unknownEntries == 0 {
+				usersDirty = true
+			}
+			snap.unknownEntries++
+		}
+		if userScreen != "" {
+			key := strings.ToLower(userScreen)
+			agg := snap.userAggregates[key]
+			if agg == nil {
+				agg = &libraryUserAggregate{screenName: userScreen}
+				snap.userAggregates[key] = agg
+			}
+			agg.mediaCount++
+			agg.totalBytes += c.bytes
+			if c.createdAt.After(agg.latestAt) {
+				agg.latestAt = c.createdAt
+			}
+			if agg.displayName == "" {
+				agg.displayName = userName
+			}
+		}
+		if c.filePath != "" {
+			kind := classifyLibraryKind(c.filePath)
+			ks := snap.storageByKind[kind]
+			ks.Count++
+			size := c.bytes
+			if maxB, ok := maxBytesByPath[c.filePath]; ok && maxB > size {
+				size = maxB
+			}
+			ks.Bytes += size
+			snap.storageByKind[kind] = ks
+		}
+	}
+
+	snap.publishedIDs = make([]int64, 0, len(newIDs)+len(base.publishedIDs))
+	snap.publishedIDs = append(snap.publishedIDs, newIDs...)
+	snap.publishedIDs = append(snap.publishedIDs, base.publishedIDs...)
+	topRec := compactEntryToSortRecord(added[0])
+	snap.topPublishedKey = &topRec
+
+	if !usersDirty {
+		snap.users = base.users
+	} else {
+		if snap.unknownEntries > 0 {
+			userByScreen[libraryUserUnknown] = LibraryUserOption{Value: libraryUserUnknown, Label: "未识别用户"}
+		}
+		snap.users = make([]LibraryUserOption, 0, len(userByScreen))
+		for _, u := range userByScreen {
+			snap.users = append(snap.users, u)
+		}
+		sort.Slice(snap.users, func(i, j int) bool { return snap.users[i].Label < snap.users[j].Label })
+	}
+	return snap, true, nil
+}
+
 func (s *Store) buildLibrarySnapshot(ctx context.Context, gen uint64, base *librarySnapshot) (*librarySnapshot, error) {
+	if base != nil && base.entriesTruncated {
+		if incSnap, ok, err := s.tryIncrementalTruncatedSnapshot(ctx, gen, base); err != nil {
+			return nil, err
+		} else if ok {
+			return incSnap, nil
+		}
+		base = nil
+	}
 	snap := &librarySnapshot{
 		gen:            gen,
 		at:             time.Now(),
@@ -1298,108 +1638,167 @@ ORDER BY ue.id`); err != nil {
 
 	// 单次顺序扫描 downloads LEFT JOIN tweets，读取归属与发布时间，
 	// 在 Go 侧完成按 file_path 去重与排序，免去 SQLite 两次 TEMP B-TREE 与逐行 strftime。
-	query := libraryDownloadsSQL
-	var args []any
-	capacity := 1024
-	if base != nil {
-		snap.at = base.at // 持续追加也不延长全量刷新期限
-		snap.maxDownloadID = base.maxDownloadID
-		query += " WHERE d.id > ?"
-		args = append(args, base.maxDownloadID)
-		capacity += len(base.entries)
-	}
-	rows, err := s.reader().QueryContext(ctx, query, args...)
-	if err != nil {
-		return nil, err
-	}
-	type compactSnapEntry struct {
-		id             int64
-		tweetID        string
-		publishedAt    time.Time
-		filePath       string
-		bytes          int64
-		createdAt      time.Time
-		userScreenName string
-		userName       string
-	}
-	compactBetter := func(a, b compactSnapEntry) bool {
-		if !a.createdAt.Equal(b.createdAt) {
-			return a.createdAt.After(b.createdAt)
-		}
-		if a.id != b.id {
-			return a.id > b.id
-		}
-		return a.filePath < b.filePath
-	}
-
+	// 若已知库体量超限（entriesTruncated），直接走轻量 8 列 SQL，省去读取大字符串列与转换。
+	var deduped []DownloadRecord
+	var compact []compactSnapEntry
+	var byKey map[string]int
 	entryKey := func(item *DownloadRecord) string {
 		if item.FilePath == "" {
 			return "record:" + strconv.FormatInt(item.ID, 10)
 		}
 		return item.FilePath
 	}
-	byKey := make(map[string]int, capacity)
-	deduped := make([]DownloadRecord, 0, capacity)
-	if base != nil {
-		snap.duplicateBytes = maps.Clone(base.duplicateBytes)
-		for _, idx := range base.entryOrder {
-			byKey[entryKey(&base.entries[idx])] = len(deduped)
-			deduped = append(deduped, base.entries[idx])
-		}
-	}
-	var compact []compactSnapEntry
-	for rows.Next() {
-		var item DownloadRecord
-		if err := rows.Scan(
-			&item.ID, &item.JobID, &item.TweetID, &item.MediaURL, &item.PreviewURL,
-			&item.FilePath, &item.Bytes, &item.CreatedAt, &item.MediaKey,
-			&item.ContentHash, &item.Starred, &item.UserScreenName, &item.UserName, &item.PublishedAt,
-		); err != nil {
-			rows.Close()
+
+	usedCompactFastPath := false
+	if base == nil && s.libraryLikelyTruncated.Load() {
+		rows, err := s.reader().QueryContext(ctx, libraryDownloadsCompactSQL)
+		if err != nil {
 			return nil, err
 		}
-		snap.maxDownloadID = max(snap.maxDownloadID, item.ID)
-		key := entryKey(&item)
-		idx, exists := byKey[key]
-		if exists && item.FilePath != "" {
-			if snap.duplicateBytes == nil {
-				snap.duplicateBytes = make(map[string]int64)
+		byKey = make(map[string]int, librarySnapshotMaxEntries+1024)
+		compact = make([]compactSnapEntry, 0, librarySnapshotMaxEntries+1024)
+		for rows.Next() {
+			var cItem compactSnapEntry
+			if err := rows.Scan(
+				&cItem.id, &cItem.tweetID, &cItem.filePath, &cItem.bytes, &cItem.createdAt,
+				&cItem.userScreenName, &cItem.userName, &cItem.publishedAt,
+			); err != nil {
+				rows.Close()
+				return nil, err
 			}
-			previous, seen := snap.duplicateBytes[key]
-			if !seen {
-				if snap.entriesTruncated {
-					previous = compact[idx].bytes
-				} else {
-					previous = deduped[idx].Bytes
+			snap.maxDownloadID = max(snap.maxDownloadID, cItem.id)
+			key := cItem.filePath
+			if key == "" {
+				key = "record:" + strconv.FormatInt(cItem.id, 10)
+			}
+			if idx, exists := byKey[key]; exists {
+				if cItem.filePath != "" {
+					if snap.duplicateBytes == nil {
+						snap.duplicateBytes = make(map[string]int64)
+					}
+					previous, seen := snap.duplicateBytes[key]
+					if !seen {
+						previous = compact[idx].bytes
+					}
+					snap.duplicateBytes[key] = max(previous, cItem.bytes)
 				}
+				if compactSnapBetter(cItem, compact[idx]) {
+					compact[idx] = cItem
+				}
+			} else {
+				byKey[key] = len(compact)
+				compact = append(compact, cItem)
 			}
-			snap.duplicateBytes[key] = max(previous, item.Bytes)
 		}
-		if !snap.entriesTruncated {
-			if exists {
-				if libraryEntryLess(item, deduped[idx], "date_desc") {
-					deduped[idx] = item
+		rowsErr := rows.Err()
+		rows.Close()
+		if rowsErr != nil {
+			return nil, rowsErr
+		}
+		if len(compact) > librarySnapshotMaxEntries {
+			snap.entriesTruncated = true
+			usedCompactFastPath = true
+		} else {
+			// 大量删除后去重条目数跌回阈值以内，回退到标准全量扫描以构建完整 entries 缓存。
+			s.libraryLikelyTruncated.Store(false)
+			snap.maxDownloadID = 0
+			snap.duplicateBytes = nil
+			compact = nil
+			byKey = nil
+		}
+	}
+
+	if !usedCompactFastPath {
+		query := libraryDownloadsSQL
+		var args []any
+		capacity := 1024
+		if base != nil {
+			snap.at = base.at // 持续追加也不延长全量刷新期限
+			snap.maxDownloadID = base.maxDownloadID
+			query += " WHERE d.id > ?"
+			args = append(args, base.maxDownloadID)
+			capacity += len(base.entries)
+		}
+		rows, err := s.reader().QueryContext(ctx, query, args...)
+		if err != nil {
+			return nil, err
+		}
+		byKey = make(map[string]int, capacity)
+		deduped = make([]DownloadRecord, 0, capacity)
+		if base != nil {
+			snap.duplicateBytes = maps.Clone(base.duplicateBytes)
+			for _, idx := range base.entryOrder {
+				byKey[entryKey(&base.entries[idx])] = len(deduped)
+				deduped = append(deduped, base.entries[idx])
+			}
+		}
+		for rows.Next() {
+			var item DownloadRecord
+			if err := rows.Scan(
+				&item.ID, &item.JobID, &item.TweetID, &item.MediaURL, &item.PreviewURL,
+				&item.FilePath, &item.Bytes, &item.CreatedAt, &item.MediaKey,
+				&item.ContentHash, &item.Starred, &item.UserScreenName, &item.UserName, &item.PublishedAt,
+			); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			snap.maxDownloadID = max(snap.maxDownloadID, item.ID)
+			key := entryKey(&item)
+			idx, exists := byKey[key]
+			if exists && item.FilePath != "" {
+				if snap.duplicateBytes == nil {
+					snap.duplicateBytes = make(map[string]int64)
 				}
-			} else if len(deduped) >= librarySnapshotMaxEntries {
-				// 超过快照缓存阈值后立即停止向 deduped 追加完整记录并转为紧凑摘要，
-				// 避免在超大媒体库中把数十万条完整 DownloadRecord（含 URL/哈希等）全部堆入内存。
-				snap.entriesTruncated = true
-				compact = make([]compactSnapEntry, len(deduped), len(deduped)+1)
-				for i := range deduped {
-					compact[i] = compactSnapEntry{
-						id:             deduped[i].ID,
-						tweetID:        deduped[i].TweetID,
-						publishedAt:    deduped[i].PublishedAt,
-						filePath:       deduped[i].FilePath,
-						bytes:          deduped[i].Bytes,
-						createdAt:      deduped[i].CreatedAt,
-						userScreenName: deduped[i].UserScreenName,
-						userName:       deduped[i].UserName,
+				previous, seen := snap.duplicateBytes[key]
+				if !seen {
+					if snap.entriesTruncated {
+						previous = compact[idx].bytes
+					} else {
+						previous = deduped[idx].Bytes
 					}
 				}
-				deduped = nil
-				byKey[key] = len(compact)
-				compact = append(compact, compactSnapEntry{
+				snap.duplicateBytes[key] = max(previous, item.Bytes)
+			}
+			if !snap.entriesTruncated {
+				if exists {
+					if libraryEntryLess(item, deduped[idx], "date_desc") {
+						deduped[idx] = item
+					}
+				} else if len(deduped) >= librarySnapshotMaxEntries {
+					// 超过快照缓存阈值后立即停止向 deduped 追加完整记录并转为紧凑摘要，
+					// 避免在超大媒体库中把数十万条完整 DownloadRecord（含 URL/哈希等）全部堆入内存。
+					snap.entriesTruncated = true
+					compact = make([]compactSnapEntry, len(deduped), len(deduped)+1)
+					for i := range deduped {
+						compact[i] = compactSnapEntry{
+							id:             deduped[i].ID,
+							tweetID:        deduped[i].TweetID,
+							publishedAt:    deduped[i].PublishedAt,
+							filePath:       deduped[i].FilePath,
+							bytes:          deduped[i].Bytes,
+							createdAt:      deduped[i].CreatedAt,
+							userScreenName: deduped[i].UserScreenName,
+							userName:       deduped[i].UserName,
+						}
+					}
+					deduped = nil
+					byKey[key] = len(compact)
+					compact = append(compact, compactSnapEntry{
+						id:             item.ID,
+						tweetID:        item.TweetID,
+						publishedAt:    item.PublishedAt,
+						filePath:       item.FilePath,
+						bytes:          item.Bytes,
+						createdAt:      item.CreatedAt,
+						userScreenName: item.UserScreenName,
+						userName:       item.UserName,
+					})
+				} else {
+					byKey[key] = len(deduped)
+					deduped = append(deduped, item)
+				}
+			} else {
+				cItem := compactSnapEntry{
 					id:             item.ID,
 					tweetID:        item.TweetID,
 					publishedAt:    item.PublishedAt,
@@ -1408,53 +1807,53 @@ ORDER BY ue.id`); err != nil {
 					createdAt:      item.CreatedAt,
 					userScreenName: item.UserScreenName,
 					userName:       item.UserName,
-				})
-			} else {
-				byKey[key] = len(deduped)
-				deduped = append(deduped, item)
-			}
-		} else {
-			cItem := compactSnapEntry{
-				id:             item.ID,
-				tweetID:        item.TweetID,
-				publishedAt:    item.PublishedAt,
-				filePath:       item.FilePath,
-				bytes:          item.Bytes,
-				createdAt:      item.CreatedAt,
-				userScreenName: item.UserScreenName,
-				userName:       item.UserName,
-			}
-			if exists {
-				if compactBetter(cItem, compact[idx]) {
-					compact[idx] = cItem
 				}
-			} else {
-				byKey[key] = len(compact)
-				compact = append(compact, cItem)
+				if exists {
+					if compactSnapBetter(cItem, compact[idx]) {
+						compact[idx] = cItem
+					}
+				} else {
+					byKey[key] = len(compact)
+					compact = append(compact, cItem)
+				}
 			}
 		}
+		rowsErr := rows.Err()
+		rows.Close()
+		if rowsErr != nil {
+			return nil, rowsErr
+		}
 	}
-	rowsErr := rows.Err()
-	rows.Close()
-	if rowsErr != nil {
-		return nil, rowsErr
+
+	cfg, err := s.GetConfig(ctx)
+	if err != nil {
+		return nil, err
+	}
+	needOrphanCheck := false
+	var downloadRoot string
+	if cfg.StorageType == config.StorageLocal && strings.TrimSpace(cfg.DownloadDir) != "" {
+		root, absErr := filepath.Abs(cfg.DownloadDir)
+		if absErr != nil {
+			return nil, absErr
+		}
+		downloadRoot = root
+		if cachedOrphans, ok := s.peekOrphanDiskFiles(root); !ok || len(cachedOrphans) > 0 {
+			needOrphanCheck = true
+		}
 	}
 
 	entryCount := len(deduped)
 	if snap.entriesTruncated {
 		entryCount = len(compact)
 	}
-	known := make(map[string]struct{}, entryCount)
-	pathVariants := make(map[string][]string, entryCount)
+	var known map[string]struct{}
+	if needOrphanCheck {
+		known = make(map[string]struct{}, entryCount)
+	}
 	processMeta := func(filePath string, bytes int64, createdAt time.Time, userScreen, userName string) (string, string) {
-		if filePath != "" {
-			if abs, absErr := filepath.Abs(filePath); absErr == nil {
-				cleaned := filepath.Clean(abs)
-				if _, exists := known[cleaned]; !exists {
-					key := libraryMatchPath(cleaned)
-					pathVariants[key] = append(pathVariants[key], cleaned)
-					known[cleaned] = struct{}{}
-				}
+		if needOrphanCheck {
+			if cleaned, ok := cleanAbsPath(filePath); ok {
+				known[cleaned] = struct{}{}
 			}
 		}
 		snap.counts.all++
@@ -1514,16 +1913,20 @@ ORDER BY ue.id`); err != nil {
 		snap.duplicateBytes = nil
 	}
 
-	cfg, err := s.GetConfig(ctx)
-	if err != nil {
-		return nil, err
-	}
-	if cfg.StorageType == config.StorageLocal && strings.TrimSpace(cfg.DownloadDir) != "" {
-		root, absErr := filepath.Abs(cfg.DownloadDir)
-		if absErr != nil {
-			return nil, absErr
+	if needOrphanCheck {
+		var pathVariants map[string][]string
+		getPathVariants := func() map[string][]string {
+			if pathVariants != nil {
+				return pathVariants
+			}
+			pathVariants = make(map[string][]string, len(known))
+			for cleaned := range known {
+				key := libraryMatchPath(cleaned)
+				pathVariants[key] = append(pathVariants[key], cleaned)
+			}
+			return pathVariants
 		}
-		orphanFiles, err := s.cachedOrphanDiskFiles(ctx, root, known, pathVariants)
+		orphanFiles, err := s.cachedOrphanDiskFiles(ctx, downloadRoot, known, getPathVariants)
 		if err != nil {
 			return nil, err
 		}
@@ -1531,7 +1934,7 @@ ORDER BY ue.id`); err != nil {
 			if _, recorded := known[f.filePath]; recorded {
 				continue
 			}
-			if variants := pathVariants[libraryMatchPath(f.filePath)]; len(variants) > 0 {
+			if variants := getPathVariants()[libraryMatchPath(f.filePath)]; len(variants) > 0 {
 				if info, statErr := os.Stat(f.filePath); statErr == nil {
 					same := false
 					for _, recorded := range variants {
@@ -1582,19 +1985,31 @@ ORDER BY ue.id`); err != nil {
 			if a.tweetID != b.tweetID {
 				return a.tweetID > b.tweetID
 			}
-			return compactBetter(*a, *b)
+			return compactSnapBetter(*a, *b)
 		})
 		snap.publishedIDs = make([]int64, 0, len(compact)+len(snap.orphans))
 		orphan := 0
 		for i := range compact {
-			item := DownloadRecord{ID: compact[i].id, TweetID: compact[i].tweetID, PublishedAt: compact[i].publishedAt, CreatedAt: compact[i].createdAt}
+			item := compactEntryToSortRecord(compact[i])
 			for orphan < len(snap.orphans) && libraryEntryLess(snap.orphans[orphan], item, "published_desc") {
+				if snap.topPublishedKey == nil {
+					top := snap.orphans[orphan]
+					snap.topPublishedKey = &top
+				}
 				snap.publishedIDs = append(snap.publishedIDs, -int64(orphan+1))
 				orphan++
+			}
+			if snap.topPublishedKey == nil {
+				top := item
+				snap.topPublishedKey = &top
 			}
 			snap.publishedIDs = append(snap.publishedIDs, compact[i].id)
 		}
 		for ; orphan < len(snap.orphans); orphan++ {
+			if snap.topPublishedKey == nil {
+				top := snap.orphans[orphan]
+				snap.topPublishedKey = &top
+			}
 			snap.publishedIDs = append(snap.publishedIDs, -int64(orphan+1))
 		}
 	}
@@ -1609,16 +2024,21 @@ ORDER BY ue.id`); err != nil {
 	return snap, nil
 }
 
-// cachedOrphanDiskFiles 缓存下载根目录的孤儿媒体文件列表（默认 5 分钟 TTL，仅在删除、
-// 改目录等全量失效时清空），使后台持续下载触发的快照重建免于每次重走机械硬盘 WalkDir。
-func (s *Store) cachedOrphanDiskFiles(ctx context.Context, root string, known map[string]struct{}, pathVariants map[string][]string) ([]orphanDiskFile, error) {
+func (s *Store) peekOrphanDiskFiles(root string) ([]orphanDiskFile, bool) {
 	s.orphanCacheMu.RLock()
-	if s.orphanCacheOK && s.orphanCacheRoot == root && time.Since(s.orphanCacheAt) < libraryDownloadsCacheTTL {
-		cached := s.orphanCacheFiles
-		s.orphanCacheMu.RUnlock()
+	defer s.orphanCacheMu.RUnlock()
+	if s.orphanCacheOK && s.orphanCacheRoot == root && time.Since(s.orphanCacheAt) < orphanFilesCacheTTL {
+		return s.orphanCacheFiles, true
+	}
+	return nil, false
+}
+
+// cachedOrphanDiskFiles 缓存下载根目录的孤儿媒体文件列表（默认 30 分钟 TTL，仅在删除、
+// 改目录等全量失效时清空），使后台持续下载触发的快照重建免于每次重走机械硬盘 WalkDir。
+func (s *Store) cachedOrphanDiskFiles(ctx context.Context, root string, known map[string]struct{}, getPathVariants func() map[string][]string) ([]orphanDiskFile, error) {
+	if cached, ok := s.peekOrphanDiskFiles(root); ok {
 		return cached, nil
 	}
-	s.orphanCacheMu.RUnlock()
 
 	files := []orphanDiskFile{}
 	walkErr := filepath.WalkDir(root, func(path string, entry os.DirEntry, walkErr error) error {
@@ -1639,7 +2059,7 @@ func (s *Store) cachedOrphanDiskFiles(ctx context.Context, root string, known ma
 		if infoErr != nil {
 			return nil
 		}
-		for _, recorded := range pathVariants[libraryMatchPath(cleaned)] {
+		for _, recorded := range getPathVariants()[libraryMatchPath(cleaned)] {
 			if recordedInfo, err := os.Stat(recorded); err == nil && os.SameFile(info, recordedInfo) {
 				return nil
 			}

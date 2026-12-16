@@ -189,6 +189,17 @@ func (s *Store) anyTweetHasDownload(ctx context.Context, tweetIDs []string) bool
 	return exists
 }
 
+func (s *Store) invalidateTweetSummaryCache() {
+	s.tweetSummaryGen.Add(1)
+	s.tweetSummaryMu.Lock()
+	s.tweetSummaryTotal = 0
+	s.tweetSummaryMonths = nil
+	s.tweetSummaryOK = false
+	s.tweetSummaryGenBuilt = 0
+	s.tweetSummaryMaxRowID = 0
+	s.tweetSummaryMu.Unlock()
+}
+
 func (s *Store) ListTweetAuthors(ctx context.Context) ([]TweetAuthor, error) {
 	var maxRowID int64
 	if err := s.reader().GetContext(ctx, &maxRowID, `SELECT COALESCE(MAX(rowid), 0) FROM tweets`); err != nil {
@@ -203,26 +214,60 @@ func (s *Store) ListTweetAuthors(ctx context.Context) ([]TweetAuthor, error) {
 	}
 	s.tweetAuthorsMu.RUnlock()
 
+	s.tweetAuthorsBuildMu.Lock()
+	defer s.tweetAuthorsBuildMu.Unlock()
+
+	if err := s.reader().GetContext(ctx, &maxRowID, `SELECT COALESCE(MAX(rowid), 0) FROM tweets`); err != nil {
+		return nil, err
+	}
+	gen = s.tweetAuthorsGen.Load()
+	s.tweetAuthorsMu.RLock()
+	if s.tweetAuthorsOK && s.tweetAuthorsGenBuilt == gen && s.tweetAuthorsMaxRowID == maxRowID {
+		cached := append([]TweetAuthor(nil), s.tweetAuthorsCache...)
+		s.tweetAuthorsMu.RUnlock()
+		return cached, nil
+	}
+	s.tweetAuthorsMu.RUnlock()
+
 	type authorRow struct {
 		AuthorKey string `db:"author_key"`
 		Value     string `db:"value"`
 		Label     string `db:"label"`
 	}
 	rows := []authorRow{}
+	// 沿部分索引 idx_tweets_root_author(author_id, screen_name) WHERE is_root = 1 做递归跳跃扫描
+	// （Loose Index Scan），只访问每个不同 author_id 一次，再通过 idx_tweets_authors_cover 取最新
+	// 昵称与用户名，避免在数十万推文上全量扫描窗口排序。
 	query := `
-SELECT author_key, value, label FROM (
-	SELECT author_id AS author_key, screen_name AS value, author_name AS label
-	FROM (
-		SELECT author_id, screen_name, author_name,
-			ROW_NUMBER() OVER (
-				PARTITION BY author_id
-				ORDER BY published_at DESC, updated_at DESC, id DESC
-			) AS rn
-		FROM tweets
-		WHERE screen_name <> '' AND author_id <> ''
-			AND author_id IN (SELECT author_id FROM tweets WHERE is_root = 1 AND author_id <> '')
+WITH RECURSIVE root_author_ids(author_id) AS (
+	SELECT MIN(author_id) FROM tweets WHERE is_root = 1 AND author_id > ''
+	UNION ALL
+	SELECT (
+		SELECT MIN(t.author_id) FROM tweets t
+		WHERE t.is_root = 1 AND t.author_id > root_author_ids.author_id
 	)
-	WHERE rn = 1
+	FROM root_author_ids
+	WHERE root_author_ids.author_id IS NOT NULL
+),
+root_named AS (
+	SELECT r.author_id AS author_key,
+		(
+			SELECT t.screen_name FROM tweets t
+			WHERE t.author_id = r.author_id AND t.screen_name <> ''
+			ORDER BY t.published_at DESC, t.updated_at DESC, t.id DESC
+			LIMIT 1
+		) AS value,
+		(
+			SELECT t.author_name FROM tweets t
+			WHERE t.author_id = r.author_id AND t.screen_name <> ''
+			ORDER BY t.published_at DESC, t.updated_at DESC, t.id DESC
+			LIMIT 1
+		) AS label
+	FROM root_author_ids r
+	WHERE r.author_id IS NOT NULL
+)
+SELECT author_key, value, label FROM (
+	SELECT author_key, value, label FROM root_named WHERE value IS NOT NULL AND value <> ''
 	UNION ALL
 	SELECT 'sn:' || lower(screen_name) AS author_key, screen_name AS value, author_name AS label
 	FROM (
@@ -534,6 +579,7 @@ func (s *Store) archiveTweet(ctx context.Context, jobID int64, tweet parser.Twee
 	if err := tx.Commit(); err != nil {
 		return err
 	}
+	s.invalidateTweetSummaryCache()
 	s.noteArchivedTweetAuthors(ctx, summary.authors)
 	// 只有本次归档的推文已关联 downloads 记录（可能更新作者展示名）时才标记媒体库缓存过期，
 	// 避免纯文本归档或尚未落盘媒体的推文在后台持续写入时反复打穿媒体库快照。
@@ -756,6 +802,7 @@ func (s *Store) PrepareArchiveTweetsBatch(ctx context.Context, jobID int64, item
 	if err := tx.Commit(); err != nil {
 		return err
 	}
+	s.invalidateTweetSummaryCache()
 	s.noteArchivedTweetAuthors(ctx, summary.authors)
 	if len(summary.ids) > 0 && s.anyTweetHasDownload(ctx, summary.ids) {
 		s.markLibraryDownloadsCacheStale()
@@ -1505,7 +1552,13 @@ func (s *Store) ListTweets(ctx context.Context, f TweetFilter) (TweetPage, error
 	result := TweetPage{Items: []ArchivedTweet{}, Pagination: Pagination{Page: f.Page, PageSize: f.PageSize}}
 	searchCursor := f.CursorMode && strings.TrimSpace(f.Search) != ""
 	if !f.CursorMode || (after == nil && !searchCursor) {
-		if err := s.reader().GetContext(ctx, &result.Pagination.Total, `SELECT COUNT(*) FROM tweets t WHERE `+clause, args...); err != nil {
+		if !f.HasAnyFilter() {
+			total, _, err := s.tweetSummary(ctx)
+			if err != nil {
+				return result, err
+			}
+			result.Pagination.Total = total
+		} else if err := s.reader().GetContext(ctx, &result.Pagination.Total, `SELECT COUNT(*) FROM tweets t WHERE `+clause, args...); err != nil {
 			return result, err
 		}
 		result.Pagination.TotalPages = max(1, (result.Pagination.Total+f.PageSize-1)/f.PageSize)

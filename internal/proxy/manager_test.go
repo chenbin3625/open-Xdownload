@@ -143,6 +143,51 @@ func TestSelectMediaOrderingFailoverAndErrors(t *testing.T) {
 	}
 }
 
+func TestSelectMediaRoundRobinLoadBalancing(t *testing.T) {
+	store := openProxyStore(t)
+	ctx := context.Background()
+	m := NewManager(store)
+	now := time.Date(2026, 12, 16, 8, 0, 0, 0, time.UTC)
+	m.now = func() time.Time { return now }
+
+	p1 := createTestProxy(t, store, storage.Proxy{Name: "节点1", URL: "http://127.0.0.1:18001", Media: true})
+	p2 := createTestProxy(t, store, storage.Proxy{Name: "节点2", URL: "http://127.0.0.1:18002", Media: true, IsDefault: true})
+	p3 := createTestProxy(t, store, storage.Proxy{Name: "节点3", URL: "http://127.0.0.1:18003", Media: true})
+	_ = createTestProxy(t, store, storage.Proxy{Name: "仅API", URL: "http://127.0.0.1:18004", API: true})
+	if err := m.Refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	// 默认代理排首位，随后在所有可用媒体代理间按轮询均衡分发。
+	wantSeq := []string{p2.URL, p1.URL, p3.URL, p2.URL, p1.URL, p3.URL}
+	for i, want := range wantSeq {
+		got, err := m.SelectMedia()
+		if err != nil || got != want {
+			t.Fatalf("call %d: got (%q, %v), want %q", i, got, err, want)
+		}
+	}
+
+	// 节点2超限后，自动在剩余可用节点（p1、p3）之间继续轮询负载均衡。
+	markProxyOverLimit(t, store, p2, 100, now)
+	if err := m.Refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+	counts := map[string]int{}
+	for i := 0; i < 6; i++ {
+		got, err := m.SelectMedia()
+		if err != nil {
+			t.Fatalf("after p2 over limit call %d: err=%v", i, err)
+		}
+		if got == p2.URL {
+			t.Fatalf("over-limit proxy p2 should be skipped")
+		}
+		counts[got]++
+	}
+	if counts[p1.URL] != 3 || counts[p3.URL] != 3 {
+		t.Fatalf("uneven distribution after p2 over limit: %+v", counts)
+	}
+}
+
 func TestSelectAPIUsesOnlyDefaultWithAPIPurpose(t *testing.T) {
 	store := openProxyStore(t)
 	ctx := context.Background()

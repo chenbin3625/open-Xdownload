@@ -4,9 +4,11 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/chenbin3625/open-Xdownload/internal/config"
+	"github.com/chenbin3625/open-Xdownload/internal/downloader"
 	"github.com/chenbin3625/open-Xdownload/internal/httpx"
 	"github.com/chenbin3625/open-Xdownload/internal/proxy"
 	"github.com/chenbin3625/open-Xdownload/internal/xapi"
@@ -115,5 +117,59 @@ func TestIsProxyFatalError(t *testing.T) {
 	wrapped := &proxy.NoAvailableProxyError{Purpose: proxy.PurposeMedia}
 	if !isProxyFatalError(errors.Join(errors.New("outer"), wrapped)) {
 		t.Fatal("joined error should be recognized")
+	}
+}
+
+type roundRobinFakeProxyPool struct {
+	urls []string
+	idx  atomic.Uint64
+}
+
+func (f *roundRobinFakeProxyPool) Select(purpose proxy.Purpose) (string, error) {
+	return f.SelectMedia()
+}
+
+func (f *roundRobinFakeProxyPool) SelectMedia() (string, error) {
+	if len(f.urls) == 0 {
+		return "", &proxy.NoAvailableProxyError{Purpose: proxy.PurposeMedia}
+	}
+	i := (f.idx.Add(1) - 1) % uint64(len(f.urls))
+	return f.urls[i], nil
+}
+
+func TestRunWithMediaProxyFailoverSwitchesOnQuotaExceeded(t *testing.T) {
+	pool := &roundRobinFakeProxyPool{urls: []string{"http://proxy-a:1", "http://proxy-b:2"}}
+	m := &Manager{}
+	m.SetProxyPool(pool)
+
+	var seen []string
+	res, err := m.runWithMediaProxyFailover(config.AppConfig{}, func(proxyURL string) (downloader.Result, error) {
+		seen = append(seen, proxyURL)
+		if proxyURL == "http://proxy-a:1" {
+			return downloader.Result{}, &proxy.UnavailableError{ProxyID: 1, ProxyName: "A", Quota: true}
+		}
+		return downloader.Result{Path: "/tmp/ok.jpg", Bytes: 42}, nil
+	})
+	if err != nil {
+		t.Fatalf("expected failover to succeed, got err=%v", err)
+	}
+	if res.Path != "/tmp/ok.jpg" || res.Bytes != 42 {
+		t.Fatalf("unexpected result = %+v", res)
+	}
+	if len(seen) != 2 || seen[0] != "http://proxy-a:1" || seen[1] != "http://proxy-b:2" {
+		t.Fatalf("seen proxies = %v, want [proxy-a proxy-b]", seen)
+	}
+
+	// 所有代理都超限时，返回明确错误且不无限循环。
+	seen = nil
+	_, err = m.runWithMediaProxyFailover(config.AppConfig{}, func(proxyURL string) (downloader.Result, error) {
+		seen = append(seen, proxyURL)
+		return downloader.Result{}, &proxy.UnavailableError{ProxyID: 1, ProxyName: proxyURL, Quota: true}
+	})
+	if !errors.Is(err, httpx.ErrProxyQuotaExceeded) {
+		t.Fatalf("expected quota exceeded error when all proxies fail, got %v", err)
+	}
+	if len(seen) != 2 {
+		t.Fatalf("expected each proxy tried once, seen = %v", seen)
 	}
 }

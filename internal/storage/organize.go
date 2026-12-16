@@ -637,6 +637,7 @@ func (s *Store) DeleteTweets(ctx context.Context, tweetIDs []string, deleteFiles
 		return result, err
 	}
 	s.invalidateTweetAuthorsCache()
+	s.invalidateTweetSummaryCache()
 	s.invalidateLibraryDownloadsCache()
 	s.removeDeletedDownloadFiles(ctx, safeToRemove, &result)
 	return result, nil

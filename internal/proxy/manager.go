@@ -11,6 +11,7 @@ import (
 	"log"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/chenbin3625/open-Xdownload/internal/config"
@@ -95,12 +96,13 @@ type Manager struct {
 	now           func() time.Time
 	flushInterval time.Duration
 
-	mu      sync.RWMutex
-	proxies []storage.Proxy // 按 id 升序
-	byURL   map[string]int  // URL -> proxies 下标
-	byID    map[int64]int   // id -> proxies 下标
-	pending map[int64]int64 // 已从 httpx 取走但尚未落库的字节数
-	blocked map[int64]bool  // 上次评估时代理不可用（停用/超限），恢复时解锁账号
+	mu          sync.RWMutex
+	proxies     []storage.Proxy // 按 id 升序
+	byURL       map[string]int  // URL -> proxies 下标
+	byID        map[int64]int   // id -> proxies 下标
+	pending     map[int64]int64 // 已从 httpx 取走但尚未落库的字节数
+	blocked     map[int64]bool  // 上次评估时代理不可用（停用/超限），恢复时解锁账号
+	mediaCursor atomic.Uint64   // PurposeMedia 轮询游标，在可用媒体代理间均衡分发请求
 
 	startOnce sync.Once
 	closeOnce sync.Once
@@ -221,9 +223,9 @@ func (m *Manager) Refresh(ctx context.Context) error {
 //   - PurposeAPI：只使用勾选了 API 用途的全局默认代理（其他 api 代理仅用于账号绑定，
 //     不会成为未绑定账号的出口，避免共用其他账号的出口 IP）。没有默认代理或默认代理
 //     未勾选 API 用途时返回空字符串（直连）；默认代理停用/超限时返回 *UnavailableError。
-//   - PurposeMedia：在勾选 media 用途的启用代理中选择，默认代理优先、其余按 id 升序，
-//     超限时自动切换到下一个；没有任何代理勾选 media 用途时返回空字符串（直连）；
-//     全部不可用时返回 *NoAvailableProxyError。
+//   - PurposeMedia：在勾选 media 用途的启用且未超限代理间轮询负载均衡（默认代理排首位、
+//     其余按 id 升序），超限或停用时自动跳过并切换到剩余可用代理；没有任何代理勾选
+//     media 用途时返回空字符串（直连）；全部不可用时返回 *NoAvailableProxyError。
 func (m *Manager) Select(purpose Purpose) (string, error) {
 	if env := config.ProxyURLFromEnv(); env != "" {
 		return env, nil
@@ -235,20 +237,16 @@ func (m *Manager) Select(purpose Purpose) (string, error) {
 		return m.selectAPILocked(now)
 	}
 	hasPurpose := false
-	for _, p := range m.proxies {
-		if purposeMatches(p, purpose) {
-			hasPurpose = true
-			break
-		}
-	}
-	if !hasPurpose {
-		return "", nil
-	}
-	fallback := ""
+	var defaultURL string
+	candidates := make([]string, 0, len(m.proxies))
 	var earliestReset time.Time
 	anyOver := false
 	for _, p := range m.proxies {
-		if !purposeMatches(p, purpose) || !p.Enabled {
+		if !purposeMatches(p, purpose) {
+			continue
+		}
+		hasPurpose = true
+		if !p.Enabled {
 			continue
 		}
 		if m.overLimitLocked(p, now) {
@@ -258,15 +256,24 @@ func (m *Manager) Select(purpose Purpose) (string, error) {
 			}
 			continue
 		}
-		if p.IsDefault {
-			return p.URL, nil
+		if p.IsDefault && defaultURL == "" {
+			defaultURL = p.URL
+			continue
 		}
-		if fallback == "" {
-			fallback = p.URL
-		}
+		candidates = append(candidates, p.URL)
 	}
-	if fallback != "" {
-		return fallback, nil
+	if !hasPurpose {
+		return "", nil
+	}
+	if defaultURL != "" {
+		ordered := make([]string, 0, len(candidates)+1)
+		ordered = append(ordered, defaultURL)
+		ordered = append(ordered, candidates...)
+		candidates = ordered
+	}
+	if len(candidates) > 0 {
+		idx := (m.mediaCursor.Add(1) - 1) % uint64(len(candidates))
+		return candidates[idx], nil
 	}
 	failure := &NoAvailableProxyError{Purpose: purpose}
 	if anyOver {
