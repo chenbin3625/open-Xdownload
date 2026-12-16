@@ -19,6 +19,65 @@
     gap: 12px 20px;
   }
 
+  .task-center .page-title {
+    font-size: 20px;
+    line-height: 28px;
+  }
+
+  .task-center .page-toolbar {
+    gap: 10px;
+    padding: 10px 12px;
+  }
+
+  .task-center .toolbar-row {
+    gap: 8px;
+  }
+
+  .task-center .toolbar-row .toolbar-summary {
+    margin-left: auto;
+  }
+
+  .task-center .toolbar-filters {
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+
+  .task-center .toolbar-search {
+    flex: 1 1 100%;
+    width: 100%;
+  }
+
+  .task-center .toolbar-select {
+    flex: 1 1 140px;
+    width: auto;
+    min-width: 0;
+  }
+
+  .task-center .task-pin-toggle.semi-button {
+    flex: 0 0 auto;
+  }
+
+  .task-detail-drawer .semi-sidesheet-header,
+  .failed-tweet-drawer .semi-sidesheet-header {
+    padding: 14px 16px 12px;
+  }
+
+  .task-detail-drawer .semi-sidesheet-body {
+    padding: 14px 16px 20px;
+  }
+
+  .task-detail-drawer .semi-sidesheet-body > * + * {
+    margin-top: 12px;
+  }
+
+  .task-detail-summary {
+    padding: 12px 14px;
+  }
+
+  .failed-tweet-drawer-body {
+    padding: 12px 16px 16px;
+  }
+
   /* 任务状态切换：等宽按钮组，手机端改为双列。 */
   .task-center .toolbar-status {
     flex-basis: 100%;
@@ -51,8 +110,9 @@
     display: flex;
     align-items: center;
     justify-content: center;
+    min-height: 28px;
     padding: 0 4px;
-    min-height: 24px;
+    border-radius: calc(var(--semi-border-radius-medium) - 1px);
   }
 
   .task-center .toolbar-status .semi-radio-addon-buttonRadio > span {
@@ -95,6 +155,10 @@
     gap: 16px;
   }
 
+  .workspace-page.task-center {
+    gap: 14px;
+  }
+
   .page-heading {
     align-items: center;
     gap: 10px;
@@ -106,9 +170,13 @@
     gap: 10px;
   }
 
-  .task-stat-value {
+  .task-center .task-stat .semi-card-body {
+    padding: 12px 14px;
+  }
+
+  .task-center .task-stat-value {
     margin-top: 4px;
-    font-size: 20px;
+    font-size: 22px;
     line-height: 28px;
   }
 
@@ -118,16 +186,6 @@
 
   .task-failure-count {
     display: inline;
-  }
-
-  /* 工具栏换行 */
-  .task-center .toolbar-search {
-    flex-basis: 100%;
-  }
-
-  .task-center .toolbar-select {
-    flex: 1;
-    width: auto;
   }
 
   .mobile-job-card > div:first-child {
@@ -161,19 +219,9 @@
 /* ---------------- ≤639.98px：手机 ---------------- */
 
 @media (max-width: 639.98px) {
-  /* 工具栏：搜索框与类型下拉同一行 */
-  .task-center .toolbar-filters {
-    flex-wrap: nowrap;
-  }
-
-  .task-center .toolbar-search {
-    flex: 1 1 auto;
-    min-width: 0;
-  }
-
-  .task-center .toolbar-select {
-    flex: 0 0 132px;
-    width: 132px;
+  .archive-runs-select {
+    width: 100%;
+    flex-basis: 100%;
   }
 
   .semi-description-grid.semi-descriptions-double tbody {

@@ -112,9 +112,9 @@ export function FailedTweetQueue({ total }: { total: number }) {
   });
 
   return (
-    <div className="flex w-full flex-col gap-3">
-      <div className="flex w-full flex-wrap items-center justify-between gap-2">
-        <span className="text-xs text-fg-muted">
+    <div className="failed-tweet-queue flex w-full flex-col gap-3">
+      <div className="failed-tweet-toolbar flex w-full flex-wrap items-center justify-between gap-2">
+        <span className="failed-tweet-summary">
           {pagination.total > 0 ? t("共 {{value0}} 条失败记录", { value0: pagination.total }) : t("暂无失败记录")}
         </span>
         <div className="flex items-center gap-2">
@@ -170,11 +170,11 @@ export function FailedTweetQueue({ total }: { total: number }) {
         <Empty description={t("暂无失败推文")} className="py-8" />
       ) : (
         <LoadingSurface loading={failedTweetsQuery.isFetching}>
-          <div className="divide-y divide-line rounded-card border border-line bg-surface">
+          <div className="failed-tweet-list">
             {pageItems.map((item) => (
-              <div key={item.id} className="flex items-start justify-between gap-3 p-3 transition-colors hover:bg-surface-hover">
+              <div key={item.id} className="failed-tweet-row">
                 <div className="flex min-w-0 flex-1 items-start gap-3">
-                  <div className="mt-0.5 flex size-7 shrink-0 items-center justify-center rounded-full bg-danger-soft text-danger">
+                  <div className="failed-tweet-icon">
                     <AlertCircle className="size-4" />
                   </div>
                   <div className="min-w-0 flex-1 space-y-1">
@@ -193,7 +193,7 @@ export function FailedTweetQueue({ total }: { total: number }) {
                     >
                       {item.error || t("未知错误")}
                     </Typography.Text>
-                    <div className="flex flex-wrap items-center gap-3 text-xs text-fg-subtle">
+                    <div className="failed-tweet-meta">
                       <span className="tabular-nums">{t("推文 ")}{item.tweetId}</span>
                       <span>{formatDateTime(item.updatedAt || item.createdAt)}</span>
                       {item.entityName && <span>{item.entityName}</span>}

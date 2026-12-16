@@ -969,6 +969,7 @@ export const TaskCenterPage = React.memo(function TaskCenterPage({
           <Button
             type={pinFailedRetry ? "primary" : "tertiary"}
             theme={pinFailedRetry ? "light" : "borderless"}
+            className="task-pin-toggle"
             icon={<Pin size={15} />}
             aria-pressed={pinFailedRetry}
             onClick={togglePinFailedRetry}
@@ -1053,7 +1054,7 @@ export const TaskCenterPage = React.memo(function TaskCenterPage({
 
       {selectedJobs.length > 0 && (
         <div className="task-bulk-toolbar" role="toolbar" aria-label={t("批量操作")}>
-          <span className="text-xs text-fg-muted">{t("已选择 {{value0}} 个任务", { value0: selectedJobs.length })}</span>
+          <span className="task-bulk-count">{t("已选择 {{value0}} 个任务", { value0: selectedJobs.length })}</span>
           {cancelableSelectedIds.length > 0 && (
             <Button
               type="danger"
@@ -1103,7 +1104,7 @@ export const TaskCenterPage = React.memo(function TaskCenterPage({
       {isMobile ? (
         <div className="min-w-0 space-y-4">
           {filteredJobs.length > 0 && (
-            <div className="flex items-center justify-between px-1 text-xs text-fg-muted">
+            <div className="mobile-job-toolbar">
               <Checkbox
                 aria-label={t("选择当前页任务")}
                 checked={allVisibleSelected}
@@ -1118,7 +1119,7 @@ export const TaskCenterPage = React.memo(function TaskCenterPage({
           )}
           <LoadingOverlay loading={tableLoading}>
             {filteredJobs.length === 0 ? (
-              <Empty description={hasActiveFilter ? t(serverFiltering ? "没有匹配的任务" : "本页没有匹配的任务") : t("暂无任务")}>
+              <Empty className="task-empty-state" description={hasActiveFilter ? t(serverFiltering ? "没有匹配的任务" : "本页没有匹配的任务") : t("暂无任务")}>
                 {hasActiveFilter && <Button onClick={clearFilters}>{t("清除筛选")}</Button>}
               </Empty>
             ) : (
@@ -1224,7 +1225,7 @@ const JobActionCell = React.memo(function JobActionCell({
   useTranslation();
   const isRowMutating = isCanceling || isRemoving;
   return (
-    <div className="flex items-center justify-end gap-1.5">
+    <div className="task-action-cell">
       {includeDetails && (
         <Button
           theme="borderless"
@@ -1282,7 +1283,7 @@ const JobActionCell = React.memo(function JobActionCell({
 const JobTitleCell = React.memo(function JobTitleCell({ job, pinned = false, onOpenDetails }: { job: Job; pinned?: boolean; onOpenDetails: (id: number) => void }) {
   useTranslation();
   return (
-    <div className="flex min-w-0 items-center gap-2.5 py-0.5">
+    <div className="task-title-cell">
       <Avatar color={jobKindAvatarColor(job.kind)}>
         <JobKindIcon kind={job.kind} className="size-4" />
       </Avatar>
@@ -1293,7 +1294,7 @@ const JobTitleCell = React.memo(function JobTitleCell({ job, pinned = false, onO
             {job.title || kindLabel(job.kind)}
           </button>
         </div>
-        <div className="truncate text-xs text-fg-muted" title={job.input}>
+        <div className="task-title-meta" title={job.input}>
           {t("目标: ")}{job.input} · #JOB-{job.id}
         </div>
       </div>
@@ -1339,7 +1340,7 @@ const JobProgress = React.memo(function JobProgress({ job }: { job: Job }) {
       </div>
     }>
       <div className="task-progress" aria-label={countOnly ? meta.label : `${meta.label} · ${percent}%`}>
-        <div className="flex items-center justify-between gap-2"><Tag tone={meta.tone} icon={meta.icon}>{meta.label}</Tag>{showBar && <span className="text-xs tabular-nums">{percent}%</span>}</div>
+        <div className="task-progress-head"><Tag tone={meta.tone} icon={meta.icon}>{meta.label}</Tag>{showBar && <span className="task-progress-percent">{percent}%</span>}</div>
         {showBar && <Progress percent={percent} showInfo={false} aria-label={job.kind === "following" ? t("执行进度") : t("下载进度")} />}
         {showSummary && <span className="task-progress-message task-archive-message">{job.message}</span>}
         <span className={cn("task-progress-message", archive && !hasError && "task-archive-message", hasError && "text-danger")}>{displayMsg}</span>
@@ -1397,12 +1398,12 @@ const MobileJobCard = React.memo(function MobileJobCard({
           </div>
           <JobProgress job={job} />
         </div>
-        <div className="flex flex-wrap items-center gap-2 text-xs text-fg-subtle">
+        <div className="mobile-job-meta">
           <Tag icon={<JobKindIcon kind={job.kind} />}>{kindLabel(job.kind)}</Tag>
           <span className="tabular-nums">#JOB-{job.id}</span>
           <time className="ml-auto text-xs tabular-nums" dateTime={job.updatedAt}>{formatDateTime(job.updatedAt)}</time>
         </div>
-        <div className="flex items-center justify-between border-t border-line pt-2">
+        <div className="mobile-job-actions">
           <Button
             theme="borderless"
             type="tertiary"
@@ -1632,6 +1633,7 @@ function ExpandedJobDetails({
     <PaginatedList<DownloadRecord>
       items={downloads}
       bordered={false}
+      listClassName="task-detail-list"
       pageSize={6}
       itemName={t("个文件")}
       emptyDescription={t("暂无下载文件记录")}
@@ -1639,9 +1641,9 @@ function ExpandedJobDetails({
         const fileName = item.filePath.split(/[\\/]/).pop() || item.filePath;
         const ext = fileName.split(".").pop()?.toUpperCase() || "FILE";
         return (
-          <div className="flex items-center justify-between gap-3 text-xs">
+          <div className="task-detail-item flex items-center justify-between gap-3 text-xs">
             <div className="flex min-w-0 flex-1 items-start gap-2.5">
-              <span className="flex size-7 shrink-0 items-center justify-center rounded-card bg-brand-500/10 text-xs font-semibold text-brand-600">
+              <span className="task-file-badge">
                 {ext}
               </span>
               <div className="min-w-0 flex-1 space-y-0.5">
@@ -1694,13 +1696,14 @@ function ExpandedJobDetails({
     <PaginatedList<FailedMedia>
       items={failed}
       bordered={false}
+      listClassName="task-detail-list task-detail-failed-list"
       pageSize={6}
       itemName={t("条失败记录")}
       emptyDescription={t("暂无失败媒体记录")}
       renderItem={(item) => (
-        <div className="flex items-center justify-between gap-3 text-xs">
+        <div className="task-detail-item flex items-center justify-between gap-3 text-xs">
           <div className="flex min-w-0 flex-1 items-start gap-2.5">
-            <div className="flex size-7 shrink-0 items-center justify-center rounded bg-danger-soft text-danger">
+            <div className="task-failed-badge">
               <AlertCircle className="size-4" />
             </div>
             <div className="min-w-0 flex-1 space-y-0.5">
@@ -1739,9 +1742,9 @@ function ExpandedJobDetails({
   );
 
   const renderFilesContent = () => filesQuery.isLoading ? (
-    <div className="py-6 text-center">
+    <div className="task-detail-loading">
       <Spinner className="size-5 mx-auto" />
-      <p className="mt-2 text-xs text-fg-muted">{t("正在获取已下载媒体文件清单...")}</p>
+      <p className="task-detail-loading-text">{t("正在获取已下载媒体文件清单...")}</p>
     </div>
   ) : filesQuery.isError ? (
     <Alert
@@ -1753,12 +1756,12 @@ function ExpandedJobDetails({
   ) : downloads.length === 0 ? (
     hasJobError ? <Empty description={t("任务未生成已下载文件记录")} />
       : job.status === "pending" || job.status === "resolving" || job.status === "downloading"
-        ? <div className="py-6 text-center text-xs text-fg-muted">{t("任务正在执行中，等待媒体拉取入库...")}</div>
+        ? <div className="task-detail-executing">{t("任务正在执行中，等待媒体拉取入库...")}</div>
         : <Empty description={t("暂无已归档的文件记录")} />
   ) : renderDownloadsList();
 
   const renderErrorsContent = () => (
-    <div className="space-y-3">
+    <div className="task-errors-content space-y-3">
       {hasJobError && <JobErrorAlert job={job} />}
       {failed.length > 0 ? renderFailedList() : !hasJobError && <Empty description={t("暂无错误与日志")} />}
     </div>
@@ -1817,11 +1820,12 @@ function ExpandedJobDetails({
         <Alert type="warning" message={t("文件清单过长，每类仅展示最近 5000 条记录")} />
       )}
       <Tabs
+        className="task-detail-tabs"
         value={activeTab}
         onChange={handleTabChange}
         items={[
           ...(tracksRuns ? [{ key: "users", label: t("目标用户"), children: <ArchiveRunsPanel job={job} /> }] : []),
-          { key: "overview", label: t("概览"), children: <div className="space-y-3"><p className="text-xs text-fg-muted">{job.message || t("暂无状态说明")}</p>{hasJobError ? <JobErrorAlert job={job} /> : <Empty description={t("任务未报告错误")} />}</div> },
+          { key: "overview", label: t("概览"), children: <div className="task-overview space-y-3"><p className="task-overview-message">{job.message || t("暂无状态说明")}</p>{hasJobError ? <JobErrorAlert job={job} /> : <Empty description={t("任务未报告错误")} />}</div> },
           { key: "files", label: <span className="flex items-center gap-1.5"><span>{t("文件列表")}</span><Tag tone="success" size="sm" className="tabular-nums">{downloads.length}</Tag></span>, children: renderFilesContent() },
           { key: "errors", label: <span className="flex items-center gap-1.5"><span className={failed.length || hasJobError ? "text-danger" : ""}>{t("错误与日志")}</span>{(failed.length > 0 || hasJobError) && <Tag tone="danger" size="sm" className="tabular-nums">{failed.length || 1}</Tag>}</span>, children: renderErrorsContent() },
         ]}

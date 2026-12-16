@@ -22,6 +22,7 @@ export const FailedTweetDrawer = React.memo(function FailedTweetDrawer({
       open={open}
       onClose={onClose}
       width="44rem"
+      className="failed-tweet-drawer"
       title={
         <div className="flex items-center gap-2">
           <AlertCircle className="size-4 text-danger shrink-0" />
@@ -32,7 +33,7 @@ export const FailedTweetDrawer = React.memo(function FailedTweetDrawer({
         </div>
       }
     >
-      <div className="p-4">
+      <div className="failed-tweet-drawer-body">
         <FailedTweetQueue total={total} />
       </div>
     </Drawer>
