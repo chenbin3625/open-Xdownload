@@ -3,6 +3,7 @@ package storage
 import (
 	"context"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"testing"
@@ -469,6 +470,28 @@ func TestLibrarySQLFallbackConsistencyOverThreshold(t *testing.T) {
 	if searchPage.Pagination.Total != 1 || filepath.Base(searchPage.Items[0].FilePath) != "中文图.png" {
 		t.Fatalf("unicode search = %+v", searchPage)
 	}
+	for _, tc := range []struct {
+		name       string
+		filter     LibraryFilter
+		pagination Pagination
+		want       string
+	}{
+		{"images", LibraryFilter{Kind: "images"}, Pagination{Page: 2, PageSize: 3, Total: 4, TotalPages: 2}, "a1.jpg"},
+		{"orphan only", LibraryFilter{Search: "orphan"}, Pagination{Page: 1, PageSize: 2, Total: 1, TotalPages: 1}, "orphan.jpg"},
+		{"unicode", LibraryFilter{Search: "中文"}, Pagination{Page: 1, PageSize: 2, Total: 1, TotalPages: 1}, "中文图.png"},
+	} {
+		t.Run(tc.name+" last page", func(t *testing.T) {
+			res, err := store.ListLibraryDownloadsPage(ctx, LibraryPageOptions{
+				Page: math.MaxInt, PageSize: tc.pagination.PageSize, Sort: "size_asc", Filter: tc.filter,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if res.Pagination != tc.pagination || len(res.Items) != 1 || filepath.Base(res.Items[0].FilePath) != tc.want {
+				t.Fatalf("last page = %+v, want %+v with %s", res, tc.pagination, tc.want)
+			}
+		})
+	}
 
 	// 5. ListLibraryUsers aggregates ALL rows (not just the 2 cached snapshot entries).
 	users, err := store.ListLibraryUsers(ctx)
@@ -481,6 +504,41 @@ func TestLibrarySQLFallbackConsistencyOverThreshold(t *testing.T) {
 	}
 	if countsByUser["alice"] != 3 || countsByUser["bob"] != 2 {
 		t.Fatalf("ListLibraryUsers over threshold = %+v, want alice=3 bob=2", countsByUser)
+	}
+
+	// Three DB matches and one orphan make the last two candidates wrap the two-slot buffer.
+	if _, err := store.CreateDownload(ctx, DownloadRecord{
+		JobID: job.ID, TweetID: "extra", MediaURL: "https://pbs.twimg.com/extra.jpg",
+		FilePath: filepath.Join(aliceDir, "extra.jpg"), Bytes: 600,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	last, err := store.ListLibraryDownloadsPage(ctx, LibraryPageOptions{
+		Page: math.MaxInt, PageSize: 2, Sort: "size_desc", Filter: LibraryFilter{User: "alice"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if last.Pagination != (Pagination{Page: 2, PageSize: 2, Total: 4, TotalPages: 2}) || len(last.Items) != 2 ||
+		last.Items[0].FilePath != orphanPath || filepath.Base(last.Items[1].FilePath) != "中文图.png" {
+		t.Fatalf("account last page = %+v, want orphan.jpg and 中文图.png", last)
+	}
+
+	for _, id := range []string{"empty-path-1", "empty-path-2"} {
+		if _, err := store.CreateDownload(ctx, DownloadRecord{
+			JobID: job.ID, TweetID: id, MediaURL: "https://pbs.twimg.com/" + id,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	emptyPaths, err := store.ListLibraryDownloadsPage(ctx, LibraryPageOptions{
+		Page: 1, PageSize: 2, Filter: LibraryFilter{Search: "empty-path"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if emptyPaths.Pagination.Total != 2 || len(emptyPaths.Items) != 2 || emptyPaths.Items[0].ID == emptyPaths.Items[1].ID {
+		t.Fatalf("empty paths should remain separate records, got %+v", emptyPaths)
 	}
 }
 
