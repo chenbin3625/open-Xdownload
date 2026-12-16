@@ -181,6 +181,7 @@ func (s *Server) Routes() http.Handler {
 	r.Post("/api/parse/tweet-link", s.parseTweetLink)
 	r.Post("/api/jobs", s.createJob)
 	r.Post("/api/jobs/batch", s.createJobsBatch)
+	read("/api/following/preview", s.previewFollowing)
 	read("/api/archive-schedules", s.listArchiveSchedules)
 	r.Post("/api/archive-schedules", s.createArchiveSchedule)
 	r.Put("/api/archive-schedules/{id}", s.updateArchiveSchedule)
@@ -878,6 +879,32 @@ func (s *Server) runArchiveSchedule(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusAccepted, created)
+}
+
+// previewFollowing 返回关注归档目标的关注数，前端据此提示大列表并建议分批或缩短时间范围。
+func (s *Server) previewFollowing(w http.ResponseWriter, r *http.Request) {
+	input := strings.TrimSpace(r.URL.Query().Get("input"))
+	if input == "" || len(input) > 256 {
+		writeError(w, http.StatusBadRequest, storage.ErrValidation("请输入关注归档目标"))
+		return
+	}
+	if s.manager == nil {
+		writeError(w, http.StatusServiceUnavailable, &storage.UserFacingError{Status: http.StatusServiceUnavailable, Message: "任务管理器不可用"})
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+	defer cancel()
+	preview, err := s.manager.PreviewFollowing(ctx, input)
+	if err != nil {
+		var uf *storage.UserFacingError
+		if errors.As(err, &uf) {
+			writeError(w, uf.Status, err)
+			return
+		}
+		writeError(w, http.StatusBadGateway, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, preview)
 }
 
 type jobRequest struct {

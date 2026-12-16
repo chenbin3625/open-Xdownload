@@ -212,7 +212,7 @@ func TestFollowingSQLiteBusyRequeuesAndPreservesCheckpoint(t *testing.T) {
 	}
 	// 大列表曾因账号限流冷却过，恢复后第一次锁冲突仍应有完整的重试预算。
 	const rateLimitWait = 15 * time.Minute
-	if _, err := store.RequeueJobAtWithDefer(ctx, job.ID, time.Now().Add(-time.Second), "账号池限流", rateLimitWait); err != nil {
+	if _, err := store.RequeueJobAtWithDefer(ctx, job.ID, time.Now().Add(-time.Second), "账号池限流", rateLimitWait, false); err != nil {
 		t.Fatal(err)
 	}
 

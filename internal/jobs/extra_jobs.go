@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -45,6 +46,39 @@ func effectiveFilter(cfg config.AppConfig, job storage.Job) *config.ArchiveFilte
 		}
 	}
 	return config.EffectiveArchiveFilter(cfg.ArchiveFilter, jobFilter)
+}
+
+// sinceStopTweetID 把过滤规则的起始日期换算成雪花 ID 边界：时间线按时间倒序，
+// 翻到不新于该 ID 的推文即可早停，更早的页面不再请求。返回空串表示不限制。
+func sinceStopTweetID(filter *config.ArchiveFilter) string {
+	if filter == nil || strings.TrimSpace(filter.SinceDate) == "" {
+		return ""
+	}
+	since, err := time.Parse("2006-01-02", strings.TrimSpace(filter.SinceDate))
+	if err != nil {
+		return ""
+	}
+	ms := since.UTC().UnixMilli() - twitterEpochMillis
+	if ms <= 0 {
+		return ""
+	}
+	// 该毫秒内最小的 ID 减一：当天及之后发布的推文都严格新于边界。
+	return strconv.FormatInt(ms<<22-1, 10)
+}
+
+// twitterEpochMillis 是 X 雪花 ID 的纪元（2010-11-04T01:42:54.657Z）。
+const twitterEpochMillis = 1288834974657
+
+// archiveStopID 合并增量水位线与过滤起始日期，取较新的一方作为翻页早停边界。
+func archiveStopID(incremental string, filter *config.ArchiveFilter) string {
+	since := sinceStopTweetID(filter)
+	if since == "" {
+		return incremental
+	}
+	if incremental == "" || xapi.TweetIDNewerThan(since, incremental) {
+		return since
+	}
+	return incremental
 }
 
 // filterTweetByRules 按归档过滤规则过滤推文与媒体；返回 (保留后的推文, 是否整条保留)。

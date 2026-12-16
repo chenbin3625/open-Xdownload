@@ -23,6 +23,7 @@ import {
   createJob,
   createJobsBatch,
   parseTweetLink,
+  previewFollowing,
   type ArchiveFilter,
   type ArchiveScheduleRequest,
   type JobKind,
@@ -30,6 +31,7 @@ import {
   type TweetData,
   type ArchiveMode,
 } from "../../lib/api";
+import { LargeFollowingDialog, MAX_FOLLOWING_PREVIEWS, LARGE_FOLLOWING_THRESHOLD, type LargeFollowingPlan, type LargeFollowingTarget } from "./LargeFollowingDialog";
 import { detectQuickInputTab } from "../../lib/quickInput";
 import { formatIntervalMinutes, notifyError } from "../common/CommonUI";
 import { ArchiveFilterFields, cleanArchiveFilter, countArchiveFilterRules } from "../common/ArchiveFilterFields";
@@ -445,6 +447,9 @@ export const CreateJobModal = React.memo(function CreateJobModal({
   const [backfill, setBackfill] = useState(false);
   const [batchSize, setBatchSize] = useState(0);
   const [limitTargets, setLimitTargets] = useState(false);
+  const [largeFollowingDialogOpen, setLargeFollowingDialogOpen] = useState(false);
+  const [largeFollowingTargets, setLargeFollowingTargets] = useState<LargeFollowingTarget[]>([]);
+  const [largeFollowingPending, setLargeFollowingPending] = useState(false);
 
   const [tweetUrl, setTweetUrl] = useState("");
   const [tweetBatchMode, setTweetBatchMode] = useState(false);
@@ -619,14 +624,18 @@ export const CreateJobModal = React.memo(function CreateJobModal({
   });
 
   const createJobsMutation = useMutation({
-    onMutate: () => ({
+    onMutate: (plan?: LargeFollowingPlan) => ({
       sequence: createSequence.current,
-      scheduleMode,
-      intervalMinutes: intervalMinutes ?? 0,
+      scheduleMode: scheduleMode || Boolean(plan?.days),
+      intervalMinutes: plan?.days ? 1440 : intervalMinutes ?? 0,
       cronLabel: scheduleTriggerType === "cron" ? cronExpr.trim() : "",
     }),
-    mutationFn: async () => {
-      const filterPayload = activeFilterRule ? { filter: activeFilterRule } : {};
+    mutationFn: async (plan?: LargeFollowingPlan) => {
+      const effectiveScheduleMode = scheduleMode || Boolean(plan?.days);
+      const effectiveFilter = plan?.sinceDate
+        ? { ...(activeFilterRule ?? {}), sinceDate: plan.sinceDate }
+        : activeFilterRule;
+      const filterPayload = effectiveFilter ? { filter: effectiveFilter } : {};
 
       if (activeTab === "tweet_link") {
         if (tweetBatchMode) {
@@ -660,7 +669,7 @@ export const CreateJobModal = React.memo(function CreateJobModal({
         throw new Error(t("请至少输入一个有效目标"));
       }
 
-      if (scheduleMode) {
+      if (effectiveScheduleMode) {
         if (scheduleTriggerType === "cron") {
           if (!cronExpr.trim()) {
             throw new Error(t("请输入 Cron 表达式"));
@@ -673,19 +682,24 @@ export const CreateJobModal = React.memo(function CreateJobModal({
             scheduleName.trim() ||
             t("自动归档 ({{value0}} 个目标)", { value0: resolvedTabItems.length }),
           enabled: true,
-          intervalMinutes: scheduleTriggerType === "cron" ? (intervalMinutes ?? 360) : intervalMinutes!,
-          ...(scheduleTriggerType === "cron"
+          intervalMinutes: plan?.days ? 1440 : scheduleTriggerType === "cron" ? (intervalMinutes ?? 360) : intervalMinutes!,
+          ...(plan?.days ? {} : scheduleTriggerType === "cron"
             ? { cronExpr: cronExpr.trim(), timezone: timezone.trim() || "UTC" }
             : {}),
           items: resolvedTabItems.map(item => ({
             ...item,
             archiveMode,
             backfill: effectiveBackfill,
-            batchSize: archiveMode === "media" || !limitTargets ? 0 : batchSize,
+            batchSize: archiveMode === "media"
+              ? 0
+              : plan?.batchSizes?.[item.input] ?? (!limitTargets ? 0 : batchSize),
             ...filterPayload,
           })),
         };
-        await createArchiveSchedule(payload);
+        const schedule = await createArchiveSchedule(payload);
+        if (plan?.days) {
+          await import("../../lib/api").then(({ runArchiveSchedule }) => runArchiveSchedule(schedule.id));
+        }
         return [];
       }
 
@@ -694,6 +708,7 @@ export const CreateJobModal = React.memo(function CreateJobModal({
           ...item,
           archiveMode,
           backfill: effectiveBackfill,
+          ...(plan?.batchSizes?.[item.input] ? { batchSize: plan.batchSizes[item.input] } : {}),
           ...filterPayload,
         })),
       });
@@ -922,9 +937,49 @@ export const CreateJobModal = React.memo(function CreateJobModal({
     if ((event.metaKey || event.ctrlKey) && event.key === "Enter" && !event.nativeEvent.isComposing) {
       if (!submitDisabled) {
         event.preventDefault();
-        createJobsMutation.mutate();
+        void requestCreate();
       }
     }
+  };
+
+  const requestCreate = async () => {
+    if (createJobsMutation.isPending || largeFollowingPending) return;
+    const shouldPreview = activeTab === "following" && archiveMode !== "media" && resolvedTabItems.length > 0;
+    if (!shouldPreview) {
+      createJobsMutation.mutate();
+      return;
+    }
+    setLargeFollowingPending(true);
+    try {
+      const targets = resolvedTabItems.slice(0, MAX_FOLLOWING_PREVIEWS);
+      const previews = await Promise.all(targets.map(async item => {
+        try {
+          return await previewFollowing(item.input);
+        } catch {
+          return null;
+        }
+      }));
+      const largeTargets = previews
+        .filter((preview): preview is NonNullable<typeof preview> => Boolean(preview && preview.followingCount >= LARGE_FOLLOWING_THRESHOLD))
+        .map(preview => ({ input: preview.input, screenName: preview.screenName, followingCount: preview.followingCount }));
+      if (largeTargets.length > 0) {
+        setLargeFollowingTargets(largeTargets);
+        setLargeFollowingDialogOpen(true);
+        return;
+      }
+      createJobsMutation.mutate();
+    } finally {
+      setLargeFollowingPending(false);
+    }
+  };
+
+  const directCreate = () => {
+    setLargeFollowingDialogOpen(false);
+    createJobsMutation.mutate();
+  };
+
+  const confirmLargeFollowing = (plan: LargeFollowingPlan) => {
+    createJobsMutation.mutate(plan);
   };
 
   const targetCount = activeTab === "tweet_link" && tweetBatchMode
@@ -969,7 +1024,7 @@ export const CreateJobModal = React.memo(function CreateJobModal({
               disabled={submitDisabled}
               loading={createJobsMutation.isPending}
               aria-busy={createJobsMutation.isPending}
-              onClick={() => createJobsMutation.mutate()}
+              onClick={() => void requestCreate()}
               icon={<Download className="size-4" />}
             >
               {scheduleMode
@@ -1141,6 +1196,16 @@ export const CreateJobModal = React.memo(function CreateJobModal({
           </div>
         )}
       </div>
+      <LargeFollowingDialog
+        open={largeFollowingDialogOpen}
+        targets={largeFollowingTargets}
+        scheduleMode={scheduleMode}
+        existingSinceDate={activeFilterRule?.sinceDate}
+        pending={createJobsMutation.isPending || largeFollowingPending}
+        onCancel={() => setLargeFollowingDialogOpen(false)}
+        onDirect={directCreate}
+        onConfirm={confirmLargeFollowing}
+      />
     </Modal>
   );
 });

@@ -52,6 +52,7 @@ func (m *Manager) collectArchiveMembersWithRecheck(ctx, saveCtx context.Context,
 	startCursor := state.Cursor
 	retriedStaleCursor := false
 	unsavedPages := 0
+	savedUsers := len(state.Users)
 	flushCheckpoint := func() error {
 		// 只写进度部分：任务表可能已单独持久化，不能把整张表塞回进度 payload。
 		payload, marshalErr := json.Marshal(cp.progress())
@@ -62,6 +63,10 @@ func (m *Manager) collectArchiveMembersWithRecheck(ctx, saveCtx context.Context,
 			return saveErr
 		}
 		unsavedPages = 0
+		if len(state.Users) > savedUsers {
+			savedUsers = len(state.Users)
+			m.markProgress(job.ID)
+		}
 		return nil
 	}
 	for fetched := 0; !state.Complete; fetched++ {

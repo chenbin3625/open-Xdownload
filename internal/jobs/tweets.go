@@ -66,6 +66,9 @@ func (m *Manager) archiveFullTimeline(ctx, saveCtx context.Context, job storage.
 	if !job.Backfill && (cfg.IncrementalArchive || job.Source.Normalized() == storage.JobSourceSchedule) {
 		stopID = state.LastID
 	}
+	incremental := stopID != ""
+	// 过滤起始日期之前的推文不会入库：作为早停边界，省掉更早页面的请求。
+	stopID = archiveStopID(stopID, effectiveFilter(cfg, job))
 	state.Status = "running"
 	state.Error = ""
 	if err := m.store.SaveTweetSync(saveCtx, state); err != nil {
@@ -114,6 +117,7 @@ func (m *Manager) archiveFullTimeline(ctx, saveCtx context.Context, job storage.
 		if err := m.store.SaveTweetSync(saveCtx, state); err != nil {
 			return err
 		}
+		m.markProgress(job.ID)
 		if progress.archived != nil {
 			progress.archived(stats)
 		}
@@ -160,7 +164,7 @@ func (m *Manager) archiveFullTimeline(ctx, saveCtx context.Context, job storage.
 		}
 		return stats, err
 	}
-	if job.Kind == storage.JobKindFollowing && stopID != "" {
+	if job.Kind == storage.JobKindFollowing && incremental {
 		stats.IncrementalUsers = 1
 	}
 	if job.ArchiveMode == storage.ArchiveBoth {

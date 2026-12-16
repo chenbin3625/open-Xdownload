@@ -2748,21 +2748,30 @@ func (s *Store) RequeueInterruptedJobs(ctx context.Context) ([]Job, error) {
 // 刷新 enqueued_at，使刚让出的任务与新建任务公平排队；available_at 负责冷却。
 // 用户取消（canceled）或已终态的任务不会被复活，此时返回 (nil, nil)。
 func (s *Store) RequeueJobAt(ctx context.Context, id int64, availableAt time.Time, message string) (*Job, error) {
-	return s.requeueJobAt(ctx, id, availableAt, message, 0, 0)
+	return s.requeueJobAt(ctx, id, availableAt, message, 0, 0, false)
+}
+
+// RequeueJobAfterProgress 与 RequeueJobAt 相同，但任务在本次执行中已有进展：
+// 清零限流与锁冲突的累计推迟。推迟上限用来拦截“一直等不到进展”的任务，
+// 大关注列表这类长任务在多次限流之间持续推进时不应被累计时长判死。
+func (s *Store) RequeueJobAfterProgress(ctx context.Context, id int64, availableAt time.Time, message string) (*Job, error) {
+	return s.requeueJobAt(ctx, id, availableAt, message, 0, 0, true)
 }
 
 // RequeueJobAtWithDefer 与 RequeueJobAt 相同，并把本次等待时长累加到 deferred_seconds。
 // 只用于限流重排：累计值达到调用方上限后，任务应明确失败而不是无限推迟。
-func (s *Store) RequeueJobAtWithDefer(ctx context.Context, id int64, availableAt time.Time, message string, deferFor time.Duration) (*Job, error) {
-	return s.requeueJobAt(ctx, id, availableAt, message, int64(deferFor/time.Second), 0)
+// resetDefer 为 true 表示本次执行已有进展：先清零旧的累计值，再记入本次等待。
+func (s *Store) RequeueJobAtWithDefer(ctx context.Context, id int64, availableAt time.Time, message string, deferFor time.Duration, resetDefer bool) (*Job, error) {
+	return s.requeueJobAt(ctx, id, availableAt, message, int64(deferFor/time.Second), 0, resetDefer)
 }
 
 // RequeueJobForSQLiteBusy 在重排时原子累计锁冲突退避，不消耗账号限流预算。
-func (s *Store) RequeueJobForSQLiteBusy(ctx context.Context, id int64, availableAt time.Time, message string, wait time.Duration) (*Job, error) {
-	return s.requeueJobAt(ctx, id, availableAt, message, 0, int64(wait/time.Second))
+// resetDefer 语义同 RequeueJobAtWithDefer。
+func (s *Store) RequeueJobForSQLiteBusy(ctx context.Context, id int64, availableAt time.Time, message string, wait time.Duration, resetDefer bool) (*Job, error) {
+	return s.requeueJobAt(ctx, id, availableAt, message, 0, int64(wait/time.Second), resetDefer)
 }
 
-func (s *Store) requeueJobAt(ctx context.Context, id int64, availableAt time.Time, message string, deferSeconds, busySeconds int64) (*Job, error) {
+func (s *Store) requeueJobAt(ctx context.Context, id int64, availableAt time.Time, message string, deferSeconds, busySeconds int64, resetDefer bool) (*Job, error) {
 	now := time.Now().UTC()
 	var availableAtArg any
 	var availableNS int64
@@ -2781,11 +2790,11 @@ UPDATE jobs SET
 	available_ns = ?,
 	enqueued_at = ?,
 	enqueue_ns = ?,
-	deferred_seconds = deferred_seconds + ?,
-	sqlite_busy_seconds = sqlite_busy_seconds + ?,
+	deferred_seconds = CASE WHEN ? THEN 0 ELSE deferred_seconds END + ?,
+	sqlite_busy_seconds = CASE WHEN ? THEN 0 ELSE sqlite_busy_seconds END + ?,
 	updated_at = ?
 WHERE id = ? AND status IN (`+activeJobStatusesSQL+`)
-RETURNING *`, JobPending, message, availableAtArg, availableNS, now, now.UnixNano(), max(0, deferSeconds), max(0, busySeconds), now, id)
+RETURNING *`, JobPending, message, availableAtArg, availableNS, now, now.UnixNano(), resetDefer, max(0, deferSeconds), resetDefer, max(0, busySeconds), now, id)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}

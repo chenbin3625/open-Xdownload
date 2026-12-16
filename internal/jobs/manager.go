@@ -36,25 +36,28 @@ import (
 )
 
 type Manager struct {
-	store          *storage.Store
-	parser         *parser.Service
-	eventBus       *EventBus
-	downloader     *downloader.Downloader
-	wake           chan struct{}
-	once           sync.Once
-	mu             sync.Mutex
-	active         map[int64]context.CancelFunc
-	activeDone     map[int64]chan struct{}
-	stopCancel     context.CancelFunc
-	stopped        bool
-	wg             sync.WaitGroup
-	retryMu        sync.Mutex
-	userMu         sync.Mutex
-	userLocks      map[string]*keyLock
-	mediaMu        sync.Mutex
-	mediaLocks     map[string]*keyLock
-	metricsMu      sync.Mutex
-	metrics        map[int64]jobMetrics
+	store      *storage.Store
+	parser     *parser.Service
+	eventBus   *EventBus
+	downloader *downloader.Downloader
+	wake       chan struct{}
+	once       sync.Once
+	mu         sync.Mutex
+	active     map[int64]context.CancelFunc
+	activeDone map[int64]chan struct{}
+	stopCancel context.CancelFunc
+	stopped    bool
+	wg         sync.WaitGroup
+	retryMu    sync.Mutex
+	userMu     sync.Mutex
+	userLocks  map[string]*keyLock
+	mediaMu    sync.Mutex
+	mediaLocks map[string]*keyLock
+	metricsMu  sync.Mutex
+	metrics    map[int64]jobMetrics
+	// progressed 记录任务在本次执行中是否已持久化新进展（完成用户、新增成员或时间线页），
+	// 由 metricsMu 保护。重排时据此清零累计推迟，避免持续推进的长任务被推迟上限判死。
+	progressed     map[int64]bool
 	xSourceMu      sync.Mutex
 	xSourceKey     string
 	cachedSource   xapi.Source
@@ -86,6 +89,8 @@ type pendingJobRequeue struct {
 	deferBy     time.Duration
 	rateLimited bool
 	segment     bool
+	// resetDefer 表示任务本次执行已有进展，重排时清零累计推迟。
+	resetDefer bool
 }
 
 // checkpointTasksSnapshot 记录已写入检查点的任务快照身份（切片首元素指针 + 长度）。
@@ -170,6 +175,7 @@ func NewManager(store *storage.Store, parserService *parser.Service, eventBus *E
 		userLocks:  make(map[string]*keyLock),
 		mediaLocks: make(map[string]*keyLock),
 		metrics:    make(map[int64]jobMetrics),
+		progressed: make(map[int64]bool),
 	}
 	// NewManager 自身只装 legacy 工厂（不依赖 xscrape 包）；生产启动代码在默认
 	// xscrape 模式下用 SetXSourceFactory 换成 xscrape 引擎。
@@ -658,6 +664,9 @@ func (m *Manager) startJob(parent context.Context, job storage.Job) {
 	}
 	done := make(chan struct{})
 	m.active[job.ID] = cancel
+	m.metricsMu.Lock()
+	delete(m.progressed, job.ID)
+	m.metricsMu.Unlock()
 	m.activeDone[job.ID] = done
 	m.wg.Add(1)
 	m.mu.Unlock()
@@ -679,6 +688,10 @@ func (m *Manager) startJob(parent context.Context, job storage.Job) {
 }
 
 func (m *Manager) finishJob(id int64) {
+	// 进展标记只在本次执行内有效；重排时已写入 resetDefer。
+	m.metricsMu.Lock()
+	delete(m.progressed, id)
+	m.metricsMu.Unlock()
 	m.mu.Lock()
 	delete(m.active, id)
 	done := m.activeDone[id]
@@ -1804,6 +1817,19 @@ func (m *Manager) addJobMetrics(jobID int64, delta jobMetrics) {
 	m.metricsMu.Unlock()
 }
 
+// markProgress 记录任务本次执行已有可恢复的进展（已落盘的检查点/游标）。
+func (m *Manager) markProgress(jobID int64) {
+	if jobID == 0 {
+		return
+	}
+	m.metricsMu.Lock()
+	if m.progressed == nil {
+		m.progressed = make(map[int64]bool)
+	}
+	m.progressed[jobID] = true
+	m.metricsMu.Unlock()
+}
+
 func (m *Manager) logJobMetrics(job storage.Job) {
 	m.metricsMu.Lock()
 	metrics, ok := m.metrics[job.ID]
@@ -1854,6 +1880,36 @@ func (m *Manager) xPool(ctx context.Context) (config.AppConfig, xapi.Source, err
 	}
 	source, err := m.XSource(ctx, cfg)
 	return cfg, source, err
+}
+
+// FollowingPreview 是创建关注归档前对目标账号的预估信息。
+type FollowingPreview struct {
+	Input          string `json:"input"`
+	ID             string `json:"id"`
+	ScreenName     string `json:"screenName"`
+	Name           string `json:"name"`
+	Protected      bool   `json:"protected"`
+	FollowingCount int    `json:"followingCount"`
+}
+
+// PreviewFollowing 只查询一次用户资料（不翻关注列表），用关注数预估首次归档的规模。
+func (m *Manager) PreviewFollowing(ctx context.Context, input string) (FollowingPreview, error) {
+	_, pool, err := m.xPool(ctx)
+	if err != nil {
+		return FollowingPreview{}, err
+	}
+	user, err := pool.GetUserByInput(ctx, input)
+	if err != nil {
+		return FollowingPreview{}, err
+	}
+	return FollowingPreview{
+		Input:          input,
+		ID:             user.ID,
+		ScreenName:     user.ScreenName,
+		Name:           user.Name,
+		Protected:      user.Protected,
+		FollowingCount: user.FriendsCount,
+	}, nil
 }
 
 // XSourceFactory 构建 X 数据源。cfg 是当前生效配置（已套用环境变量覆盖）。
@@ -2232,8 +2288,13 @@ func (m *Manager) archiveUsers(ctx context.Context, saveCtx context.Context, job
 			}
 			users = eligible
 		}
+		// BatchSize controls timeline archive rotation. Media-only jobs have their
+		// own media cursor and continue to process every selected user.
 		if job.BatchSize > 0 && job.ArchiveMode.IncludesTweets() {
-			syncedAt, err := m.store.ListTweetSyncUpdatedAt(saveCtx)
+			// 全文模式按最近全文归档时间轮转。
+			var syncedAt map[string]time.Time
+			var err error
+			syncedAt, err = m.store.ListTweetSyncUpdatedAt(saveCtx)
 			if err != nil {
 				return stats, err
 			}
@@ -2367,7 +2428,11 @@ func (m *Manager) archiveUsers(ctx context.Context, saveCtx context.Context, job
 			message += fmt.Sprintf("，增量同步 %d", stats.IncrementalUsers)
 		}
 		saveProgress(storage.JobResolving, message)
-		return m.saveArchiveCheckpoint(saveCtx, job.ID, tasks, done, stats)
+		if err := m.saveArchiveCheckpoint(saveCtx, job.ID, tasks, done, stats); err != nil {
+			return err
+		}
+		m.markProgress(job.ID)
+		return nil
 	}
 
 	finishSuspended := func(index int, user xapi.User) error {
@@ -2825,7 +2890,9 @@ func (m *Manager) archiveMediaTimeline(ctx context.Context, saveCtx context.Cont
 	if err != nil {
 		return stats, err
 	}
-	stopID := opts.StopAtTweetID
+	incrementalStopID := opts.StopAtTweetID
+	// 过滤起始日期之前的推文反正会被丢弃：作为早停边界可省掉更早页面的请求。
+	stopID := archiveStopID(incrementalStopID, effectiveFilter(cfg, job))
 	if state.StopID != stopID || state.Status == "completed" {
 		// 全量/增量边界变化或上一轮已完成时，新一轮从顶部重新计数并清空待提交水位线。
 		state.Cursor = ""
@@ -2882,6 +2949,7 @@ func (m *Manager) archiveMediaTimeline(ctx context.Context, saveCtx context.Cont
 			if err := m.store.SaveMediaSync(saveCtx, state); err != nil {
 				return err
 			}
+			m.markProgress(job.ID)
 			if progress.archived != nil {
 				progress.archived(runStats)
 			}
@@ -2927,7 +2995,7 @@ func (m *Manager) archiveMediaTimeline(ctx context.Context, saveCtx context.Cont
 			if err := m.advanceUserCursor(saveCtx, entity.ID, cursor); err != nil {
 				return stats, err
 			}
-			if job.Kind == storage.JobKindFollowing && stopID != "" {
+			if job.Kind == storage.JobKindFollowing && incrementalStopID != "" {
 				stats.IncrementalUsers = 1
 			}
 			return stats, nil
@@ -4152,9 +4220,14 @@ func (m *Manager) fail(ctx context.Context, job storage.Job, mediaURL string, er
 	// 避免大关注列表等长任务因为一次锁超时直接失败并丢失进度。
 	if storage.IsSQLiteBusyError(err) {
 		wait := max(sqliteBusyRequeueDelay, time.Second)
-		if time.Duration(job.SQLiteBusySeconds)*time.Second+wait <= maxSQLiteBusyDefer {
+		progressed := m.hasProgress(job.ID)
+		busy := time.Duration(job.SQLiteBusySeconds) * time.Second
+		if progressed {
+			busy = 0
+		}
+		if busy+wait <= maxSQLiteBusyDefer {
 			if requeueErr := m.requeueOrDefer(ctx, pendingJobRequeue{
-				job: job, retryAt: time.Now().Add(wait), deferBy: wait,
+				job: job, retryAt: time.Now().Add(wait), deferBy: wait, resetDefer: progressed,
 				message: fmt.Sprintf("数据库暂时繁忙，约 %s 后继续", wait.Round(time.Second)),
 			}); requeueErr == nil {
 				return
@@ -4283,7 +4356,18 @@ func (m *Manager) rateLimitDeferExceeded(job storage.Job, retryAt time.Time) boo
 	if wait < time.Second {
 		wait = time.Second
 	}
-	return time.Duration(job.DeferredSeconds)*time.Second+wait > maxRateLimitDefer
+	deferred := time.Duration(job.DeferredSeconds) * time.Second
+	if m.hasProgress(job.ID) {
+		// 本次执行已有进展：上限只约束“连续没有进展”的推迟。
+		deferred = 0
+	}
+	return deferred+wait > maxRateLimitDefer
+}
+
+func (m *Manager) hasProgress(jobID int64) bool {
+	m.metricsMu.Lock()
+	defer m.metricsMu.Unlock()
+	return m.progressed[jobID]
 }
 
 // requeueForRateLimit 把限流任务置为 pending 并推迟到 retryAt。返回 true 表示已经
@@ -4294,12 +4378,16 @@ func (m *Manager) requeueForRateLimit(ctx context.Context, job storage.Job, retr
 	if wait < time.Second {
 		wait = time.Second
 	}
-	req := pendingJobRequeue{job: job, retryAt: time.Now().Add(wait), rateLimited: true}
+	req := pendingJobRequeue{job: job, retryAt: time.Now().Add(wait), rateLimited: true, resetDefer: m.hasProgress(job.ID)}
 	if pacing {
 		req.message = fmt.Sprintf("接口配额匀速等待，约 %s 后继续", wait.Round(time.Second))
 	} else {
+		deferred := time.Duration(job.DeferredSeconds) * time.Second
+		if req.resetDefer {
+			deferred = 0
+		}
 		req.message = fmt.Sprintf("账号池限流，累计推迟约 %s，约 %s 后继续",
-			(time.Duration(job.DeferredSeconds)*time.Second + wait).Round(time.Second), wait.Round(time.Second))
+			(deferred + wait).Round(time.Second), wait.Round(time.Second))
 		req.deferBy = wait
 	}
 	return m.requeueOrDefer(ctx, req) == nil
@@ -4313,11 +4401,11 @@ func (m *Manager) requeueOrDefer(ctx context.Context, req pendingJobRequeue) err
 	)
 	switch {
 	case req.rateLimited:
-		updated, err = m.store.RequeueJobAtWithDefer(ctx, req.job.ID, req.retryAt, req.message, req.deferBy)
+		updated, err = m.store.RequeueJobAtWithDefer(ctx, req.job.ID, req.retryAt, req.message, req.deferBy, req.resetDefer)
 	case req.segment:
 		updated, err = m.store.RequeueJobAt(ctx, req.job.ID, req.retryAt, req.message)
 	default:
-		updated, err = m.store.RequeueJobForSQLiteBusy(ctx, req.job.ID, req.retryAt, req.message, req.deferBy)
+		updated, err = m.store.RequeueJobForSQLiteBusy(ctx, req.job.ID, req.retryAt, req.message, req.deferBy, req.resetDefer)
 	}
 	if err != nil {
 		if storage.IsSQLiteBusyError(err) {
