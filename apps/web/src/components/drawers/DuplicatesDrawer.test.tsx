@@ -152,18 +152,21 @@ describe("DuplicatesDrawer", () => {
   });
 
   it("uses the server ranking again after switching back from manual selection", async () => {
-    // 交互步骤较多，整套测试并行时默认 5 秒用例超时容易不够。
+    // 交互步骤较多，整套测试并行时默认 5 秒用例超时容易不够；用角色定位选项，避免点到下拉关闭动画中的旧节点。
     const user = userEvent.setup({ delay: null });
     renderDrawer();
     await screen.findByText("/media/a.png");
-    await user.click(screen.getByText("引用最多优先"));
-    await user.click(await screen.findByText("手动选择保留文件"));
-    await waitFor(() => expect(screen.queryByText("引用最多优先")).toBeNull());
+    const chooseStrategy = async (label: string) => {
+      await user.click(screen.getByRole("combobox", { name: "保留策略" }));
+      await user.click(await screen.findByRole("option", { name: new RegExp(label) }));
+      await waitFor(() => expect(screen.queryByRole("option", { name: new RegExp(label) })).toBeNull());
+    };
+    // 默认策略就是「引用最多优先」，先切到手动再切回来。
+    await chooseStrategy("手动选择保留文件");
     await user.click(await screen.findByText("改为保留"));
     expect(screen.getByText("将保留").closest("li")?.textContent).toContain("/media/b.png");
-    await user.click(screen.getByText("手动选择保留文件"));
-    await user.click(await screen.findByText("引用最多优先"));
-    await waitFor(() => expect(screen.getByText("将保留").closest("li")?.textContent).toContain("/media/a.png"));
+    await chooseStrategy("引用最多优先");
+    await waitFor(() => expect(screen.getByText("将保留").closest("li")?.textContent).toContain("/media/a.png"), { timeout: 5000 });
   }, 20000);
 
   it("starts a scan from the toolbar", async () => {
