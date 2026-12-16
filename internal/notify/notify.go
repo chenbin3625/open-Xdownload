@@ -70,15 +70,21 @@ func (d *Dispatcher) Emit(ev Event) {
 	if ev.Severity == "" {
 		ev.Severity = "info"
 	}
+	// 关闭检查与入队必须在同一把锁内完成，否则 Close 可能在两者之间关闭队列，
+	// 导致 send on closed channel。入队是非阻塞的，持锁时间很短，不会卡住 Close。
 	d.mu.Lock()
-	closed := d.closed
-	d.mu.Unlock()
-	if closed {
+	if d.closed {
+		d.mu.Unlock()
 		return
 	}
+	dropped := false
 	select {
 	case d.queue <- ev:
 	default:
+		dropped = true
+	}
+	d.mu.Unlock()
+	if dropped {
 		log.Printf("notify: queue full, dropping event %s", ev.Type)
 	}
 }
