@@ -318,7 +318,14 @@ export function DuplicatesDrawer({ open, onClose }: DuplicatesDrawerProps) {
               <input
                 type="checkbox"
                 checked={selectedGroups.length === pendingGroups.length}
-                onChange={event => setExcluded(event.target.checked ? new Set() : new Set(pendingGroups.filter(group => !excluded.has(group.id)).map(group => group.id)))}
+                onChange={event => setExcluded(current => {
+                  const next = new Set(current);
+                  for (const group of pendingGroups) {
+                    if (event.target.checked) next.delete(group.id);
+                    else next.add(group.id);
+                  }
+                  return next;
+                })}
               />
               {t("全选本页")}
             </label>
