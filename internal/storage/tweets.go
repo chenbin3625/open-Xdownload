@@ -368,7 +368,8 @@ CREATE INDEX IF NOT EXISTS idx_tweets_legacy_published_at ON tweets(id)
 CREATE INDEX IF NOT EXISTS idx_tweets_legacy_updated_at ON tweets(id)
 	WHERE updated_at <> '' AND (length(updated_at) <> 30 OR substr(updated_at, 11, 1) <> 'T' OR substr(updated_at, 30, 1) <> 'Z');
 CREATE INDEX IF NOT EXISTS idx_tweets_screen_name_lower ON tweets(lower(screen_name), published_at DESC, id DESC);
-CREATE INDEX IF NOT EXISTS idx_tweets_id_author ON tweets(id, screen_name, author_name);
+DROP INDEX IF EXISTS idx_tweets_id_author;
+CREATE INDEX IF NOT EXISTS idx_tweets_id_author_published ON tweets(id, screen_name, author_name, published_at);
 CREATE INDEX IF NOT EXISTS idx_tweets_likes_date ON tweets(like_count DESC, published_at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_tweets_retweets_date ON tweets(retweet_count DESC, published_at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_tweets_views_date ON tweets(view_count DESC, published_at DESC, id DESC);

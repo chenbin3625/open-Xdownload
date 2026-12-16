@@ -2,6 +2,7 @@ package storage
 
 import (
 	"context"
+	"fmt"
 	"maps"
 	"os"
 	"path/filepath"
@@ -1091,15 +1092,87 @@ func libraryEntityPrefixPath(parentDir, name string) string {
 	return parent + "/" + namePart + "/"
 }
 
-// librarySnapshot 返回当前快照；失效（代数变化）或超过 TTL 时重建。重建由
-// libraryBuildMu 串行化，避免画廊并发请求同时扫描全表/全目录。
+// librarySnapshotFlight 是一次正在进行的快照构建。多个并发请求共享同一次全表扫描/
+// 目录遍历；构建在独立于请求的 goroutine 中运行，客户端超时/断开不会中止它，下一次
+// 请求（或重试）可以直接复用构建结果，而不是从零重新扫描。
+type librarySnapshotFlight struct {
+	// startGen 是发起构建时观察到的缓存代数；请求方观察到的最小代数 <= startGen 时
+	// 才能共享该构建结果，保证读到自己到达前已提交的写入。
+	startGen uint64
+	done     chan struct{}
+	snap     *librarySnapshot
+	err      error
+}
+
+// librarySnapshot 返回当前快照；失效（代数变化）或超过 TTL 时重建。同一时刻只运行
+// 一次重建，需要不早于 startGen 的并发调用方共享同一份结果，避免画廊/统计/账号视图
+// 在归档写入期间排队各自重跑全表扫描与目录遍历。
 func (s *Store) librarySnapshot(ctx context.Context) (*librarySnapshot, error) {
 	s.invalidateStaleLibraryDownloadsCache()
-	if snap := s.peekLibrarySnapshot(s.libraryCacheGen.Load()); snap != nil {
-		return snap, nil
+	needGen := s.libraryCacheGen.Load()
+	for {
+		if snap := s.peekLibrarySnapshot(needGen); snap != nil {
+			return snap, nil
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		flight := s.joinOrStartLibrarySnapshotFlight(ctx, needGen)
+		select {
+		case <-flight.done:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+		if flight.err != nil {
+			return nil, flight.err
+		}
+		if flight.startGen >= needGen {
+			return flight.snap, nil
+		}
+		// 共享到的构建在本次读取要求之前就已开始，可能看不到期间已提交的写入；
+		// 等它结束后循环再发起一次新构建。
 	}
+}
+
+func (s *Store) joinOrStartLibrarySnapshotFlight(ctx context.Context, needGen uint64) *librarySnapshotFlight {
+	s.libraryFlightMu.Lock()
+	if f := s.libraryFlight; f != nil {
+		// 进行中的构建若早于本次读取（startGen < needGen），仍先等它结束，
+		// 由调用方循环判断是否发起新构建；不并行启动第二个全量扫描。
+		s.libraryFlightMu.Unlock()
+		return f
+	}
+	f := &librarySnapshotFlight{startGen: s.libraryCacheGen.Load(), done: make(chan struct{})}
+	s.libraryFlight = f
+	s.libraryFlightMu.Unlock()
+	// 构建不绑定单个请求的取消/超时：客户端断开后扫描继续，结果仍会被缓存。
+	go s.runLibrarySnapshotFlight(context.WithoutCancel(ctx), f)
+	return f
+}
+
+func (s *Store) runLibrarySnapshotFlight(ctx context.Context, f *librarySnapshotFlight) {
 	s.libraryBuildMu.Lock()
-	defer s.libraryBuildMu.Unlock()
+	defer func() {
+		s.libraryBuildMu.Unlock()
+		s.libraryFlightMu.Lock()
+		if s.libraryFlight == f {
+			s.libraryFlight = nil
+		}
+		s.libraryFlightMu.Unlock()
+		close(f.done)
+	}()
+	defer func() {
+		if r := recover(); r != nil {
+			f.err = fmt.Errorf("library snapshot build panic: %v", r)
+		}
+	}()
+	f.snap, f.err = s.rebuildLibrarySnapshot(ctx)
+}
+
+func (s *Store) rebuildLibrarySnapshot(ctx context.Context) (*librarySnapshot, error) {
+	if hook := s.libraryBuildHook; hook != nil {
+		hook()
+	}
 	s.invalidateStaleLibraryDownloadsCache()
 	if snap := s.peekLibrarySnapshot(s.libraryCacheGen.Load()); snap != nil {
 		return snap, nil
