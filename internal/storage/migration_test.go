@@ -889,6 +889,8 @@ func init() {
 		";archive_user_firsts(completed_at,existing,job_id,media,pipeline,tweets,user_id)"+
 			";archive_user_runs(error,existing,failed,finished_at,id,incremental,job_id,media,name,pipeline,prior,screen_name,started_at,status,tweets,user_id)"+
 			";asset_migration_progress(", 1)
+	// v20 新增 tweets.is_root。
+	schemaColumnsForVersion[20] = strings.Replace(schemaColumnsForVersion[19], "conversation_id,id,like_count,", "conversation_id,id,is_root,like_count,", 1)
 }
 
 func TestMigrationFromV16PreservesJobAndCheckpoint(t *testing.T) {

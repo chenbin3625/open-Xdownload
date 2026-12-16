@@ -348,8 +348,15 @@ func (m *Manager) processThread(ctx context.Context, saveCtx context.Context, jo
 	m.save(saveCtx, job)
 
 	baseDir := filepath.Clean(cfg.DownloadDir)
+	// 长串任务的目标用户是所指推文的作者：包含回复时，他人的回复不进入推文页的用户列表。
 	user := xapi.User{}
-	if len(tweets) > 0 {
+	for _, tweet := range tweets {
+		if tweet.ID == tweetID {
+			user = xapi.User{ID: tweet.Author.ID, ScreenName: tweet.Author.ScreenName, Name: tweet.Author.Name}
+			break
+		}
+	}
+	if user.ID == "" && len(tweets) > 0 {
 		user = xapi.User{ID: tweets[0].Author.ID, ScreenName: tweets[0].Author.ScreenName, Name: tweets[0].Author.Name}
 	}
 	stats, err := m.archiveTweetsBatch(ctx, saveCtx, job, cfg, user, storage.UserEntity{}, baseDir, tweets, func(msg string) {
