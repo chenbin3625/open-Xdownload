@@ -149,7 +149,7 @@ export function ConfigForm({
 
   return (
     <div className="workspace-page settings-form settings-flat">
-      <div className="page-heading">
+      <div className={`page-heading${draftDirty ? " is-dirty" : ""}`}>
         <h1 className="page-title">{t("系统配置")}</h1>
         <div className="page-actions">
           {draftDirty && <Tag tone="warning">{t("未保存")}</Tag>}

@@ -121,7 +121,7 @@ export function StorageManagement() {
   return <section id="settings-storage" className="semi-settings-section storage-settings">
     <div className="settings-section-heading"><h2 className="settings-section-title"><HardDrive size={16} />{t("存储设置")}</h2><div className="flex flex-wrap items-center gap-2">{dirty && <Tag tone="warning">{t("storage.unsaved")}</Tag>}<Button theme="solid" icon={<Save size={16} />} disabled={!dirty || save.isPending} loading={save.isPending} onClick={() => save.mutate(draft)}>{t("保存存储设置")}</Button></div></div>
     <div className="storage-location">
-      <div className="flex flex-wrap items-center justify-between gap-2">
+      <div className="storage-panel-header">
         <h3 className="settings-subsection-title">{t("storage.location")}</h3>
         <Button type="tertiary" size="small" icon={<Server size={14} />} onClick={() => { setEditingTarget(null); setTargetsModalOpen(true); }}>
           {t("管理存储目标")} ({draft.targets.length})
@@ -133,7 +133,7 @@ export function StorageManagement() {
       </div>
     </div>
     <div className="storage-default-rules">
-      <div className="flex items-center justify-between gap-3">
+      <div className="storage-panel-header">
         <h3 className="settings-subsection-title">{t("storage.default")}</h3>
         <Button type="tertiary" size="small" icon={defaultRulesCollapsed ? <ChevronDown size={14} /> : <ChevronUp size={14} />} aria-expanded={!defaultRulesCollapsed} onClick={() => setDefaultRulesCollapsed(collapsed => !collapsed)}>{defaultRulesCollapsed ? t("展开默认规则") : t("收起默认规则")}</Button>
       </div>
@@ -156,9 +156,9 @@ export function StorageManagement() {
       title={t("多存储目标管理 (Local / NAS / S3)")}
       width="min(92vw, 42rem)"
     >
-      <div className="space-y-4">
-        <div className="flex items-center justify-between gap-2">
-          <span className="text-xs text-fg-muted">{t("可配置多个本地目录、NAS 挂载路径或 S3/R2/MinIO 对象存储，配置完成后请点击外层“保存存储设置”。")}</span>
+      <div className="settings-modal-body">
+        <div className="settings-modal-intro">
+          <span className="settings-modal-intro-text">{t("可配置多个本地目录、NAS 挂载路径或 S3/R2/MinIO 对象存储，配置完成后请点击外层“保存存储设置”。")}</span>
           <Button
             size="small"
             theme="solid"
@@ -185,11 +185,11 @@ export function StorageManagement() {
           </Button>
         </div>
 
-        <div className="divide-y divide-line rounded-card border border-line">
+        <div className="settings-list">
           {draft.targets.map((item) => {
             const inUse = draft.default.targetId === item.id || Object.values(draft.rules).some((r) => r?.targetId === item.id);
             return (
-              <div key={item.id} className="flex flex-wrap items-center justify-between gap-2 p-3 text-xs">
+              <div key={item.id} className="settings-list-row flex flex-wrap items-center justify-between gap-2 text-xs">
                 <div className="min-w-0 flex-1 space-y-0.5">
                   <div className="flex items-center gap-2">
                     <span className="text-sm font-semibold text-fg">{item.name || item.id}</span>
@@ -227,9 +227,9 @@ export function StorageManagement() {
         </div>
 
         {editingTarget && (
-          <div className="rounded-card border border-line bg-surface-muted/40 p-3.5 space-y-3">
-            <div className="text-sm font-semibold text-fg">{isNewTarget ? t("新增存储目标") : t("编辑存储目标")}</div>
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+          <div className="settings-panel">
+            <div className="settings-section-title settings-panel-title">{isNewTarget ? t("新增存储目标") : t("编辑存储目标")}</div>
+            <div className="settings-modal-grid cols-3">
               <Field label={t("目标 ID")}>
                 <Input
                   value={editingTarget.id}
@@ -259,7 +259,7 @@ export function StorageManagement() {
               </Field>
             </div>
             {editingTarget.type === "s3" ? (
-              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <div className="settings-modal-grid">
                 <Field label={t("S3 Endpoint")}>
                   <Input
                     value={editingTarget.endpoint ?? ""}

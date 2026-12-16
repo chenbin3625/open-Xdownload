@@ -68,7 +68,7 @@ export function ApiTokensSettings() {
           {t("创建 API 令牌")}
         </Button>
       </div>
-      <p className="text-xs text-fg-muted">
+      <p className="settings-section-description">
         {t("Personal API Token (oxd_...) 可用于浏览器油猴脚本、iOS 快捷指令、自动化脚本以及 RSS 订阅鉴权。")}
       </p>
 
@@ -92,13 +92,14 @@ export function ApiTokensSettings() {
       )}
 
       {tokens.length === 0 ? (
-        <div className="rounded-card border border-dashed border-line p-4 text-center text-xs text-fg-subtle">
-          {t("尚未创建 Personal API Token")}
+        <div className="settings-empty-state">
+          <KeyRound aria-hidden="true" />
+          <span>{t("尚未创建 Personal API Token")}</span>
         </div>
       ) : (
-        <div className="divide-y divide-line rounded-card border border-line">
+        <div className="settings-list">
           {tokens.map((tok) => (
-            <div key={tok.id} className="flex flex-wrap items-center justify-between gap-2 p-3 text-xs">
+            <div key={tok.id} className="settings-list-row flex flex-wrap items-center justify-between gap-2 text-xs">
               <div className="min-w-0 space-y-0.5">
                 <div className="flex flex-wrap items-center gap-2">
                   <span className="text-sm font-semibold text-fg">{tok.name}</span>
@@ -130,9 +131,9 @@ export function ApiTokensSettings() {
       )}
 
       {/* 浏览器伴侣脚本与外部集成卡片 */}
-      <div className="rounded-card border border-line bg-surface-muted/40 p-3.5 space-y-2.5 text-xs">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-2 font-semibold text-fg text-sm">
+      <div className="settings-integration-card">
+        <div className="settings-integration-head">
+          <div className="settings-integration-title">
             <Puzzle size={16} className="text-brand-500" />
             <span>{t("浏览器伴侣脚本 (Tampermonkey / Violentmonkey)")}</span>
           </div>
@@ -145,10 +146,10 @@ export function ApiTokensSettings() {
             <span>{t("下载安装伴侣脚本 (.user.js)")}</span>
           </a>
         </div>
-        <p className="text-fg-muted">
+        <p className="settings-integration-desc">
           {t("安装后将在 X 页面每条推文旁注入“归档”按钮（按住 Shift 归档完整长串），并支持通过油猴菜单一键同步当前登录 X Cookie 到账号池。")}
         </p>
-        <div className="text-fg-subtle font-mono break-all">
+        <div className="settings-integration-code">
           {t("RSS 订阅示例")}: {typeof window !== "undefined" ? window.location.origin : ""}/api/rss/tweets?token=oxd_...
         </div>
       </div>
@@ -171,7 +172,7 @@ export function ApiTokensSettings() {
           </div>
         }
       >
-        <div className="space-y-3">
+        <div className="settings-modal-body">
           <Field label={t("令牌名称")}>
             <Input
               value={tokenName}

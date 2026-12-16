@@ -196,7 +196,7 @@ export function ProxySettings() {
           {t("添加代理")}
         </Button>
       </div>
-      <p className="text-xs text-fg-muted">
+      <p className="settings-section-description">
         {t("管理用于 X API 获取与媒体下载的代理，可设置全局默认代理与每月流量上限。")}
       </p>
 
@@ -215,17 +215,18 @@ export function ProxySettings() {
           action={<Button type="tertiary" onClick={() => void query.refetch()}>{t("重试")}</Button>}
         />
       ) : proxies.length === 0 ? (
-        <div className="rounded-card border border-dashed border-line p-4 text-center text-xs text-fg-subtle">
-          {query.isLoading ? t("加载中") : t("尚未配置代理")}
+        <div className="settings-empty-state">
+          <Network aria-hidden="true" />
+          <span>{query.isLoading ? t("加载中") : t("尚未配置代理")}</span>
         </div>
       ) : (
-        <div className="divide-y divide-line rounded-card border border-line">
+        <div className="settings-list">
           {proxies.map((proxy) => {
             const displayName = proxyDisplayName(proxy);
             const limitLabel =
               proxy.trafficLimitBytes > 0 ? formatBytes(proxy.trafficLimitBytes) : t("不限");
             return (
-              <div key={proxy.id} className="flex flex-wrap items-start justify-between gap-3 p-3">
+              <div key={proxy.id} className="settings-list-row flex flex-wrap items-start justify-between gap-3">
                 <div className="min-w-0 flex-1 space-y-1">
                   <div className="flex flex-wrap items-center gap-2">
                     <span className="text-sm font-semibold text-fg">{displayName}</span>
@@ -318,8 +319,8 @@ export function ProxySettings() {
           </div>
         }
       >
-        <div className="space-y-3">
-          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+        <div className="settings-modal-body">
+          <div className="settings-modal-grid">
             <Field label={t("代理名称")}>
               <Input
                 value={draft.name}
@@ -338,7 +339,7 @@ export function ProxySettings() {
             </Field>
           </div>
           {!resetDayValid && (
-            <p className="text-xs text-danger">{t("重置日需在 1-28 之间")}</p>
+            <p className="settings-field-error">{t("重置日需在 1-28 之间")}</p>
           )}
           <Field label={t("代理地址")}>
             <Input
@@ -348,18 +349,18 @@ export function ProxySettings() {
               className="font-mono text-xs"
             />
             {editing && draft.url === editing.url && (
-              <p className="mt-1 text-xs text-fg-muted">
+              <p className="settings-field-hint">
                 {t("当前显示脱敏地址，保持不变不会覆盖已保存的密码。")}
               </p>
             )}
             {trimmedUrl !== "" && !urlValid && (
-              <p className="mt-1 text-xs text-danger">
+              <p className="settings-field-error">
                 {t("代理地址必须以 http://、https://、socks5:// 或 socks5h:// 开头")}
               </p>
             )}
           </Field>
           <div>
-            <div className="mb-2 text-xs font-semibold text-fg-muted">{t("用途")}</div>
+            <div className="settings-group-label">{t("用途")}</div>
             <div className="flex flex-wrap items-center gap-4">
               <Checkbox
                 checked={draft.api}
@@ -374,14 +375,14 @@ export function ProxySettings() {
               />
             </div>
             {apiLocked && editing && (
-              <p className="mt-1 text-xs text-fg-muted">
+              <p className="settings-field-hint">
                 {t("仍有 {{value0}} 个账号绑定此代理，不能取消 API 获取用途", {
                   value0: editing.accountCount,
                 })}
               </p>
             )}
             {!purposeValid && (
-              <p className="mt-1 text-xs text-danger">{t("至少选择一个用途")}</p>
+              <p className="settings-field-error">{t("至少选择一个用途")}</p>
             )}
           </div>
           <Field label={t("流量上限（GB）")}>
@@ -393,20 +394,20 @@ export function ProxySettings() {
               placeholder={t("留空或 0 表示不限")}
             />
             {!limitValid && (
-              <p className="mt-1 text-xs text-danger">{t("流量上限不能小于 0")}</p>
+              <p className="settings-field-error">{t("流量上限不能小于 0")}</p>
             )}
           </Field>
-          <div className="flex flex-wrap items-center gap-6">
-            <div className="flex items-center gap-2">
-              <span className="text-xs font-semibold text-fg">{t("全局默认代理")}</span>
+          <div className="settings-inline-switches">
+            <div className="settings-inline-switch">
+              <span>{t("全局默认代理")}</span>
               <Switch
                 checked={draft.isDefault}
                 ariaLabel={t("全局默认代理")}
                 onChange={(isDefault) => setDraft((c) => ({ ...c, isDefault }))}
               />
             </div>
-            <div className="flex items-center gap-2">
-              <span className="text-xs font-semibold text-fg">{t("启用此代理")}</span>
+            <div className="settings-inline-switch">
+              <span>{t("启用此代理")}</span>
               <Switch
                 checked={draft.enabled}
                 ariaLabel={t("启用此代理")}

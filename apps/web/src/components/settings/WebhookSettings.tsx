@@ -169,18 +169,19 @@ export function WebhookSettings() {
           {t("添加通知通道")}
         </Button>
       </div>
-      <p className="text-xs text-fg-muted">
+      <p className="settings-section-description">
         {t("支持任务完成/失败、定时计划执行及 X 账号失效/限流告警推送至 Telegram、Discord、Bark、飞书、企微、钉钉或自定义 Webhook。")}
       </p>
 
       {webhooks.length === 0 ? (
-        <div className="rounded-card border border-dashed border-line p-4 text-center text-xs text-fg-subtle">
-          {t("尚未配置推送通知通道")}
+        <div className="settings-empty-state">
+          <BellRing aria-hidden="true" />
+          <span>{t("尚未配置推送通知通道")}</span>
         </div>
       ) : (
-        <div className="divide-y divide-line rounded-card border border-line">
+        <div className="settings-list">
           {webhooks.map((wh) => (
-            <div key={wh.id} className="flex flex-wrap items-center justify-between gap-3 p-3">
+            <div key={wh.id} className="settings-list-row flex flex-wrap items-center justify-between gap-3">
               <div className="min-w-0 flex-1 space-y-1">
                 <div className="flex flex-wrap items-center gap-2">
                   <span className="text-sm font-semibold text-fg">{wh.name}</span>
@@ -258,8 +259,8 @@ export function WebhookSettings() {
           </div>
         }
       >
-        <div className="space-y-3">
-          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+        <div className="settings-modal-body">
+          <div className="settings-modal-grid">
             <Field label={t("通道名称")}>
               <Input
                 value={draft.name}
@@ -292,7 +293,7 @@ export function WebhookSettings() {
             />
           </Field>
           <div>
-            <div className="mb-2 text-xs font-semibold text-fg-muted">{t("订阅事件")}</div>
+            <div className="settings-group-label">{t("订阅事件")}</div>
             <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
               {WEBHOOK_EVENTS.map((ev) => (
                 <Checkbox
@@ -304,8 +305,8 @@ export function WebhookSettings() {
               ))}
             </div>
           </div>
-          <div className="flex items-center justify-between pt-1">
-            <span className="text-xs font-semibold text-fg">{t("启用此通知通道")}</span>
+          <div className="settings-inline-switches justify-between">
+            <span className="settings-inline-switch-label">{t("启用此通知通道")}</span>
             <Switch checked={draft.enabled} onChange={(enabled) => setDraft((c) => ({ ...c, enabled }))} />
           </div>
         </div>
