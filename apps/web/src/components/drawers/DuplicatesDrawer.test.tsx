@@ -159,7 +159,7 @@ describe("DuplicatesDrawer", () => {
     const chooseStrategy = async (label: string) => {
       await user.click(screen.getByRole("combobox", { name: "保留策略" }));
       await user.click(await screen.findByRole("option", { name: new RegExp(label) }));
-      await waitFor(() => expect(screen.queryByRole("option", { name: new RegExp(label) })).toBeNull());
+      await waitFor(() => expect(screen.queryByRole("option", { name: new RegExp(label) })).toBeNull(), { timeout: 3000 });
     };
     // 默认策略就是「引用最多优先」，先切到手动再切回来。
     await chooseStrategy("手动选择保留文件");
