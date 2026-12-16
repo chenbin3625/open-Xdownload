@@ -6,6 +6,7 @@ import React, { useState } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { TooltipProvider } from "../components/semi";
 import { configQueryRoot, type DownloadRecord } from "../lib/api";
+import { invalidateWorkbenchQueries } from "../lib/useDashboardEvents";
 import { defaultGalleryFilter, type GalleryRouteState } from "../lib/useRouteState";
 import { GalleryPage } from "./GalleryPage";
 
@@ -117,7 +118,7 @@ function renderControlled(initial?: Partial<GalleryRouteState>) {
       </TooltipProvider>
     </QueryClientProvider>,
   );
-  return { onFilterChange };
+  return { client, onFilterChange };
 }
 
 afterEach(() => {
@@ -145,6 +146,70 @@ it("从账号卡片返回指定用户，直接按标签筛选并按发布时间�
   await user.click(screen.getByRole("radio", { name: "时间线视图" }));
   expect(document.querySelector(".gallery-timeline-date")?.getAttribute("datetime")).toBe(publishedAt);
   await user.click(screen.getByRole("radio", { name: "网格视图" }));
+});
+
+it("按视图请求列表，切回复用新鲜缓存并刷新失效缓存", async () => {
+  let mediaFileName = "shared.jpg";
+  const mediaRequests = vi.fn((params: URLSearchParams) => {
+    const fileName = params.get("user") === "alice" ? "alice-shared.jpg" : mediaFileName;
+    return pagedResponse([{ ...records[0], filePath: `/downloads/${fileName}` }], {
+      page: Number(params.get("page")), total: 121,
+    });
+  });
+  const accountRequests = vi.fn(() => Response.json({
+    items: [{ screenName: "alice", displayName: "Alice", mediaCount: 1, totalBytes: 100, latestAt: records[0].createdAt }],
+  }));
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+    const url = new URL(String(input), "http://localhost");
+    if (url.pathname === "/api/library/downloads") return mediaRequests(url.searchParams);
+    if (url.pathname === "/api/library/users") return accountRequests();
+    return Response.json([]);
+  }));
+  const { client, onFilterChange } = renderControlled({ page: 2, kind: "images", search: "shared" });
+  const user = userEvent.setup();
+
+  await screen.findByText("shared.jpg");
+  expect(mediaRequests).toHaveBeenCalledTimes(1);
+  expect(accountRequests).toHaveBeenCalledTimes(0);
+
+  await user.click(screen.getByRole("radio", { name: "按账号" }));
+  await screen.findByRole("button", { name: "查看 @alice 的媒体" });
+  expect(mediaRequests).toHaveBeenCalledTimes(1);
+  expect(accountRequests).toHaveBeenCalledTimes(1);
+
+  await user.click(screen.getByRole("radio", { name: "媒体" }));
+  expect(screen.getByText("shared.jpg")).toBeTruthy();
+  expect(screen.getByRole("button", { name: "第 2 页", current: "page" })).toBeTruthy();
+  expect((screen.getByRole("textbox", { name: "搜索文件名、推文 ID..." }) as HTMLInputElement).value).toBe("shared");
+  expect(mediaRequests).toHaveBeenCalledTimes(1);
+
+  await user.click(screen.getByRole("radio", { name: "按账号" }));
+  expect(screen.getByRole("button", { name: "查看 @alice 的媒体" })).toBeTruthy();
+  expect(accountRequests).toHaveBeenCalledTimes(1);
+
+  mediaFileName = "shared-updated.jpg";
+  await act(async () => { await invalidateWorkbenchQueries(client); });
+  expect(mediaRequests).toHaveBeenCalledTimes(1);
+  expect(accountRequests).toHaveBeenCalledTimes(2);
+
+  await user.click(screen.getByRole("radio", { name: "媒体" }));
+  await screen.findByText("shared-updated.jpg");
+  expect(mediaRequests).toHaveBeenCalledTimes(2);
+  expect(Object.fromEntries(mediaRequests.mock.lastCall![0])).toMatchObject({ page: "2", kind: "images", search: "shared" });
+  expect(onFilterChange).not.toHaveBeenCalled();
+
+  await act(async () => { await invalidateWorkbenchQueries(client); });
+  expect(mediaRequests).toHaveBeenCalledTimes(3);
+  expect(accountRequests).toHaveBeenCalledTimes(2);
+
+  await user.click(screen.getByRole("radio", { name: "按账号" }));
+  expect(accountRequests).toHaveBeenCalledTimes(3);
+  expect(mediaRequests).toHaveBeenCalledTimes(3);
+  await user.click(screen.getByRole("button", { name: "查看 @alice 的媒体" }));
+  await screen.findByText("alice-shared.jpg");
+  expect(onFilterChange).toHaveBeenCalledExactlyOnceWith({ user: "alice", page: 1 }, undefined);
+  expect(mediaRequests).toHaveBeenCalledTimes(4);
+  expect(Object.fromEntries(mediaRequests.mock.lastCall![0])).toMatchObject({ user: "alice", page: "1", kind: "images", search: "shared" });
 });
 
 it("dedupes one card per saved file (server 已按 filePath 去重，前端再兜一层)", async () => {
