@@ -1470,7 +1470,7 @@ body {
   }
 }
 
-@media (max-width: 479.98px) {
+@media (max-width: 639.98px) {
   .gallery-grid,
   .gallery-grid.gallery-density-standard {
     gap: 10px;
@@ -1507,19 +1507,6 @@ body {
 
   .gallery-preview-details {
     padding: 8px 12px;
-  }
-
-  .organize-form-row {
-    align-items: stretch;
-  }
-
-  .organize-color-field {
-    flex: 1 1 120px;
-    width: auto;
-  }
-
-  .organize-submit {
-    width: 100%;
   }
 }
 

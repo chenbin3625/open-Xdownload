@@ -63,3 +63,18 @@
   border-radius: var(--semi-border-radius-medium);
   background: var(--surface-muted);
 }
+
+@media (max-width: 639.98px) {
+  .organize-form-row {
+    align-items: stretch;
+  }
+
+  .organize-color-field {
+    flex: 1 1 120px;
+    width: auto;
+  }
+
+  .organize-submit {
+    width: 100%;
+  }
+}
