@@ -568,11 +568,9 @@ func (m *Manager) downloadAssetMediaWithTweet(ctx, saveCtx context.Context, job 
 			if dirErr != nil {
 				return mediaDownloadResult{}, dirErr
 			}
-			assetProxyURL, proxyErr := m.selectMediaProxy(cfg, true)
-			if proxyErr != nil {
-				return mediaDownloadResult{}, proxyErr
-			}
-			result, downloadErr := m.downloader.DownloadWithOptions(ctx, mediaURL, dir, "source", downloader.Options{ModTime: published, LargePhoto: photo, ProxyURL: assetProxyURL, MaxFilenameLength: 120})
+			result, downloadErr := m.runWithMediaProxyFailover(cfg, func(proxyURL string) (downloader.Result, error) {
+				return m.downloader.DownloadWithOptions(ctx, mediaURL, dir, "source", downloader.Options{ModTime: published, LargePhoto: photo, ProxyURL: proxyURL, MaxFilenameLength: 120})
+			})
 			if downloadErr != nil {
 				if isPermanentlyUnavailableMediaError(downloadErr) {
 					previouslyFailed, checkErr := m.store.HasPermanentFailedMediaForURL(saveCtx, mediaURL)

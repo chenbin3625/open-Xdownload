@@ -105,6 +105,9 @@ type Store struct {
 	// 归档期间每条下载记录都落一次，若在写路径上直接清缓存（持锁 + 丢大切片引用），
 	// 会在没有读者的情况下产生大量无意义的 GC 压力。
 	libraryStale atomic.Bool
+	// libraryLikelyTruncated 记住最近一次快照是否已超过 librarySnapshotMaxEntries，
+	// 供下一次全量重建直接走轻量 8 列 SQL，省去读取大字符串列与转换开销。
+	libraryLikelyTruncated atomic.Bool
 
 	// storageVerCache 缓存按版本号只追加不变的 storage_versions 文档，避免每张媒体/
 	// 预览请求重复查库和 JSON 反序列化。
@@ -112,8 +115,9 @@ type Store struct {
 	storageVerCache map[int64]config.StorageDocument
 
 	// tweetAuthorsCache 缓存 /api/archive/authors 的归档作者列表，避免每次进入推文页
-	// 都对大表做全表窗口排序。
+	// 都重复查库。
 	tweetAuthorsMu       sync.RWMutex
+	tweetAuthorsBuildMu  sync.Mutex
 	tweetAuthorsCache    []TweetAuthor
 	tweetAuthorsIndex    map[string]TweetAuthor
 	tweetAuthorsOK       bool
@@ -121,8 +125,25 @@ type Store struct {
 	tweetAuthorsGenBuilt uint64
 	tweetAuthorsMaxRowID int64
 
+	// tweetSummaryCache 缓存无筛选推文总数与按月分布（/api/archive/tweets 首页 COUNT 与
+	// /api/archive/tweets/months），避免每次打开推文归档都全索引扫描数十万条推文。
+	tweetSummaryMu       sync.RWMutex
+	tweetSummaryBuildMu  sync.Mutex
+	tweetSummaryTotal    int
+	tweetSummaryMonths   []TweetMonth
+	tweetSummaryOK       bool
+	tweetSummaryLegacy   bool
+	tweetSummaryGen      atomic.Uint64
+	tweetSummaryGenBuilt uint64
+	tweetSummaryMaxRowID int64
+
+	bgCtx    context.Context
+	bgCancel context.CancelFunc
+	bgWG     sync.WaitGroup
+
 	// orphanCache 把下载目录的孤儿磁盘扫描与数据库写入解耦：仅在全量失效（删除、
-	// 配置变更、维护清理）或超过 TTL 时重扫磁盘，避免后台持续下载时每次翻页重走 HDD WalkDir。
+	// 配置变更、维护清理）或超过 orphanFilesCacheTTL 时重扫磁盘，避免后台持续下载或
+	// 重新打开浏览器时反复同步遍历数百 GB 的下载目录。
 	orphanCacheMu    sync.RWMutex
 	orphanCacheRoot  string
 	orphanCacheFiles []orphanDiskFile
@@ -131,6 +152,7 @@ type Store struct {
 }
 
 const libraryDownloadsCacheTTL = 5 * time.Minute
+const orphanFilesCacheTTL = 30 * time.Minute
 const storedConfigCacheTTL = time.Second
 
 // MaxLibraryDownloadsLimit 是媒体归档库单次返回的记录上限。前端在客户端做全部
@@ -282,10 +304,10 @@ func (s *Store) hasLegacyDownloadCreatedAt(ctx context.Context) bool {
 // 扫描器解析；否则新版驱动会返回原始字符串，SELECT * 到模型时直接报 Scan 错误。
 // analysis_limit(400) 限制 PRAGMA optimize 触发 ANALYZE 时的单索引扫描行数，
 // 防止大库归档期间全表分析长时间霸占 SQLite 写锁。
-const sqliteOpenOptions = "?_txlock=immediate&_texttotime=1&_pragma=busy_timeout(10000)&_pragma=foreign_keys(1)&_pragma=synchronous(NORMAL)&_pragma=temp_store(MEMORY)&_pragma=cache_size(-16000)&_pragma=mmap_size(268435456)&_pragma=analysis_limit(400)"
+const sqliteOpenOptions = "?_txlock=immediate&_texttotime=1&_pragma=busy_timeout(10000)&_pragma=foreign_keys(1)&_pragma=synchronous(NORMAL)&_pragma=temp_store(MEMORY)&_pragma=cache_size(-32000)&_pragma=mmap_size(536870912)&_pragma=analysis_limit(400)"
 
 // sqliteReadOpenOptions 供独立只读连接池使用：启用 _query_only=1 在引擎层禁止任何写入。
-const sqliteReadOpenOptions = "?_texttotime=1&_pragma=busy_timeout(10000)&_pragma=temp_store(MEMORY)&_pragma=cache_size(-16000)&_pragma=mmap_size(268435456)&_query_only=1"
+const sqliteReadOpenOptions = "?_texttotime=1&_pragma=busy_timeout(10000)&_pragma=temp_store(MEMORY)&_pragma=cache_size(-32000)&_pragma=mmap_size(536870912)&_query_only=1"
 
 // IsSQLiteBusyError 判断错误是否为 SQLite 锁冲突（SQLITE_BUSY=5 / SQLITE_LOCKED=6，含扩展错误码）。
 func IsSQLiteBusyError(err error) bool {
@@ -421,10 +443,11 @@ func Open(path string) (*Store, error) {
 			_ = db.Close()
 			return nil, err
 		}
-		// WAL 允许并发读者与单写者并行，8 条只读连接避免前端并发拉取缩略图/列表时排队。
+		// WAL 允许并发读者与单写者并行，8 条只读连接避免前端并发拉取缩略图/列表时排队；
+		// 保留 4 条较长空闲期的热连接，避免浏览器关闭几分钟后再打开时 SQLite 页缓存全冷。
 		readDB.SetMaxOpenConns(8)
-		readDB.SetMaxIdleConns(8)
-		readDB.SetConnMaxIdleTime(5 * time.Minute)
+		readDB.SetMaxIdleConns(4)
+		readDB.SetConnMaxIdleTime(30 * time.Minute)
 		if err := readDB.Ping(); err != nil {
 			_ = readDB.Close()
 			_ = db.Close()
@@ -434,6 +457,7 @@ func Open(path string) (*Store, error) {
 	}
 	// 启动时补齐新建索引的查询计划统计（仅分析缺少统计的表，受 analysis_limit 约束）。
 	_, _ = db.Exec(`PRAGMA optimize`)
+	store.bgCtx, store.bgCancel = context.WithCancel(context.Background())
 	return store, nil
 }
 
@@ -488,6 +512,12 @@ func (s *Store) Optimize(ctx context.Context) error {
 }
 
 func (s *Store) Close() error {
+	s.libraryFlightMu.Lock()
+	if s.bgCancel != nil {
+		s.bgCancel()
+	}
+	s.libraryFlightMu.Unlock()
+	s.bgWG.Wait()
 	var readCloseErr error
 	if s.readDB != nil && s.readDB != s.db {
 		readCloseErr = s.readDB.Close()
@@ -3516,12 +3546,27 @@ func (s *Store) ListDownloads(ctx context.Context, limit int) ([]DownloadRecord,
 	return items, err
 }
 
-// WarmLibrarySnapshot 在后台预先构建媒体库快照（全表扫描 + 下载目录扫描），
-// 避免服务启动后首次打开媒体库或统计页时才同步冷构建。
+// WarmLibrarySnapshot 在后台预先构建推文归档与媒体库快照（作者/月度统计/全表扫描 +
+// 下载目录扫描），避免服务启动后首次打开推文归档、媒体库或统计页时才同步冷构建。
 func (s *Store) WarmLibrarySnapshot(ctx context.Context) {
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		if _, err := s.ListTweetAuthors(ctx); err != nil && ctx.Err() == nil {
+			log.Printf("storage: warm tweet authors: %v", err)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		if _, _, err := s.tweetSummary(ctx); err != nil && ctx.Err() == nil {
+			log.Printf("storage: warm tweet summary: %v", err)
+		}
+	}()
 	if _, err := s.librarySnapshot(ctx); err != nil && ctx.Err() == nil {
 		log.Printf("storage: warm library snapshot: %v", err)
 	}
+	wg.Wait()
 }
 
 // ListLibraryDownloads enriches records with the archived tweet author, falling

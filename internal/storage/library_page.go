@@ -227,7 +227,7 @@ func (s *Store) ListLibraryDownloadsPage(ctx context.Context, opts LibraryPageOp
 	filter := normalizeLibraryFilter(opts.Filter)
 	if opts.Initial && page == 1 && order == "published_desc" && isLibraryFilterEmpty(filter) {
 		s.invalidateStaleLibraryDownloadsCache()
-		if s.peekLibrarySnapshot(s.libraryCacheGen.Load()) == nil && !s.hasLegacyDownloadCreatedAt(ctx) {
+		if snap, _ := s.peekLibrarySnapshotState(s.libraryCacheGen.Load()); snap == nil && !s.hasLegacyDownloadCreatedAt(ctx) {
 			return s.listInitialLibraryDownloads(ctx, pageSize)
 		}
 	}
@@ -1160,20 +1160,25 @@ type librarySnapshotFlight struct {
 	err      error
 }
 
-// librarySnapshot 返回当前快照；失效（代数变化）或超过 TTL 时重建。同一时刻只运行
-// 一次重建，需要不早于 startGen 的并发调用方共享同一份结果，避免画廊/统计/账号视图
-// 在归档写入期间排队各自重跑全表扫描与目录遍历。
+// librarySnapshot 在代数变化后同步重建。同一代数的快照过期时先返回旧快照，
+// 由并发读者共享一次后台刷新。
 func (s *Store) librarySnapshot(ctx context.Context) (*librarySnapshot, error) {
 	s.invalidateStaleLibraryDownloadsCache()
 	needGen := s.libraryCacheGen.Load()
 	for {
-		if snap := s.peekLibrarySnapshot(needGen); snap != nil {
+		if snap, expired := s.peekLibrarySnapshotState(needGen); snap != nil {
+			if expired {
+				_, _ = s.joinOrStartLibrarySnapshotFlight()
+			}
 			return snap, nil
 		}
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		flight := s.joinOrStartLibrarySnapshotFlight(ctx, needGen)
+		flight, err := s.joinOrStartLibrarySnapshotFlight()
+		if err != nil {
+			return nil, err
+		}
 		select {
 		case <-flight.done:
 		case <-ctx.Done():
@@ -1190,20 +1195,24 @@ func (s *Store) librarySnapshot(ctx context.Context) (*librarySnapshot, error) {
 	}
 }
 
-func (s *Store) joinOrStartLibrarySnapshotFlight(ctx context.Context, needGen uint64) *librarySnapshotFlight {
+func (s *Store) joinOrStartLibrarySnapshotFlight() (*librarySnapshotFlight, error) {
 	s.libraryFlightMu.Lock()
+	defer s.libraryFlightMu.Unlock()
+	if err := s.bgCtx.Err(); err != nil {
+		return nil, err
+	}
 	if f := s.libraryFlight; f != nil {
-		// 进行中的构建若早于本次读取（startGen < needGen），仍先等它结束，
-		// 由调用方循环判断是否发起新构建；不并行启动第二个全量扫描。
-		s.libraryFlightMu.Unlock()
-		return f
+		return f, nil
 	}
 	f := &librarySnapshotFlight{startGen: s.libraryCacheGen.Load(), done: make(chan struct{})}
 	s.libraryFlight = f
-	s.libraryFlightMu.Unlock()
-	// 构建不绑定单个请求的取消/超时：客户端断开后扫描继续，结果仍会被缓存。
-	go s.runLibrarySnapshotFlight(context.WithoutCancel(ctx), f)
-	return f
+	s.bgWG.Add(1)
+	// 构建由存储生命周期控制，单个请求取消后仍可为其他读者填充缓存。
+	go func() {
+		defer s.bgWG.Done()
+		s.runLibrarySnapshotFlight(s.bgCtx, f)
+	}()
+	return f, nil
 }
 
 func (s *Store) runLibrarySnapshotFlight(ctx context.Context, f *librarySnapshotFlight) {
@@ -1230,23 +1239,26 @@ func (s *Store) rebuildLibrarySnapshot(ctx context.Context) (*librarySnapshot, e
 		hook()
 	}
 	s.invalidateStaleLibraryDownloadsCache()
-	if snap := s.peekLibrarySnapshot(s.libraryCacheGen.Load()); snap != nil {
+	if snap, expired := s.peekLibrarySnapshotState(s.libraryCacheGen.Load()); snap != nil && !expired {
 		return snap, nil
 	}
 	s.librarySnapMu.Lock()
+	gen := s.libraryCacheGen.Load()
 	base := s.librarySnap
 	if base != nil && (time.Since(base.at) >= libraryDownloadsCacheTTL ||
 		s.libraryMinChangedID <= base.maxDownloadID || (base.entriesTruncated && len(base.compactEntries) == 0)) {
 		base = nil
 	}
-	gen := s.libraryCacheGen.Load()
-	s.librarySnap = base
+	if s.librarySnap != nil && s.librarySnap.gen != gen {
+		s.librarySnap = base
+	}
 	s.libraryMinChangedID = 0
 	s.librarySnapMu.Unlock()
 	snap, err := s.buildLibrarySnapshot(ctx, gen, base)
 	if err != nil {
 		return nil, err
 	}
+	s.libraryLikelyTruncated.Store(snap.entriesTruncated)
 	s.librarySnapMu.Lock()
 	// 构建期间追加的下载使 gen 过期，快照仅用作下次增量读取的起点。
 	// 若写入与刚扫描的范围重叠，保留更早的 base，下次重读整个增量。
@@ -1257,17 +1269,17 @@ func (s *Store) rebuildLibrarySnapshot(ctx context.Context) (*librarySnapshot, e
 	return snap, nil
 }
 
-func (s *Store) peekLibrarySnapshot(gen uint64) *librarySnapshot {
+func (s *Store) peekLibrarySnapshotState(gen uint64) (*librarySnapshot, bool) {
 	if s.libraryStale.Load() {
-		return nil
+		return nil, false
 	}
 	s.librarySnapMu.RLock()
 	defer s.librarySnapMu.RUnlock()
 	snap := s.librarySnap
-	if snap == nil || snap.gen != gen || time.Since(snap.at) >= libraryDownloadsCacheTTL {
-		return nil
+	if snap == nil || snap.gen != gen {
+		return nil, false
 	}
-	return snap
+	return snap, time.Since(snap.at) >= libraryDownloadsCacheTTL
 }
 
 const libraryDownloadsSQL = `
@@ -1278,7 +1290,19 @@ SELECT d.id, d.job_id, d.tweet_id, d.media_url, d.preview_url, d.file_path, d.by
 FROM downloads d
 LEFT JOIN tweets t ON t.id = d.tweet_id`
 
+// 超限时只读取快照聚合需要的字段。
+const libraryDownloadsCompactSQL = `
+SELECT d.id, d.tweet_id, d.file_path, d.bytes, d.created_at,
+	COALESCE(t.screen_name, '') AS user_screen_name, COALESCE(t.author_name, '') AS user_name,
+	CASE WHEN t.published_at IS NULL OR t.published_at = '' OR t.published_at LIKE '0001-%' THEN d.created_at ELSE t.published_at END AS published_at
+FROM downloads d
+LEFT JOIN tweets t ON t.id = d.tweet_id`
+
 func (s *Store) buildLibrarySnapshot(ctx context.Context, gen uint64, base *librarySnapshot) (*librarySnapshot, error) {
+	return s.scanLibrarySnapshot(ctx, gen, base, base == nil && s.libraryLikelyTruncated.Load())
+}
+
+func (s *Store) scanLibrarySnapshot(ctx context.Context, gen uint64, base *librarySnapshot, likelyTruncated bool) (*librarySnapshot, error) {
 	snap := &librarySnapshot{
 		gen:            gen,
 		at:             time.Now(),
@@ -1359,6 +1383,10 @@ ORDER BY ue.id`); err != nil {
 	var args []any
 	capacity := 1024
 	appendCompact := base != nil && base.entriesTruncated
+	compactOnly := appendCompact || likelyTruncated
+	if compactOnly {
+		query = libraryDownloadsCompactSQL
+	}
 	if base != nil {
 		snap.at = base.at // 持续追加也不延长全量刷新期限
 		snap.maxDownloadID = base.maxDownloadID
@@ -1400,8 +1428,8 @@ ORDER BY ue.id`); err != nil {
 	}
 	byKey := make(map[downloadKey]int, capacity)
 	var deduped []DownloadRecord
-	snap.entriesTruncated = appendCompact
-	if !appendCompact {
+	snap.entriesTruncated = compactOnly
+	if !compactOnly {
 		deduped = make([]DownloadRecord, 0, capacity)
 	}
 	if base != nil && !appendCompact {
@@ -1415,11 +1443,16 @@ ORDER BY ue.id`); err != nil {
 	var compact []compactLibraryEntry
 	for rows.Next() {
 		var item DownloadRecord
-		if err := rows.Scan(
-			&item.ID, &item.JobID, &item.TweetID, &item.MediaURL, &item.PreviewURL,
-			&item.FilePath, &item.Bytes, &item.CreatedAt, &item.MediaKey,
-			&item.ContentHash, &item.Starred, &item.UserScreenName, &item.UserName, &item.PublishedAt,
-		); err != nil {
+		var err error
+		if compactOnly {
+			err = rows.Scan(&item.ID, &item.TweetID, &item.FilePath, &item.Bytes, &item.CreatedAt,
+				&item.UserScreenName, &item.UserName, &item.PublishedAt)
+		} else {
+			err = rows.Scan(&item.ID, &item.JobID, &item.TweetID, &item.MediaURL, &item.PreviewURL,
+				&item.FilePath, &item.Bytes, &item.CreatedAt, &item.MediaKey,
+				&item.ContentHash, &item.Starred, &item.UserScreenName, &item.UserName, &item.PublishedAt)
+		}
+		if err != nil {
 			rows.Close()
 			return nil, err
 		}
@@ -1471,6 +1504,10 @@ ORDER BY ue.id`); err != nil {
 	rows.Close()
 	if rowsErr != nil {
 		return nil, rowsErr
+	}
+	if likelyTruncated && len(compact) <= librarySnapshotMaxEntries {
+		// 删除后降回阈值以下，重读完整列以恢复内存分页。
+		return s.scanLibrarySnapshot(ctx, gen, nil, false)
 	}
 
 	var changedOrder []int
@@ -1693,12 +1730,12 @@ ORDER BY ue.id`); err != nil {
 	return snap, nil
 }
 
-// cachedOrphanDiskFiles 缓存下载根目录的孤儿媒体文件列表（默认 5 分钟 TTL，仅在删除、
+// cachedOrphanDiskFiles 缓存下载根目录的孤儿媒体文件列表（默认 30 分钟 TTL，仅在删除、
 // 改目录等全量失效时清空），使后台持续下载触发的快照重建免于每次重走机械硬盘 WalkDir。
 func (s *Store) cachedOrphanDiskFiles(root string) ([]orphanDiskFile, bool) {
 	s.orphanCacheMu.RLock()
 	defer s.orphanCacheMu.RUnlock()
-	if s.orphanCacheOK && s.orphanCacheRoot == root && time.Since(s.orphanCacheAt) < libraryDownloadsCacheTTL {
+	if s.orphanCacheOK && s.orphanCacheRoot == root && time.Since(s.orphanCacheAt) < orphanFilesCacheTTL {
 		return s.orphanCacheFiles, true
 	}
 	return nil, false
