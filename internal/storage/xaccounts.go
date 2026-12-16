@@ -765,7 +765,57 @@ func (s *Store) DeactivateXAccount(ctx context.Context, id int64, msg string) er
 	if strings.TrimSpace(msg) == "" {
 		msg = "账号已被系统停用"
 	}
-	return s.updateXAccountState(ctx, `UPDATE x_accounts SET active = 0, error_msg = ?, updated_at = ? WHERE id = ?`, msg, time.Now().UTC(), id)
+	tx, err := s.db.BeginTxx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback() // Commit 后为 no-op
+
+	if err := deactivateXAccountTx(ctx, tx, id, msg, time.Now().UTC()); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// deactivateXAccountTx 停用账号并在系统确认主账号失效时提升 active 备用账号。
+// 调用方必须在事务中执行，确保停用和主账号切换不会被并发请求拆开观察。
+func deactivateXAccountTx(ctx context.Context, tx *sqlx.Tx, id int64, msg string, at time.Time) error {
+	var current XAccount
+	if err := tx.GetContext(ctx, &current, `SELECT * FROM x_accounts WHERE id = ?`, id); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrNotFound("账号不存在", err)
+		}
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `
+UPDATE x_accounts SET
+	active = 0,
+	error_msg = ?,
+	is_primary = CASE WHEN active = 1 AND is_primary = 1 THEN 0 ELSE is_primary END,
+	updated_at = ?
+WHERE id = ?`, msg, at, id); err != nil {
+		return err
+	}
+	if current.Active && current.IsPrimary {
+		return promoteActiveXAccountTx(ctx, tx, at)
+	}
+	return nil
+}
+
+// promoteActiveXAccountTx 仅在没有任何主账号标记时提升最小 ID 的 active 账号。
+// inactive 且保留主标记的账号代表用户手动配置，应继续阻止自动接管。
+func promoteActiveXAccountTx(ctx context.Context, tx *sqlx.Tx, at time.Time) error {
+	var primaries int
+	if err := tx.GetContext(ctx, &primaries, `SELECT COUNT(*) FROM x_accounts WHERE is_primary = 1`); err != nil {
+		return err
+	}
+	if primaries > 0 {
+		return nil
+	}
+	_, err := tx.ExecContext(ctx, `
+UPDATE x_accounts SET is_primary = 1, updated_at = ?
+WHERE id = (SELECT id FROM x_accounts WHERE active = 1 ORDER BY id ASC LIMIT 1)`, at)
+	return err
 }
 
 // ActivateXAccount 启用账号并清空 error_msg。
@@ -875,6 +925,14 @@ func xAccountCredentialsChanged(a, b XAccount) bool {
 }
 
 func applyXAccountCheckTx(ctx context.Context, tx *sqlx.Tx, id int64, check XAccountCheck, at time.Time) (XAccount, error) {
+	var current XAccount
+	if err := tx.GetContext(ctx, &current, `SELECT * FROM x_accounts WHERE id = ?`, id); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return XAccount{}, ErrNotFound("账号不存在", err)
+		}
+		return XAccount{}, err
+	}
+	systemDisabled := !current.Active && current.ErrorMsg != ""
 	updated := XAccount{}
 	var err error
 	switch {
@@ -885,9 +943,16 @@ func applyXAccountCheckTx(ctx context.Context, tx *sqlx.Tx, id int64, check XAcc
 UPDATE x_accounts SET
 	error_msg = CASE WHEN active = 1 OR error_msg <> '' THEN ? ELSE error_msg END,
 	active = 0,
+	is_primary = CASE WHEN active = 1 AND is_primary = 1 THEN 0 ELSE is_primary END,
 	updated_at = ?
 WHERE id = ?
 RETURNING *`, xAccountCheckError(check.Err, "X 拒绝了这个账号"), at, id)
+		if err == nil && current.Active && current.IsPrimary {
+			err = promoteActiveXAccountTx(ctx, tx, at)
+			if err == nil {
+				err = tx.GetContext(ctx, &updated, `SELECT * FROM x_accounts WHERE id = ?`, id)
+			}
+		}
 	case check.Err == "":
 		screenName := strings.TrimSpace(check.ScreenName)
 		err = tx.GetContext(ctx, &updated, `
@@ -901,6 +966,12 @@ WHERE id = ?
 RETURNING *`, at, screenName, screenName, at, id)
 		if err == nil {
 			_, err = tx.ExecContext(ctx, `DELETE FROM x_account_locks WHERE account_id = ? AND queue = '*'`, id)
+		}
+		if err == nil && systemDisabled {
+			err = promoteActiveXAccountTx(ctx, tx, at)
+			if err == nil {
+				err = tx.GetContext(ctx, &updated, `SELECT * FROM x_accounts WHERE id = ?`, id)
+			}
 		}
 	default:
 		err = tx.GetContext(ctx, &updated, `

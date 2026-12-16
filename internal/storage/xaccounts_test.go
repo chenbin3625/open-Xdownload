@@ -360,6 +360,114 @@ func TestPrimaryUniquenessAndPromotion(t *testing.T) {
 	}
 }
 
+func TestSystemDeactivationPromotesPrimaryAndRecoveryRestoresAvailability(t *testing.T) {
+	store := newXAccountTestStore(t)
+	ctx := context.Background()
+	primary := mustCreateXAccount(t, store, XAccount{AuthToken: "primary", CSRFToken: "primary-ct0"})
+	backup := mustCreateXAccount(t, store, XAccount{AuthToken: "backup", CSRFToken: "backup-ct0"})
+
+	if err := store.DeactivateXAccount(ctx, primary.ID, "Cookie 已失效"); err != nil {
+		t.Fatal(err)
+	}
+	primary, err := store.GetXAccount(ctx, primary.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	backup, err = store.GetXAccount(ctx, backup.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if primary.Active || primary.IsPrimary {
+		t.Fatalf("system-disabled primary = %+v, want inactive and demoted", primary)
+	}
+	if !backup.Active || !backup.IsPrimary {
+		t.Fatalf("backup = %+v, want active primary", backup)
+	}
+
+	primary, err = store.ApplyXAccountCheck(ctx, primary.ID, XAccountCheck{ScreenName: "alice"}, time.Time{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	backup, err = store.GetXAccount(ctx, backup.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !primary.Active || primary.IsPrimary {
+		t.Fatalf("recovered account = %+v, want active secondary", primary)
+	}
+	if !backup.IsPrimary {
+		t.Fatalf("recovered backup = %+v, want to keep failover primary", backup)
+	}
+}
+
+func TestSystemDeactivationWithNoBackupLeavesNoPrimary(t *testing.T) {
+	store := newXAccountTestStore(t)
+	ctx := context.Background()
+	primary := mustCreateXAccount(t, store, XAccount{AuthToken: "only", CSRFToken: "only-ct0"})
+
+	if err := store.DeactivateXAccount(ctx, primary.ID, "Cookie 已失效"); err != nil {
+		t.Fatal(err)
+	}
+	got, err := store.GetXAccount(ctx, primary.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.IsPrimary {
+		t.Fatalf("deactivated only account = %+v, want no primary", got)
+	}
+	if _, ok, err := store.PickXAccount(ctx, "UserMedia", nil, time.Now().UTC(), XAccountPickOptions{}); err != nil || ok {
+		t.Fatalf("deactivated only account pick = ok=%v err=%v, want no available account", ok, err)
+	}
+
+	got, err = store.ApplyXAccountCheck(ctx, primary.ID, XAccountCheck{ScreenName: "alice"}, time.Time{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !got.Active || !got.IsPrimary {
+		t.Fatalf("recovered only account = %+v, want active primary", got)
+	}
+}
+
+func TestUnauthorizedCheckPromotesPrimary(t *testing.T) {
+	store := newXAccountTestStore(t)
+	ctx := context.Background()
+	primary := mustCreateXAccount(t, store, XAccount{AuthToken: "primary", CSRFToken: "primary-ct0"})
+	backup := mustCreateXAccount(t, store, XAccount{AuthToken: "backup", CSRFToken: "backup-ct0"})
+
+	if _, err := store.ApplyXAccountCheck(ctx, primary.ID, XAccountCheck{Unauthorized: true, Err: "code 89"}, time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := store.GetXAccount(ctx, backup.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !got.IsPrimary {
+		t.Fatalf("backup after unauthorized check = %+v, want primary", got)
+	}
+}
+
+func TestSystemRecoveryDoesNotOverrideManualPrimaryConfiguration(t *testing.T) {
+	store := newXAccountTestStore(t)
+	ctx := context.Background()
+	primary := mustCreateXAccount(t, store, XAccount{AuthToken: "primary", CSRFToken: "primary-ct0"})
+	backup := mustCreateXAccount(t, store, XAccount{AuthToken: "backup", CSRFToken: "backup-ct0"})
+
+	inactive := false
+	if _, err := store.UpdateXAccount(ctx, primary.ID, XAccountPatch{Active: &inactive}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.DeactivateXAccount(ctx, backup.ID, "Cookie 已失效"); err != nil {
+		t.Fatal(err)
+	}
+	got, err := store.ApplyXAccountCheck(ctx, backup.ID, XAccountCheck{ScreenName: "alice"}, time.Time{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !got.Active || got.IsPrimary {
+		t.Fatalf("recovered backup = %+v, want active secondary", got)
+	}
+}
+
 func TestCreateXAccountRejectsDuplicate(t *testing.T) {
 	store := newXAccountTestStore(t)
 	ctx := context.Background()
