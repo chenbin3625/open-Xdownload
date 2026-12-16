@@ -124,6 +124,12 @@ func (s *Store) GetStorageStats(ctx context.Context) (StorageStats, error) {
 			}
 		}
 		stats.TotalDownloads -= emptyPaths
+	} else if snapErr == nil {
+		for kind, ks := range snap.storageByKind {
+			stats.ByKind[kind] = ks
+			stats.TotalDownloads += ks.Count
+			stats.TotalBytes += ks.Bytes
+		}
 	} else {
 		type dlMeta struct {
 			FilePath string `db:"file_path"`
@@ -151,10 +157,18 @@ SELECT file_path, MAX(bytes) AS bytes FROM downloads WHERE file_path <> '' GROUP
 		Bytes int64  `db:"bytes"`
 	}
 	dups := []dupRow{}
+	// 先用 (content_hash, file_path) 覆盖索引筛出存在多个不同路径的 hash，再只为这些
+	// hash 读取 bytes 做聚合；避免对全部下载记录回表与临时 B-tree 去重。
 	if err := s.reader().SelectContext(ctx, &dups, `
 SELECT content_hash, COUNT(DISTINCT file_path) AS paths, MAX(bytes) AS bytes
 FROM downloads
 WHERE content_hash <> '' AND file_path <> ''
+  AND content_hash IN (
+    SELECT content_hash FROM downloads
+    WHERE content_hash <> '' AND file_path <> ''
+    GROUP BY content_hash
+    HAVING MIN(file_path) <> MAX(file_path)
+  )
 GROUP BY content_hash
 HAVING COUNT(DISTINCT file_path) > 1`); err == nil {
 		stats.DuplicateGroups = len(dups)
@@ -162,7 +176,14 @@ HAVING COUNT(DISTINCT file_path) > 1`); err == nil {
 			stats.DuplicateBytes += d.Bytes * int64(d.Paths-1)
 		}
 	}
-	if users, err := s.ListLibraryUsers(ctx); err == nil {
+	var users []LibraryUserSummary
+	var usersErr error
+	if snapErr == nil {
+		users, usersErr = s.listLibraryUsersFromSnapshot(ctx, snap)
+	} else {
+		users, usersErr = s.ListLibraryUsers(ctx)
+	}
+	if usersErr == nil {
 		sort.Slice(users, func(i, j int) bool {
 			if users[i].TotalBytes != users[j].TotalBytes {
 				return users[i].TotalBytes > users[j].TotalBytes

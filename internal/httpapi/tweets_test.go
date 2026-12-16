@@ -70,6 +70,16 @@ func TestTweetRetweetFiltersApplyBeforePagination(t *testing.T) {
 	if len(authors) != 2 || authors[0].Value != "owner" || authors[1].Value != "source" {
 		t.Fatalf("authors should include records outside the current page: %+v", authors)
 	}
+	for _, tc := range []struct {
+		query string
+		count int
+	}{{"offset=1&limit=1", 1}, {"q=source&offset=1&limit=1", 0}, {"offset=501", 0}} {
+		page := httptest.NewRecorder()
+		handler.ServeHTTP(page, newLoopbackRequest(http.MethodGet, "/api/archive/authors?"+tc.query, nil))
+		if page.Code != http.StatusOK || json.Unmarshal(page.Body.Bytes(), &authors) != nil || len(authors) != tc.count || (tc.count == 1 && authors[0].Value != "source") {
+			t.Fatalf("authors %s: %d %s", tc.query, page.Code, page.Body.String())
+		}
+	}
 	response := httptest.NewRecorder()
 	handler.ServeHTTP(response, newLoopbackRequest(http.MethodGet, "/api/archive/tweets?retweets=invalid", nil))
 	if response.Code != http.StatusBadRequest {

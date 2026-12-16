@@ -26,7 +26,20 @@ export const getStorage = async (signal?: AbortSignal) => {
 };
 export const saveStorage = (document: StorageDocument) => api<StorageDocument>("/api/storage", { method: "PUT", body: JSON.stringify(document) });
 export const getTweets = (query: URLSearchParams, signal?: AbortSignal) => api<TweetPage>(`/api/archive/tweets?${query}`, { signal });
-export const getTweetAuthors = (signal?: AbortSignal) => api<TweetAuthor[]>("/api/archive/authors", { signal });
+export interface TweetAuthorQuery {
+  q?: string;
+  limit?: number;
+  offset?: number;
+  signal?: AbortSignal;
+}
+export const getTweetAuthors = (options: TweetAuthorQuery = {}) => {
+  const params = new URLSearchParams();
+  if (options.q?.trim()) params.set("q", options.q.trim());
+  if (options.limit && options.limit > 0) params.set("limit", String(options.limit));
+  if (options.offset && options.offset > 0) params.set("offset", String(options.offset));
+  const query = params.toString();
+  return api<TweetAuthor[]>(`/api/archive/authors${query ? `?${query}` : ""}`, { signal: options.signal });
+};
 export const getTweetProgress = (signal?: AbortSignal) => api<{ items: TweetSync[] }>("/api/archive/progress", { signal });
 export const retryTweetMedia = (id: string) => api<Job>(`/api/archive/tweets/${encodeURIComponent(id)}/retry-media`, { method: "POST" });
 export const migrateStorage = () => api<Job>("/api/storage/migrate", { method: "POST" });

@@ -125,6 +125,13 @@ func run() int {
 		defer bgWG.Done()
 		purgeExpiredXAccountLocks(ctx, store)
 	}()
+	// 媒体库快照（全表扫描 + 下载目录孤儿文件扫描）在后台预热，首次打开媒体库/统计页
+	// 不必同步等待冷构建；构建不绑定本协程取消，停机时也不会中止已开始的扫描。
+	bgWG.Add(1)
+	go func() {
+		defer bgWG.Done()
+		store.WarmLibrarySnapshot(ctx)
+	}()
 
 	eventBus := jobs.NewEventBus()
 	notifier := notify.NewDispatcher(store)

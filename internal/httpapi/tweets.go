@@ -193,6 +193,8 @@ func (s *Server) listTweetAuthors(w http.ResponseWriter, r *http.Request) {
 		}
 		authors = filtered
 	}
+	offset := parsePositiveInt(r, "offset", 0, 0, len(authors))
+	authors = authors[offset:]
 	if rawLimit := q.Get("limit"); rawLimit != "" {
 		limit := parsePositiveInt(r, "limit", 100, 1, 500)
 		if len(authors) > limit {

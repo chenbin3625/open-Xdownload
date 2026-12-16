@@ -76,8 +76,12 @@ type Store struct {
 
 	// libraryCache avoids repeating the relatively expensive user-path joins and
 	// download-directory walk whenever the gallery is revisited or refreshed.
-	libraryCacheMu        sync.RWMutex
-	libraryBuildMu        sync.Mutex
+	libraryCacheMu  sync.RWMutex
+	libraryBuildMu  sync.Mutex
+	libraryFlightMu sync.Mutex
+	libraryFlight   *librarySnapshotFlight
+	// libraryBuildHook 仅供同包测试注入构建阻塞点，生产代码保持 nil。
+	libraryBuildHook      func()
 	libraryCacheAt        time.Time
 	libraryCache          []DownloadRecord
 	libraryCacheOK        bool
@@ -3369,6 +3373,14 @@ func (s *Store) ListDownloads(ctx context.Context, limit int) ([]DownloadRecord,
 	return items, err
 }
 
+// WarmLibrarySnapshot 在后台预先构建媒体库快照（全表扫描 + 下载目录扫描），
+// 避免服务启动后首次打开媒体库或统计页时才同步冷构建。
+func (s *Store) WarmLibrarySnapshot(ctx context.Context) {
+	if _, err := s.librarySnapshot(ctx); err != nil && ctx.Err() == nil {
+		log.Printf("storage: warm library snapshot: %v", err)
+	}
+}
+
 // ListLibraryDownloads enriches records with the archived tweet author, falling
 // back to the owning user entity directory for older records.
 //
@@ -3545,6 +3557,12 @@ func (s *Store) ListLibraryUsers(ctx context.Context) ([]LibraryUserSummary, err
 	if err != nil {
 		return nil, err
 	}
+	return s.listLibraryUsersFromSnapshot(ctx, snap)
+}
+
+// listLibraryUsersFromSnapshot 基于已有快照聚合账号摘要；供 GetStorageStats 与媒体库
+// 页复用同一份快照，避免同一请求内因期间有写入而重复重建快照。
+func (s *Store) listLibraryUsersFromSnapshot(ctx context.Context, snap *librarySnapshot) ([]LibraryUserSummary, error) {
 	generation := snap.gen
 
 	users := []User{}
