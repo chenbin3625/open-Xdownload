@@ -48,6 +48,7 @@ import {
   batchDeleteTweetsByFilter,
   deleteTweet,
   getTweetAuthors,
+  getTweetMonths,
   getTweets,
   getTweetThread,
   retryTweetMedia,
@@ -69,7 +70,8 @@ import { Drawer, MediaModal, Modal, SimplePopover } from "../components/semi/ove
 import { Tag } from "../components/semi/data";
 import { toast } from "../components/semi/toast";
 import { ArticleCard, MediaGrid, PollCard, QuoteCard, TweetAvatar, TweetCard, TweetStatsBar, TweetText } from "../components/tweets/TweetCard";
-import { TweetDateTimeline } from "../components/tweets/TweetDateTimeline";
+import { TweetMonthNav } from "../components/tweets/TweetMonthNav";
+import { anchorMonthOf, anchorPageParam, findMonthIndex, formatTweetMonth, tweetMonthOf } from "../lib/tweetMonths";
 import { mediaOfRecord, resolveTweetDisplay, splitRelatedDownloads } from "../lib/tweetDisplay";
 import { safeCollectionList, safeTagList } from "../components/organize/organizeUtils";
 
@@ -91,10 +93,13 @@ const BACK_TO_TOP_SCREENS = 1.5;
 
 type FeedData = InfiniteData<TweetPage, string>;
 
+// pageParam 为 "at:YYYY-MM" 时请求从该年月开始的第一页（时间导航定位），其余为普通游标。
 function cursorQuery(base: URLSearchParams, cursor: string) {
   const q = new URLSearchParams(base);
   q.set("pageSize", String(FEED_PAGE_SIZE));
-  q.set("cursor", cursor);
+  const anchor = anchorMonthOf(cursor);
+  q.set("cursor", anchor ? "" : cursor);
+  if (anchor) q.set("at", anchor);
   return q;
 }
 
@@ -220,7 +225,7 @@ function normalizeTweetPage(page: TweetPage): TweetPage {
 }
 
 export function TweetsPage({ realtimeConnected = true }: { realtimeConnected?: boolean }) {
-  useTranslation(); const client = useQueryClient();
+  const { i18n } = useTranslation(); const client = useQueryClient();
   const [filters, setFilters] = useState(readFilters);
   const [search, setSearch] = useState(filters.get("search") ?? "");
   const [author, setAuthor] = useState(filters.get("author") ?? "");
@@ -356,13 +361,33 @@ export function TweetsPage({ realtimeConnected = true }: { realtimeConnected?: b
     placeholderData: previous => previous,
   });
   const feedReady = feed.isSuccess && !feed.isPlaceholderData;
+  // 时间导航跳转后，时间线从某个年月开始（第一页的 pageParam 为 "at:YYYY-MM"），不再从最新一条开始。
+  const anchoredMonth = anchorMonthOf(feed.data?.pageParams[0]);
+  // 时间导航：与列表相同的筛选条件（排序无关），按年月统计推文数；在 tweetsQueryKey 下随 SSE 失效刷新。
+  const monthsParams = useMemo(() => {
+    const q = new URLSearchParams(query);
+    q.delete("sort");
+    return q;
+  }, [query]);
+  const monthsIdentity = monthsParams.toString();
+  const monthsQuery = useQuery({
+    queryKey: [...tweetsQueryKey, "months", monthsIdentity],
+    queryFn: ({ signal }) => getTweetMonths(monthsParams, signal),
+    // 按点赞等指标排序时导航不可用，不必统计。
+    enabled: sortValue === "desc" || sortValue === "asc",
+    staleTime: 60_000,
+    placeholderData: previous => previous,
+  });
   // 头部查询：在 tweetsQueryKey 前缀下，承接 SSE 失效与轮询，只拉第一页用来发现新记录、原地刷新已加载条目。
   // SSE 连接正常时归档事件会推送刷新；轮询降级为低频兜底，断线时再缩短到 30s。
   const head = useQuery({
     queryKey: headKey,
     queryFn: ({ signal }) => getTweets(cursorQuery(query, ""), signal).then(normalizeTweetPage),
     enabled: feedReady,
-    initialData: () => client.getQueryData<FeedData>(feedKey)?.pages[0],
+    initialData: () => {
+      const current = client.getQueryData<FeedData>(feedKey);
+      return current && !anchorMonthOf(current.pageParams[0]) ? current.pages[0] : undefined;
+    },
     initialDataUpdatedAt: () => client.getQueryState(feedKey)?.dataUpdatedAt,
     // 以时间线首页作初始数据时不立即重拉；失效（SSE）与 refetchInterval 不受 staleTime 影响。
     staleTime: 30_000,
@@ -535,7 +560,8 @@ export function TweetsPage({ realtimeConnected = true }: { realtimeConnected?: b
     const headPage = head.data;
     if (!headPage || !feedReady) return;
     const current = client.getQueryData<FeedData>(feedKey);
-    if (!current) return;
+    // 从某个年月开始的时间线与头部（最新一页）不连续，不能据此判断删除。
+    if (!current || anchorMonthOf(current.pageParams[0])) return;
     let next: FeedData | undefined;
     if (!current.pages.some(pageData => pageData.items.length > 0)) {
       next = headPage.items.length > 0 ? { pages: [headPage], pageParams: [""] } : current;
@@ -563,14 +589,14 @@ export function TweetsPage({ realtimeConnected = true }: { realtimeConnected?: b
     if (next && next !== current) client.setQueryData<FeedData>(feedKey, next);
   }, [head.data, feedReady, feedKey, client, timeSorted]);
   const newRecords = useMemo(() => {
-    if (!feedReady || !head.data || feedItems.length === 0) return 0;
+    if (!feedReady || !head.data || feedItems.length === 0 || anchoredMonth) return 0;
     const known = new Set(feedItems.map(item => item.id));
     // 头部首页里未出现在已加载时间线中的记录都可能是新补档（包括比最旧条目更早的），
     // 总数增加但记录落在已加载范围外时也提示刷新。
     const unknownHead = head.data.items.filter(item => !known.has(item.id)).length;
     const totalDelta = Math.max(0, (head.data.pagination?.total ?? 0) - (feedFirstPage?.pagination?.total ?? 0));
     return Math.max(unknownHead, totalDelta);
-  }, [feedReady, head.data, feedItems, feedFirstPage]);
+  }, [feedReady, head.data, feedItems, feedFirstPage, anchoredMonth]);
   const authorOptions = useMemo(() => {
     const needle = author.trim().replace(/^@/, "").toLowerCase();
     const options = (needle ? authorMatches.data : authors) ?? [];
@@ -641,7 +667,7 @@ export function TweetsPage({ realtimeConnected = true }: { realtimeConnected?: b
     setListOffsets(current => (current.margin === margin && current.stickyHeader === stickyHeader ? current : { margin, stickyHeader }));
   }, [scrollElement]);
   // 列表上方这些块出现/消失时立即重算偏移；尺寸变化再由下面的 ResizeObserver 兜底。
-  const headerShapeKey = [newRecords > 0, feed.isPlaceholderData, feed.isError && !feed.isFetchNextPageError, !feed.data, feedItems.length === 0, compact, Boolean(activeAuthorFilter), filtersOpen, hasActiveFilters].join("|");
+  const headerShapeKey = [newRecords > 0, Boolean(anchoredMonth), feed.isPlaceholderData, feed.isError && !feed.isFetchNextPageError, !feed.data, feedItems.length === 0, compact, Boolean(activeAuthorFilter), filtersOpen, hasActiveFilters].join("|");
   useLayoutEffect(() => { measureListOffsets(); }, [measureListOffsets, headerShapeKey]);
   useEffect(() => {
     if (typeof ResizeObserver === "undefined") return;
@@ -715,7 +741,18 @@ export function TweetsPage({ realtimeConnected = true }: { realtimeConnected?: b
     const key = feedKey;
     const head = headKey;
     scrollContainerTo(scrollElement, 0);
-    client.setQueryData<FeedData>(key, current => current && current.pages.length > 1 ? { pages: current.pages.slice(0, 1), pageParams: current.pageParams.slice(0, 1) } : current);
+    const current = client.getQueryData<FeedData>(key);
+    const latest = client.getQueryData<TweetPage>(head);
+    if (current && anchorMonthOf(current.pageParams[0])) {
+      // 刷新回到最新：从某个年月开始的时间线没有可复用的第一页。
+      if (!latest) {
+        void client.resetQueries({ queryKey: key, exact: true });
+        return;
+      }
+      client.setQueryData<FeedData>(key, { pages: [latest], pageParams: [""] });
+    } else {
+      client.setQueryData<FeedData>(key, data => data && data.pages.length > 1 ? { pages: data.pages.slice(0, 1), pageParams: data.pageParams.slice(0, 1) } : data);
+    }
     void client.refetchQueries({ queryKey: key, exact: true }).then(() => {
       const first = client.getQueryData<FeedData>(key)?.pages[0];
       if (first) client.setQueryData<TweetPage>(head, first);
@@ -729,6 +766,58 @@ export function TweetsPage({ realtimeConnected = true }: { realtimeConnected?: b
     scrollContainerTo(scrollElement, 0);
   }, [client, feedKey, headKey, scrollElement]);
   const feedRefreshing = feed.isFetching && !feed.isFetchingNextPage;
+
+  // ---------------- 时间导航 ----------------
+  // 当前所在年月：滚动容器顶部（让出吸顶头部）对应的那条推文。虚拟器只在可视范围变化时重渲染，开销是一次二分查找。
+  const timelineAnchorRow = feedItems.length > 0 ? virtualizer.getVirtualItemForOffset((virtualizer.scrollOffset ?? 0) + listOffsets.stickyHeader + 1) : undefined;
+  const activeMonth = tweetMonthOf(feedItems[timelineAnchorRow?.index ?? 0]?.createdAt);
+  const [jumpingMonth, setJumpingMonth] = useState("");
+  const jumpSeqRef = useRef(0);
+  const pendingScrollIndexRef = useRef<number | null>(null);
+  // 跳转后新数据提交时，吸顶头部会多出定位提示条；等这一帧里偏移重新测量后再滚动，避免首条被头部挡住。
+  useEffect(() => {
+    const index = pendingScrollIndexRef.current;
+    if (index === null || feedItems.length === 0) return;
+    pendingScrollIndexRef.current = null;
+    const frame = requestAnimationFrame(() => virtualizerRef.current.scrollToIndex(Math.min(index, pageItemsRef.current.length - 1), { align: "start" }));
+    return () => cancelAnimationFrame(frame);
+  }, [feedItems]);
+  useEffect(() => {
+    jumpSeqRef.current += 1;
+    setJumpingMonth("");
+  }, [queryIdentity]);
+  // 点击年月只定位时间线、不改筛选：已加载范围内直接滚动；否则从该年月重新加载第一页，后续照常按游标向后翻页。
+  const jumpToMonth = useCallback((month: string) => {
+    if (!timeSorted) return;
+    const items = pageItemsRef.current;
+    const ascending = sortValue === "asc";
+    const index = findMonthIndex(items, month, ascending);
+    const anchored = Boolean(anchorMonthOf(client.getQueryData<FeedData>(feedKey)?.pageParams[0]));
+    const loaded = index >= 0 && (tweetMonthOf(items[index].createdAt) === month || index > 0 || !anchored);
+    // 目标比已加载的都早/晚且没有更多页：该月已无推文，滚到末尾即可。
+    if (loaded || (index < 0 && !hasNextPage)) {
+      jumpSeqRef.current += 1;
+      setJumpingMonth("");
+      virtualizerRef.current.scrollToIndex(index >= 0 ? index : Math.max(0, items.length - 1), { align: "start" });
+      return;
+    }
+    const seq = ++jumpSeqRef.current;
+    const pageParam = anchorPageParam(month);
+    setJumpingMonth(month);
+    void (async () => {
+      try {
+        await client.cancelQueries({ queryKey: feedKey, exact: true });
+        const page = normalizeTweetPage(await getTweets(cursorQuery(query, pageParam)));
+        if (seq !== jumpSeqRef.current) return;
+        pendingScrollIndexRef.current = 0;
+        client.setQueryData<FeedData>(feedKey, { pages: [page], pageParams: [pageParam] });
+      } catch (error) {
+        if (seq === jumpSeqRef.current) toast.error({ message: t("定位失败"), description: getErrorMessage(error) });
+      } finally {
+        if (seq === jumpSeqRef.current) setJumpingMonth("");
+      }
+    })();
+  }, [client, feedKey, hasNextPage, query, sortValue, timeSorted]);
 
   // 卡片用稳定回调 + id 传参，配合 TweetCard 的 React.memo：未变化的卡片不会重渲染。
   const openTweetMedia = useCallback((tweetId: string, record: ArchivedTweet["downloads"][number]) => {
@@ -748,12 +837,6 @@ export function TweetsPage({ realtimeConnected = true }: { realtimeConnected?: b
   const handleFilterTag = useCallback((tagId: number) => {
     setOrganizeLoaded(true);
     change({ tagId: String(tagId) });
-  }, [change]);
-  const handleSelectTimelineDate = useCallback((date: string) => {
-    change({ from: date, to: date });
-  }, [change]);
-  const clearTimelineDate = useCallback(() => {
-    change({ from: "", to: "" });
   }, [change]);
   const handleRetryTweet = useCallback((id: string) => retry.mutate(id), [retry.mutate]);
   const handleToggleStar = useCallback((id: string, starred: boolean) => toggleStarMutation.mutate({ id, starred }), [toggleStarMutation.mutate]);
@@ -1000,12 +1083,12 @@ export function TweetsPage({ realtimeConnected = true }: { realtimeConnected?: b
 
         {hasActiveFilters && <div className="archive-active-filters active-filter-tags">{(["id", "conversationId", "jobId", "author", "from", "to", "mediaType", "search", "retweets", "starred", "tagId", "collectionId"] as const).map(key => [key, key === "from" ? fromDate : key === "to" ? toDate : key === "retweets" ? retweets : key === "starred" ? (starredFilter === undefined ? "" : starredOnly ? t("已收藏") : t("未收藏")) : key === "tagId" ? (tagsList.find(item => String(item.id) === tagIdFilter)?.name ?? tagIdFilter) : key === "collectionId" ? (collectionsList.find(item => String(item.id) === collectionIdFilter)?.name ?? collectionIdFilter) : filters.get(key) ?? ""] as const).filter(([, value]) => Boolean(value)).map(([key, value]) => <Button size="small" type="tertiary" className="filter-chip" icon={<X size={12} />} iconPosition="right" key={key} aria-label={`${t("移除筛选")} ${value}`} onClick={() => { if (key === "search") setSearch(""); if (key === "author") setAuthor(""); change({ [key]: "" }); }}>{t(({ id: "推文 ID", conversationId: "对话 ID", jobId: "来源任务", author: "archive.author", from: "开始日期", to: "结束日期", mediaType: "archive.mediaType", search: "archive.search", retweets: "archive.retweetFilter", starred: "收藏状态", tagId: "标签", collectionId: "合集" } as Record<string, string>)[key])}: {value}</Button>)}<Button size="small" theme="borderless" type="tertiary" onClick={clearAllFilters}>{t("archive.clearFilters")}</Button></div>}
 
-        <TweetDateTimeline
-          tweets={feedItems}
-          fromDate={fromDate}
-          toDate={toDate}
-          onSelectDate={handleSelectTimelineDate}
-          onClear={clearTimelineDate}
+        <TweetMonthNav
+          months={monthsQuery.data ?? []}
+          activeMonth={jumpingMonth || activeMonth}
+          ascending={sortValue === "asc"}
+          disabled={!timeSorted}
+          onJump={jumpToMonth}
         />
 
         <div className="tweet-shortcuts-card" aria-label={t("快捷键")}>
@@ -1075,6 +1158,12 @@ export function TweetsPage({ realtimeConnected = true }: { realtimeConnected?: b
               <div className="toolbar-status archive-retweets" role="radiogroup" aria-label={t("archive.retweetFilter")}><RadioGroup name="archive-retweets" type="button" buttonSize="middle" value={retweets} onChange={event => change({ retweets: String(event.target.value) })} options={[{ value: "", label: t("archive.allTweets") }, { value: "exclude", label: t("archive.hideRetweets") }, { value: "only", label: t("archive.onlyRetweets") }]} /></div>
               {feedFirstPage && <span className="archive-result-count" aria-live="polite">{t("archive.total", { count: totalMatching })}</span>}
             </div>
+            {anchoredMonth && (
+              <div className="tweet-month-anchor-bar" role="status">
+                <span>{t(sortValue === "asc" ? "正在查看 {{month}} 及之后的推文" : "正在查看 {{month}} 及之前的推文", { month: formatTweetMonth(anchoredMonth, i18n.language, "long") })}</span>
+                <Button size="small" theme="borderless" type="primary" icon={<ArrowUp size={14} />} onClick={refreshFeed}>{t(sortValue === "asc" ? "回到最早" : "回到最新")}</Button>
+              </div>
+            )}
             {pageItems.length > 0 && (
               <div className={`tweet-batch-bar${selectionMode ? " tweet-batch-bar-active" : ""}`}>
                 <SemiCheckbox

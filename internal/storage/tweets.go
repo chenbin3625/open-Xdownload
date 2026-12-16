@@ -63,6 +63,9 @@ type TweetFilter struct {
 	// 非空时跳过 COUNT，Pagination.Total/TotalPages 返回 0。
 	CursorMode bool
 	Cursor     string
+	// AnchorMonth 只在游标模式的第一页（Cursor 为空）生效：从该年月（UTC）开始列出，
+	// 用于时间导航跳转到尚未加载的月份。同样跳过 COUNT，仅支持按发布时间排序。
+	AnchorMonth time.Time
 }
 type TweetPage struct {
 	Items      []ArchivedTweet `json:"items"`
@@ -1492,6 +1495,12 @@ func (s *Store) ListTweets(ctx context.Context, f TweetFilter) (TweetPage, error
 			return TweetPage{Items: []ArchivedTweet{}, Pagination: Pagination{PageSize: f.PageSize}}, err
 		}
 		after = decoded
+	} else if f.CursorMode && !f.AnchorMonth.IsZero() {
+		anchored, err := tweetAnchorValues(f.Sort, legacyTS, f.AnchorMonth, sortKeys)
+		if err != nil {
+			return TweetPage{Items: []ArchivedTweet{}, Pagination: Pagination{PageSize: f.PageSize}}, err
+		}
+		after = anchored
 	}
 	result := TweetPage{Items: []ArchivedTweet{}, Pagination: Pagination{Page: f.Page, PageSize: f.PageSize}}
 	searchCursor := f.CursorMode && strings.TrimSpace(f.Search) != ""

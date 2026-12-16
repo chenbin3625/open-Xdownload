@@ -5,11 +5,11 @@ import { act, fireEvent, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { renderWithProviders, screen } from "../test/render";
-import { batchDeleteTweets, batchDeleteTweetsByFilter, deleteTweet, getTweetAuthors, getTweetProgress, getTweets, getTweetThread, retryTweetMedia, setTweetStar, tweetsQueryKey, type ArchivedTweet } from "../lib/archive";
+import { batchDeleteTweets, batchDeleteTweetsByFilter, deleteTweet, getTweetAuthors, getTweetMonths, getTweetProgress, getTweets, getTweetThread, retryTweetMedia, setTweetStar, tweetsQueryKey, type ArchivedTweet } from "../lib/archive";
 import { api, type Job } from "../lib/api";
 import { TweetsPage } from "./TweetsPage";
 
-vi.mock("../lib/archive", async original => ({ ...await original<typeof import("../lib/archive")>(), batchDeleteTweets: vi.fn(), batchDeleteTweetsByFilter: vi.fn(), deleteTweet: vi.fn(), getTweetAuthors: vi.fn(), getTweets: vi.fn(), getTweetProgress: vi.fn(), getTweetThread: vi.fn(), retryTweetMedia: vi.fn(), setTweetStar: vi.fn() }));
+vi.mock("../lib/archive", async original => ({ ...await original<typeof import("../lib/archive")>(), batchDeleteTweets: vi.fn(), batchDeleteTweetsByFilter: vi.fn(), deleteTweet: vi.fn(), getTweetAuthors: vi.fn(), getTweetMonths: vi.fn(), getTweets: vi.fn(), getTweetProgress: vi.fn(), getTweetThread: vi.fn(), retryTweetMedia: vi.fn(), setTweetStar: vi.fn() }));
 vi.mock("../lib/api", async original => ({ ...await original<typeof import("../lib/api")>(), api: vi.fn() }));
 
 const tweet: ArchivedTweet = {
@@ -64,6 +64,7 @@ beforeEach(() => {
   vi.clearAllMocks(); window.history.replaceState(null, "", "/tweets");
   stubLayout();
   vi.mocked(getTweets).mockImplementation(async query => ({ items: [tweet], pagination: { page: Number(query.get("page") ?? 1), pageSize: 20, total: 40, totalPages: 2 } }));
+  vi.mocked(getTweetMonths).mockResolvedValue([{ month: "2026-11", count: 40 }]);
   vi.mocked(getTweetAuthors).mockResolvedValue([{ value: "alice", label: "Alice" }, { value: "bob", label: "Bob" }]);
   vi.mocked(getTweetProgress).mockResolvedValue({ items: [{ userId: "42", lastId: "123", headId: "123", cursor: "resume", status: "interrupted", error: "", count: 12, updatedAt: "2026-11-11T00:00:00Z" }] });
   vi.mocked(retryTweetMedia).mockResolvedValue(job);
@@ -182,28 +183,80 @@ it("keeps the selected date when navigating authors and resets the page", async 
   await waitFor(() => expect(new URLSearchParams(window.location.search).get("author")).toBeNull());
 });
 
-it("selects a loaded tweet date from the vertical timeline and clears it with pagination", async () => {
-  vi.mocked(getTweets).mockResolvedValue({
-    items: [
-      { ...tweet, id: "newer", createdAt: "2026-11-10T12:00:00Z", related: [] },
-      { ...tweet, id: "older", createdAt: "2026-11-09T12:00:00Z", related: [] },
-    ],
-    pagination: { page: 1, pageSize: 20, total: 2, totalPages: 1 },
+it("jumps to a year/month from the time navigation without changing the filters", async () => {
+  // 第一页：2026-03 的 30 条；向后翻页游标 "older"。跳到 2025-12 时后端从该月开始返回。
+  const march = Array.from({ length: 30 }, (_, index) => ({ ...tweet, id: `m3-${index}`, text: `March tweet ${index}`, createdAt: `2026-03-${String(28 - (index % 28)).padStart(2, "0")}T12:00:00Z`, related: [], downloads: [], media: [] }));
+  const december = Array.from({ length: 3 }, (_, index) => ({ ...tweet, id: `d12-${index}`, text: `December tweet ${index}`, createdAt: `2025-12-${String(20 - index).padStart(2, "0")}T12:00:00Z`, related: [], downloads: [], media: [] }));
+  vi.mocked(getTweetMonths).mockResolvedValue([{ month: "2026-03", count: 30 }, { month: "2026-01", count: 4 }, { month: "2025-12", count: 3 }]);
+  vi.mocked(getTweets).mockImplementation(async query => {
+    if (query.get("at") === "2025-12") return { items: december, pagination: { page: 1, pageSize: 30, total: 0, totalPages: 0 }, hasMore: false };
+    if (query.get("cursor") === "older") return new Promise(() => {});
+    return { items: march, pagination: { page: 1, pageSize: 30, total: 37, totalPages: 2 }, nextCursor: "older", hasMore: true };
   });
-  window.history.replaceState(null, "", "/tweets?page=2&pageSize=50");
+  window.history.replaceState(null, "", "/tweets?author=alice");
   const user = userEvent.setup();
   renderArchive();
-  const timeline = await screen.findByRole("region", { name: "推文时间线" });
-  const dates = await within(timeline).findAllByRole("button", { pressed: false });
-  expect(dates).toHaveLength(2);
-  await user.click(dates[0]);
-  await waitFor(() => expect(new URLSearchParams(window.location.search).get("from")).toBe("2026-11-10"));
-  expect(new URLSearchParams(window.location.search).get("to")).toBe("2026-11-10");
-  expect(new URLSearchParams(window.location.search).get("page")).toBeNull();
-  expect(new URLSearchParams(window.location.search).get("pageSize")).toBeNull();
-  await user.click(within(timeline).getByRole("button", { name: "清除时间筛选" }));
-  await waitFor(() => expect(new URLSearchParams(window.location.search).get("from")).toBeNull());
-  expect(new URLSearchParams(window.location.search).get("to")).toBeNull();
+  const nav = await screen.findByRole("navigation", { name: "时间导航" });
+  await screen.findByText("March tweet 0");
+  // 导航按当前筛选条件请求（与排序无关），并高亮当前所在年月。
+  expect(vi.mocked(getTweetMonths).mock.calls.at(-1)?.[0].get("author")).toBe("alice");
+  expect(vi.mocked(getTweetMonths).mock.calls.at(-1)?.[0].get("sort")).toBeNull();
+  await waitFor(() => expect(within(nav).getByRole("button", { current: true }).getAttribute("aria-label")).toContain("2026"));
+  expect(within(nav).getByRole("button", { name: "2026" }).getAttribute("aria-expanded")).toBe("true");
+  expect(within(nav).getByRole("button", { name: "2025" }).getAttribute("aria-expanded")).toBe("false");
+
+  // 未加载的年份：从该年最新的月份开始加载，不写入 from/to 筛选。
+  await user.click(within(nav).getByRole("button", { name: "2025" }));
+  await screen.findByText("December tweet 0");
+  const jumpQuery = vi.mocked(getTweets).mock.calls.find(([query]) => query.get("at") === "2025-12")![0];
+  expect(jumpQuery.get("cursor")).toBe("");
+  expect(jumpQuery.get("author")).toBe("alice");
+  const params = new URLSearchParams(window.location.search);
+  expect(params.get("from")).toBeNull();
+  expect(params.get("to")).toBeNull();
+  expect(params.get("author")).toBe("alice");
+  expect(screen.queryByText("March tweet 0")).toBeNull();
+  expect(screen.getByText(/正在查看 .*2025.* 及之前的推文/)).toBeTruthy();
+  await waitFor(() => expect(within(nav).getByRole("button", { name: "2025" }).getAttribute("aria-expanded")).toBe("true"));
+
+  // 回到最新：时间线回到第一页，提示条消失。
+  await user.click(screen.getByRole("button", { name: "回到最新" }));
+  await screen.findByText("March tweet 0");
+  expect(screen.queryByText(/正在查看/)).toBeNull();
+});
+
+it("scrolls within the loaded timeline when the month is already loaded", async () => {
+  const items = [
+    ...Array.from({ length: 6 }, (_, index) => ({ ...tweet, id: `n-${index}`, text: `November tweet ${index}`, createdAt: "2026-11-10T12:00:00Z", related: [], downloads: [], media: [] })),
+    ...Array.from({ length: 6 }, (_, index) => ({ ...tweet, id: `o-${index}`, text: `October tweet ${index}`, createdAt: "2026-10-10T12:00:00Z", related: [], downloads: [], media: [] })),
+  ];
+  vi.mocked(getTweetMonths).mockResolvedValue([{ month: "2026-11", count: 6 }, { month: "2026-10", count: 6 }]);
+  vi.mocked(getTweets).mockResolvedValue({ items, pagination: { page: 1, pageSize: 30, total: 12, totalPages: 1 }, hasMore: false });
+  // jsdom 的 scrollHeight 恒为 0，虚拟器会把滚动目标钳到 0；按 12 张卡片给文档一个可滚动高度。
+  const scrollHeight = Object.getOwnPropertyDescriptor(Element.prototype, "scrollHeight")!;
+  layoutSpies.push(vi.spyOn(Element.prototype, "scrollHeight", "get").mockImplementation(function (this: Element) {
+    return this === document.documentElement ? 12 * ROW_HEIGHT + VIEWPORT_HEIGHT : scrollHeight.get!.call(this);
+  }));
+  const user = userEvent.setup();
+  renderArchive();
+  const nav = await screen.findByRole("navigation", { name: "时间导航" });
+  await screen.findByText("November tweet 0");
+  const callsBefore = vi.mocked(getTweets).mock.calls.length;
+  await user.click(within(nav).getByRole("button", { name: /2026.*10.*6/ }));
+  // 未渲染的行按估算高度计算偏移，jsdom 里不会像浏览器那样边滚边测量修正，只断言确实滚过了 11 月的卡片。
+  await waitFor(() => expect(document.documentElement.scrollTop).toBeGreaterThan(5 * ROW_HEIGHT - 300));
+  expect(vi.mocked(getTweets).mock.calls.length).toBe(callsBefore);
+  await waitFor(() => expect(within(nav).getByRole("button", { current: true }).getAttribute("aria-label")).toMatch(/10/));
+  expect(new URLSearchParams(window.location.search).get("from")).toBeNull();
+});
+
+it("disables month jumps when sorted by engagement", async () => {
+  window.history.replaceState(null, "", "/tweets?sort=likes_desc");
+  renderArchive();
+  const nav = await screen.findByRole("navigation", { name: "时间导航" });
+  expect(within(nav).getByText("按发布时间排序时可用")).toBeTruthy();
+  expect(within(nav).queryAllByRole("button")).toHaveLength(0);
+  expect(getTweetMonths).not.toHaveBeenCalled();
 });
 
 it("filters reposts and restores and clears the filter through the URL", async () => {

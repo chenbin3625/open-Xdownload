@@ -1,0 +1,181 @@
+/* ---------------- 推文时间导航（年/月快速定位） ---------------- */
+
+/* 竖向年份列表，所在年份展开月份；左侧一条细线串起各个节点。 */
+.tweet-month-nav {
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: var(--semi-border-radius-medium);
+  background: var(--surface);
+}
+
+.tweet-month-nav-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 8px;
+  color: var(--fg);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.tweet-month-nav-hint {
+  margin: 0;
+  color: var(--fg-subtle);
+  font-size: 12px;
+  line-height: 18px;
+}
+
+.tweet-month-nav-list,
+.tweet-month-nav-months {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.tweet-month-nav-list {
+  position: relative;
+  max-height: min(48dvh, 26rem);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.tweet-month-nav-year-button,
+.tweet-month-nav-month {
+  display: flex;
+  width: 100%;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  border: 0;
+  border-radius: var(--semi-border-radius-small);
+  background: transparent;
+  color: var(--fg-muted);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 0.15s ease, color 0.15s ease;
+}
+
+.tweet-month-nav-year-button {
+  padding: 5px 8px;
+  font-size: 13px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.tweet-month-nav-year-expanded > .tweet-month-nav-year-button,
+.tweet-month-nav-year-button[aria-current="true"] {
+  color: var(--fg);
+}
+
+.tweet-month-nav-months {
+  position: relative;
+  margin: 0 0 4px 12px;
+  padding-left: 10px;
+  border-left: 1px solid var(--line);
+}
+
+.tweet-month-nav-month {
+  position: relative;
+  padding: 4px 8px;
+  font-size: 12px;
+}
+
+.tweet-month-nav-month::before {
+  position: absolute;
+  top: 50%;
+  left: -14px;
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: var(--line);
+  content: "";
+  transform: translateY(-50%);
+}
+
+.tweet-month-nav-year-button:hover,
+.tweet-month-nav-month:hover {
+  background: var(--surface-muted);
+  color: var(--fg);
+}
+
+.tweet-month-nav-year-button:focus-visible,
+.tweet-month-nav-month:focus-visible {
+  outline: 2px solid var(--semi-color-primary);
+  outline-offset: -2px;
+}
+
+.tweet-month-nav-month-active {
+  color: var(--semi-color-primary);
+  font-weight: 600;
+}
+
+.tweet-month-nav-month-active::before {
+  background: var(--semi-color-primary);
+}
+
+.tweet-month-nav-count {
+  color: var(--fg-subtle);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+/* 跳转到某个年月后，时间线顶部的提示条。 */
+.tweet-month-anchor-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 16px;
+  border-bottom: 1px solid var(--line);
+  background: var(--surface-muted);
+  color: var(--fg-muted);
+  font-size: 13px;
+}
+
+/* 单栏布局：侧栏移到时间线上方，导航改为横向滚动的年份/月份条。 */
+@media (max-width: 1099.98px) {
+  .tweet-month-nav {
+    padding: 8px 10px;
+  }
+
+  .tweet-month-nav-title {
+    margin-bottom: 4px;
+  }
+
+  .tweet-month-nav-list {
+    display: flex;
+    max-height: none;
+    align-items: flex-start;
+    gap: 4px;
+    overflow-x: auto;
+    overflow-y: hidden;
+  }
+
+  .tweet-month-nav-year {
+    display: flex;
+    flex: 0 0 auto;
+    align-items: center;
+  }
+
+  .tweet-month-nav-year-button {
+    width: auto;
+  }
+
+  .tweet-month-nav-months {
+    display: flex;
+    margin: 0;
+    padding-left: 4px;
+    border-left: 0;
+  }
+
+  .tweet-month-nav-month {
+    width: auto;
+    white-space: nowrap;
+  }
+
+  .tweet-month-nav-month::before {
+    display: none;
+  }
+}
