@@ -5,6 +5,7 @@ import (
 	"log"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/chenbin3625/open-Xdownload/internal/httpx"
@@ -21,6 +22,8 @@ const accountRequestInterval = 3 * time.Second
 type accountSlot struct {
 	sem  chan struct{}
 	next time.Time
+	// waiting 是当前在 acquire 里排队等槽的调用数，仅用于测试确定性地等待“已开始等槽”。
+	waiting atomic.Int32
 }
 
 type accountSlots struct {
@@ -75,6 +78,8 @@ func (s *accountSlots) acquire(ctx context.Context, id int64) (slot *accountSlot
 	if release = slot.tryAcquire(); release != nil {
 		return slot, release, false, nil
 	}
+	slot.waiting.Add(1)
+	defer slot.waiting.Add(-1)
 	select {
 	case slot.sem <- struct{}{}:
 		return slot, slot.releaseFunc(), true, nil

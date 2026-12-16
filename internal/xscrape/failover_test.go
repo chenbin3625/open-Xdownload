@@ -443,7 +443,16 @@ func TestNextAccountDoesNotSwallowTransientDBErrorAfterSlotWait(t *testing.T) {
 		}
 		done <- err
 	}()
-	time.Sleep(25 * time.Millisecond)
+	// 等 nextAccount 真正开始在槽上排队后再关库、释放槽；固定 sleep 在机器繁忙时
+	// 可能让 nextAccount 还没走到占槽，释放后直接拿到账号而不触发关库后的复查。
+	slot := h.engine.slots.slot(acc.ID)
+	deadline := time.Now().Add(5 * time.Second)
+	for slot.waiting.Load() == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("nextAccount did not wait on the account slot before the deadline")
+		}
+		time.Sleep(time.Millisecond)
+	}
 	// Close DB to simulate a transient DB error (not sql.ErrNoRows) while waiting on slot.
 	_ = h.store.Close()
 	release()
