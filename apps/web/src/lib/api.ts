@@ -547,6 +547,60 @@ export interface JobFiles {
   truncated?: boolean;
 }
 
+export type ArchiveRunStatus = "running" | "completed" | "partial" | "failed" | "unchanged" | "skipped" | "suspended";
+export type ArchiveRunShow = "all" | "zero" | "failed" | "no_first";
+
+export interface ArchiveUserFirst {
+  jobId: number;
+  tweets: number;
+  media: number;
+  existing: number;
+  completedAt: string;
+}
+
+export interface ArchiveUserRun {
+  jobId: number;
+  userId: string;
+  screenName: string;
+  name: string;
+  pipeline: "media" | "tweets";
+  incremental: boolean;
+  prior: boolean;
+  status: ArchiveRunStatus;
+  tweets: number;
+  media: number;
+  existing: number;
+  failed: number;
+  error?: string;
+  startedAt: string;
+  finishedAt?: string;
+  first?: ArchiveUserFirst;
+  jobKind?: JobKind;
+  jobSource?: string;
+}
+
+export interface ArchiveRunSummary {
+  users: number;
+  completed: number;
+  running: number;
+  failed: number;
+  skipped: number;
+  incremental: number;
+  firstDone: number;
+  firstZero: number;
+  tweets: number;
+  media: number;
+  existing: number;
+}
+
+export interface ArchiveRunPage {
+  items: ArchiveUserRun[];
+  page: number;
+  pageSize: number;
+  total: number;
+  summary: ArchiveRunSummary;
+}
+
 export interface LibraryDownloadsPage {
   items: DownloadRecord[];
   pagination: DashboardPagination;
@@ -851,6 +905,18 @@ export const getConfig = (signal?: AbortSignal) => api<AppConfig>("/api/config",
 
 export const getJobFiles = (id: number, signal?: AbortSignal) =>
   api<JobFiles>(`/api/jobs/${id}/files`, { signal, timeoutMs: LONG_TIMEOUT_MS });
+export const jobArchiveRunsQueryRoot = ["job-archive-runs"] as const;
+export const getJobArchiveRuns = (
+  id: number,
+  { page = 1, pageSize = 20, show = "all", search = "", signal }: { page?: number; pageSize?: number; show?: ArchiveRunShow; search?: string; signal?: AbortSignal } = {},
+) => {
+  const params = new URLSearchParams({ page: String(page), pageSize: String(pageSize) });
+  if (show !== "all") params.set("show", show);
+  if (search.trim()) params.set("q", search.trim());
+  return api<ArchiveRunPage>(`/api/jobs/${id}/archive-runs?${params}`, { signal });
+};
+export const getJobArchiveUserHistory = (id: number, userId: string, signal?: AbortSignal) =>
+  api<{ items: ArchiveUserRun[] }>(`/api/jobs/${id}/archive-runs/${encodeURIComponent(userId)}`, { signal });
 export const getLibraryDownloadsPage = (
   options: {
     page: number;

@@ -54,6 +54,7 @@ import {
   notifyError,
   writeClipboard,
 } from "../components/common/CommonUI";
+import { ArchiveRunsPanel, jobTracksArchiveRuns } from "../components/jobs/ArchiveRunsPanel";
 import {
   cancelableStatuses,
   isJobTerminal,
@@ -1608,7 +1609,9 @@ function ExpandedJobDetails({
     job.status === "failed" ||
     job.status === "completed_with_errors";
 
-  const [activeTab, setActiveTab] = useState<string>(hasJobError ? "overview" : "files");
+  const tracksRuns = jobTracksArchiveRuns(job);
+  // 有错误时先看错误；否则用户/关注归档默认展示逐用户采集情况，便于发现首次采集为 0 的用户。
+  const [activeTab, setActiveTab] = useState<string>(hasJobError ? "overview" : tracksRuns ? "users" : "files");
   const hasManualTabSelectionRef = useRef(false);
 
   const handleTabChange = useCallback((tab: string) => {
@@ -1617,13 +1620,13 @@ function ExpandedJobDetails({
   }, []);
 
   React.useEffect(() => {
-    if (hasManualTabSelectionRef.current) return;
+    if (hasManualTabSelectionRef.current || tracksRuns) return;
     if (downloads.length === 0 && failed.length > 0) {
       setActiveTab("errors");
     } else if (downloads.length > 0 && failed.length === 0 && !hasJobError) {
       setActiveTab("files");
     }
-  }, [downloads.length, failed.length, hasJobError]);
+  }, [downloads.length, failed.length, hasJobError, tracksRuns]);
 
   const renderDownloadsList = () => (
     <PaginatedList<DownloadRecord>
@@ -1817,6 +1820,7 @@ function ExpandedJobDetails({
         value={activeTab}
         onChange={handleTabChange}
         items={[
+          ...(tracksRuns ? [{ key: "users", label: t("目标用户"), children: <ArchiveRunsPanel job={job} /> }] : []),
           { key: "overview", label: t("概览"), children: <div className="space-y-3"><p className="text-xs text-fg-muted">{job.message || t("暂无状态说明")}</p>{hasJobError ? <JobErrorAlert job={job} /> : <Empty description={t("任务未报告错误")} />}</div> },
           { key: "files", label: <span className="flex items-center gap-1.5"><span>{t("文件列表")}</span><Tag tone="success" size="sm" className="tabular-nums">{downloads.length}</Tag></span>, children: renderFilesContent() },
           { key: "errors", label: <span className="flex items-center gap-1.5"><span className={failed.length || hasJobError ? "text-danger" : ""}>{t("错误与日志")}</span>{(failed.length > 0 || hasJobError) && <Tag tone="danger" size="sm" className="tabular-nums">{failed.length || 1}</Tag>}</span>, children: renderErrorsContent() },

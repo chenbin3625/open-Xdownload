@@ -337,7 +337,8 @@ func (s *Store) reader() *sqlx.DB {
 // v16: 媒体库去重（扫描/分组/哈希缓存表）。
 // v17: 数据库锁冲突独立退避计时、归档目标封禁记录与任务目标账户状态。
 // v18: 重复分组绑定实际清理任务，避免按扫描编号跨任务清理。
-const schemaVersion = 18
+// v19: archive_user_runs / archive_user_firsts（用户与关注归档的逐用户首次/增量采集记录）。
+const schemaVersion = 19
 
 // ErrSchemaTooNew 表示库由更新版本写入，当前二进制不认识。
 var ErrSchemaTooNew = errors.New("数据库结构版本高于当前程序")
@@ -840,6 +841,9 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
 		return err
 	}
 	if err := s.migrateAvatarCache(); err != nil {
+		return err
+	}
+	if err := s.migrateArchiveRuns(); err != nil {
 		return err
 	}
 	if err := s.runMigrationOnce("backfill_tweets_fts", s.backfillTweetsFTS); err != nil {
@@ -2642,6 +2646,7 @@ WHERE job_id = ? AND EXISTS (
 		`DELETE FROM job_storage WHERE job_id = ?`,
 		`DELETE FROM media_assets WHERE job_id = ?`,
 		`DELETE FROM asset_migration_progress WHERE job_id = ?`,
+		`DELETE FROM archive_user_runs WHERE job_id = ?`,
 	} {
 		if _, err := tx.ExecContext(ctx, stmt, id); err != nil {
 			return err

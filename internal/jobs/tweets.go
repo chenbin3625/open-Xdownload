@@ -55,6 +55,7 @@ func (m *Manager) archiveFullTimeline(ctx, saveCtx context.Context, job storage.
 	if err != nil {
 		return stats, err
 	}
+	stats.runPrior = state.LastID != ""
 	// Resume an unfinished unbounded scan, but never reuse an incremental stop boundary for backfill.
 	if job.Backfill && (state.Status == "completed" || state.LastID != "") {
 		state.LastID = ""
@@ -67,6 +68,7 @@ func (m *Manager) archiveFullTimeline(ctx, saveCtx context.Context, job storage.
 		stopID = state.LastID
 	}
 	incremental := stopID != ""
+	stats.runIncremental = incremental
 	// 过滤起始日期之前的推文不会入库：作为早停边界，省掉更早页面的请求。
 	stopID = archiveStopID(stopID, effectiveFilter(cfg, job))
 	state.Status = "running"
