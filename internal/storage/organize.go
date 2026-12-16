@@ -9,6 +9,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/jmoiron/sqlx"
 )
 
 // Tag 是归档推文和媒体的本地自定义标签。
@@ -416,16 +418,30 @@ const deleteChunkSize = 500
 
 // DeleteDownloads 删除指定的下载记录，并在 deleteFiles=true 时安全清理不再被其他记录引用的本地文件。
 func (s *Store) DeleteDownloads(ctx context.Context, ids []int64, deleteFiles bool) (DeleteResult, error) {
-	result := DeleteResult{}
 	if len(ids) == 0 {
-		return result, nil
+		return DeleteResult{}, nil
 	}
 	tx, err := s.db.BeginTxx(ctx, nil)
 	if err != nil {
-		return result, err
+		return DeleteResult{}, err
 	}
 	defer tx.Rollback()
+	result, safeToRemove, err := deleteDownloadsTx(ctx, tx, ids, deleteFiles)
+	if err != nil {
+		return result, err
+	}
+	if err := tx.Commit(); err != nil {
+		return result, err
+	}
+	s.invalidateLibraryDownloadsCache()
+	s.removeDeletedDownloadFiles(ctx, safeToRemove, &result)
+	return result, nil
+}
 
+// deleteDownloadsTx 在调用方事务内删除下载记录，返回提交后可安全删除的本地文件。
+// 文件必须等事务提交成功后再删：回滚时记录仍在，文件也必须还在。
+func deleteDownloadsTx(ctx context.Context, tx *sqlx.Tx, ids []int64, deleteFiles bool) (DeleteResult, []string, error) {
+	result := DeleteResult{}
 	pathSet := map[string]bool{}
 	var paths []string
 	for start := 0; start < len(ids); start += deleteChunkSize {
@@ -441,7 +457,7 @@ func (s *Store) DeleteDownloads(ctx context.Context, ids []int64, deleteFiles bo
 		if deleteFiles {
 			var chunkPaths []string
 			if err := tx.SelectContext(ctx, &chunkPaths, `SELECT DISTINCT file_path FROM downloads WHERE id IN (`+ph+`) AND file_path <> ''`, idArgs...); err != nil {
-				return result, err
+				return result, nil, err
 			}
 			for _, p := range chunkPaths {
 				if !pathSet[p] {
@@ -451,17 +467,17 @@ func (s *Store) DeleteDownloads(ctx context.Context, ids []int64, deleteFiles bo
 			}
 		}
 		if _, err := tx.ExecContext(ctx, `DELETE FROM download_assets WHERE download_id IN (`+ph+`)`, idArgs...); err != nil {
-			return result, err
+			return result, nil, err
 		}
 		if _, err := tx.ExecContext(ctx, `DELETE FROM download_tags WHERE download_id IN (`+ph+`)`, idArgs...); err != nil {
-			return result, err
+			return result, nil, err
 		}
 		if _, err := tx.ExecContext(ctx, `DELETE FROM collection_items WHERE item_type = 'download' AND item_id IN (`+ph+`)`, strArgs...); err != nil {
-			return result, err
+			return result, nil, err
 		}
 		res, err := tx.ExecContext(ctx, `DELETE FROM downloads WHERE id IN (`+ph+`)`, idArgs...)
 		if err != nil {
-			return result, err
+			return result, nil, err
 		}
 		if n, err := res.RowsAffected(); err == nil {
 			result.DeletedRecords += int(n)
@@ -480,13 +496,28 @@ func (s *Store) DeleteDownloads(ctx context.Context, ids []int64, deleteFiles bo
 			}
 			var refPaths []string
 			if err := tx.SelectContext(ctx, &refPaths, `SELECT file_path FROM downloads WHERE file_path IN (`+sqlPlaceholders(len(chunk))+`) GROUP BY file_path`, pArgs...); err != nil {
-				return result, err
+				return result, nil, err
 			}
 			for _, rp := range refPaths {
 				stillReferenced[rp] = true
 			}
 		}
+		// 历史迁移或跨记录复用后，其他记录可能只通过 download_assets 关联到同一本地文件，
+		// file_path 指向别处；这类共享文件同样不能删。
+		documents, err := loadStorageDocumentsWith(ctx, tx)
+		if err != nil {
+			return result, nil, err
+		}
 		for _, p := range paths {
+			if !stillReferenced[p] {
+				linked, err := assetPathReferencedWith(ctx, tx, documents, p, true)
+				if err != nil {
+					return result, nil, err
+				}
+				if linked {
+					stillReferenced[p] = true
+				}
+			}
 			if !stillReferenced[p] {
 				safeToRemove = append(safeToRemove, p)
 			} else {
@@ -494,24 +525,24 @@ func (s *Store) DeleteDownloads(ctx context.Context, ids []int64, deleteFiles bo
 			}
 		}
 	}
-	if err := tx.Commit(); err != nil {
-		return result, err
-	}
-	s.invalidateLibraryDownloadsCache()
+	return result, safeToRemove, nil
+}
 
-	if deleteFiles && len(safeToRemove) > 0 {
-		roots, _ := s.DownloadRoots(ctx)
-		for _, p := range safeToRemove {
-			if removeFileWithinRoots(p, roots) {
-				result.DeletedFiles++
-				// 同步清理伴随 JSON sidecar（如果存在）
-				_ = removeFileWithinRoots(p+".json", roots)
-			} else {
-				result.SkippedFiles++
-			}
+// removeDeletedDownloadFiles 删除已提交事务确认无人引用的本地文件及其 JSON sidecar。
+func (s *Store) removeDeletedDownloadFiles(ctx context.Context, paths []string, result *DeleteResult) {
+	if len(paths) == 0 {
+		return
+	}
+	roots, _ := s.DownloadRoots(ctx)
+	for _, p := range paths {
+		if removeFileWithinRoots(p, roots) {
+			result.DeletedFiles++
+			// 同步清理伴随 JSON sidecar（如果存在）
+			_ = removeFileWithinRoots(p+".json", roots)
+		} else {
+			result.SkippedFiles++
 		}
 	}
-	return result, nil
 }
 
 // DeleteTweets 删除归档推文及其关联索引；当 deleteFiles=true 时同时删除其关联的下载记录和无共享引用的本地文件。
@@ -530,6 +561,14 @@ func (s *Store) DeleteTweets(ctx context.Context, tweetIDs []string, deleteFiles
 		return result, nil
 	}
 
+	// 下载记录与推文在同一事务中删除，文件等提交成功后再清理：任一步失败都整体回滚，
+	// 不会出现推文还在、媒体记录和文件却已删除的半完成状态。
+	tx, err := s.db.BeginTxx(ctx, nil)
+	if err != nil {
+		return result, err
+	}
+	defer tx.Rollback()
+	var safeToRemove []string
 	if deleteFiles {
 		var downloadIDs []int64
 		for start := 0; start < len(clean); start += deleteChunkSize {
@@ -540,26 +579,21 @@ func (s *Store) DeleteTweets(ctx context.Context, tweetIDs []string, deleteFiles
 			}
 			ph := sqlPlaceholders(len(chunk))
 			var chunkDownloadIDs []int64
-			if err := s.reader().SelectContext(ctx, &chunkDownloadIDs, `SELECT id FROM downloads WHERE tweet_id IN (`+ph+`) AND tweet_id <> ''`, args...); err != nil {
+			if err := tx.SelectContext(ctx, &chunkDownloadIDs, `SELECT id FROM downloads WHERE tweet_id IN (`+ph+`) AND tweet_id <> ''`, args...); err != nil {
 				return result, err
 			}
 			downloadIDs = append(downloadIDs, chunkDownloadIDs...)
 		}
 		if len(downloadIDs) > 0 {
-			dlRes, err := s.DeleteDownloads(ctx, downloadIDs, true)
+			dlRes, paths, err := deleteDownloadsTx(ctx, tx, downloadIDs, true)
 			if err != nil {
 				return result, err
 			}
-			result.DeletedFiles += dlRes.DeletedFiles
 			result.SkippedFiles += dlRes.SkippedFiles
+			safeToRemove = paths
 		}
 	}
 
-	tx, err := s.db.BeginTxx(ctx, nil)
-	if err != nil {
-		return result, err
-	}
-	defer tx.Rollback()
 	for start := 0; start < len(clean); start += deleteChunkSize {
 		chunk := clean[start:min(start+deleteChunkSize, len(clean))]
 		args := make([]any, len(chunk))
@@ -604,6 +638,7 @@ func (s *Store) DeleteTweets(ctx context.Context, tweetIDs []string, deleteFiles
 	}
 	s.invalidateTweetAuthorsCache()
 	s.invalidateLibraryDownloadsCache()
+	s.removeDeletedDownloadFiles(ctx, safeToRemove, &result)
 	return result, nil
 }
 

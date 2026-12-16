@@ -908,12 +908,40 @@ type LocalAsset struct {
 }
 
 func (s *Store) LocalAssets(ctx context.Context) ([]LocalAsset, error) {
+	result, _, err := resolveAssetsWith(ctx, s.reader(), `SELECT * FROM assets ORDER BY created_at,id`)
+	return result, err
+}
+
+// resolveAssetsWith 按 query 选出资产行并解析到本地路径。S3 目标或找不到对应策略/目标
+// 版本的资产无法在本地校验，放进 unresolved 由调用方按保守策略处理。
+func resolveAssetsWith(ctx context.Context, q sqlxContextSelector, query string, args ...any) ([]LocalAsset, map[string]struct{}, error) {
+	documents, err := loadStorageDocumentsWith(ctx, q)
+	if err != nil {
+		return nil, nil, err
+	}
+	assets := []Asset{}
+	if err := q.SelectContext(ctx, &assets, query, args...); err != nil {
+		return nil, nil, err
+	}
+	result := make([]LocalAsset, 0, len(assets))
+	unresolved := map[string]struct{}{}
+	for _, asset := range assets {
+		if path, ok := localAssetPath(documents, asset); ok {
+			result = append(result, LocalAsset{Asset: asset, Path: path})
+		} else {
+			unresolved[asset.ID] = struct{}{}
+		}
+	}
+	return result, unresolved, nil
+}
+
+func loadStorageDocumentsWith(ctx context.Context, q sqlxContextSelector) (map[int64]config.StorageDocument, error) {
 	type versionRow struct {
 		Version  int64  `db:"version"`
 		Document string `db:"document"`
 	}
 	rows := []versionRow{}
-	if err := s.reader().SelectContext(ctx, &rows, `SELECT version,document FROM storage_versions ORDER BY version`); err != nil {
+	if err := q.SelectContext(ctx, &rows, `SELECT version,document FROM storage_versions ORDER BY version`); err != nil {
 		return nil, err
 	}
 	documents := make(map[int64]config.StorageDocument, len(rows))
@@ -925,28 +953,21 @@ func (s *Store) LocalAssets(ctx context.Context) ([]LocalAsset, error) {
 		document.Version = row.Version
 		documents[row.Version] = document
 	}
-	assets := []Asset{}
-	if err := s.reader().SelectContext(ctx, &assets, `SELECT * FROM assets ORDER BY created_at,id`); err != nil {
-		return nil, err
-	}
-	result := make([]LocalAsset, 0, len(assets))
-	for _, asset := range assets {
-		document, ok := documents[asset.PolicyVersion]
-		if !ok {
+	return documents, nil
+}
+
+// localAssetPath 把资产解析到所属策略版本里本地/NAS 目标下的文件路径。
+func localAssetPath(documents map[int64]config.StorageDocument, asset Asset) (string, bool) {
+	for _, target := range documents[asset.PolicyVersion].Targets {
+		if target.ID != asset.TargetID || target.Version != asset.TargetVersion {
 			continue
 		}
-		for _, target := range document.Targets {
-			if target.ID != asset.TargetID || target.Version != asset.TargetVersion {
-				continue
-			}
-			if target.Type == "s3" || strings.TrimSpace(target.Root) == "" {
-				continue
-			}
-			result = append(result, LocalAsset{Asset: asset, Path: filepath.Join(target.Root, filepath.FromSlash(asset.Key))})
-			break
+		if target.Type == "s3" || strings.TrimSpace(target.Root) == "" {
+			return "", false
 		}
+		return filepath.Join(target.Root, filepath.FromSlash(asset.Key)), true
 	}
-	return result, nil
+	return "", false
 }
 
 // AllStorageTargetRoots 返回所有策略版本中的本地/NAS 目标根目录，用于扫描历史资产。
