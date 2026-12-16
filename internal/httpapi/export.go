@@ -3,17 +3,20 @@ package httpapi
 import (
 	"archive/zip"
 	"bufio"
+	"context"
 	"encoding/json"
 	"fmt"
 	"html"
 	"io"
 	"net/http"
 	"os"
+	"path"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/chenbin3625/open-Xdownload/internal/config"
 	"github.com/chenbin3625/open-Xdownload/internal/storage"
 )
 
@@ -80,68 +83,124 @@ func (s *Server) exportMediaZIP(w http.ResponseWriter, r *http.Request) {
 		roots = append([]string{cfg.DownloadDir}, roots...)
 	}
 
-	filename := fmt.Sprintf("open-xdownload-media-%s.zip", time.Now().UTC().Format("2006-01-02"))
-	w.Header().Set("Content-Type", "application/zip")
-	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, filename))
-	zw := zip.NewWriter(w)
-	defer zw.Close()
+	ids := make([]int64, len(records))
+	for i := range records {
+		ids[i] = records[i].ID
+	}
+	assetsByID, err := s.store.DownloadAssetsBatch(r.Context(), ids)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
 
+	// 响应头延迟到第一个条目成功打开后再写：全部条目都取不到时返回 404，
+	// 而不是一个零条目的 200 压缩包。
+	var zw *zip.Writer
+	defer func() {
+		if zw != nil {
+			_ = zw.Close()
+		}
+	}()
 	usedNames := map[string]int{}
 	var totalWritten int64
 	for _, rec := range records {
 		if totalWritten >= maxExportZIPBytes {
 			break
 		}
-		resolved, ok := resolvePathWithinRoots(rec.FilePath, roots)
+		entry, ok := s.openExportEntry(r.Context(), rec, assetsByID[rec.ID], roots)
 		if !ok {
 			continue
 		}
-		f, err := os.Open(resolved)
-		if err != nil {
-			continue
-		}
-		info, err := f.Stat()
-		if err != nil || info.IsDir() {
-			_ = f.Close()
-			continue
-		}
-		if totalWritten+info.Size() > maxExportZIPBytes && totalWritten > 0 {
-			_ = f.Close()
+		if totalWritten+entry.size > maxExportZIPBytes && totalWritten > 0 {
+			_ = entry.file.Close()
 			break
 		}
-		base := filepath.Base(resolved)
+		if zw == nil {
+			filename := fmt.Sprintf("open-xdownload-media-%s.zip", time.Now().UTC().Format("2006-01-02"))
+			w.Header().Set("Content-Type", "application/zip")
+			w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, filename))
+			zw = zip.NewWriter(w)
+		}
+		base := entry.name
 		if rec.UserScreenName != "" {
 			base = rec.UserScreenName + "/" + base
 		}
-		entryName := uniqueZIPEntryName(base, usedNames)
-		hdr, err := zip.FileInfoHeader(info)
-		if err != nil {
-			_ = f.Close()
-			continue
+		hdr := &zip.FileHeader{
+			Name:     uniqueZIPEntryName(base, usedNames),
+			Method:   zip.Store, // 图片/视频已压缩，Store 零 CPU 开销且更快
+			Modified: entry.modified,
 		}
-		hdr.Name = entryName
-		hdr.Method = zip.Store // 图片/视频已压缩，Store 零 CPU 开销且更快
+		hdr.SetMode(0o644)
 		entryWriter, err := zw.CreateHeader(hdr)
 		if err != nil {
-			_ = f.Close()
+			_ = entry.file.Close()
 			continue
 		}
-		n, _ := io.Copy(entryWriter, f)
+		n, _ := io.Copy(entryWriter, entry.file)
 		totalWritten += n
-		_ = f.Close()
+		_ = entry.file.Close()
+	}
+	if zw == nil {
+		writeError(w, http.StatusNotFound, storage.ErrNotFound("所选媒体文件均不可读取", nil))
 	}
 }
 
+type exportEntry struct {
+	file     io.ReadCloser
+	name     string
+	size     int64
+	modified time.Time
+}
+
+// openExportEntry 与单文件下载接口一致：优先读取记录关联的版本化资产
+// （本地/NAS/S3），资产不可用时再回退到 downloads.file_path 旧路径。
+func (s *Server) openExportEntry(ctx context.Context, rec storage.DownloadRecord, assets map[config.AssetKind]string, roots []string) (exportEntry, bool) {
+	for _, kind := range []config.AssetKind{config.AssetImage, config.AssetVideo} {
+		assetID := assets[kind]
+		if assetID == "" {
+			continue
+		}
+		a, file, _, err := s.openAssetByID(ctx, assetID)
+		if err != nil {
+			continue
+		}
+		return exportEntry{file: file, name: path.Base(a.Key), size: a.Size, modified: a.CreatedAt}, true
+	}
+	resolved, ok := resolvePathWithinRoots(rec.FilePath, roots)
+	if !ok {
+		return exportEntry{}, false
+	}
+	f, err := os.Open(resolved)
+	if err != nil {
+		return exportEntry{}, false
+	}
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		_ = f.Close()
+		return exportEntry{}, false
+	}
+	return exportEntry{file: f, name: filepath.Base(resolved), size: info.Size(), modified: info.ModTime()}, true
+}
+
+// uniqueZIPEntryName 返回未被占用的条目名并登记（大小写不敏感）。
+// used 的键是已占用的名字，值是该原始名下一次尝试的后缀序号。
 func uniqueZIPEntryName(name string, used map[string]int) string {
 	lower := strings.ToLower(name)
-	count := used[lower]
-	used[lower] = count + 1
-	if count == 0 {
+	if _, taken := used[lower]; !taken {
+		used[lower] = 1
 		return name
 	}
 	ext := filepath.Ext(name)
 	stem := strings.TrimSuffix(name, ext)
-	return fmt.Sprintf("%s_%d%s", stem, count, ext)
+	for n := max(used[lower], 1); ; n++ {
+		candidate := fmt.Sprintf("%s_%d%s", stem, n, ext)
+		key := strings.ToLower(candidate)
+		if _, taken := used[key]; !taken {
+			used[lower] = n + 1
+			used[key] = 1
+			return candidate
+		}
+	}
 }
 
 func resolvePathWithinRoots(target string, roots []string) (string, bool) {

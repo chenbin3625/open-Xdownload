@@ -157,14 +157,11 @@ func (m *Manager) migrateDownloadAsset(ctx, saveCtx context.Context, job storage
 		if findErr != nil || existing == nil || existing.PolicyVersion != document.Version {
 			return false, findErr
 		}
-		file, _, openErr := filestore.OpenAsset(ctx, destTarget, existing.Key)
-		if openErr != nil {
-			if isAssetNotExistError(openErr) {
-				return false, nil
-			}
-			return false, openErr
+		// 只按数据库里的历史哈希匹配不够：目标对象可能已被替换或损坏，
+		// 必须校验实际大小与内容，校验不通过时走重新写入流程。
+		if ok, verifyErr := verifyStoredAsset(ctx, destTarget, *existing); verifyErr != nil || !ok {
+			return false, verifyErr
 		}
-		file.Close()
 		if err := m.store.LinkDownloadAsset(saveCtx, record.ID, kind, existing.ID); err != nil {
 			return false, err
 		}
