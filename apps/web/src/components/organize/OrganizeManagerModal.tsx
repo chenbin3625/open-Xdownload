@@ -19,6 +19,7 @@ import { Tag } from "../semi/data";
 import { Modal, Popconfirm } from "../semi/overlays";
 import { toast } from "../semi/toast";
 import { safeCollectionList, safeTagList } from "./organizeUtils";
+import "../../styles/organize.css";
 
 export { safeCollectionList, safeTagList };
 
@@ -118,9 +119,9 @@ export function OrganizeManagerModal({
               </span>
             ),
             children: (
-              <div className="space-y-4 pt-2">
-                <div className="flex flex-wrap items-end gap-2">
-                  <Field label={t("新标签名称")} className="min-w-0 flex-1">
+              <div className="organize-panel space-y-4 pt-2">
+                <div className="organize-form-row flex flex-wrap items-end gap-2">
+                  <Field label={t("新标签名称")} className="organize-form-field min-w-0 flex-1">
                     <Input
                       value={tagName}
                       onChange={(e) => setTagName(e.target.value)}
@@ -128,7 +129,7 @@ export function OrganizeManagerModal({
                       onPressEnter={() => { if (tagName.trim() && !addTag.isPending) addTag.mutate(); }}
                     />
                   </Field>
-                  <Field label={t("颜色")}>
+                  <Field label={t("颜色")} className="organize-color-field">
                     <Select
                       ariaLabel={t("标签颜色")}
                       value={tagColor}
@@ -137,6 +138,7 @@ export function OrganizeManagerModal({
                     />
                   </Field>
                   <Button
+                    className="organize-submit"
                     theme="solid"
                     icon={<Plus className="size-4" />}
                     disabled={!tagName.trim() || addTag.isPending}
@@ -148,11 +150,11 @@ export function OrganizeManagerModal({
                 </div>
 
                 {tags.length === 0 ? (
-                  <p className="py-6 text-center text-xs text-fg-muted">{t("暂无自定义标签")}</p>
+                  <p className="organize-empty py-6 text-center text-xs text-fg-muted">{t("暂无自定义标签")}</p>
                 ) : (
-                  <div className="divide-y divide-line rounded-card border border-line">
+                  <div className="organize-list divide-y divide-line rounded-card border border-line">
                     {tags.map((item) => (
-                      <div key={item.id} className="flex items-center justify-between gap-2 px-3 py-2">
+                      <div key={item.id} className="organize-list-row flex items-center justify-between gap-2 px-3 py-2">
                         <Tag>{item.name}</Tag>
                         <Popconfirm
                           title={t("删除标签")}
@@ -184,8 +186,8 @@ export function OrganizeManagerModal({
               </span>
             ),
             children: (
-              <div className="space-y-4 pt-2">
-                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+              <div className="organize-panel space-y-4 pt-2">
+                <div className="organize-form-grid grid grid-cols-1 gap-2 sm:grid-cols-2">
                   <Field label={t("新合集名称")}>
                     <Input
                       value={colName}
@@ -201,8 +203,9 @@ export function OrganizeManagerModal({
                     />
                   </Field>
                 </div>
-                <div className="flex justify-end">
+                <div className="organize-form-actions flex justify-end">
                   <Button
+                    className="organize-submit"
                     theme="solid"
                     icon={<Plus className="size-4" />}
                     disabled={!colName.trim() || addCollection.isPending}
@@ -214,14 +217,14 @@ export function OrganizeManagerModal({
                 </div>
 
                 {collections.length === 0 ? (
-                  <p className="py-6 text-center text-xs text-fg-muted">{t("暂无自定义合集")}</p>
+                  <p className="organize-empty py-6 text-center text-xs text-fg-muted">{t("暂无自定义合集")}</p>
                 ) : (
-                  <div className="divide-y divide-line rounded-card border border-line">
+                  <div className="organize-list divide-y divide-line rounded-card border border-line">
                     {collections.map((col) => (
-                      <div key={col.id} className="flex items-center justify-between gap-2 px-3 py-2.5">
-                        <div className="min-w-0">
-                          <div className="truncate text-sm font-semibold text-fg">{col.name}</div>
-                          <div className="text-xs text-fg-muted">
+                      <div key={col.id} className="organize-list-row flex items-center justify-between gap-2 px-3 py-2.5">
+                        <div className="organize-list-main min-w-0">
+                          <div className="organize-list-title truncate text-sm font-semibold text-fg">{col.name}</div>
+                          <div className="organize-list-desc text-xs text-fg-muted">
                             {col.description ? `${col.description} · ` : ""}
                             {t("{{value0}} 条推文 · {{value1}} 个媒体", { value0: col.tweetCount, value1: col.downloadCount })}
                           </div>

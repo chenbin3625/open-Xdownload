@@ -246,7 +246,6 @@ const GalleryCard = React.memo(function GalleryCard({
     <Card
       shadows="hover"
       className="gallery-card group min-w-0"
-      bodyStyle={{ padding: 12 }}
       cover={
         <div className="gallery-card-cover relative flex items-center justify-center overflow-hidden bg-surface-muted border-b border-line">
           {isVideo ? (
@@ -254,17 +253,17 @@ const GalleryCard = React.memo(function GalleryCard({
           ) : isPreviewableImage ? (
             <div className="relative h-full w-full overflow-hidden">
               {imageFailed ? (
-                <div className="flex h-full flex-col items-center justify-center gap-1.5 text-fg-subtle">
+                <div className="gallery-card-fallback flex h-full flex-col items-center justify-center gap-1.5 text-fg-subtle">
                   <ImageIcon className="size-8" />
                   <span className="text-xs">{t("预览不可用")}</span>
-                  <button type="button" className="text-xs text-brand-600 hover:underline" onClick={() => { setImageFailed(false); setImageIndex(0); }}>
+                  <button type="button" className="gallery-card-retry text-xs text-brand-600 hover:underline" onClick={() => { setImageFailed(false); setImageIndex(0); }}>
                     {t("重试预览")}
                   </button>
                 </div>
               ) : (
                 <button
                   type="button"
-                  className="group/img relative block h-full w-full cursor-pointer border-0 bg-transparent p-0 overflow-hidden"
+                  className="group/img gallery-card-open relative block h-full w-full cursor-pointer border-0 bg-transparent p-0 overflow-hidden"
                   onClick={() => onOpen(entryKey(item))}
                   aria-label={t("查看图片 {{value0}}", { value0: fileName })}
                 >
@@ -288,24 +287,24 @@ const GalleryCard = React.memo(function GalleryCard({
               )}
             </div>
           ) : (
-            <div className="flex flex-col items-center gap-1 text-fg-subtle">
+            <div className="gallery-card-fallback gallery-card-file flex flex-col items-center gap-1 text-fg-subtle">
               <Film className="size-8" />
               <span className="text-xs font-medium">{ext} {t(" 文件")}</span>
             </div>
           )}
 
-          <span className="pointer-events-none absolute top-2 right-2 z-20 rounded-sm bg-black/70 px-1.5 py-0.5 text-xs text-white tabular-nums">
+          <span className="gallery-card-badge">
             {ext} · {formatBytes(item.bytes)}
           </span>
         </div>
       }
     >
       <div className="gallery-card-body">
-        <div className="truncate text-sm font-semibold text-fg" title={fileName}>
+        <div className="gallery-card-title truncate text-sm font-semibold text-fg" title={fileName}>
           {fileName}
         </div>
 
-        <div className="flex items-center gap-1 truncate text-xs text-fg-muted">
+        <div className="gallery-card-user flex items-center gap-1 truncate text-xs text-fg-muted">
           {(item.userName || !item.userScreenName) && (
             <span className="min-w-0 truncate">{item.userName || t("未识别用户")}</span>
           )}
@@ -315,7 +314,7 @@ const GalleryCard = React.memo(function GalleryCard({
         </div>
 
         {item.tags && item.tags.length > 0 && (
-          <div className="mt-1 flex flex-wrap gap-1">
+          <div className="gallery-card-tags mt-1 flex flex-wrap gap-1">
             {item.tags.map((tg) => (
               <Tag key={tg.id} size="sm">{tg.name}</Tag>
             ))}
@@ -414,11 +413,11 @@ const UserCard = React.memo(function UserCard({
   const [avatarIdx, setAvatarIdx] = useState(0);
   useEffect(() => { setAvatarIdx(0); }, [summary.screenName, summary.avatarUrl]);
   return (
-    <Card shadows="hover" className="gallery-card min-w-0" bodyStyle={{ padding: 12 }}>
+    <Card shadows="hover" className="gallery-card gallery-user-card min-w-0">
       <button
         type="button"
         onClick={() => onOpen(summary.screenName)}
-        className="flex w-full cursor-pointer items-center gap-3 border-0 bg-transparent p-0 text-left"
+        className="gallery-user-card-trigger flex w-full cursor-pointer items-center gap-3 border-0 bg-transparent p-0 text-left"
         aria-label={t("查看 @{{value0}} 的媒体", { value0: summary.screenName })}
       >
         {avatarIdx < avatarCandidates.length ? (
@@ -429,19 +428,19 @@ const UserCard = React.memo(function UserCard({
             decoding="async"
             referrerPolicy={avatarCandidates[avatarIdx].remote ? "no-referrer" : undefined}
             onError={() => setAvatarIdx((i) => i + 1)}
-            className="size-12 shrink-0 rounded-full border border-line object-cover"
+            className="gallery-user-card-avatar size-12 shrink-0 rounded-full border border-line object-cover"
           />
         ) : (
-          <span className="flex size-12 shrink-0 items-center justify-center rounded-full border border-line bg-surface-muted text-base font-semibold text-fg-muted">
+          <span className="gallery-user-card-avatar flex size-12 shrink-0 items-center justify-center rounded-full border border-line bg-surface-muted text-base font-semibold text-fg-muted">
             {initial || <Users className="size-5" />}
           </span>
         )}
         <span className="min-w-0 flex-1">
-          <span className="block truncate text-sm font-semibold text-fg">{summary.displayName || summary.screenName}</span>
+          <span className="gallery-user-card-name block truncate text-sm font-semibold text-fg">{summary.displayName || summary.screenName}</span>
           <span className="block truncate text-xs text-fg-muted">@{summary.screenName}</span>
         </span>
       </button>
-      <div className="gallery-card-meta mt-3">
+      <div className="gallery-card-meta gallery-user-card-meta mt-3">
         <span>{t("{{value0}} 个媒体 · {{value1}}", { value0: summary.mediaCount, value1: formatBytes(summary.totalBytes) })}</span>
         <time>{formatDateTime(summary.latestAt)}</time>
       </div>
@@ -1002,12 +1001,13 @@ export function GalleryPage({ filter: controlledFilter, onFilterChange }: Galler
 
   return (
     <div className="workspace-page gallery-page">
-      <div className="page-heading">
+      <div className="page-heading gallery-heading">
         <h1 className="page-title">{t("媒体归档库")}</h1>
-        <div className="page-actions">
+        <div className="page-actions gallery-heading-actions">
           <RadioGroup
             type="button"
             buttonSize="middle"
+            className="gallery-scope-switch"
             aria-label={t("浏览方式")}
             value={viewMode}
             onChange={(event) => setViewMode(String(event.target.value) as "media" | "users")}
@@ -1019,45 +1019,48 @@ export function GalleryPage({ filter: controlledFilter, onFilterChange }: Galler
           {viewMode === "media" && <>
             <Button type="tertiary" icon={<FolderPlus size={16} />} onClick={() => { setOrganizeLoaded(true); setOrganizeOpen(true); }}>{t("标签与合集")}</Button>
             <Button type="tertiary" icon={<ScanSearch size={16} />} onClick={() => setDuplicatesOpen(true)}>{t("重复媒体")}</Button>
-            <RadioGroup type="button" buttonSize="middle" aria-label={t("媒体视图")} value={view} onChange={event => setView(event.target.value as typeof view)} options={[{ value: "grid", label: <span title={t("网格视图")} aria-label={t("网格视图")}><LayoutGrid size={16} /></span> }, { value: "masonry", label: <span title={t("瀑布流视图")} aria-label={t("瀑布流视图")}><Columns3 size={16} /></span> }, { value: "timeline", label: <span title={t("时间线视图")} aria-label={t("时间线视图")}><Rows3 size={16} /></span> }, { value: "list", label: <span title={t("列表视图")} aria-label={t("列表视图")}><List size={16} /></span> }]} />
-            {(view === "grid" || view === "masonry") && <><label id="gallery-density-label" className="sr-only">{t("缩略图大小")}</label><Select value={density} aria-labelledby="gallery-density-label" onChange={value => setDensity(String(value))} optionList={[{ value: "standard", label: t("标准缩略图") }, { value: "compact", label: t("紧凑缩略图") }]} /><label id="gallery-fit-label" className="sr-only">{t("缩略图显示方式")}</label><Select value={thumbnailFit} aria-labelledby="gallery-fit-label" onChange={value => setThumbnailFit(value as "contain" | "cover")} optionList={[{ value: "contain", label: t("完整显示") }, { value: "cover", label: t("填充裁剪") }]} /></>}
+            <RadioGroup type="button" buttonSize="middle" className="gallery-view-switch" aria-label={t("媒体视图")} value={view} onChange={event => setView(event.target.value as typeof view)} options={[{ value: "grid", label: <span title={t("网格视图")} aria-label={t("网格视图")}><LayoutGrid size={16} /></span> }, { value: "masonry", label: <span title={t("瀑布流视图")} aria-label={t("瀑布流视图")}><Columns3 size={16} /></span> }, { value: "timeline", label: <span title={t("时间线视图")} aria-label={t("时间线视图")}><Rows3 size={16} /></span> }, { value: "list", label: <span title={t("列表视图")} aria-label={t("列表视图")}><List size={16} /></span> }]} />
+            {(view === "grid" || view === "masonry") && <><label id="gallery-density-label" className="sr-only">{t("缩略图大小")}</label><Select className="gallery-density-select" value={density} aria-labelledby="gallery-density-label" onChange={value => setDensity(String(value))} optionList={[{ value: "standard", label: t("标准缩略图") }, { value: "compact", label: t("紧凑缩略图") }]} /><label id="gallery-fit-label" className="sr-only">{t("缩略图显示方式")}</label><Select className="gallery-fit-select" value={thumbnailFit} aria-labelledby="gallery-fit-label" onChange={value => setThumbnailFit(value as "contain" | "cover")} optionList={[{ value: "contain", label: t("完整显示") }, { value: "cover", label: t("填充裁剪") }]} /></>}
           </>}
         </div>
       </div>
       <div className="gallery-workspace">
         <aside className="gallery-user-nav" aria-label={t("媒体库用户导航")}>
           <div className="gallery-user-nav-heading">
-            <span className="text-sm font-semibold text-fg">{t("按用户浏览")}</span>
-            <span className="text-xs text-fg-muted">{userNavOptions.length}</span>
+            <span className="gallery-user-nav-title text-sm font-semibold text-fg">{t("按用户浏览")}</span>
+            <span className="gallery-user-nav-count text-xs text-fg-muted">{userNavOptions.length}</span>
           </div>
-          <Button
-            type={filter.user === "all" ? "primary" : "tertiary"}
-            theme={filter.user === "all" ? "light" : "borderless"}
-            className="gallery-user-nav-item"
-            onClick={() => openUserMedia("all")}
-          >
-            {t("全部用户")}
-          </Button>
-          <div className="gallery-user-nav-list">
-            {userNavOptions.slice(0, userLimit).map((option) => {
-              const screenName = option.value;
-              const label = option.label.replace(/\s*\(@[^)]*\)$/, "");
-              return (
-                <Button
-                  key={option.value}
-                  type={filter.user.toLowerCase() === screenName.toLowerCase() ? "primary" : "tertiary"}
-                  theme={filter.user.toLowerCase() === screenName.toLowerCase() ? "light" : "borderless"}
-                  className="gallery-user-nav-item"
-                  onClick={() => openUserMedia(screenName)}
-                  title={option.label}
-                >
-                  <span className="truncate">{label || `@${screenName}`}</span>
-                </Button>
-              );
-            })}
+          <div className="gallery-user-nav-scroll">
+            <Button
+              type={filter.user === "all" ? "primary" : "tertiary"}
+              theme={filter.user === "all" ? "light" : "borderless"}
+              className={`gallery-user-nav-item gallery-user-nav-all${filter.user === "all" ? " gallery-user-nav-item-active" : ""}`}
+              onClick={() => openUserMedia("all")}
+            >
+              {t("全部用户")}
+            </Button>
+            <div className="gallery-user-nav-list">
+              {userNavOptions.slice(0, userLimit).map((option) => {
+                const screenName = option.value;
+                const label = option.label.replace(/\s*\(@[^)]*\)$/, "");
+                const active = filter.user.toLowerCase() === screenName.toLowerCase();
+                return (
+                  <Button
+                    key={option.value}
+                    type={active ? "primary" : "tertiary"}
+                    theme={active ? "light" : "borderless"}
+                    className={`gallery-user-nav-item${active ? " gallery-user-nav-item-active" : ""}`}
+                    onClick={() => openUserMedia(screenName)}
+                    title={option.label}
+                  >
+                    <span className="truncate">{label || `@${screenName}`}</span>
+                  </Button>
+                );
+              })}
+            </div>
           </div>
-          {userNavOptions.length > userLimit && <Button onClick={() => setUserLimit(limit => limit + 100)}>{t("更多用户")}</Button>}
-          <Button type="tertiary" className="gallery-user-nav-more" onClick={() => setViewMode("users")}>
+          {userNavOptions.length > userLimit && <Button type="tertiary" theme="borderless" className="gallery-user-nav-more" onClick={() => setUserLimit(limit => limit + 100)}>{t("更多用户")}</Button>}
+          <Button type="tertiary" className="gallery-user-nav-more gallery-user-nav-accounts" onClick={() => setViewMode("users")}>
             {t("查看账号卡片")}
           </Button>
         </aside>
@@ -1234,8 +1237,8 @@ export function GalleryPage({ filter: controlledFilter, onFilterChange }: Galler
       </div>}
       <div className={`gallery-result-bar${selectedEntries.length > 0 ? " gallery-result-bar-active" : ""}`}>
         <Checkbox checked={Boolean(visibleEntries.length) && selectedEntries.length === visibleEntries.length} indeterminate={selectedEntries.length > 0 && selectedEntries.length < visibleEntries.length} disabled={selectionDisabled || !visibleEntries.length} onChange={event => setSelected(event.target.checked ? new Set(visibleEntries.map(({ item }) => entryKey(item))) : new Set())}>{t("选择本页")}</Checkbox>
-        <span className="text-xs text-fg-muted" aria-live="polite">{rangeError ? `${t("筛选结果")} —` : libraryQuery.isPlaceholderData && libraryQuery.isFetching ? t("正在应用筛选...") : `${t("筛选结果")} ${totalEntries} ${t("项")}`}</span>
-        {selectedEntries.length > 0 && <div className="gallery-batch-actions"><span className="text-xs">{t("已选")} {selectedEntries.length}</span><Button size="small" type="tertiary" icon={<Copy size={14} />} disabled={selectionDisabled} onClick={() => void copyToClipboard(selectedEntries.map(({ item }) => item.filePath).join("\n"), t("所选文件路径"))}>{t("复制路径")}</Button><Button size="small" type="tertiary" icon={<Download size={14} />} disabled={selectionDisabled} onClick={downloadSelected}>{t("批量下载")}</Button><Button size="small" type="tertiary" icon={<Archive size={14} />} disabled={selectionDisabled || zipExportMutation.isPending} loading={zipExportMutation.isPending} onClick={() => zipExportMutation.mutate()}>{t("打包 ZIP")}</Button><Button size="small" type="tertiary" icon={<FolderPlus size={14} />} disabled={selectionDisabled} onClick={() => { setOrganizeLoaded(true); setSelectedCollectionId(""); setBatchCollectionOpen(true); }}>{t("加入合集")}</Button><Button size="small" type="tertiary" icon={<ExternalLink size={14} />} disabled={selectionDisabled} onClick={exportSelected}>{t("导出清单")}</Button><Button size="small" type="danger" icon={<Trash2 size={14} />} disabled={selectionDisabled} onClick={() => { const ids = selectedEntries.map(({ item }) => item.id).filter((id) => id > 0); if (ids.length > 0) { setDeleteLocalFiles(false); setDeletingIds(ids); } }}>{t("批量删除")}</Button><Button size="small" theme="borderless" type="tertiary" icon={<X size={14} />} aria-label={t("取消选择")} onClick={() => setSelected(new Set())} /></div>}
+        <span className="gallery-result-count text-xs text-fg-muted" aria-live="polite">{rangeError ? `${t("筛选结果")} —` : libraryQuery.isPlaceholderData && libraryQuery.isFetching ? t("正在应用筛选...") : `${t("筛选结果")} ${totalEntries} ${t("项")}`}</span>
+        {selectedEntries.length > 0 && <div className="gallery-batch-actions"><span className="gallery-selected-label text-xs">{t("已选")} <span className="gallery-selected-count">{selectedEntries.length}</span></span><Button size="small" type="tertiary" icon={<Copy size={14} />} disabled={selectionDisabled} onClick={() => void copyToClipboard(selectedEntries.map(({ item }) => item.filePath).join("\n"), t("所选文件路径"))}>{t("复制路径")}</Button><Button size="small" type="tertiary" icon={<Download size={14} />} disabled={selectionDisabled} onClick={downloadSelected}>{t("批量下载")}</Button><Button size="small" type="tertiary" icon={<Archive size={14} />} disabled={selectionDisabled || zipExportMutation.isPending} loading={zipExportMutation.isPending} onClick={() => zipExportMutation.mutate()}>{t("打包 ZIP")}</Button><Button size="small" type="tertiary" icon={<FolderPlus size={14} />} disabled={selectionDisabled} onClick={() => { setOrganizeLoaded(true); setSelectedCollectionId(""); setBatchCollectionOpen(true); }}>{t("加入合集")}</Button><Button size="small" type="tertiary" icon={<ExternalLink size={14} />} disabled={selectionDisabled} onClick={exportSelected}>{t("导出清单")}</Button><Button size="small" type="danger" icon={<Trash2 size={14} />} disabled={selectionDisabled} onClick={() => { const ids = selectedEntries.map(({ item }) => item.id).filter((id) => id > 0); if (ids.length > 0) { setDeleteLocalFiles(false); setDeletingIds(ids); } }}>{t("批量删除")}</Button><Button size="small" theme="borderless" type="tertiary" icon={<X size={14} />} aria-label={t("取消选择")} onClick={() => setSelected(new Set())} /></div>}
       </div>
       {rangeError && <Alert type="warning" message={rangeError} />}
       {libraryQuery.isError && libraryQuery.data && <Alert type="error" message={getErrorMessage(libraryQuery.error)} />}
@@ -1248,7 +1251,7 @@ export function GalleryPage({ filter: controlledFilter, onFilterChange }: Galler
       {/* 按账号浏览：头像 + 名字的分页卡片网格，点卡片回到该账号的媒体列表 */}
       {viewMode === "users" ? (
         <>
-          <div className="page-toolbar gallery-toolbar">
+          <div className="page-toolbar gallery-toolbar gallery-users-toolbar">
             <div className="toolbar-filters">
               <Input
                 prefix={<Search size={16} />}
@@ -1262,7 +1265,7 @@ export function GalleryPage({ filter: controlledFilter, onFilterChange }: Galler
                 showClear
                 className="toolbar-search"
               />
-              <span className="text-xs text-fg-muted" aria-live="polite">
+              <span className="gallery-users-count text-xs text-fg-muted" aria-live="polite">
                 {t("共 {{value0}} 个账号", { value0: usersTotal })}
               </span>
             </div>
@@ -1270,7 +1273,7 @@ export function GalleryPage({ filter: controlledFilter, onFilterChange }: Galler
           {usersQuery.isLoading ? (
             <div className="gallery-grid">
               {Array.from({ length: 8 }, (_, index) => (
-                <Card key={index} bodyStyle={{ padding: 12 }}>
+                <Card key={index} className="gallery-card gallery-skeleton-card">
                   <div className="flex items-center gap-3">
                     <Skeleton className="size-12 rounded-full" />
                     <div className="flex-1 space-y-2">
@@ -1300,7 +1303,10 @@ export function GalleryPage({ filter: controlledFilter, onFilterChange }: Galler
               }
             />
           ) : usersItems.length === 0 ? (
-            <Empty description={trimmedUsersSearch ? t("没有匹配的账号") : t("还没有可浏览的账号")} />
+            <div className="gallery-empty-state">
+              <div className="gallery-empty-art" aria-hidden="true"><Users size={26} /></div>
+              <Empty description={trimmedUsersSearch ? t("没有匹配的账号") : t("还没有可浏览的账号")} />
+            </div>
           ) : (
             <>
               <div
@@ -1316,7 +1322,7 @@ export function GalleryPage({ filter: controlledFilter, onFilterChange }: Galler
                 ))}
               </div>
               {usersTotalPages > 1 && (
-                <div className="flex justify-center pt-3">
+                <div className="gallery-pagination">
                   <Pagination
                     page={usersPage}
                     pageSize={LIBRARY_USERS_PAGE_SIZE}
@@ -1335,9 +1341,9 @@ export function GalleryPage({ filter: controlledFilter, onFilterChange }: Galler
       {libraryQuery.isLoading ? (
         <div className="gallery-grid">
           {Array.from({ length: 12 }, (_, index) => (
-            <Card key={index} bodyStyle={{ padding: 12 }}>
+            <Card key={index} className="gallery-card gallery-skeleton-card">
               <div className="space-y-2">
-              <Skeleton className="aspect-square w-full rounded" />
+              <Skeleton className="aspect-[4/3] w-full rounded" />
               <Skeleton className="h-3 w-4/5" />
               <Skeleton className="h-2.5 w-1/2" />
               </div>
@@ -1362,13 +1368,16 @@ export function GalleryPage({ filter: controlledFilter, onFilterChange }: Galler
             }
           />
       ) : visibleEntries.length === 0 ? (
-          <Empty
-            description={
-              hasActiveFilter
-                ? t("没有匹配的媒体文件，试试调整筛选或搜索关键词。")
-                : t("暂无归档文件记录。完成下载任务后，媒体文件将自动在此呈现。")
-            }
-          />
+          <div className="gallery-empty-state">
+            <div className="gallery-empty-art" aria-hidden="true">{hasActiveFilter ? <Search size={26} /> : <ImageIcon size={26} />}</div>
+            <Empty
+              description={
+                hasActiveFilter
+                  ? t("没有匹配的媒体文件，试试调整筛选或搜索关键词。")
+                  : t("暂无归档文件记录。完成下载任务后，媒体文件将自动在此呈现。")
+              }
+            />
+          </div>
       ) : (
         <div
           className={`gallery-${view} gallery-density-${density}${selectedEntries.length > 0 ? " gallery-selecting" : ""}${libraryQuery.isFetching ? " opacity-60 transition-opacity" : ""}`}
@@ -1436,7 +1445,7 @@ export function GalleryPage({ filter: controlledFilter, onFilterChange }: Galler
 
       {/* 底部分页（服务端分页，页码写回 URL） */}
       {totalPages > 1 && (
-        <div className="flex justify-center pt-3">
+        <div className="gallery-pagination">
           <Pagination
             page={filter.page}
             pageSize={pageSize}
@@ -1514,7 +1523,7 @@ export function GalleryPage({ filter: controlledFilter, onFilterChange }: Galler
               <div className="gallery-preview-details"><span className="tabular-nums">{pendingPreviewEdge || libraryQuery.isPlaceholderData ? t("加载中...") : `${((libraryQuery.data?.pagination.page ?? filter.page) - 1) * pageSize + previewIndex + 1} / ${totalEntries}`}</span><span className="text-fg-subtle">{isVideo ? t("按 ← / → 切换") : t("按 ← / → 切换，点击图片缩放")}</span>{item.jobId > 0 && <a href="/tasks">{t("来源任务")} #{item.jobId}</a>}{item.tweetId && <a href={`/tweets?id=${encodeURIComponent(item.tweetId)}`}>{t("archive.title")} <ExternalLink size={12} /></a>}<code title={item.filePath}>{item.filePath}</code></div>
 
               {/* 弹窗底部操作与详情栏 */}
-              <div className="flex flex-wrap items-center justify-between gap-3 border-t border-line bg-surface px-4 py-3 text-xs">
+              <div className="gallery-preview-bar flex flex-wrap items-center justify-between gap-3 border-t border-line bg-surface px-4 py-3 text-xs">
                 <div className="w-full min-w-0 sm:w-auto sm:max-w-md">
                   <div className="font-semibold text-fg truncate" title={fileName}>
                     {fileName}
@@ -1629,13 +1638,15 @@ export function GalleryPage({ filter: controlledFilter, onFilterChange }: Galler
           </div>
         }
       >
-        <div className="space-y-3 text-sm">
-          <p>{t("确定删除选中的 {{value0}} 条媒体记录？", { value0: deletingIds?.length ?? 0 })}</p>
-          <ControlCheckbox
-            checked={deleteLocalFiles}
-            onChange={setDeleteLocalFiles}
-            label={t("同时删除本地磁盘上的对应文件（仅当无其他记录引用时）")}
-          />
+        <div className="gallery-dialog-body space-y-3 text-sm">
+          <p className="gallery-dialog-lead">{t("确定删除选中的 {{value0}} 条媒体记录？", { value0: deletingIds?.length ?? 0 })}</p>
+          <div className="gallery-dialog-option">
+            <ControlCheckbox
+              checked={deleteLocalFiles}
+              onChange={setDeleteLocalFiles}
+              label={t("同时删除本地磁盘上的对应文件（仅当无其他记录引用时）")}
+            />
+          </div>
         </div>
       </Modal>
 
@@ -1651,13 +1662,13 @@ export function GalleryPage({ filter: controlledFilter, onFilterChange }: Galler
           </div>
         }
       >
-        <div className="space-y-4">
-          <div>
+        <div className="gallery-dialog-body space-y-4">
+          <div className="gallery-dialog-section">
             <div className="mb-2 text-xs font-semibold text-fg-muted">{t("选择标签")}</div>
             {tagsList.length === 0 ? (
-              <p className="text-xs text-fg-subtle">{t("暂无自定义标签，请先点击“标签与合集”创建。")}</p>
+              <p className="gallery-dialog-hint text-xs text-fg-subtle">{t("暂无自定义标签，请先点击“标签与合集”创建。")}</p>
             ) : (
-              <div className="flex flex-wrap gap-3">
+              <div className="gallery-dialog-options flex flex-wrap gap-3">
                 {tagsList.map((tg) => (
                   <ControlCheckbox
                     key={tg.id}
