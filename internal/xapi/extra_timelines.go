@@ -115,6 +115,7 @@ func walkGenericTweetTimeline(
 	seen := map[string]bool{}
 	seenCursors := map[string]bool{}
 	consecutiveEmpty := 0
+	ceiling := headCeiling{}
 	for page := 0; page < maxPages; page++ {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -145,7 +146,9 @@ func walkGenericTweetTimeline(
 				continue
 			}
 			if err != nil {
-				log.Printf("xapi: 跳过无法解析的时间线推文 %s: %v", TweetResultID(res), err)
+				id := TweetResultID(res)
+				log.Printf("xapi: 跳过无法解析的时间线推文 %s: %v", id, err)
+				ceiling.parseFailed(id, options.StopID)
 				continue
 			}
 			if tweet.ID == "" {
@@ -162,7 +165,7 @@ func walkGenericTweetTimeline(
 			head = MaxTweetID(head, tweet.ID)
 			batch.Tweets = append(batch.Tweets, tweet)
 		}
-		batch.HeadID = head
+		batch.HeadID = ceiling.cap(head)
 		batch.Cursor = next
 		if len(batch.Tweets) == 0 {
 			consecutiveEmpty++

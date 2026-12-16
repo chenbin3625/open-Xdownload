@@ -7,6 +7,7 @@ import (
 	"log"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -247,6 +248,7 @@ func WalkUserTweets(ctx context.Context, requester Requester, user User, options
 	failedParseCount := 0
 	parsedValid := 0
 	skippedIDs := []string{}
+	ceiling := headCeiling{}
 	for page := 0; page < 1000; page++ {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -294,12 +296,14 @@ func WalkUserTweets(ctx context.Context, requester Requester, user User, options
 				failedParseCount++
 				skippedIDs = append(skippedIDs, rawID)
 				log.Printf("xapi: 全文时间线跳过无法解析的推文 %s (user=%s): %v", rawID, user.ID, err)
+				ceiling.parseFailed(rawID, options.StopID)
 				continue
 			}
 			if tweet.Author.ID == "" {
 				failedParseCount++
 				skippedIDs = append(skippedIDs, tweet.ID)
 				log.Printf("xapi: 全文时间线跳过缺少作者 ID 的推文 %s (user=%s)", tweet.ID, user.ID)
+				ceiling.parseFailed(tweet.ID, options.StopID)
 				continue
 			}
 			parsedValid++
@@ -327,7 +331,7 @@ func WalkUserTweets(ctx context.Context, requester Requester, user User, options
 		if page == 0 && reached && TweetIDNewerThan(lastOwnerID, options.StopID) {
 			reached = false
 		}
-		batch.HeadID = head
+		batch.HeadID = ceiling.cap(head)
 		batch.Cursor = next
 		if len(batch.Tweets) == 0 {
 			consecutiveEmpty++
@@ -652,7 +656,61 @@ func isInvalidCursorError(err error) bool {
 	return false
 }
 
+// mentionsInvalidCursor 只在错误明确指向分页游标时返回 true。"Invalid variables: count"
+// 这类普通参数错误不能当成游标失效，否则上层会清空持久化游标、从头重扫。
+// JSON 载荷只看 errors[].message，避免 data 里的 cursor 字段造成误判。
 func mentionsInvalidCursor(payload string) bool {
-	lower := strings.ToLower(payload)
-	return strings.Contains(lower, "cursor") || strings.Contains(lower, "invalid")
+	if errs := gjson.Get(payload, "errors"); gjson.Valid(payload) && errs.IsArray() {
+		for _, entry := range errs.Array() {
+			if strings.Contains(strings.ToLower(entry.Get("message").String()), "cursor") {
+				return true
+			}
+		}
+		return false
+	}
+	return strings.Contains(strings.ToLower(payload), "cursor")
+}
+
+// headCeiling 记录本轮时间线里解析失败的推文，把可提交的 HeadID 压到失败推文之下。
+// 上层在完成时用 HeadID 推进增量边界（LastID）；若越过失败推文，下一轮早停后它会被
+// 永久漏掉。压低边界后下一轮会重新覆盖失败区间，已归档的推文由下游去重。
+type headCeiling struct {
+	set   bool
+	value string
+}
+
+// parseFailed 登记一条解析失败的推文。不新于 stopID 的推文已在上次边界内，不影响边界；
+// 拿不到 ID 时无法定位失败区间，边界最多停在本轮 stopID（为空表示不推进）。
+func (c *headCeiling) parseFailed(id, stopID string) {
+	limit := stopID
+	if value, err := strconv.ParseUint(id, 10, 64); err == nil {
+		if stopID != "" && !TweetIDNewerThan(id, stopID) {
+			return
+		}
+		limit = ""
+		if value > 0 {
+			limit = strconv.FormatUint(value-1, 10)
+		}
+	}
+	switch {
+	case !c.set:
+		c.set, c.value = true, limit
+	case c.value == "":
+		// 已经是最严格的"不推进"，后续失败不能放宽。
+	case limit == "" || TweetIDNewerThan(c.value, limit):
+		c.value = limit
+	}
+}
+
+func (c headCeiling) cap(head string) string {
+	if !c.set || head == "" {
+		return head
+	}
+	if c.value == "" {
+		return ""
+	}
+	if TweetIDNewerThan(head, c.value) {
+		return c.value
+	}
+	return head
 }
