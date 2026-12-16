@@ -1278,9 +1278,9 @@ export function TweetsPage({ realtimeConnected = true }: { realtimeConnected?: b
               <span>{t("有 {{count}} 条新记录", { count: newRecords })}</span>
             </button>
           )}
-          {feed.isError && !feed.isFetchNextPageError && <div className="p-3"><Alert type="error" message={feed.error.message} action={<Button onClick={() => void feed.refetch()}>{t("重试")}</Button>} /></div>}
-          {!feed.data && feed.isLoading && <div className="p-4"><ListSkeleton /></div>}
-          {feed.isSuccess && feedItems.length === 0 && <div className="p-6"><Empty description={hasActiveFilters ? t("没有匹配的推文") : t("archive.empty")}>{hasActiveFilters && <Button type="tertiary" onClick={clearAllFilters}>{t("archive.clearFilters")}</Button>}</Empty></div>}
+          {feed.isError && !feed.isFetchNextPageError && <div className="tweet-archive-inline-state"><Alert type="error" message={feed.error.message} action={<Button onClick={() => void feed.refetch()}>{t("重试")}</Button>} /></div>}
+          {!feed.data && feed.isLoading && <div className="tweet-archive-inline-state"><ListSkeleton /></div>}
+          {feed.isSuccess && feedItems.length === 0 && <div className="tweet-archive-state"><Empty description={hasActiveFilters ? t("没有匹配的推文") : t("archive.empty")}>{hasActiveFilters && <Button type="tertiary" onClick={clearAllFilters}>{t("archive.clearFilters")}</Button>}</Empty></div>}
 
           {/* 虚拟时间线：只挂载可视区附近的卡片，上下用 padding 占位撑出完整滚动高度。 */}
           <div ref={listRef} className="tweet-list tweet-virtual-list" style={{ paddingTop: listPaddingTop, paddingBottom: listPaddingBottom }}>{virtualRows.map(row => {

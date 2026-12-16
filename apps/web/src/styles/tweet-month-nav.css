@@ -2,10 +2,11 @@
 
 /* 竖向年份列表，所在年份展开月份；左侧一条细线串起各个节点。 */
 .tweet-month-nav {
-  padding: 12px 14px;
+  padding: 12px 12px 10px;
   border: 1px solid var(--line);
-  border-radius: var(--semi-border-radius-medium);
+  border-radius: var(--semi-border-radius-large, 12px);
   background: var(--surface);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.04), 0 4px 16px rgba(0, 0, 0, 0.03);
 }
 
 .tweet-month-nav-title {
@@ -13,13 +14,19 @@
   align-items: center;
   gap: 6px;
   margin-bottom: 8px;
+  padding: 0 4px;
   color: var(--fg);
   font-size: 13px;
   font-weight: 600;
 }
 
+.tweet-month-nav-title svg {
+  color: var(--semi-color-primary);
+}
+
 .tweet-month-nav-hint {
   margin: 0;
+  padding: 0 4px 4px;
   color: var(--fg-subtle);
   font-size: 12px;
   line-height: 18px;
@@ -37,6 +44,8 @@
   max-height: min(48dvh, 26rem);
   overflow-y: auto;
   overscroll-behavior: contain;
+  scrollbar-width: thin;
+  scrollbar-color: var(--line-strong) transparent;
 }
 
 .tweet-month-nav-year-button,
@@ -47,7 +56,7 @@
   justify-content: space-between;
   gap: 8px;
   border: 0;
-  border-radius: var(--semi-border-radius-small);
+  border-radius: var(--semi-border-radius-medium);
   background: transparent;
   color: var(--fg-muted);
   font: inherit;
@@ -57,40 +66,64 @@
 }
 
 .tweet-month-nav-year-button {
-  padding: 5px 8px;
+  padding: 6px 8px;
   font-size: 13px;
   font-weight: 600;
   font-variant-numeric: tabular-nums;
 }
 
+.tweet-month-nav-year-button::after {
+  width: 6px;
+  height: 6px;
+  margin-left: auto;
+  margin-right: 3px;
+  border-right: 1.5px solid currentColor;
+  border-bottom: 1.5px solid currentColor;
+  opacity: 0.65;
+  content: "";
+  transform: rotate(-45deg);
+  transition: transform 0.15s ease;
+}
+
+.tweet-month-nav-year-expanded > .tweet-month-nav-year-button::after {
+  transform: rotate(45deg) translate(-1px, -1px);
+}
+
 .tweet-month-nav-year-expanded > .tweet-month-nav-year-button,
 .tweet-month-nav-year-button[aria-current="true"] {
+  background: var(--surface-muted);
   color: var(--fg);
+}
+
+.tweet-month-nav-year-button[aria-current="true"] {
+  background: var(--semi-color-primary-light-default);
+  color: var(--semi-color-primary);
 }
 
 .tweet-month-nav-months {
   position: relative;
-  margin: 0 0 4px 12px;
+  margin: 2px 0 6px 12px;
   padding-left: 10px;
   border-left: 1px solid var(--line);
 }
 
 .tweet-month-nav-month {
   position: relative;
-  padding: 4px 8px;
+  padding: 5px 8px;
   font-size: 12px;
 }
 
 .tweet-month-nav-month::before {
   position: absolute;
   top: 50%;
-  left: -14px;
+  left: -13px;
   width: 7px;
   height: 7px;
   border-radius: 999px;
   background: var(--line);
   content: "";
   transform: translateY(-50%);
+  transition: background-color 0.15s ease, box-shadow 0.15s ease;
 }
 
 .tweet-month-nav-year-button:hover,
@@ -106,12 +139,23 @@
 }
 
 .tweet-month-nav-month-active {
+  background: var(--semi-color-primary-light-default);
   color: var(--semi-color-primary);
   font-weight: 600;
 }
 
+.tweet-month-nav-month.tweet-month-nav-month-active:hover {
+  background: var(--semi-color-primary-light-default);
+  color: var(--semi-color-primary);
+}
+
 .tweet-month-nav-month-active::before {
   background: var(--semi-color-primary);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--semi-color-primary) 20%, transparent);
+}
+
+.tweet-month-nav-month-active .tweet-month-nav-count {
+  color: var(--semi-color-primary);
 }
 
 .tweet-month-nav-count {
@@ -129,9 +173,14 @@
   gap: 8px;
   padding: 8px 16px;
   border-bottom: 1px solid var(--line);
-  background: var(--surface-muted);
-  color: var(--fg-muted);
+  background: var(--semi-color-primary-light-default);
+  color: var(--fg-body);
   font-size: 13px;
+}
+
+.tweet-month-anchor-bar .semi-button {
+  border-radius: var(--semi-border-radius-full);
+  font-weight: 500;
 }
 
 /* 单栏布局：侧栏移到时间线上方，导航改为横向滚动的年份/月份条。 */
@@ -142,29 +191,46 @@
 
   .tweet-month-nav-title {
     margin-bottom: 4px;
+    padding: 0 2px;
   }
 
   .tweet-month-nav-list {
     display: flex;
     max-height: none;
-    align-items: flex-start;
-    gap: 4px;
+    align-items: center;
+    gap: 6px;
+    padding-bottom: 2px;
     overflow-x: auto;
     overflow-y: hidden;
+    scrollbar-width: none;
+  }
+
+  .tweet-month-nav-list::-webkit-scrollbar {
+    display: none;
   }
 
   .tweet-month-nav-year {
     display: flex;
     flex: 0 0 auto;
     align-items: center;
+    gap: 4px;
   }
 
   .tweet-month-nav-year-button {
     width: auto;
+    padding: 5px 10px;
+    border-radius: var(--semi-border-radius-full);
+    white-space: nowrap;
+  }
+
+  .tweet-month-nav-year-button::after {
+    display: none;
   }
 
   .tweet-month-nav-months {
     display: flex;
+    align-items: center;
+    gap: 4px;
     margin: 0;
     padding-left: 4px;
     border-left: 0;
@@ -172,10 +238,20 @@
 
   .tweet-month-nav-month {
     width: auto;
+    padding: 4px 9px;
+    border-radius: var(--semi-border-radius-full);
     white-space: nowrap;
   }
 
   .tweet-month-nav-month::before {
     display: none;
+  }
+
+  .tweet-month-nav-month-active {
+    background: var(--semi-color-primary-light-default);
+  }
+
+  .tweet-month-anchor-bar {
+    padding-inline: 14px;
   }
 }
