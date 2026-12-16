@@ -16,6 +16,11 @@ vi.mock("../lib/api", async (importOriginal) => {
   return {
     ...actual,
     getJobFiles: vi.fn(),
+    getJobArchiveRuns: vi.fn(async () => ({
+      items: [], page: 1, pageSize: 20, total: 0,
+      summary: { users: 0, completed: 0, running: 0, failed: 0, skipped: 0, incremental: 0, firstDone: 0, firstZero: 0, tweets: 0, media: 0, existing: 0 },
+    })),
+    getJobArchiveUserHistory: vi.fn(async () => ({ items: [] })),
     retryFailedTweets: vi.fn(),
     cancelJob: vi.fn(),
     retryJob: vi.fn(),
@@ -970,5 +975,80 @@ describe("TaskCenterPage 回归修复", () => {
     await user.click(screen.getByRole("button", { name: "移除筛选 异常 / 失败" }));
     expect(failedCard.getAttribute("aria-pressed")).toBe("false");
     expect(screen.getByText("推文 123")).not.toBeNull();
+  });
+});
+
+describe("TaskCenterPage 目标用户采集记录", () => {
+  beforeEach(() => vi.clearAllMocks());
+
+  it("关注归档详情默认展示逐用户首次/增量采集量，首次为 0 有明显提示，支持筛选与历史", async () => {
+    const user = userEvent.setup();
+    vi.mocked(api.getJobFiles).mockResolvedValue({ downloads: [], failed: [] });
+    const zero = {
+      jobId: 30, userId: "2", screenName: "bob", name: "Bob", pipeline: "media" as const, incremental: false, prior: false,
+      status: "completed" as const, tweets: 0, media: 0, existing: 0, failed: 0,
+      startedAt: "2026-12-01T08:00:00Z", finishedAt: "2026-12-01T08:01:00Z",
+      first: { jobId: 30, tweets: 0, media: 0, existing: 0, completedAt: "2026-12-01T08:01:00Z" },
+    };
+    const alice = {
+      ...zero, userId: "1", screenName: "alice", name: "Alice", incremental: true, prior: true, media: 3,
+      first: { jobId: 10, tweets: 0, media: 120, existing: 0, completedAt: "2026-11-01T08:01:00Z" },
+    };
+    vi.mocked(api.getJobArchiveRuns).mockResolvedValue({
+      items: [zero, alice], page: 1, pageSize: 20, total: 2,
+      summary: { users: 2, completed: 2, running: 0, failed: 0, skipped: 0, incremental: 1, firstDone: 2, firstZero: 1, tweets: 0, media: 3, existing: 0 },
+    });
+    vi.mocked(api.getJobArchiveUserHistory).mockResolvedValue({
+      items: [{ ...alice, jobId: 30 }, { ...alice, jobId: 10, incremental: false, prior: false, media: 120, finishedAt: "2026-11-01T08:01:00Z" }],
+    });
+    const job: Job = { ...mockJobs[0], id: 30, kind: "following", input: "owner", title: "关注 owner", status: "completed", archiveMode: "media" };
+    renderWithClient(
+      <TaskCenterPage
+        jobs={[job]}
+        failedTweetCount={0}
+        pagination={{ page: 1, pageSize: 20, total: 1, totalPages: 1 }}
+        onPageChange={vi.fn()}
+        onPageSizeChange={vi.fn()}
+        onOpenCreateModal={vi.fn()}
+        onOpenFailedDrawer={vi.fn()}
+      />,
+    );
+    await user.click(screen.getAllByRole("button", { name: "查看任务详情" })[0]);
+    const dialog = within(await screen.findByRole("dialog"));
+    expect(await dialog.findByText("1 个用户首次归档采集为 0")).toBeTruthy();
+    expect(dialog.getByText("已完成首次 2/2")).toBeTruthy();
+    expect(dialog.getByText("本次增量 1")).toBeTruthy();
+    expect(dialog.getAllByText("首次采集为 0").length).toBeGreaterThan(0);
+    expect(dialog.getByText("首次 媒体 120")).toBeTruthy();
+    expect(api.getJobArchiveRuns).toHaveBeenCalledWith(30, expect.objectContaining({ page: 1, pageSize: 20, show: "all" }));
+
+    await user.click(dialog.getByRole("button", { name: "只看这些用户" }));
+    await waitFor(() => expect(api.getJobArchiveRuns).toHaveBeenLastCalledWith(30, expect.objectContaining({ show: "zero", page: 1 })));
+
+    await user.click(dialog.getAllByRole("button", { name: "归档历史" })[1]);
+    const history = await dialog.findByRole("list", { name: "归档历史" });
+    expect(within(history).getByText("媒体 120")).toBeTruthy();
+    expect(within(history).getByText("#10")).toBeTruthy();
+    expect(api.getJobArchiveUserHistory).toHaveBeenCalledWith(30, "1", expect.anything());
+  });
+
+  it("非用户/关注归档任务不显示目标用户页签", async () => {
+    const user = userEvent.setup();
+    vi.mocked(api.getJobFiles).mockResolvedValue({ downloads: mockDownloads, failed: [] });
+    renderWithClient(
+      <TaskCenterPage
+        jobs={[mockJobs[0]]}
+        failedTweetCount={0}
+        pagination={{ page: 1, pageSize: 20, total: 1, totalPages: 1 }}
+        onPageChange={vi.fn()}
+        onPageSizeChange={vi.fn()}
+        onOpenCreateModal={vi.fn()}
+        onOpenFailedDrawer={vi.fn()}
+      />,
+    );
+    await user.click(screen.getAllByRole("button", { name: "查看任务详情" })[0]);
+    const dialog = within(await screen.findByRole("dialog"));
+    expect(dialog.queryByText("目标用户")).toBeNull();
+    expect(api.getJobArchiveRuns).not.toHaveBeenCalled();
   });
 });

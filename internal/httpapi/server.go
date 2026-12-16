@@ -190,6 +190,8 @@ func (s *Server) Routes() http.Handler {
 	read("/api/jobs", s.listJobs)
 	read("/api/jobs/{id}", s.getJob)
 	read("/api/jobs/{id}/files", s.getJobFiles)
+	read("/api/jobs/{id}/archive-runs", s.listJobArchiveRuns)
+	read("/api/jobs/{id}/archive-runs/{userID}", s.listJobArchiveUserHistory)
 	r.Post("/api/jobs/{id}/cancel", s.cancelJob)
 	r.Post("/api/jobs/{id}/retry", s.retryJob)
 	r.Delete("/api/jobs/{id}", s.deleteJob)

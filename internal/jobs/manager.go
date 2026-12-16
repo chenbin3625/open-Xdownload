@@ -1757,6 +1757,14 @@ type archiveStats struct {
 	Failed             int
 	Issues             []string
 	DroppedIssues      int `json:"droppedIssues,omitempty"`
+	// 以下字段只描述单个用户本分段的结果，用于写入 archive_user_runs；未导出，
+	// 不进检查点，merge 也不会累加。
+	runIncremental bool
+	// runPrior 表示本次开始前该用户已有成功水位线（首次归档早已完成）。首次采集为 0
+	// 的用户不会产生水位线，后续运行仍按首次归档统计。
+	runPrior  bool
+	runStatus storage.ArchiveRunStatus
+	runNote   string
 }
 
 // maxArchiveStatsIssues 限制持久化到检查点的 Issue 条数上限，避免超大批量任务中
@@ -2435,7 +2443,48 @@ func (m *Manager) archiveUsers(ctx context.Context, saveCtx context.Context, job
 		return nil
 	}
 
+	// 用户/关注归档逐个目标记录首次与增量采集量，供任务详情展示；写入失败只记日志，
+	// 不影响归档本身。
+	trackRuns := job.Kind == storage.JobKindUser || job.Kind == storage.JobKindFollowing
+	runPipeline := archiveRunPipeline(job.ArchiveMode)
+	recordRun := func(user xapi.User, delta archiveStats, status storage.ArchiveRunStatus, note string) {
+		if !trackRuns || user.ID == "" {
+			return
+		}
+		if status == "" {
+			status = delta.runStatus
+			note = delta.runNote
+		}
+		if status == "" {
+			status = storage.ArchiveRunCompleted
+			if delta.Failed > 0 {
+				status = storage.ArchiveRunPartial
+			}
+		}
+		if note == "" && len(delta.Issues) > 0 {
+			note = delta.Issues[0]
+		}
+		if err := m.store.RecordArchiveRun(saveCtx, storage.ArchiveRunUpdate{
+			JobID:       job.ID,
+			UserID:      user.ID,
+			ScreenName:  user.ScreenName,
+			Name:        user.Name,
+			Pipeline:    runPipeline,
+			Incremental: delta.runIncremental,
+			Prior:       delta.runPrior,
+			Status:      status,
+			Tweets:      delta.Tweets,
+			Media:       delta.Downloaded,
+			Existing:    delta.SkippedMedia,
+			Failed:      delta.Failed,
+			Error:       note,
+		}); err != nil {
+			log.Printf("record archive run for @%s (job=%d): %v", fallbackUserName(user), job.ID, err)
+		}
+	}
+
 	finishSuspended := func(index int, user xapi.User) error {
+		recordRun(user, archiveStats{}, storage.ArchiveRunSuspended, "目标账号已封禁")
 		if !isSuspended(user) {
 			if err := m.store.MarkTargetSuspended(saveCtx, user.ID, user.ScreenName); err != nil {
 				return err
@@ -2536,6 +2585,7 @@ func (m *Manager) archiveUsers(ctx context.Context, saveCtx context.Context, job
 				}
 				stats.Failed++
 				stats.addIssue(fmt.Sprintf("读取 @%s 的主账号关系失败: %v", fallbackUserName(task.user), err))
+				recordRun(task.user, archiveStats{}, storage.ArchiveRunFailed, fmt.Sprintf("读取主账号关系失败: %v", err))
 				if job.ArchiveMode.IncludesTweets() {
 					if touchErr := m.store.TouchTweetSync(saveCtx, task.user.ID); touchErr != nil {
 						log.Printf("touch tweet sync for @%s: %v", fallbackUserName(task.user), touchErr)
@@ -2548,6 +2598,7 @@ func (m *Manager) archiveUsers(ctx context.Context, saveCtx context.Context, job
 			}
 			task.user = refreshed
 			if task.user.Blocking || task.user.Muting {
+				recordRun(task.user, archiveStats{}, storage.ArchiveRunSkipped, "用户屏蔽或静音了本账号")
 				stats.SkippedUsers++
 				stats.addIssue(fmt.Sprintf("跳过 @%s 的归档: 用户屏蔽或静音了本账号", fallbackUserName(task.user)))
 				if job.ArchiveMode.IncludesTweets() && task.user.ID != "" {
@@ -2578,6 +2629,7 @@ func (m *Manager) archiveUsers(ctx context.Context, saveCtx context.Context, job
 				continue
 			}
 			if _, limited := xapi.RateLimitRetryAt(err); limited && canDeferPrimaryRateLimit(index, task) {
+				recordRun(task.user, delta, storage.ArchiveRunRunning, "")
 				if cpErr := deferPrimaryTask(index); cpErr != nil {
 					return stats, cpErr
 				}
@@ -2592,6 +2644,7 @@ func (m *Manager) archiveUsers(ctx context.Context, saveCtx context.Context, job
 			if !userUnauthorized && (isCancellation(ctx, err) || shouldAbortArchiveUsers(err) ||
 				(!errors.Is(err, errUserDirectoryConflict) && !errors.As(err, &pathError) && !errors.As(err, &linkError))) {
 				// 限流中止等：保存已完成用户，任务重新入队后从下一个用户继续。
+				recordRun(task.user, delta, storage.ArchiveRunRunning, "")
 				_ = m.saveArchiveCheckpoint(saveCtx, job.ID, tasks, index, stats)
 				return stats, err
 			}
@@ -2599,6 +2652,7 @@ func (m *Manager) archiveUsers(ctx context.Context, saveCtx context.Context, job
 			stats.Failed++
 			stats.addIssue(fmt.Sprintf("归档 @%s 失败: %v", fallbackUserName(task.user), err))
 			log.Printf("archiveUser @%s: %v", fallbackUserName(task.user), err)
+			recordRun(task.user, delta, storage.ArchiveRunFailed, err.Error())
 			if job.ArchiveMode.IncludesTweets() && task.user.ID != "" {
 				if touchErr := m.store.TouchTweetSync(saveCtx, task.user.ID); touchErr != nil {
 					log.Printf("touch tweet sync for @%s: %v", fallbackUserName(task.user), touchErr)
@@ -2609,6 +2663,7 @@ func (m *Manager) archiveUsers(ctx context.Context, saveCtx context.Context, job
 			}
 			continue
 		}
+		recordRun(task.user, delta, "", "")
 		if delta.Failed > 0 && job.ArchiveMode.IncludesTweets() && task.user.ID != "" {
 			if touchErr := m.store.TouchTweetSync(saveCtx, task.user.ID); touchErr != nil {
 				log.Printf("touch tweet sync for @%s: %v", fallbackUserName(task.user), touchErr)
@@ -2621,6 +2676,14 @@ func (m *Manager) archiveUsers(ctx context.Context, saveCtx context.Context, job
 	// 持久化检查点留到写入任务终态时一起删除。
 	m.clearCheckpointTasksCache(job.ID)
 	return stats, nil
+}
+
+// archiveRunPipeline 区分全文与媒体两条增量水位线：两者的“首次归档”互相独立。
+func archiveRunPipeline(mode storage.ArchiveMode) string {
+	if mode.IncludesTweets() {
+		return "tweets"
+	}
+	return "media"
 }
 
 func followingProgressPrefix(job storage.Job) string {
@@ -2765,9 +2828,11 @@ func (m *Manager) archiveUserWithBudget(ctx context.Context, saveCtx context.Con
 	}
 	if waited {
 		stats.SkippedUsers++
+		stats.runStatus, stats.runNote = storage.ArchiveRunSkipped, "其他任务正在归档该用户"
 		return stats, nil
 	}
 	if user.Protected && !user.Following {
+		stats.runStatus, stats.runNote = storage.ArchiveRunSkipped, "私密账号且本账号未关注，无法采集"
 		if cfg.AutoFollowProtected && !user.Requested && pool != nil && pool.HasPrimary() {
 			_ = pool.FollowUserAsPrimary(ctx, user)
 		}
@@ -2781,11 +2846,13 @@ func (m *Manager) archiveUserWithBudget(ctx context.Context, saveCtx context.Con
 	if pool == nil {
 		stats.Failed++
 		stats.addIssue(fmt.Sprintf("读取 @%s 的媒体时间线失败: 没有可用 X 客户端", fallbackUserName(user)))
+		stats.runStatus = storage.ArchiveRunFailed
 		return stats, nil
 	}
 	if job.ArchiveMode.IncludesTweets() {
 		part, err := m.archiveFullTimeline(ctx, saveCtx, job, cfg, pool, user, entity, dir, progress, shouldYield)
 		stats.merge(part)
+		stats.runIncremental, stats.runPrior = part.runIncremental, part.runPrior
 		if err != nil {
 			var databaseError interface{ Code() int }
 			if isCancellation(ctx, err) || shouldAbortArchiveUsers(err) || errors.Is(err, xapi.ErrTargetSuspended) || errors.Is(err, errYieldExecution) || errors.As(err, &databaseError) || xapi.IsUnauthorized(err) {
@@ -2796,12 +2863,14 @@ func (m *Manager) archiveUserWithBudget(ctx context.Context, saveCtx context.Con
 			}
 			stats.Failed++
 			stats.addIssue(fmt.Sprintf("读取 @%s 的推文时间线失败: %v", fallbackUserName(user), err))
+			stats.runStatus = storage.ArchiveRunFailed
 			return stats, nil
 		}
 		return stats, nil
 	}
 
 	opts := parserOptionsFromConfig(cfg)
+	stats.runPrior = entity.LastSeenTweetID != ""
 	scheduled := job.Source.Normalized() == storage.JobSourceSchedule
 	fullScan := true
 	if scheduled {
@@ -2810,8 +2879,10 @@ func (m *Manager) archiveUserWithBudget(ctx context.Context, saveCtx context.Con
 		// 覆盖"删一条又发一条数量不变"、补预览图等增量检测看不到的变化。
 		fullScan = mediaFullScanDue(entity, time.Now())
 		if !fullScan {
+			stats.runIncremental = entity.LastSeenTweetID != ""
 			if user.MediaCount > 0 && entity.MediaCount.Valid && user.MediaCount <= int(entity.MediaCount.Int64) {
 				stats.SkippedUsers++
+				stats.runStatus, stats.runNote = storage.ArchiveRunUnchanged, "媒体数量未变化，未请求时间线"
 				return stats, nil
 			}
 			opts.StopAtTweetID = entity.LastSeenTweetID
@@ -2819,6 +2890,7 @@ func (m *Manager) archiveUserWithBudget(ctx context.Context, saveCtx context.Con
 	} else if cfg.IncrementalArchive && !job.Backfill && entity.LastSeenTweetID != "" {
 		// 手动运行开启增量归档（且非回溯任务）时使用上次成功水位线早停。
 		fullScan = false
+		stats.runIncremental = true
 		opts.StopAtTweetID = entity.LastSeenTweetID
 	}
 
@@ -2836,6 +2908,7 @@ func (m *Manager) archiveUserWithBudget(ctx context.Context, saveCtx context.Con
 		}
 		stats.Failed++
 		stats.addIssue(fmt.Sprintf("读取 @%s 的媒体时间线失败: %v", fallbackUserName(user), err))
+		stats.runStatus = storage.ArchiveRunFailed
 		return stats, nil
 	}
 	if err := m.syncUserMediaCount(saveCtx, entity.ID, user.MediaCount); err != nil {

@@ -884,6 +884,11 @@ func init() {
 		";tags(", ";suspended_targets(screen_name,user_id);tags(",
 	).Replace(schemaColumnsForVersion[16])
 	schemaColumnsForVersion[18] = strings.Replace(schemaColumnsForVersion[17], "media_dedup_groups(created_at,", "media_dedup_groups(cleanup_job_id,created_at,", 1)
+	// v19 新增逐用户归档运行记录与首次归档记录。
+	schemaColumnsForVersion[19] = strings.Replace(schemaColumnsForVersion[18], ";asset_migration_progress(",
+		";archive_user_firsts(completed_at,existing,job_id,media,pipeline,tweets,user_id)"+
+			";archive_user_runs(error,existing,failed,finished_at,id,incremental,job_id,media,name,pipeline,prior,screen_name,started_at,status,tweets,user_id)"+
+			";asset_migration_progress(", 1)
 }
 
 func TestMigrationFromV16PreservesJobAndCheckpoint(t *testing.T) {
