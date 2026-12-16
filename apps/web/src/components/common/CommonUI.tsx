@@ -114,6 +114,7 @@ export function PaginatedList<TItem>({
   renderItem,
   simplePagination = false,
   skeletonRows = pageSize,
+  listClassName,
 }: {
   bordered?: boolean;
   emptyDescription: string;
@@ -126,6 +127,7 @@ export function PaginatedList<TItem>({
   simplePagination?: boolean;
   skeletonRows?: number;
   size?: "small" | "default" | "large";
+  listClassName?: string;
 }) {
   useTranslation();
   const pagination = useClientPagination(items, pageSize);
@@ -158,6 +160,7 @@ export function PaginatedList<TItem>({
           className={cn(
             "flex flex-col divide-y divide-line rounded-card",
             bordered && "border border-line bg-surface",
+            listClassName,
           )}
         >
           {pagination.items.map((item, index) => (

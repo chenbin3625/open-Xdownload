@@ -77,7 +77,7 @@ function ArchiveUserHistory({ jobId, userId }: { jobId: number; userId: string }
   return (
     <ol className="archive-run-history" aria-label={t("归档历史")}>
       {items.map(item => (
-        <li key={item.jobId} className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs">
+        <li key={item.jobId} className="archive-run-history-item flex flex-wrap items-center gap-x-3 gap-y-1 text-xs">
           <span className="tabular-nums text-fg-muted">{formatDateTime(item.finishedAt ?? item.startedAt)}</span>
           <Tag tone={item.incremental ? "info" : "default"} size="sm">{runModeLabel(item)}</Tag>
           <span className={collected(item) === 0 ? "font-semibold text-danger" : "text-fg"}>{countText(item)}</span>
@@ -97,18 +97,16 @@ function ArchiveRunRow({ run, jobId }: { run: ArchiveUserRun; jobId: number }) {
   const handle = run.screenName ? `@${run.screenName}` : run.userId;
   const zeroThisRun = run.status !== "running" && run.status !== "unchanged" && run.status !== "skipped" && run.status !== "suspended" && collected(run) === 0;
   return (
-    <div className="space-y-2">
-      <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-        <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
-          <span className="truncate font-semibold text-fg" title={run.name || handle}>{handle}</span>
-          {run.name && <span className="truncate text-fg-subtle">{run.name}</span>}
+    <div className="archive-run-row">
+      <div className="archive-run-head">
+        <div className="archive-run-identity">
+          <span className="archive-run-handle" title={run.name || handle}>{handle}</span>
+          {run.name && <span className="archive-run-name" title={run.name}>{run.name}</span>}
           <FirstArchiveTag run={run} />
         </div>
-        <div className="flex shrink-0 flex-wrap items-center gap-2">
+        <div className="archive-run-actions">
           <Tag tone={run.incremental ? "info" : "default"} size="sm">{runModeLabel(run)}</Tag>
-          <span className={zeroThisRun ? "font-semibold text-danger tabular-nums" : "text-fg tabular-nums"}>{countText(run)}</span>
           <Tag tone={meta?.tone ?? "default"} size="sm">{t(meta?.label ?? run.status)}</Tag>
-          <span className="tabular-nums text-fg-subtle">{formatDateTime(run.finishedAt ?? run.startedAt)}</span>
           <Button
             theme="borderless"
             type="tertiary"
@@ -121,7 +119,11 @@ function ArchiveRunRow({ run, jobId }: { run: ArchiveUserRun; jobId: number }) {
           </Button>
         </div>
       </div>
-      {run.error && <p className="break-all text-xs text-fg-subtle">{run.error}</p>}
+      <div className="archive-run-meta">
+        <span className={zeroThisRun ? "archive-run-count archive-run-count-zero" : "archive-run-count"}>{countText(run)}</span>
+        <span className="archive-run-time">{formatDateTime(run.finishedAt ?? run.startedAt)}</span>
+      </div>
+      {run.error && <p className="archive-run-error">{run.error}</p>}
       {open && <ArchiveUserHistory jobId={jobId} userId={run.userId} />}
     </div>
   );
@@ -156,15 +158,15 @@ export function ArchiveRunsPanel({ job }: { job: Job }) {
     return <Empty description={active ? t("任务开始归档用户后，这里会显示每个用户的采集情况") : t("该任务没有逐用户采集记录（早于此功能的任务不会补录）")} />;
   }
   return (
-    <div className="space-y-3">
-      <div className="flex flex-wrap items-center gap-2 text-xs">
+    <div className="archive-runs-panel">
+      <div className="archive-runs-summary">
         <Tag tone="default">{t("目标用户 {{value0}}", { value0: summary.users })}</Tag>
         <Tag tone="success">{t("已完成首次 {{value0}}/{{value1}}", { value0: summary.firstDone, value1: summary.users })}</Tag>
         {summary.incremental > 0 && <Tag tone="info">{t("本次增量 {{value0}}", { value0: summary.incremental })}</Tag>}
         {summary.firstZero > 0 && <Tag tone="danger">{t("首次为 0：{{value0}}", { value0: summary.firstZero })}</Tag>}
         {summary.failed > 0 && <Tag tone="warning">{t("失败 {{value0}}", { value0: summary.failed })}</Tag>}
         {summary.running > 0 && <Tag tone="brand">{t("进行中 {{value0}}", { value0: summary.running })}</Tag>}
-        <span className="text-fg-muted">
+        <span className="archive-runs-collected">
           {t("本次采集：")}{showTweets ? `${t("推文 {{value0}}", { value0: summary.tweets })} · ` : ""}{t("媒体 {{value0}}", { value0: summary.media })}
           {summary.existing > 0 && ` · ${t("已存在 {{value0}}", { value0: summary.existing })}`}
         </span>
@@ -177,8 +179,8 @@ export function ArchiveRunsPanel({ job }: { job: Job }) {
           action={show !== "zero" ? <Button type="tertiary" onClick={() => changeShow("zero")}>{t("只看这些用户")}</Button> : undefined}
         />
       )}
-      <div className="flex flex-wrap items-center gap-2">
-        <div className="min-w-[180px] flex-1">
+      <div className="archive-runs-filters">
+        <div className="archive-runs-search">
           <Input
             size="sm"
             value={search}
@@ -188,7 +190,7 @@ export function ArchiveRunsPanel({ job }: { job: Job }) {
             onChange={event => { setSearch(event.target.value); setPage(1); }}
           />
         </div>
-        <div className="w-44">
+        <div className="archive-runs-select">
           <Select
             size="sm"
             ariaLabel={t("筛选目标用户")}
@@ -205,9 +207,9 @@ export function ArchiveRunsPanel({ job }: { job: Job }) {
       </div>
       <LoadingSurface loading={query.isFetching && query.isPlaceholderData}>
         {items.length === 0 ? <Empty description={t("没有匹配的用户")} /> : (
-          <div className="flex flex-col divide-y divide-line rounded-card border border-line bg-surface">
+          <div className="archive-runs-list">
             {items.map(run => (
-              <div key={run.userId} className="p-3 transition-colors hover:bg-surface-hover">
+              <div key={run.userId} className="archive-run-item">
                 <ArchiveRunRow run={run} jobId={job.id} />
               </div>
             ))}
