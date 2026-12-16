@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"maps"
+	"math"
 	"os"
 	"path/filepath"
 	"sort"
@@ -482,136 +483,129 @@ func (s *Store) listLibraryDownloadsPageSQL(ctx context.Context, snap *librarySn
 		(!filter.To.IsZero() && filter.To.Nanosecond()%1_000_000 != 0))
 	needsGoFilter := filter.User != libraryKindAll || (filter.Search != "" && !isASCIIString(filter.Search)) || hasSubMillisBounds
 	if !needsGoFilter {
-		var dbTotal int
-		countQuery := baseCTE + ` SELECT COUNT(*) FROM ranked WHERE rn = 1` + whereClause
-		if err := s.reader().GetContext(ctx, &dbTotal, countQuery, args...); err != nil {
+		// 计数和分页共用已筛选的排序键，下载详情只在选定分页窗口后读取。
+		// 先用精确总数钳制页码，有匹配的 DB 条目时，分页窗口至少包含一条。
+		query := baseCTE + `, matched AS MATERIALIZED (
+	SELECT id, file_path, tweet_id, bytes, created_at, published_at
+	FROM ranked WHERE rn = 1` + whereClause + `
+), totals AS (
+	SELECT COUNT(*) AS db_total, ? AS orphan_count, ? AS page_size, ? AS requested_page FROM matched
+), bounds AS (
+	SELECT db_total, orphan_count, page_size,
+		(min(requested_page, max(1, (db_total + orphan_count + page_size - 1) / page_size)) - 1) * page_size AS page_offset
+	FROM totals
+), page_ids AS (
+	SELECT id FROM matched ORDER BY ` + orderBy + `
+	LIMIT (SELECT page_size + min(page_offset, orphan_count) FROM bounds)
+	OFFSET (SELECT max(0, page_offset - orphan_count) FROM bounds)
+)
+SELECT page_items.*, bounds.db_total FROM (` + libraryDownloadsSQL + `
+	JOIN page_ids p ON p.id = d.id
+) AS page_items CROSS JOIN bounds ORDER BY ` + orderBy
+		rows, err := s.reader().QueryxContext(ctx, query, append(args, len(orphans), pageSize, page)...)
+		if err != nil {
 			return LibraryPage{}, err
 		}
-		total := dbTotal + len(orphans)
-		totalPages := max(1, (total+pageSize-1)/pageSize)
-		if page > totalPages {
-			page = totalPages
+		defer rows.Close()
+		var dbItems []DownloadRecord
+		var row struct {
+			DownloadRecord
+			DBTotal int `db:"db_total"`
 		}
-		offset := (page - 1) * pageSize
-		if dbTotal == 0 {
-			var pageItems []DownloadRecord
-			if offset < len(orphans) {
-				end := min(offset+pageSize, len(orphans))
-				pageItems = append([]DownloadRecord(nil), orphans[offset:end]...)
-			}
-			return buildLibraryPageResponse(snap, pageItems, page, pageSize, total, totalPages, false, omitUsers), nil
-		}
-		if len(orphans) == 0 {
-			dbItems := []DownloadRecord{}
-			selectQuery := baseCTE + libraryEntriesSelectColsSQL + whereClause + ` ORDER BY ` + orderBy + ` LIMIT ? OFFSET ?`
-			selectArgs := append(append([]any{}, args...), pageSize, offset)
-			if err := s.reader().SelectContext(ctx, &dbItems, selectQuery, selectArgs...); err != nil {
+		for rows.Next() {
+			if err := rows.StructScan(&row); err != nil {
 				return LibraryPage{}, err
 			}
-			return buildLibraryPageResponse(snap, dbItems, page, pageSize, total, totalPages, false, omitUsers), nil
+			dbItems = append(dbItems, row.DownloadRecord)
 		}
-		dbStart, dbLimit := librarySQLMergeWindow(offset, pageSize, dbTotal, len(orphans))
-		dbItems := []DownloadRecord{}
-		selectQuery := baseCTE + libraryEntriesSelectColsSQL + whereClause + ` ORDER BY ` + orderBy + ` LIMIT ? OFFSET ?`
-		selectArgs := append(append([]any{}, args...), dbLimit, dbStart)
-		if err := s.reader().SelectContext(ctx, &dbItems, selectQuery, selectArgs...); err != nil {
+		if err := rows.Err(); err != nil {
 			return LibraryPage{}, err
 		}
+		total := row.DBTotal + len(orphans)
+		totalPages := max(1, (total+pageSize-1)/pageSize)
+		page = min(page, totalPages)
+		offset := (page - 1) * pageSize
+		dbStart := max(0, offset-len(orphans))
 		pageItems := mergeLibraryWindowPage(dbItems, dbStart, orphans, offset, pageSize, order)
 		return buildLibraryPageResponse(snap, pageItems, page, pageSize, total, totalPages, false, omitUsers), nil
 	}
 
-	// 需要按 user_entities 前缀归属或非 ASCII 关键词过滤时，按目标 SQL 排序流式扫描，
-	// 仅在内存中保留当前页合并窗口（O(pageSize + len(orphans)) 内存），零截断。
-	streamPage := func(reqOffset int, forcedStart int) (int, []DownloadRecord, int, error) {
-		dbStart := max(0, reqOffset-len(orphans))
-		if forcedStart >= 0 {
-			dbStart = forcedStart
-		}
-		dbLimit := pageSize + len(orphans)
-		if reqOffset <= len(orphans) {
-			dbStart = 0
-			dbLimit = reqOffset + pageSize
-		}
-		selectQuery := baseCTE + libraryEntriesSelectColsSQL + whereClause + ` ORDER BY ` + orderBy
-		rows, err := s.reader().QueryxContext(ctx, selectQuery, args...)
-		if err != nil {
-			return 0, nil, 0, err
-		}
-		defer rows.Close()
-
-		user := ""
-		if filter.User != libraryKindAll && filter.User != libraryUserUnknown {
-			user = strings.ToLower(strings.TrimPrefix(filter.User, "@"))
-		}
-		dbTotal := 0
-		window := make([]DownloadRecord, 0, min(dbLimit, pageSize+len(orphans)))
-		for rows.Next() {
-			var item DownloadRecord
-			if err := rows.Scan(
-				&item.ID, &item.JobID, &item.TweetID, &item.MediaURL, &item.PreviewURL,
-				&item.FilePath, &item.Bytes, &item.CreatedAt, &item.MediaKey,
-				&item.ContentHash, &item.Starred, &item.UserScreenName, &item.UserName, &item.PublishedAt,
-			); err != nil {
-				return 0, nil, 0, err
-			}
-			if item.UserScreenName == "" && item.FilePath != "" {
-				if prefix, ok := snap.matchUser(item.FilePath); ok {
-					item.UserScreenName = prefix.screen
-					item.UserName = prefix.name
-				}
-			}
-			if !matchesLibraryUserAndSearch(item, filter, user) {
-				continue
-			}
-			if dbTotal >= dbStart && len(window) < dbLimit {
-				window = append(window, item)
-			}
-			dbTotal++
-		}
-		if err := rows.Err(); err != nil {
-			return 0, nil, 0, err
-		}
-		return dbTotal, window, dbStart, nil
-	}
-
-	reqOffset := (page - 1) * pageSize
-	dbTotal, dbWindow, dbStart, err := streamPage(reqOffset, -1)
+	// 需要按 user_entities 前缀归属或非 ASCII 关键词过滤时，按目标 SQL 排序流式扫描。
+	// 合并窗口之外只保留最后 pageSize 条，供页码越界时取得末页。
+	reqOffset := min(page-1, math.MaxInt/pageSize) * pageSize
+	dbStart := max(0, reqOffset-len(orphans))
+	dbLimit := pageSize + min(reqOffset, len(orphans))
+	selectQuery := baseCTE + libraryEntriesSelectColsSQL + whereClause + ` ORDER BY ` + orderBy
+	rows, err := s.reader().QueryxContext(ctx, selectQuery, args...)
 	if err != nil {
+		return LibraryPage{}, err
+	}
+	defer rows.Close()
+
+	user := ""
+	if filter.User != libraryKindAll && filter.User != libraryUserUnknown {
+		user = strings.ToLower(strings.TrimPrefix(filter.User, "@"))
+	}
+	needsUserAttribution := filter.User != libraryKindAll && len(snap.prefixIndex) > 0
+	dbTotal := 0
+	dbWindow := make([]DownloadRecord, 0, dbLimit)
+	var tail []DownloadRecord
+	if page > 1 {
+		tail = make([]DownloadRecord, pageSize)
+	}
+	for rows.Next() {
+		var item DownloadRecord
+		if err := rows.Scan(
+			&item.ID, &item.JobID, &item.TweetID, &item.MediaURL, &item.PreviewURL,
+			&item.FilePath, &item.Bytes, &item.CreatedAt, &item.MediaKey,
+			&item.ContentHash, &item.Starred, &item.UserScreenName, &item.UserName, &item.PublishedAt,
+		); err != nil {
+			return LibraryPage{}, err
+		}
+		if needsUserAttribution && item.UserScreenName == "" && item.FilePath != "" {
+			if prefix, ok := snap.matchUser(item.FilePath); ok {
+				item.UserScreenName = prefix.screen
+				item.UserName = prefix.name
+			}
+		}
+		if !matchesLibraryUserAndSearch(item, filter, user) {
+			continue
+		}
+		if dbTotal >= dbStart && len(dbWindow) < dbLimit {
+			dbWindow = append(dbWindow, item)
+		}
+		if len(tail) > 0 {
+			tail[dbTotal%pageSize] = item
+		}
+		dbTotal++
+	}
+	if err := rows.Err(); err != nil {
 		return LibraryPage{}, err
 	}
 	total := dbTotal + len(orphans)
 	totalPages := max(1, (total+pageSize-1)/pageSize)
 	actualPage := min(page, totalPages)
 	actualOffset := (actualPage - 1) * pageSize
-	if dbTotal == 0 {
-		var pageItems []DownloadRecord
-		if actualOffset < len(orphans) {
-			end := min(actualOffset+pageSize, len(orphans))
-			pageItems = append([]DownloadRecord(nil), orphans[actualOffset:end]...)
-		}
-		return buildLibraryPageResponse(snap, pageItems, actualPage, pageSize, total, totalPages, false, omitUsers), nil
-	}
-	wantStart, _ := librarySQLMergeWindow(actualOffset, pageSize, dbTotal, len(orphans))
-	if actualPage != page || wantStart != dbStart {
-		dbTotal, dbWindow, dbStart, err = streamPage(actualOffset, wantStart)
-		if err != nil {
-			return LibraryPage{}, err
-		}
+	wantStart := max(0, actualOffset-len(orphans))
+	if dbTotal > 0 && wantStart != dbStart {
+		// 末页合并窗口的起点最多在数据库末尾前 pageSize 条。
+		start := wantStart % pageSize
+		firstLen := min(dbTotal-wantStart, pageSize-start)
+		dbWindow = append(dbWindow[:0], tail[start:start+firstLen]...)
+		dbWindow = append(dbWindow, tail[:dbTotal-wantStart-firstLen]...)
+		dbStart = wantStart
 	}
 	pageItems := mergeLibraryWindowPage(dbWindow, dbStart, orphans, actualOffset, pageSize, order)
 	return buildLibraryPageResponse(snap, pageItems, actualPage, pageSize, total, totalPages, false, omitUsers), nil
 }
 
-func librarySQLMergeWindow(offset, pageSize, dbTotal, orphanCount int) (dbStart, dbLimit int) {
-	if offset <= orphanCount {
-		return 0, min(dbTotal, offset+pageSize)
-	}
-	dbStart = min(offset-orphanCount, dbTotal-1)
-	return dbStart, min(dbTotal-dbStart, orphanCount+pageSize)
-}
-
 func mergeLibraryWindowPage(dbItems []DownloadRecord, dbStart int, orphans []DownloadRecord, offset, pageSize int, order string) []DownloadRecord {
+	if len(dbItems) == 0 {
+		if offset >= len(orphans) {
+			return nil
+		}
+		return append([]DownloadRecord(nil), orphans[offset:min(offset+pageSize, len(orphans))]...)
+	}
 	if len(orphans) == 0 {
 		if len(dbItems) > pageSize {
 			return dbItems[:pageSize]
@@ -619,7 +613,7 @@ func mergeLibraryWindowPage(dbItems []DownloadRecord, dbStart int, orphans []Dow
 		return dbItems
 	}
 	oBefore := 0
-	if offset > len(orphans) && len(dbItems) > 0 {
+	if offset > len(orphans) {
 		oBefore = sort.Search(len(orphans), func(j int) bool {
 			return !libraryEntryLess(orphans[j], dbItems[0], order)
 		})
@@ -867,10 +861,11 @@ func libraryEntriesCTESQL(legacyTS bool) string {
 	}
 	// 只对下载 ID 排名，避免把 URL、哈希和推文信息复制到窗口排序中。
 	// 同一路径先取最新记录，再应用关键词等筛选，防止命中被覆盖的旧记录。
+	// 空路径以整数 ID 分组，与非空文本路径分开。
 	return `
 WITH winners AS (
 	SELECT id, ROW_NUMBER() OVER (
-		PARTITION BY CASE WHEN file_path = '' THEN 'record:' || id ELSE file_path END
+		PARTITION BY CASE WHEN file_path = '' THEN id ELSE file_path END
 		ORDER BY ` + rowOrder + `
 	) AS rn
 	FROM downloads
@@ -880,7 +875,7 @@ WITH winners AS (
 		COALESCE(t.screen_name, '') AS user_screen_name, COALESCE(t.author_name, '') AS user_name,
 		CASE WHEN t.published_at IS NULL OR t.published_at = '' OR t.published_at LIKE '0001-%' THEN d.created_at ELSE t.published_at END AS published_at,
 		w.rn
-	FROM winners w JOIN downloads d ON d.id = w.id
+	FROM winners w CROSS JOIN downloads d ON d.id = w.id
 	LEFT JOIN tweets t ON t.id = d.tweet_id
 )`
 }
