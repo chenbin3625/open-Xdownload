@@ -2,6 +2,7 @@ package storage
 
 import (
 	"context"
+	"maps"
 	"os"
 	"path/filepath"
 	"sort"
@@ -27,9 +28,8 @@ const (
 )
 
 // librarySnapshotMaxEntries controls how many deduplicated download entries are
-// cached in memory inside librarySnapshot. Libraries exceeding this threshold
-// automatically fall back to SQL querying/pagination in ListLibraryDownloadsPage
-// so filtering, sorting, and pagination totals stay 100% consistent.
+// cached in full. Larger libraries retain only IDs for default pagination
+// and use SQL for filtering and other sort orders.
 // Defined as a package variable so unit tests can exercise the SQL fallback path
 // without inserting 100,000+ rows.
 var librarySnapshotMaxEntries = MaxLibraryDownloadsLimit
@@ -124,6 +124,9 @@ type librarySnapshot struct {
 	entryOrder       []int            // 按原始去重顺序访问 entries，保持同一账号首次出现的展示名
 	entries          []DownloadRecord // 去重并按 published_desc 排序后的下载记录（已按目录前缀补全归属），最多 librarySnapshotMaxEntries 条
 	entriesTruncated bool
+	publishedIDs     []int64 // 超限快照的默认排序。正数为下载 ID，负数为 -(孤儿文件下标+1)。
+	storageByKind    map[string]KindStat
+	duplicateBytes   map[string]int64 // 仅重复路径保存历史最大值，供增量快照超过上限时统计。
 	sortMu           sync.Mutex
 	sortedIdx        map[string][]int // 按非默认排序延迟缓存的下标序列
 	orphans          []DownloadRecord // 无下载记录的磁盘媒体文件，按 CreatedAt 降序
@@ -173,8 +176,7 @@ func isLibraryFilterEmpty(filter LibraryFilter) bool {
 // （与旧 HTTP 层实现的分组语义一致）；磁盘上无记录的文件（孤儿）并入同一排序与分页。
 //
 // Counts/Users 是不受过滤条件影响的全局 facet（与旧响应语义一致）。
-// 当下载总数超过快照上限（entriesTruncated）时自动回退到全量 SQL 查询/分页，
-// 避免按用户/类型筛选、date_asc/size 排序或总数统计在超大媒体库下失真。
+// 超过快照上限时按 ID 加载默认页，其他排序和筛选回退到 SQL。
 func (s *Store) ListLibraryDownloadsPage(ctx context.Context, opts LibraryPageOptions) (LibraryPage, error) {
 	pageSize := opts.PageSize
 	if pageSize <= 0 {
@@ -427,6 +429,37 @@ func buildLibraryPageResponse(snap *librarySnapshot, items []DownloadRecord, pag
 }
 
 func (s *Store) listLibraryDownloadsPageSQL(ctx context.Context, snap *librarySnapshot, page, pageSize int, filter LibraryFilter, order string, omitUsers bool) (LibraryPage, error) {
+	if order == "published_desc" && isLibraryFilterEmpty(filter) && len(snap.publishedIDs) > 0 {
+		total := len(snap.publishedIDs)
+		totalPages := (total + pageSize - 1) / pageSize
+		page = min(page, totalPages)
+		offset := (page - 1) * pageSize
+		ids := snap.publishedIDs[offset:min(offset+pageSize, total)]
+		items := make([]DownloadRecord, len(ids))
+		args := make([]any, 0, len(ids))
+		positions := make(map[int64]int, len(ids))
+		for i, id := range ids {
+			if id < 0 {
+				items[i] = snap.orphans[-id-1]
+				continue
+			}
+			positions[id] = i
+			args = append(args, id)
+		}
+		var rows []DownloadRecord
+		if len(args) != 0 {
+			if err := s.reader().SelectContext(ctx, &rows, libraryDownloadsSQL+` WHERE d.id IN (`+sqlPlaceholders(len(args))+`)`, args...); err != nil {
+				return LibraryPage{}, err
+			}
+		}
+		// 构建快照后若有记录被并发删除，走下方实时查询重新计算总数和页码。
+		if len(rows) == len(args) {
+			for _, row := range rows {
+				items[positions[row.ID]] = row
+			}
+			return buildLibraryPageResponse(snap, items, page, pageSize, total, totalPages, false, omitUsers), nil
+		}
+	}
 	if _, ok := libraryKindExts(filter.Kind); !ok {
 		return buildLibraryPageResponse(snap, nil, 1, pageSize, 0, 1, false, omitUsers), nil
 	}
@@ -1107,6 +1140,14 @@ func (s *Store) peekLibrarySnapshot(gen uint64) *librarySnapshot {
 	return snap
 }
 
+const libraryDownloadsSQL = `
+SELECT d.id, d.job_id, d.tweet_id, d.media_url, d.preview_url, d.file_path, d.bytes,
+	d.created_at, d.media_key, d.content_hash, d.starred,
+	COALESCE(t.screen_name, '') AS user_screen_name, COALESCE(t.author_name, '') AS user_name,
+	CASE WHEN t.published_at IS NULL OR t.published_at = '' OR t.published_at LIKE '0001-%' THEN d.created_at ELSE t.published_at END AS published_at
+FROM downloads d
+LEFT JOIN tweets t ON t.id = d.tweet_id`
+
 func (s *Store) buildLibrarySnapshot(ctx context.Context, gen uint64, base *librarySnapshot) (*librarySnapshot, error) {
 	snap := &librarySnapshot{
 		gen:            gen,
@@ -1184,13 +1225,7 @@ ORDER BY ue.id`); err != nil {
 
 	// 单次顺序扫描 downloads LEFT JOIN tweets，读取归属与发布时间，
 	// 在 Go 侧完成按 file_path 去重与排序，免去 SQLite 两次 TEMP B-TREE 与逐行 strftime。
-	query := `
-SELECT d.id, d.job_id, d.tweet_id, d.media_url, d.preview_url, d.file_path, d.bytes,
-	d.created_at, d.media_key, d.content_hash, d.starred,
-	COALESCE(t.screen_name, '') AS user_screen_name, COALESCE(t.author_name, '') AS user_name,
-	COALESCE(NULLIF(t.published_at, ''), d.created_at) AS published_at
-FROM downloads d
-LEFT JOIN tweets t ON t.id = d.tweet_id`
+	query := libraryDownloadsSQL
 	var args []any
 	capacity := 1024
 	if base != nil {
@@ -1206,6 +1241,8 @@ LEFT JOIN tweets t ON t.id = d.tweet_id`
 	}
 	type compactSnapEntry struct {
 		id             int64
+		tweetID        string
+		publishedAt    time.Time
 		filePath       string
 		bytes          int64
 		createdAt      time.Time
@@ -1231,6 +1268,7 @@ LEFT JOIN tweets t ON t.id = d.tweet_id`
 	byKey := make(map[string]int, capacity)
 	deduped := make([]DownloadRecord, 0, capacity)
 	if base != nil {
+		snap.duplicateBytes = maps.Clone(base.duplicateBytes)
 		for _, idx := range base.entryOrder {
 			byKey[entryKey(&base.entries[idx])] = len(deduped)
 			deduped = append(deduped, base.entries[idx])
@@ -1249,8 +1287,23 @@ LEFT JOIN tweets t ON t.id = d.tweet_id`
 		}
 		snap.maxDownloadID = max(snap.maxDownloadID, item.ID)
 		key := entryKey(&item)
+		idx, exists := byKey[key]
+		if exists && item.FilePath != "" {
+			if snap.duplicateBytes == nil {
+				snap.duplicateBytes = make(map[string]int64)
+			}
+			previous, seen := snap.duplicateBytes[key]
+			if !seen {
+				if snap.entriesTruncated {
+					previous = compact[idx].bytes
+				} else {
+					previous = deduped[idx].Bytes
+				}
+			}
+			snap.duplicateBytes[key] = max(previous, item.Bytes)
+		}
 		if !snap.entriesTruncated {
-			if idx, exists := byKey[key]; exists {
+			if exists {
 				if libraryEntryLess(item, deduped[idx], "date_desc") {
 					deduped[idx] = item
 				}
@@ -1262,6 +1315,8 @@ LEFT JOIN tweets t ON t.id = d.tweet_id`
 				for i := range deduped {
 					compact[i] = compactSnapEntry{
 						id:             deduped[i].ID,
+						tweetID:        deduped[i].TweetID,
+						publishedAt:    deduped[i].PublishedAt,
 						filePath:       deduped[i].FilePath,
 						bytes:          deduped[i].Bytes,
 						createdAt:      deduped[i].CreatedAt,
@@ -1273,6 +1328,8 @@ LEFT JOIN tweets t ON t.id = d.tweet_id`
 				byKey[key] = len(compact)
 				compact = append(compact, compactSnapEntry{
 					id:             item.ID,
+					tweetID:        item.TweetID,
+					publishedAt:    item.PublishedAt,
 					filePath:       item.FilePath,
 					bytes:          item.Bytes,
 					createdAt:      item.CreatedAt,
@@ -1286,13 +1343,15 @@ LEFT JOIN tweets t ON t.id = d.tweet_id`
 		} else {
 			cItem := compactSnapEntry{
 				id:             item.ID,
+				tweetID:        item.TweetID,
+				publishedAt:    item.PublishedAt,
 				filePath:       item.FilePath,
 				bytes:          item.Bytes,
 				createdAt:      item.CreatedAt,
 				userScreenName: item.UserScreenName,
 				userName:       item.UserName,
 			}
-			if idx, exists := byKey[key]; exists {
+			if exists {
 				if compactBetter(cItem, compact[idx]) {
 					compact[idx] = cItem
 				}
@@ -1363,10 +1422,23 @@ LEFT JOIN tweets t ON t.id = d.tweet_id`
 			snap.entryOrder[byKey[entryKey(&deduped[i])]] = i
 		}
 	} else {
+		snap.storageByKind = make(map[string]KindStat, 4)
 		for i := range compact {
 			c := &compact[i]
 			processMeta(c.filePath, c.bytes, c.createdAt, c.userScreenName, c.userName)
+			if c.filePath != "" {
+				kind := classifyLibraryKind(c.filePath)
+				ks := snap.storageByKind[kind]
+				ks.Count++
+				size, duplicate := snap.duplicateBytes[c.filePath]
+				if !duplicate {
+					size = c.bytes
+				}
+				ks.Bytes += size
+				snap.storageByKind[kind] = ks
+			}
 		}
+		snap.duplicateBytes = nil
 	}
 
 	cfg, err := s.GetConfig(ctx)
@@ -1427,6 +1499,32 @@ LEFT JOIN tweets t ON t.id = d.tweet_id`
 	sort.SliceStable(snap.orphans, func(i, j int) bool {
 		return libraryEntryLess(snap.orphans[i], snap.orphans[j], "published_desc")
 	})
+	if snap.entriesTruncated {
+		// 仅在快照构建时排序并合并孤儿文件，不长期保留路径和排序字段。
+		sort.Slice(compact, func(i, j int) bool {
+			a, b := &compact[i], &compact[j]
+			if !a.publishedAt.Equal(b.publishedAt) {
+				return a.publishedAt.After(b.publishedAt)
+			}
+			if a.tweetID != b.tweetID {
+				return a.tweetID > b.tweetID
+			}
+			return compactBetter(*a, *b)
+		})
+		snap.publishedIDs = make([]int64, 0, len(compact)+len(snap.orphans))
+		orphan := 0
+		for i := range compact {
+			item := DownloadRecord{ID: compact[i].id, TweetID: compact[i].tweetID, PublishedAt: compact[i].publishedAt, CreatedAt: compact[i].createdAt}
+			for orphan < len(snap.orphans) && libraryEntryLess(snap.orphans[orphan], item, "published_desc") {
+				snap.publishedIDs = append(snap.publishedIDs, -int64(orphan+1))
+				orphan++
+			}
+			snap.publishedIDs = append(snap.publishedIDs, compact[i].id)
+		}
+		for ; orphan < len(snap.orphans); orphan++ {
+			snap.publishedIDs = append(snap.publishedIDs, -int64(orphan+1))
+		}
+	}
 	if snap.unknownEntries > 0 {
 		userByScreen[libraryUserUnknown] = LibraryUserOption{Value: libraryUserUnknown, Label: "未识别用户"}
 	}

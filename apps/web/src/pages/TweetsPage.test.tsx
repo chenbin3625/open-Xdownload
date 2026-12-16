@@ -657,6 +657,25 @@ it("navigates archived tweet media lightbox with ArrowRight and ArrowLeft keys",
   expect(within(dialog).getByRole("img", { name: "@alice · 123" }).getAttribute("src")).toBe("/api/assets/original");
 });
 
+it("keeps authors beyond the API's 500-row limit reachable from the sidebar", async () => {
+  const authors = Array.from({ length: 501 }, (_, i) => ({ value: `user${i + 1}`, label: `User ${i + 1}` }));
+  vi.mocked(getTweetAuthors).mockImplementation(async arg => {
+    const { limit, offset = 0 } = (arg ?? {}) as { limit?: number; offset?: number };
+    return authors.slice(offset, limit ? offset + Math.min(limit, 500) : undefined);
+  });
+  renderArchive();
+  const nav = within(screen.getByRole("complementary", { name: "推文库用户导航" }));
+  await nav.findByText("User 100");
+  expect(nav.queryByText("User 101")).toBeNull();
+  for (const last of [200, 300, 400, 500, 501]) {
+    fireEvent.click(nav.getByText("更多用户"));
+    await nav.findByText(`User ${last}`);
+  }
+  expect(nav.queryByText("更多用户")).toBeNull();
+  fireEvent.click(nav.getByText("User 501"));
+  await waitFor(() => expect(new URLSearchParams(window.location.search).get("author")).toBe("user501"));
+});
+
 it("caps author datalist DOM options to 100 and filters dynamically on large author lists", async () => {
   const manyAuthors = Array.from({ length: 250 }, (_, index) => ({
     value: `author_${index}`,

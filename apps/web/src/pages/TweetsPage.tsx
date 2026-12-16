@@ -224,7 +224,6 @@ export function TweetsPage({ realtimeConnected = true }: { realtimeConnected?: b
   const [filters, setFilters] = useState(readFilters);
   const [search, setSearch] = useState(filters.get("search") ?? "");
   const [author, setAuthor] = useState(filters.get("author") ?? "");
-  const [authorLimit, setAuthorLimit] = useState(100);
   const debouncedAuthor = useDebouncedValue(author, 300);
   const [detailId, setDetailId] = useState<string | null>(null);
   const [detailSnapshot, setDetailSnapshot] = useState<ArchivedTweet | null>(null);
@@ -369,7 +368,21 @@ export function TweetsPage({ realtimeConnected = true }: { realtimeConnected?: b
     staleTime: 30_000,
     refetchInterval: realtimeConnected ? 60_000 : 30_000,
   });
-  const authors = useQuery({ queryKey: tweetAuthorsQueryKey, queryFn: ({ signal }) => getTweetAuthors(signal), staleTime: 5 * 60_000 });
+  const authorPages = useInfiniteQuery({
+    queryKey: [...tweetAuthorsQueryKey, "pages"],
+    initialPageParam: 0,
+    queryFn: ({ signal, pageParam }) => getTweetAuthors({ offset: pageParam, limit: 101, signal }),
+    getNextPageParam: (page, _pages, offset) => page.length > 100 ? offset + 100 : undefined,
+    staleTime: 5 * 60_000,
+  });
+  const authors = useMemo(() => authorPages.data?.pages.flatMap(page => page.slice(0, 100)) ?? [], [authorPages.data]);
+  const authorMatches = useQuery({
+    queryKey: [...tweetAuthorsQueryKey, "search", { q: debouncedAuthor.trim().replace(/^@/, "") }],
+    queryFn: ({ signal }) => getTweetAuthors({ q: debouncedAuthor.trim().replace(/^@/, ""), limit: 100, signal }),
+    enabled: debouncedAuthor.trim().length > 0,
+    staleTime: 5 * 60_000,
+    placeholderData: previous => previous,
+  });
   const threadQuery = useQuery({
     queryKey: ["tweet-thread", threadId],
     queryFn: ({ signal }) => getTweetThread(threadId!, signal),
@@ -559,8 +572,8 @@ export function TweetsPage({ realtimeConnected = true }: { realtimeConnected?: b
     return Math.max(unknownHead, totalDelta);
   }, [feedReady, head.data, feedItems, feedFirstPage]);
   const authorOptions = useMemo(() => {
-    const options = authors.data ?? [];
     const needle = author.trim().replace(/^@/, "").toLowerCase();
+    const options = (needle ? authorMatches.data : authors) ?? [];
     const matched = needle
       ? options.filter(option =>
           option.value.toLowerCase().includes(needle) ||
@@ -572,7 +585,7 @@ export function TweetsPage({ realtimeConnected = true }: { realtimeConnected?: b
       return [{ value: author, label: `@${author.replace(/^@/, "")}` }, ...limited];
     }
     return limited;
-  }, [author, authors.data]);
+  }, [author, authors, authorMatches.data]);
   const detail = detailId ? feedItems.find(tweet => tweet.id === detailId) ?? detailSnapshot : null;
   const detailDisplay = useMemo(() => (detail ? resolveTweetDisplay(detail) : null), [detail]);
   const detailShown = detailDisplay?.tweet ?? null;
@@ -595,14 +608,14 @@ export function TweetsPage({ realtimeConnected = true }: { realtimeConnected?: b
         return item.author;
       }
     }
-    const matchedOption = (authors.data ?? []).find(option => option.value.toLowerCase() === lower);
+    const matchedOption = authorMatches.data?.find(option => option.value.toLowerCase() === lower) ?? authors.find(option => option.value.toLowerCase() === lower);
     return {
       id: "",
       screenName: activeAuthorFilter,
       name: matchedOption?.label || activeAuthorFilter,
       avatarUrl: undefined as string | undefined,
     };
-  }, [activeAuthorFilter, authors.data, feedItems]);
+  }, [activeAuthorFilter, authorMatches.data, authors, feedItems]);
 
   // ---------------- 虚拟时间线 ----------------
   // 滚动容器是 App 外壳的 <main className="app-main">；单独渲染（测试、嵌入）时回退到文档滚动。
@@ -884,7 +897,7 @@ export function TweetsPage({ realtimeConnected = true }: { realtimeConnected?: b
       <aside className="tweet-author-nav" aria-label={t("推文库用户导航")}>
         <div className="tweet-author-nav-heading">
           <span>{t("按用户浏览")}</span>
-          <span className="text-xs text-fg-muted">{authors.data?.length ?? 0}</span>
+          <span className="text-xs text-fg-muted">{authors.length}{authorPages.hasNextPage ? "+" : ""}</span>
         </div>
         <Button
           type={!activeAuthorFilter ? "primary" : "tertiary"}
@@ -895,7 +908,7 @@ export function TweetsPage({ realtimeConnected = true }: { realtimeConnected?: b
           {t("全部用户")}
         </Button>
         <div className="tweet-author-nav-list">
-          {(authors.data ?? []).slice(0, authorLimit).map((option) => {
+          {authors.map((option) => {
             const selected = activeAuthorFilter.toLowerCase() === option.value.toLowerCase();
             return (
               <Button
@@ -911,7 +924,7 @@ export function TweetsPage({ realtimeConnected = true }: { realtimeConnected?: b
             );
           })}
         </div>
-        {(authors.data?.length ?? 0) > authorLimit && <Button onClick={() => setAuthorLimit(limit => limit + 100)}>{t("更多用户")}</Button>}
+        {authorPages.hasNextPage && <Button loading={authorPages.isFetchingNextPage} onClick={() => void authorPages.fetchNextPage()}>{t("更多用户")}</Button>}
       </aside>
       {/* 右侧粘性筛选与搜索栏（移动端折叠至时间线上方） */}
       <aside className="tweet-sidebar-col" aria-label={t("筛选条件")}>

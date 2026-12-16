@@ -124,6 +124,12 @@ func (s *Store) GetStorageStats(ctx context.Context) (StorageStats, error) {
 			}
 		}
 		stats.TotalDownloads -= emptyPaths
+	} else if snapErr == nil {
+		for kind, ks := range snap.storageByKind {
+			stats.ByKind[kind] = ks
+			stats.TotalDownloads += ks.Count
+			stats.TotalBytes += ks.Bytes
+		}
 	} else {
 		type dlMeta struct {
 			FilePath string `db:"file_path"`

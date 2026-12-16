@@ -105,7 +105,9 @@ func (s *Store) hasLegacyTweetTimestamps(ctx context.Context) bool {
 		return true
 	}
 	var exists bool
-	err := s.reader().GetContext(ctx, &exists, `SELECT EXISTS(SELECT 1 FROM tweets WHERE `+legacyTweetUpdatedAtPredicate+`)`)
+	// 旧库迁移完成后该部分索引为空。显式指定索引，避免 SQLite 在大表上
+	// 选择扫描 tweets 或其它低选择性索引。
+	err := s.reader().GetContext(ctx, &exists, `SELECT EXISTS(SELECT 1 FROM tweets INDEXED BY idx_tweets_legacy_updated_at WHERE `+legacyTweetUpdatedAtPredicate+`)`)
 	return err != nil || exists
 }
 
