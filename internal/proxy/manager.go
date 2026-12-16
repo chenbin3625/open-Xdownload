@@ -24,8 +24,10 @@ type Purpose string
 const (
 	// PurposeAPI 表示 API 获取用途（可用于账号绑定与未绑定账号的全局出口）。
 	PurposeAPI Purpose = "api"
-	// PurposeMedia 表示媒体下载用途。
+	// PurposeMedia 表示头像、海报等辅助媒体的下载用途。
 	PurposeMedia Purpose = "media"
+	// PurposeMediaDownload 表示正式媒体下载，使用独立的轮询顺序。
+	PurposeMediaDownload Purpose = "media-download"
 )
 
 // ErrNoAvailableProxy 表示某用途配置了代理但当前全部不可用（停用或达到流量上限）。
@@ -95,12 +97,14 @@ type Manager struct {
 	now           func() time.Time
 	flushInterval time.Duration
 
-	mu      sync.RWMutex
-	proxies []storage.Proxy // 按 id 升序
-	byURL   map[string]int  // URL -> proxies 下标
-	byID    map[int64]int   // id -> proxies 下标
-	pending map[int64]int64 // 已从 httpx 取走但尚未落库的字节数
-	blocked map[int64]bool  // 上次评估时代理不可用（停用/超限），恢复时解锁账号
+	mu                  sync.RWMutex
+	proxies             []storage.Proxy // 按 id 升序
+	byURL               map[string]int  // URL -> proxies 下标
+	byID                map[int64]int   // id -> proxies 下标
+	pending             map[int64]int64 // 已从 httpx 取走但尚未落库的字节数
+	blocked             map[int64]bool  // 上次评估时代理不可用（停用/超限），恢复时解锁账号
+	mediaLastID         int64           // 辅助媒体最近选中的代理
+	mediaDownloadLastID int64           // 正式媒体最近选中的代理
 
 	startOnce sync.Once
 	closeOnce sync.Once
@@ -221,58 +225,62 @@ func (m *Manager) Refresh(ctx context.Context) error {
 //   - PurposeAPI：只使用勾选了 API 用途的全局默认代理（其他 api 代理仅用于账号绑定，
 //     不会成为未绑定账号的出口，避免共用其他账号的出口 IP）。没有默认代理或默认代理
 //     未勾选 API 用途时返回空字符串（直连）；默认代理停用/超限时返回 *UnavailableError。
-//   - PurposeMedia：在勾选 media 用途的启用代理中选择，默认代理优先、其余按 id 升序，
-//     超限时自动切换到下一个；没有任何代理勾选 media 用途时返回空字符串（直连）；
+//   - PurposeMedia / PurposeMediaDownload：在启用且未超限的 media 代理中分别按 id 轮询；没有任何代理勾选
+//     media 用途时返回空字符串（直连）；
 //     全部不可用时返回 *NoAvailableProxyError。
 func (m *Manager) Select(purpose Purpose) (string, error) {
 	if env := config.ProxyURLFromEnv(); env != "" {
 		return env, nil
 	}
 	now := m.now()
-	m.mu.RLock()
-	defer m.mu.RUnlock()
 	if purpose == PurposeAPI {
+		m.mu.RLock()
+		defer m.mu.RUnlock()
 		return m.selectAPILocked(now)
 	}
-	hasPurpose := false
-	for _, p := range m.proxies {
-		if purposeMatches(p, purpose) {
-			hasPurpose = true
-			break
-		}
-	}
-	if !hasPurpose {
+	if purpose != PurposeMedia && purpose != PurposeMediaDownload {
 		return "", nil
 	}
-	fallback := ""
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	lastID := &m.mediaLastID
+	if purpose == PurposeMediaDownload {
+		lastID = &m.mediaDownloadLastID
+	}
+	hasPurpose := false
+	var first *storage.Proxy
 	var earliestReset time.Time
-	anyOver := false
-	for _, p := range m.proxies {
-		if !purposeMatches(p, purpose) || !p.Enabled {
+	for i := range m.proxies {
+		p := &m.proxies[i]
+		if !p.Media {
 			continue
 		}
-		if m.overLimitLocked(p, now) {
-			anyOver = true
+		hasPurpose = true
+		if !p.Enabled {
+			continue
+		}
+		if m.overLimitLocked(*p, now) {
 			if reset := storage.NextProxyResetAt(p.ResetDay, now); earliestReset.IsZero() || reset.Before(earliestReset) {
 				earliestReset = reset
 			}
 			continue
 		}
-		if p.IsDefault {
+		if p.ID > *lastID {
+			*lastID = p.ID
 			return p.URL, nil
 		}
-		if fallback == "" {
-			fallback = p.URL
+		if first == nil {
+			first = p
 		}
 	}
-	if fallback != "" {
-		return fallback, nil
+	if first != nil {
+		*lastID = first.ID
+		return first.URL, nil
 	}
-	failure := &NoAvailableProxyError{Purpose: purpose}
-	if anyOver {
-		failure.NextResetAt = earliestReset
+	if !hasPurpose {
+		return "", nil
 	}
-	return "", failure
+	return "", &NoAvailableProxyError{Purpose: PurposeMedia, NextResetAt: earliestReset}
 }
 
 // selectAPILocked 返回未绑定账号/通用 API 请求使用的全局出口（见 Select）。
@@ -399,17 +407,6 @@ func (m *Manager) checkProxy(rawURL string) error {
 		}
 	}
 	return nil
-}
-
-func purposeMatches(p storage.Proxy, purpose Purpose) bool {
-	switch purpose {
-	case PurposeAPI:
-		return p.API
-	case PurposeMedia:
-		return p.Media
-	default:
-		return false
-	}
 }
 
 func periodCurrent(p storage.Proxy, now time.Time) bool {

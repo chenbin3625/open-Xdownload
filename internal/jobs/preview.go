@@ -61,7 +61,7 @@ func (m *Manager) ensureVideoPoster(ctx context.Context, cfg config.AppConfig, t
 	if err != nil || exists {
 		return false, true
 	}
-	posterProxyURL, proxyErr := m.selectMediaProxy(cfg)
+	posterProxyURL, proxyErr := m.selectMediaProxy(cfg, false)
 	if proxyErr != nil {
 		log.Printf("backfill video poster %s: %v", record.FilePath, proxyErr)
 		return false, false

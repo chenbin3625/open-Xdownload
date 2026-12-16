@@ -31,6 +31,40 @@ func newFlightTestStore(t *testing.T) (*Store, string, Job) {
 	return store, root, job
 }
 
+func TestInitialLibraryPageDoesNotWaitForSnapshot(t *testing.T) {
+	store, root, job := newFlightTestStore(t)
+	ctx := context.Background()
+	path := filepath.Join(root, "recorded.jpg")
+	for _, tweetID := range []string{"older", "newer"} {
+		if _, err := store.CreateDownload(ctx, DownloadRecord{
+			JobID: job.ID, TweetID: tweetID, MediaURL: "https://pbs.twimg.com/" + tweetID + ".jpg",
+			FilePath: path, Bytes: 10,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeLibraryTestFile(t, path, "media")
+	writeLibraryTestFile(t, filepath.Join(root, "orphan.jpg"), "orphan")
+
+	var builds atomic.Int32
+	store.libraryBuildHook = func() { builds.Add(1) }
+	initial, err := store.ListLibraryDownloadsPage(ctx, LibraryPageOptions{Initial: true, PageSize: 10})
+	if err != nil || !initial.Partial || len(initial.Items) != 1 || initial.Items[0].TweetID != "newer" {
+		t.Fatalf("initial page = %+v, err=%v", initial, err)
+	}
+	if builds.Load() != 0 {
+		t.Fatal("initial page built the snapshot")
+	}
+	full, err := store.ListLibraryDownloadsPage(ctx, LibraryPageOptions{PageSize: 10})
+	if err != nil || full.Partial || len(full.Items) != 2 || full.Pagination.Total != 2 {
+		t.Fatalf("full page = %+v, err=%v", full, err)
+	}
+	warm, err := store.ListLibraryDownloadsPage(ctx, LibraryPageOptions{Initial: true, PageSize: 10})
+	if err != nil || warm.Partial || len(warm.Items) != 2 || builds.Load() != 1 {
+		t.Fatalf("warm initial page = %+v, builds=%d, err=%v", warm, builds.Load(), err)
+	}
+}
+
 // 并发请求共享同一次快照构建；请求方取消不会中止构建，结果仍会被缓存供后续请求复用。
 func TestLibrarySnapshotCoalescesAndSurvivesCancel(t *testing.T) {
 	store, root, job := newFlightTestStore(t)

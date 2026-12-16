@@ -728,6 +728,7 @@ export interface LibraryDownloadsPage {
   counts: { all: number; images: number; videos: number; gifs: number };
   users: { value: string; label: string }[];
   truncated: boolean;
+  partial?: boolean;
 }
 
 export type DedupStrategy = "referenced" | "oldest" | "newest" | "shortest" | "manual";
@@ -1055,6 +1056,7 @@ export const getLibraryDownloadsPage = (
     tagId?: string;
     collectionId?: string;
     omitUsers?: boolean;
+    initial?: boolean;
   },
   signal?: AbortSignal,
 ) => {
@@ -1070,6 +1072,9 @@ export const getLibraryDownloadsPage = (
   }
   if (options.omitUsers) {
     params.set("omitUsers", "1");
+  }
+  if (options.initial) {
+    params.set("initial", "1");
   }
   return api<LibraryDownloadsPage>(`/api/library/downloads?${params}`, {
     signal,

@@ -568,7 +568,7 @@ func (m *Manager) downloadAssetMediaWithTweet(ctx, saveCtx context.Context, job 
 			if dirErr != nil {
 				return mediaDownloadResult{}, dirErr
 			}
-			assetProxyURL, proxyErr := m.selectMediaProxy(cfg)
+			assetProxyURL, proxyErr := m.selectMediaProxy(cfg, true)
 			if proxyErr != nil {
 				return mediaDownloadResult{}, proxyErr
 			}
