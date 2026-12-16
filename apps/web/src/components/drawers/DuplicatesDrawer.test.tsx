@@ -152,17 +152,19 @@ describe("DuplicatesDrawer", () => {
   });
 
   it("uses the server ranking again after switching back from manual selection", async () => {
+    // 交互步骤较多，整套测试并行时默认 5 秒用例超时容易不够。
+    const user = userEvent.setup({ delay: null });
     renderDrawer();
     await screen.findByText("/media/a.png");
-    await userEvent.click(screen.getByText("引用最多优先"));
-    await userEvent.click(await screen.findByText("手动选择保留文件"));
+    await user.click(screen.getByText("引用最多优先"));
+    await user.click(await screen.findByText("手动选择保留文件"));
     await waitFor(() => expect(screen.queryByText("引用最多优先")).toBeNull());
-    await userEvent.click(await screen.findByText("改为保留"));
+    await user.click(await screen.findByText("改为保留"));
     expect(screen.getByText("将保留").closest("li")?.textContent).toContain("/media/b.png");
-    await userEvent.click(screen.getByText("手动选择保留文件"));
-    await userEvent.click(await screen.findByText("引用最多优先"));
-    await waitFor(() => expect(screen.getByText("将保留").closest("li")?.textContent).toContain("/media/a.png"), { timeout: 5000 });
-  });
+    await user.click(screen.getByText("手动选择保留文件"));
+    await user.click(await screen.findByText("引用最多优先"));
+    await waitFor(() => expect(screen.getByText("将保留").closest("li")?.textContent).toContain("/media/a.png"));
+  }, 20000);
 
   it("starts a scan from the toolbar", async () => {
     renderDrawer();
