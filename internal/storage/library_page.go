@@ -29,11 +29,14 @@ const (
 )
 
 // librarySnapshotMaxEntries controls how many deduplicated download entries are
-// cached in full. Larger libraries retain only IDs for default pagination
-// and use SQL for filtering and other sort orders.
+// cached in full. Larger libraries paginate by ID and use SQL for filtering
+// and other sort orders.
 // Defined as a package variable so unit tests can exercise the SQL fallback path
 // without inserting 100,000+ rows.
 var librarySnapshotMaxEntries = MaxLibraryDownloadsLimit
+
+// 超出这个上限时只保留分页 ID 与聚合结果，限制增量基线占用的常驻内存。
+const librarySnapshotMaxCompactEntries = 2 * MaxLibraryDownloadsLimit
 
 const (
 	libraryKindAll    = "all"
@@ -117,6 +120,28 @@ type libraryUserAggregate struct {
 	latestAt    time.Time
 }
 
+type compactLibraryEntry struct {
+	id             int64
+	tweetID        string
+	publishedAt    time.Time
+	filePath       string
+	bytes          int64
+	maxBytes       int64 // 同一路径的历史最大值，用于存储统计。
+	createdAt      time.Time
+	userScreenName string
+	userName       string
+}
+
+func (entry *compactLibraryEntry) merge(other compactLibraryEntry) bool {
+	maxBytes := max(entry.maxBytes, other.maxBytes)
+	replace := other.createdAt.After(entry.createdAt) || (other.createdAt.Equal(entry.createdAt) && other.id > entry.id)
+	if replace {
+		*entry = other
+	}
+	entry.maxBytes = maxBytes
+	return replace
+}
+
 // librarySnapshot 是媒体库分页使用的进程内只读快照：孤儿文件、用户归属前缀、用户 facet
 // 与全局分类计数。它随 libraryCacheGen 失效、最长 5 分钟刷新一次，因此分页请求不会每次
 // 都重新扫描 downloads 全表与整个下载目录。
@@ -127,7 +152,9 @@ type librarySnapshot struct {
 	entryOrder       []int            // 按原始去重顺序访问 entries，保持同一账号首次出现的展示名
 	entries          []DownloadRecord // 去重并按 published_desc 排序后的下载记录（已按目录前缀补全归属），最多 librarySnapshotMaxEntries 条
 	entriesTruncated bool
-	publishedIDs     []int64 // 超限快照的默认排序。正数为下载 ID，负数为 -(孤儿文件下标+1)。
+	publishedIDs     []int64               // 超限快照的默认排序。正数为下载 ID，负数为 -(孤儿文件下标+1)。
+	compactEntries   []compactLibraryEntry // 超限后的增量基线，按路径首次出现的顺序保留去重胜者。
+	compactOrder     []int                 // 按发布时间排序的 compactEntries 下标。
 	storageByKind    map[string]KindStat
 	duplicateBytes   map[string]int64 // 仅重复路径保存历史最大值，供增量快照超过上限时统计。
 	sortMu           sync.Mutex
@@ -1213,7 +1240,8 @@ func (s *Store) rebuildLibrarySnapshot(ctx context.Context) (*librarySnapshot, e
 	}
 	s.librarySnapMu.Lock()
 	base := s.librarySnap
-	if base != nil && (base.entriesTruncated || time.Since(base.at) >= libraryDownloadsCacheTTL || s.libraryMinChangedID <= base.maxDownloadID) {
+	if base != nil && (time.Since(base.at) >= libraryDownloadsCacheTTL ||
+		s.libraryMinChangedID <= base.maxDownloadID || (base.entriesTruncated && len(base.compactEntries) == 0)) {
 		base = nil
 	}
 	gen := s.libraryCacheGen.Load()
@@ -1335,6 +1363,7 @@ ORDER BY ue.id`); err != nil {
 	query := libraryDownloadsSQL
 	var args []any
 	capacity := 1024
+	appendCompact := base != nil && base.entriesTruncated
 	if base != nil {
 		snap.at = base.at // 持续追加也不延长全量刷新期限
 		snap.maxDownloadID = base.maxDownloadID
@@ -1342,46 +1371,53 @@ ORDER BY ue.id`); err != nil {
 		args = append(args, base.maxDownloadID)
 		capacity += len(base.entries)
 	}
+	query += " ORDER BY d.id" // 固定去重顺序，保证追加与全量构建的账号展示名一致。
 	rows, err := s.reader().QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
-	type compactSnapEntry struct {
-		id             int64
-		tweetID        string
-		publishedAt    time.Time
-		filePath       string
-		bytes          int64
-		createdAt      time.Time
-		userScreenName string
-		userName       string
-	}
-	compactBetter := func(a, b compactSnapEntry) bool {
-		if !a.createdAt.Equal(b.createdAt) {
-			return a.createdAt.After(b.createdAt)
+	makeCompact := func(item DownloadRecord) compactLibraryEntry {
+		publishedAt := item.PublishedAt
+		if publishedAt.IsZero() {
+			publishedAt = item.CreatedAt
 		}
-		if a.id != b.id {
-			return a.id > b.id
+		return compactLibraryEntry{
+			id:             item.ID,
+			tweetID:        item.TweetID,
+			publishedAt:    publishedAt,
+			filePath:       item.FilePath,
+			bytes:          item.Bytes,
+			maxBytes:       item.Bytes,
+			createdAt:      item.CreatedAt,
+			userScreenName: item.UserScreenName,
+			userName:       item.UserName,
 		}
-		return a.filePath < b.filePath
 	}
-
-	entryKey := func(item *DownloadRecord) string {
-		if item.FilePath == "" {
-			return "record:" + strconv.FormatInt(item.ID, 10)
+	type downloadKey struct {
+		path string
+		id   int64 // 路径为空时，每个 ID 单独保留。
+	}
+	entryKey := func(path string, id int64) downloadKey {
+		if path != "" {
+			return downloadKey{path: path}
 		}
-		return item.FilePath
+		return downloadKey{id: id}
 	}
-	byKey := make(map[string]int, capacity)
-	deduped := make([]DownloadRecord, 0, capacity)
-	if base != nil {
+	byKey := make(map[downloadKey]int, capacity)
+	var deduped []DownloadRecord
+	snap.entriesTruncated = appendCompact
+	if !appendCompact {
+		deduped = make([]DownloadRecord, 0, capacity)
+	}
+	if base != nil && !appendCompact {
 		snap.duplicateBytes = maps.Clone(base.duplicateBytes)
 		for _, idx := range base.entryOrder {
-			byKey[entryKey(&base.entries[idx])] = len(deduped)
-			deduped = append(deduped, base.entries[idx])
+			item := base.entries[idx]
+			byKey[entryKey(item.FilePath, item.ID)] = len(deduped)
+			deduped = append(deduped, item)
 		}
 	}
-	var compact []compactSnapEntry
+	var compact []compactLibraryEntry
 	for rows.Next() {
 		var item DownloadRecord
 		if err := rows.Scan(
@@ -1393,79 +1429,47 @@ ORDER BY ue.id`); err != nil {
 			return nil, err
 		}
 		snap.maxDownloadID = max(snap.maxDownloadID, item.ID)
-		key := entryKey(&item)
+		key := entryKey(item.FilePath, item.ID)
 		idx, exists := byKey[key]
-		if exists && item.FilePath != "" {
+		if snap.entriesTruncated {
+			entry := makeCompact(item)
+			if exists {
+				compact[idx].merge(entry)
+			} else {
+				byKey[key] = len(compact)
+				compact = append(compact, entry)
+			}
+			continue
+		}
+		if exists {
 			if snap.duplicateBytes == nil {
 				snap.duplicateBytes = make(map[string]int64)
 			}
-			previous, seen := snap.duplicateBytes[key]
+			previous, seen := snap.duplicateBytes[item.FilePath]
 			if !seen {
-				if snap.entriesTruncated {
-					previous = compact[idx].bytes
-				} else {
-					previous = deduped[idx].Bytes
+				previous = deduped[idx].Bytes
+			}
+			snap.duplicateBytes[item.FilePath] = max(previous, item.Bytes)
+			if libraryEntryLess(item, deduped[idx], "date_desc") {
+				deduped[idx] = item
+			}
+		} else if len(deduped) >= librarySnapshotMaxEntries {
+			// 超限后仅保留重建去重结果、索引和聚合所需的字段。
+			snap.entriesTruncated = true
+			compact = make([]compactLibraryEntry, len(deduped), len(deduped)+1)
+			for i, record := range deduped {
+				compact[i] = makeCompact(record)
+				if maxBytes, ok := snap.duplicateBytes[record.FilePath]; ok {
+					compact[i].maxBytes = maxBytes
 				}
 			}
-			snap.duplicateBytes[key] = max(previous, item.Bytes)
-		}
-		if !snap.entriesTruncated {
-			if exists {
-				if libraryEntryLess(item, deduped[idx], "date_desc") {
-					deduped[idx] = item
-				}
-			} else if len(deduped) >= librarySnapshotMaxEntries {
-				// 超过快照缓存阈值后立即停止向 deduped 追加完整记录并转为紧凑摘要，
-				// 避免在超大媒体库中把数十万条完整 DownloadRecord（含 URL/哈希等）全部堆入内存。
-				snap.entriesTruncated = true
-				compact = make([]compactSnapEntry, len(deduped), len(deduped)+1)
-				for i := range deduped {
-					compact[i] = compactSnapEntry{
-						id:             deduped[i].ID,
-						tweetID:        deduped[i].TweetID,
-						publishedAt:    deduped[i].PublishedAt,
-						filePath:       deduped[i].FilePath,
-						bytes:          deduped[i].Bytes,
-						createdAt:      deduped[i].CreatedAt,
-						userScreenName: deduped[i].UserScreenName,
-						userName:       deduped[i].UserName,
-					}
-				}
-				deduped = nil
-				byKey[key] = len(compact)
-				compact = append(compact, compactSnapEntry{
-					id:             item.ID,
-					tweetID:        item.TweetID,
-					publishedAt:    item.PublishedAt,
-					filePath:       item.FilePath,
-					bytes:          item.Bytes,
-					createdAt:      item.CreatedAt,
-					userScreenName: item.UserScreenName,
-					userName:       item.UserName,
-				})
-			} else {
-				byKey[key] = len(deduped)
-				deduped = append(deduped, item)
-			}
+			deduped = nil
+			snap.duplicateBytes = nil
+			byKey[key] = len(compact)
+			compact = append(compact, makeCompact(item))
 		} else {
-			cItem := compactSnapEntry{
-				id:             item.ID,
-				tweetID:        item.TweetID,
-				publishedAt:    item.PublishedAt,
-				filePath:       item.FilePath,
-				bytes:          item.Bytes,
-				createdAt:      item.CreatedAt,
-				userScreenName: item.UserScreenName,
-				userName:       item.UserName,
-			}
-			if exists {
-				if compactBetter(cItem, compact[idx]) {
-					compact[idx] = cItem
-				}
-			} else {
-				byKey[key] = len(compact)
-				compact = append(compact, cItem)
-			}
+			byKey[key] = len(deduped)
+			deduped = append(deduped, item)
 		}
 	}
 	rowsErr := rows.Err()
@@ -1474,20 +1478,78 @@ ORDER BY ue.id`); err != nil {
 		return nil, rowsErr
 	}
 
+	var changedOrder []int
+	var replaced map[int]bool
+	if appendCompact {
+		if len(compact) == 0 {
+			compact = base.compactEntries
+		} else {
+			// 只为新增记录建路径索引。按原始顺序复制旧条目，原快照仍可供并发读者使用。
+			merged := make([]compactLibraryEntry, len(base.compactEntries), len(base.compactEntries)+len(compact))
+			copy(merged, base.compactEntries)
+			matched := make([]bool, len(compact))
+			replaced = make(map[int]bool)
+			for i := range merged {
+				entry := &merged[i]
+				if idx, ok := byKey[entryKey(entry.filePath, entry.id)]; ok {
+					matched[idx] = true
+					if entry.merge(compact[idx]) {
+						replaced[i] = true
+						changedOrder = append(changedOrder, i)
+					}
+				}
+			}
+			for i, entry := range compact {
+				if !matched[i] {
+					changedOrder = append(changedOrder, len(merged))
+					merged = append(merged, entry)
+				}
+			}
+			compact = merged
+		}
+	}
+
 	entryCount := len(deduped)
 	if snap.entriesTruncated {
 		entryCount = len(compact)
 	}
-	known := make(map[string]struct{}, entryCount)
-	pathVariants := make(map[string][]string, entryCount)
+	cfg, err := s.GetConfig(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var root string
+	var orphanFiles []orphanDiskFile
+	var orphansCached bool
+	var known map[string]struct{}
+	var pathVariants map[string][]string
+	if cfg.StorageType == config.StorageLocal && strings.TrimSpace(cfg.DownloadDir) != "" {
+		root, err = filepath.Abs(cfg.DownloadDir)
+		if err != nil {
+			return nil, err
+		}
+		orphanFiles, orphansCached = s.cachedOrphanDiskFiles(root)
+		if !orphansCached {
+			known = make(map[string]struct{}, entryCount)
+			pathVariants = make(map[string][]string, entryCount)
+		} else if len(orphanFiles) > 0 {
+			// 缓存命中时只收集可能与候选孤儿指向同一文件的路径。
+			known = make(map[string]struct{}, len(orphanFiles))
+			pathVariants = make(map[string][]string, len(orphanFiles))
+			for _, file := range orphanFiles {
+				pathVariants[libraryMatchPath(file.filePath)] = nil
+			}
+		}
+	}
 	processMeta := func(filePath string, bytes int64, createdAt time.Time, userScreen, userName string) (string, string) {
-		if filePath != "" {
+		if known != nil && filePath != "" {
 			if abs, absErr := filepath.Abs(filePath); absErr == nil {
 				cleaned := filepath.Clean(abs)
 				if _, exists := known[cleaned]; !exists {
 					key := libraryMatchPath(cleaned)
-					pathVariants[key] = append(pathVariants[key], cleaned)
-					known[cleaned] = struct{}{}
+					if variants, candidate := pathVariants[key]; candidate || !orphansCached {
+						pathVariants[key] = append(variants, cleaned)
+						known[cleaned] = struct{}{}
+					}
 				}
 			}
 		}
@@ -1526,7 +1588,7 @@ ORDER BY ue.id`); err != nil {
 		snap.entries = deduped
 		snap.entryOrder = make([]int, len(deduped))
 		for i := range deduped {
-			snap.entryOrder[byKey[entryKey(&deduped[i])]] = i
+			snap.entryOrder[byKey[entryKey(deduped[i].FilePath, deduped[i].ID)]] = i
 		}
 	} else {
 		snap.storageByKind = make(map[string]KindStat, 4)
@@ -1537,29 +1599,18 @@ ORDER BY ue.id`); err != nil {
 				kind := classifyLibraryKind(c.filePath)
 				ks := snap.storageByKind[kind]
 				ks.Count++
-				size, duplicate := snap.duplicateBytes[c.filePath]
-				if !duplicate {
-					size = c.bytes
-				}
-				ks.Bytes += size
+				ks.Bytes += c.maxBytes
 				snap.storageByKind[kind] = ks
 			}
 		}
-		snap.duplicateBytes = nil
 	}
 
-	cfg, err := s.GetConfig(ctx)
-	if err != nil {
-		return nil, err
-	}
-	if cfg.StorageType == config.StorageLocal && strings.TrimSpace(cfg.DownloadDir) != "" {
-		root, absErr := filepath.Abs(cfg.DownloadDir)
-		if absErr != nil {
-			return nil, absErr
-		}
-		orphanFiles, err := s.cachedOrphanDiskFiles(ctx, root, known, pathVariants)
-		if err != nil {
-			return nil, err
+	if root != "" {
+		if !orphansCached {
+			orphanFiles, err = s.scanOrphanDiskFiles(ctx, root, known, pathVariants)
+			if err != nil {
+				return nil, err
+			}
 		}
 		for _, f := range orphanFiles {
 			if _, recorded := known[f.filePath]; recorded {
@@ -1607,29 +1658,33 @@ ORDER BY ue.id`); err != nil {
 		return libraryEntryLess(snap.orphans[i], snap.orphans[j], "published_desc")
 	})
 	if snap.entriesTruncated {
-		// 仅在快照构建时排序并合并孤儿文件，不长期保留路径和排序字段。
-		sort.Slice(compact, func(i, j int) bool {
-			a, b := &compact[i], &compact[j]
-			if !a.publishedAt.Equal(b.publishedAt) {
-				return a.publishedAt.After(b.publishedAt)
-			}
-			if a.tweetID != b.tweetID {
-				return a.tweetID > b.tweetID
-			}
-			return compactBetter(*a, *b)
-		})
+		var previousOrder []int
+		if appendCompact {
+			previousOrder = base.compactOrder
+		}
+		order := compactPublishedOrder(compact, previousOrder, changedOrder, replaced)
 		snap.publishedIDs = make([]int64, 0, len(compact)+len(snap.orphans))
 		orphan := 0
-		for i := range compact {
-			item := DownloadRecord{ID: compact[i].id, TweetID: compact[i].tweetID, PublishedAt: compact[i].publishedAt, CreatedAt: compact[i].createdAt}
-			for orphan < len(snap.orphans) && libraryEntryLess(snap.orphans[orphan], item, "published_desc") {
-				snap.publishedIDs = append(snap.publishedIDs, -int64(orphan+1))
-				orphan++
+		for _, i := range order {
+			entry := &compact[i]
+			if orphan < len(snap.orphans) {
+				item := DownloadRecord{ID: entry.id, TweetID: entry.tweetID, PublishedAt: entry.publishedAt, CreatedAt: entry.createdAt}
+				for orphan < len(snap.orphans) && libraryEntryLess(snap.orphans[orphan], item, "published_desc") {
+					snap.publishedIDs = append(snap.publishedIDs, -int64(orphan+1))
+					orphan++
+				}
 			}
-			snap.publishedIDs = append(snap.publishedIDs, compact[i].id)
+			snap.publishedIDs = append(snap.publishedIDs, entry.id)
 		}
 		for ; orphan < len(snap.orphans); orphan++ {
 			snap.publishedIDs = append(snap.publishedIDs, -int64(orphan+1))
+		}
+		if len(compact) <= librarySnapshotMaxCompactEntries {
+			if cap(compact) > librarySnapshotMaxCompactEntries {
+				compact = append(make([]compactLibraryEntry, 0, len(compact)), compact...)
+			}
+			snap.compactEntries = compact
+			snap.compactOrder = order
 		}
 	}
 	if snap.unknownEntries > 0 {
@@ -1645,15 +1700,58 @@ ORDER BY ue.id`); err != nil {
 
 // cachedOrphanDiskFiles 缓存下载根目录的孤儿媒体文件列表（默认 5 分钟 TTL，仅在删除、
 // 改目录等全量失效时清空），使后台持续下载触发的快照重建免于每次重走机械硬盘 WalkDir。
-func (s *Store) cachedOrphanDiskFiles(ctx context.Context, root string, known map[string]struct{}, pathVariants map[string][]string) ([]orphanDiskFile, error) {
+func (s *Store) cachedOrphanDiskFiles(root string) ([]orphanDiskFile, bool) {
 	s.orphanCacheMu.RLock()
+	defer s.orphanCacheMu.RUnlock()
 	if s.orphanCacheOK && s.orphanCacheRoot == root && time.Since(s.orphanCacheAt) < libraryDownloadsCacheTTL {
-		cached := s.orphanCacheFiles
-		s.orphanCacheMu.RUnlock()
-		return cached, nil
+		return s.orphanCacheFiles, true
 	}
-	s.orphanCacheMu.RUnlock()
+	return nil, false
+}
 
+// compactPublishedOrder 在全量构建时排序全部下标，在追加时仅排序变更并归并旧索引。
+func compactPublishedOrder(entries []compactLibraryEntry, previous, changed []int, replaced map[int]bool) []int {
+	less := func(i, j int) bool {
+		a, b := &entries[i], &entries[j]
+		if !a.publishedAt.Equal(b.publishedAt) {
+			return a.publishedAt.After(b.publishedAt)
+		}
+		if a.tweetID != b.tweetID {
+			return a.tweetID > b.tweetID
+		}
+		if !a.createdAt.Equal(b.createdAt) {
+			return a.createdAt.After(b.createdAt)
+		}
+		return a.id > b.id
+	}
+
+	if previous == nil {
+		order := make([]int, len(entries))
+		for i := range order {
+			order[i] = i
+		}
+		sort.Slice(order, func(i, j int) bool { return less(order[i], order[j]) })
+		return order
+	}
+	if len(changed) == 0 {
+		return previous
+	}
+	sort.Slice(changed, func(i, j int) bool { return less(changed[i], changed[j]) })
+	order := make([]int, 0, len(entries))
+	for _, idx := range previous {
+		if replaced[idx] {
+			continue
+		}
+		for len(changed) > 0 && less(changed[0], idx) {
+			order = append(order, changed[0])
+			changed = changed[1:]
+		}
+		order = append(order, idx)
+	}
+	return append(order, changed...)
+}
+
+func (s *Store) scanOrphanDiskFiles(ctx context.Context, root string, known map[string]struct{}, pathVariants map[string][]string) ([]orphanDiskFile, error) {
 	files := []orphanDiskFile{}
 	walkErr := filepath.WalkDir(root, func(path string, entry os.DirEntry, walkErr error) error {
 		if ctxErr := ctx.Err(); ctxErr != nil {
