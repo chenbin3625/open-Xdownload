@@ -467,6 +467,9 @@ export const CreateJobModal = React.memo(function CreateJobModal({
   const [parsedTweet, setParsedTweet] = useState<TweetData | null>(null);
   const parseSequence = useRef(0);
   const createSequence = useRef(0);
+  const previewRequestRef = useRef(0);
+  const previewAbortRef = useRef<AbortController | null>(null);
+  const createdScheduleId = useRef<number | null>(null);
 
   const [isSchedule, setIsSchedule] = useState(false);
   const [scheduleName, setScheduleName] = useState("");
@@ -479,6 +482,9 @@ export const CreateJobModal = React.memo(function CreateJobModal({
   openRef.current = open;
 
   const resetDraftAndOptions = () => {
+    createdScheduleId.current = null;
+    setLargeFollowingDialogOpen(false);
+    setLargeFollowingTargets([]);
     setTweetUrl("");
     setTweetBatchMode(false);
     setBatchInputs({});
@@ -506,8 +512,17 @@ export const CreateJobModal = React.memo(function CreateJobModal({
   useEffect(() => {
     parseSequence.current += 1;
     createSequence.current += 1;
+    previewRequestRef.current += 1;
+    previewAbortRef.current?.abort();
+    previewAbortRef.current = null;
+    setLargeFollowingPending(false);
     setParsedTweet(null);
-    if (!open) return;
+    if (!open) {
+      createdScheduleId.current = null;
+      setLargeFollowingDialogOpen(false);
+      setLargeFollowingTargets([]);
+      return;
+    }
     if (initialInput) {
       const quickTab = detectQuickInputTab(initialInput);
       setActiveTab(quickTab);
@@ -696,7 +711,13 @@ export const CreateJobModal = React.memo(function CreateJobModal({
             ...filterPayload,
           })),
         };
+        const createdId = plan?.days ? createdScheduleId.current : null;
+        if (createdId !== null) {
+          await import("../../lib/api").then(({ runArchiveSchedule }) => runArchiveSchedule(createdId));
+          return [];
+        }
         const schedule = await createArchiveSchedule(payload);
+        createdScheduleId.current = schedule.id;
         if (plan?.days) {
           await import("../../lib/api").then(({ runArchiveSchedule }) => runArchiveSchedule(schedule.id));
         }
@@ -745,6 +766,13 @@ export const CreateJobModal = React.memo(function CreateJobModal({
   const handleClose = () => {
     parseSequence.current += 1;
     createSequence.current += 1;
+    previewRequestRef.current += 1;
+    previewAbortRef.current?.abort();
+    previewAbortRef.current = null;
+    setLargeFollowingPending(false);
+    createdScheduleId.current = null;
+    setLargeFollowingDialogOpen(false);
+    setLargeFollowingTargets([]);
     setParsedTweet(null);
     setIsSchedule(false);
     onClose();
@@ -949,16 +977,23 @@ export const CreateJobModal = React.memo(function CreateJobModal({
       createJobsMutation.mutate();
       return;
     }
+    const sequence = createSequence.current;
+    const requestId = ++previewRequestRef.current;
+    const controller = new AbortController();
+    previewAbortRef.current?.abort();
+    previewAbortRef.current = controller;
     setLargeFollowingPending(true);
     try {
       const targets = resolvedTabItems.slice(0, MAX_FOLLOWING_PREVIEWS);
       const previews = await Promise.all(targets.map(async item => {
         try {
-          return await previewFollowing(item.input);
+          return await previewFollowing(item.input, controller.signal);
         } catch {
           return null;
         }
       }));
+      // 预检期间取消、关闭或重新打开弹窗后，不再继续创建或弹出分批对话框。
+      if (sequence !== createSequence.current || !openRef.current || controller.signal.aborted) return;
       const largeTargets = previews
         .filter((preview): preview is NonNullable<typeof preview> => Boolean(preview && preview.followingCount >= LARGE_FOLLOWING_THRESHOLD))
         .map(preview => ({ input: preview.input, screenName: preview.screenName, followingCount: preview.followingCount }));
@@ -969,7 +1004,8 @@ export const CreateJobModal = React.memo(function CreateJobModal({
       }
       createJobsMutation.mutate();
     } finally {
-      setLargeFollowingPending(false);
+      if (previewAbortRef.current === controller) previewAbortRef.current = null;
+      if (previewRequestRef.current === requestId) setLargeFollowingPending(false);
     }
   };
 

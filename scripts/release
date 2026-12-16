@@ -562,7 +562,11 @@ def main() -> None:
         die(f"build hook produced no files in {outdir}")
 
     docker_info = None
-    if args.skip_docker:
+    if args.build_only:
+        # build-only 不得产生任何外部副作用；docker_release 总是 --push，因此整步跳过。
+        if (cfg.get("docker") or {}).get("enabled"):
+            log("build-only: skipping docker build and push")
+    elif args.skip_docker:
         warn("skipping docker build and push")
     elif (cfg.get("docker") or {}).get("enabled"):
         docker_info = docker_release(cfg, tag, version, commit, date, outdir, prerelease)

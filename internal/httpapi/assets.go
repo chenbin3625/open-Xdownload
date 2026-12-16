@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"path"
@@ -161,30 +162,20 @@ func (s *Server) getStorageVersionCached(ctx context.Context, version int64) (co
 	return doc, nil
 }
 
-// serveAssetIDResult writes an asset response and reports whether bytes were
-// served. Download records can retain a legacy local path, so callers that
-// have a fallback must be able to try that path when the versioned asset is
-// missing or temporarily unavailable.
-func (s *Server) serveAssetIDResult(w http.ResponseWriter, r *http.Request, id string, writeErrors bool) bool {
-	a, err := s.store.GetAsset(r.Context(), id)
+// openAssetByID resolves an asset's versioned storage target and opens it,
+// rejecting objects whose size no longer matches the record. On failure it
+// returns the HTTP status that the single-file endpoint reports.
+func (s *Server) openAssetByID(ctx context.Context, id string) (storage.Asset, io.ReadSeekCloser, int, error) {
+	a, err := s.store.GetAsset(ctx, id)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
-			if writeErrors {
-				writeError(w, 404, fmt.Errorf("asset not found"))
-			}
-		} else {
-			if writeErrors {
-				writeError(w, 500, err)
-			}
+			return a, nil, http.StatusNotFound, fmt.Errorf("asset not found")
 		}
-		return false
+		return a, nil, http.StatusInternalServerError, err
 	}
-	d, err := s.getStorageVersionCached(r.Context(), a.PolicyVersion)
+	d, err := s.getStorageVersionCached(ctx, a.PolicyVersion)
 	if err != nil {
-		if writeErrors {
-			writeError(w, 500, err)
-		}
-		return false
+		return a, nil, http.StatusInternalServerError, err
 	}
 	var target config.StorageTarget
 	for _, t := range d.Targets {
@@ -194,29 +185,36 @@ func (s *Server) serveAssetIDResult(w http.ResponseWriter, r *http.Request, id s
 		}
 	}
 	if target.ID == "" {
-		if writeErrors {
-			writeError(w, 500, fmt.Errorf("asset target version not found"))
-		}
-		return false
+		return a, nil, http.StatusInternalServerError, fmt.Errorf("asset target version not found")
 	}
-	file, size, err := filestore.OpenAsset(r.Context(), target, a.Key)
+	file, size, err := filestore.OpenAsset(ctx, target, a.Key)
 	if err != nil {
 		status := http.StatusBadGateway
 		if errors.Is(err, os.ErrNotExist) || minio.ToErrorResponse(err).StatusCode == 404 {
 			status = http.StatusNotFound
 		}
+		return a, nil, status, &storage.UserFacingError{Status: status, Message: "asset unavailable", Cause: err}
+	}
+	if size != a.Size {
+		_ = file.Close()
+		return a, nil, http.StatusConflict, fmt.Errorf("asset size changed")
+	}
+	return a, file, http.StatusOK, nil
+}
+
+// serveAssetIDResult writes an asset response and reports whether bytes were
+// served. Download records can retain a legacy local path, so callers that
+// have a fallback must be able to try that path when the versioned asset is
+// missing or temporarily unavailable.
+func (s *Server) serveAssetIDResult(w http.ResponseWriter, r *http.Request, id string, writeErrors bool) bool {
+	a, file, status, err := s.openAssetByID(r.Context(), id)
+	if err != nil {
 		if writeErrors {
-			writeError(w, status, &storage.UserFacingError{Status: status, Message: "asset unavailable", Cause: err})
+			writeError(w, status, err)
 		}
 		return false
 	}
 	defer file.Close()
-	if size != a.Size {
-		if writeErrors {
-			writeError(w, 409, fmt.Errorf("asset size changed"))
-		}
-		return false
-	}
 	if contentType := strings.TrimSpace(a.ContentType); contentType != "" {
 		w.Header().Set("Content-Type", contentType)
 	}

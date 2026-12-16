@@ -500,6 +500,31 @@ it("merges head refreshes into the feed: drops deleted tweets, shows a new-recor
   expect(ids).toEqual(["c", "d", "a"]);
 });
 
+it("detects a backfilled older record inside the head as a new record", async () => {
+  const tweetA: ArchivedTweet = { ...tweet, id: "a", text: "Older Insert A", related: [], createdAt: "2026-11-10T12:00:00Z" };
+  const tweetB: ArchivedTweet = { ...tweet, id: "b", text: "Older Insert B", related: [], createdAt: "2026-11-09T12:00:00Z" };
+  const tweetC: ArchivedTweet = { ...tweet, id: "c", text: "Older Insert C", related: [], createdAt: "2026-11-08T12:00:00Z" };
+
+  let step = 0;
+  vi.mocked(getTweets).mockImplementation(async () => step === 0
+    ? { items: [tweetA, tweetB], pagination: { page: 1, pageSize: 30, total: 2, totalPages: 1 }, hasMore: false }
+    // 历史补档插入一条比当前最旧条目更早的记录。
+    : { items: [tweetA, tweetB, tweetC], pagination: { page: 1, pageSize: 30, total: 3, totalPages: 1 }, hasMore: false });
+
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  renderWithProviders(<QueryClientProvider client={client}><TweetsPage /></QueryClientProvider>);
+  await screen.findByText("Older Insert A");
+  expect(screen.getByText("Older Insert B")).toBeTruthy();
+
+  step = 1;
+  scrollTimeline(150);
+  await act(async () => {
+    await client.invalidateQueries({ queryKey: tweetsQueryKey });
+  });
+  await waitFor(() => expect(screen.getByText("共 3 条推文")).toBeTruthy());
+  expect(screen.getByRole("button", { name: "有 1 条新记录" })).toBeTruthy();
+});
+
 it("loads the next page with the cursor once the timeline is scrolled near the end and shows the end marker", async () => {
   const pageOne = Array.from({ length: 30 }, (_, index) => ({ ...tweet, id: `p1-${index}`, text: `Page one tweet ${index}`, related: [], downloads: [], media: [] }));
   const pageTwo = Array.from({ length: 5 }, (_, index) => ({ ...tweet, id: `p2-${index}`, text: `Page two tweet ${index}`, related: [], downloads: [], media: [] }));

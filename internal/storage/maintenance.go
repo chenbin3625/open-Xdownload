@@ -12,6 +12,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/chenbin3625/open-Xdownload/internal/config"
 )
 
 // StorageStats 汇总磁盘容量、归档媒体分布与 Top 用户占用，用于存储统计面板。
@@ -221,16 +223,7 @@ func (s *Store) scanMaintenance(ctx context.Context, scanOrphans bool) (Maintena
 	// 同一磁盘路径可能被多条 downloads 记录共享，缓存 os.Stat 结果避免重复系统调用。
 	// 1 = 存在，2 = 不存在，3 = 其他错误
 	statCache := make(map[string]uint8, len(rows))
-	hashPaths := map[string]map[string]int64{}
-	for _, r := range rows {
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return res, ctxErr
-		}
-		if r.FilePath == "" || strings.HasPrefix(strings.TrimSpace(r.FilePath), "asset:") {
-			continue
-		}
-		clean := filepath.Clean(r.FilePath)
-		trackedPaths[clean] = true
+	statPath := func(clean string) uint8 {
 		state, seen := statCache[clean]
 		if !seen {
 			if _, err := os.Stat(clean); err != nil {
@@ -244,8 +237,58 @@ func (s *Store) scanMaintenance(ctx context.Context, scanOrphans bool) (Maintena
 			}
 			statCache[clean] = state
 		}
+		return state
+	}
+	// 资产存储与历史迁移只写 download_assets，不改 downloads.file_path；引用判断必须
+	// 同时覆盖资产行解析出的本地路径，否则迁移后的新文件会被当成孤儿删掉。
+	localAssets, unresolvedAssets, err := resolveAssetsWith(ctx, s.reader(), `SELECT * FROM assets`)
+	if err != nil {
+		return res, err
+	}
+	assetPaths := make(map[string]string, len(localAssets))
+	for _, asset := range localAssets {
+		clean := filepath.Clean(asset.Path)
+		assetPaths[asset.ID] = clean
+		trackedPaths[clean] = true
+	}
+	type linkRow struct {
+		DownloadID int64  `db:"download_id"`
+		AssetID    string `db:"asset_id"`
+	}
+	linkRows := []linkRow{}
+	if err := s.reader().SelectContext(ctx, &linkRows, `SELECT download_id, asset_id FROM download_assets`); err != nil {
+		return res, err
+	}
+	downloadLinks := make(map[int64][]string, len(linkRows))
+	for _, link := range linkRows {
+		downloadLinks[link.DownloadID] = append(downloadLinks[link.DownloadID], link.AssetID)
+	}
+	// linkedAssetReadable 报告记录是否还能通过关联资产读到媒体；远端或无法解析的资产
+	// 无法在本地校验，按可读处理，避免误判断链后清掉记录。
+	linkedAssetReadable := func(id int64) bool {
+		for _, assetID := range downloadLinks[id] {
+			if _, remote := unresolvedAssets[assetID]; remote {
+				return true
+			}
+			if path, ok := assetPaths[assetID]; ok && statPath(path) != 2 {
+				return true
+			}
+		}
+		return false
+	}
+	hashPaths := map[string]map[string]int64{}
+	for _, r := range rows {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return res, ctxErr
+		}
+		if r.FilePath == "" || strings.HasPrefix(strings.TrimSpace(r.FilePath), "asset:") {
+			continue
+		}
+		clean := filepath.Clean(r.FilePath)
+		trackedPaths[clean] = true
+		state := statPath(clean)
 		if state != 1 {
-			if state == 2 {
+			if state == 2 && !linkedAssetReadable(r.ID) {
 				res.BrokenCount++
 				if len(res.BrokenRecords) < 500 {
 					res.BrokenRecords = append(res.BrokenRecords, BrokenDownloadItem{
@@ -312,7 +355,7 @@ func (s *Store) scanMaintenance(ctx context.Context, scanOrphans bool) (Maintena
 				return nil
 			}
 			clean := filepath.Clean(p)
-			if trackedPaths[clean] {
+			if trackedPaths[clean] || isTrackedSidecar(clean, trackedPaths) {
 				return nil
 			}
 			info, err := d.Info()
@@ -371,7 +414,22 @@ func (s *Store) RunMaintenanceCleanup(ctx context.Context, action string) (Maint
 		return res, nil
 	case "delete_orphans":
 		roots, _ := s.DownloadRoots(ctx)
+		documents, err := loadStorageDocumentsWith(ctx, s.db)
+		if err != nil {
+			return res, err
+		}
 		for _, orphan := range scan.OrphanFiles {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return res, ctxErr
+			}
+			referenced, err := s.pathStillReferenced(ctx, documents, orphan.FilePath)
+			if err != nil {
+				return res, err
+			}
+			if referenced {
+				res.Skipped++
+				continue
+			}
 			if removeFileWithinRoots(orphan.FilePath, roots) {
 				res.Affected++
 				res.ReclaimedBytes += orphan.Bytes
@@ -385,16 +443,9 @@ func (s *Store) RunMaintenanceCleanup(ctx context.Context, action string) (Maint
 		if len(scan.OrphanFiles) == 0 {
 			return res, nil
 		}
-		job, err := s.CreateArchiveJob(ctx, JobDraft{
-			Kind:   JobKindMediaURL,
-			Input:  "orphan-import",
-			Title:  "孤儿媒体入库",
-			Source: JobSourceMaintenance,
-		})
-		if err != nil {
-			return res, err
-		}
-		res.CreatedBackupJob = job.ID
+		// 先算完哈希再建任务：任务行与下载记录在同一事务内写入，并在提交前直接置为终态。
+		// 若先以 pending 建任务，调度器可能在哈希期间领取它，把 "orphan-import" 当媒体
+		// URL 执行并标记失败。
 		hashes := make([]string, len(scan.OrphanFiles))
 		for i, orphan := range scan.OrphanFiles {
 			if ctxErr := ctx.Err(); ctxErr != nil {
@@ -407,6 +458,19 @@ func (s *Store) RunMaintenanceCleanup(ctx context.Context, action string) (Maint
 			return res, err
 		}
 		defer tx.Rollback()
+		jobs, err := s.insertJobs(ctx, tx, []JobDraft{{
+			Kind:   JobKindMediaURL,
+			Input:  "orphan-import",
+			Title:  "孤儿媒体入库",
+			Source: JobSourceMaintenance,
+		}}, "正在登记本地孤儿文件", time.Now().UTC(), false)
+		if err != nil {
+			return res, err
+		}
+		if len(jobs) != 1 {
+			return res, fmt.Errorf("job creation returned no row")
+		}
+		job := jobs[0]
 		for i, orphan := range scan.OrphanFiles {
 			_, err := createDownloadTx(ctx, tx, DownloadRecord{
 				JobID:       job.ID,
@@ -421,13 +485,14 @@ func (s *Store) RunMaintenanceCleanup(ctx context.Context, action string) (Maint
 				res.Skipped++
 			}
 		}
+		if _, err := tx.ExecContext(ctx, `UPDATE jobs SET status = ?, progress = 1, message = ?, updated_at = ? WHERE id = ?`,
+			JobCompleted, fmt.Sprintf("已登记 %d 个本地孤儿文件", res.Affected), time.Now().UTC(), job.ID); err != nil {
+			return res, err
+		}
 		if err := tx.Commit(); err != nil {
 			return res, err
 		}
-		job.Status = JobCompleted
-		job.Progress = 1
-		job.Message = fmt.Sprintf("已登记 %d 个本地孤儿文件", res.Affected)
-		_ = s.UpdateJob(ctx, job)
+		res.CreatedBackupJob = job.ID
 		s.invalidateLibraryDownloadsCache()
 		return res, nil
 	case "dedup_hardlink":
@@ -482,6 +547,85 @@ func (s *Store) RunMaintenanceCleanup(ctx context.Context, action string) (Maint
 	default:
 		return res, ErrValidation("不支持的维护操作: " + action)
 	}
+}
+
+// videoPosterSuffix 是视频/GIF 本地海报相对媒体文件的固定后缀（见 jobs.posterSuffix）。
+const videoPosterSuffix = ".preview.jpg"
+
+// isTrackedSidecar 报告 path 是否是已追踪媒体的伴随文件：视频海报 <media>.preview.jpg，
+// 或海报写入过程中的 .preview-*.jpg 临时文件（随后会被原子重命名，删除会让写入失败）。
+func isTrackedSidecar(path string, tracked map[string]bool) bool {
+	if strings.HasPrefix(filepath.Base(path), ".preview-") {
+		return true
+	}
+	if media, ok := strings.CutSuffix(path, videoPosterSuffix); ok && media != path {
+		return tracked[media]
+	}
+	return false
+}
+
+// pathStillReferenced 在删除前按当前数据库状态重新判断文件是否被引用：downloads.file_path
+// 直接引用，或某个本地资产解析到该路径；视频海报看其媒体文件是否仍被引用。
+// 扫描与删除之间可能有新下载或迁移写入，删除只能依据这一刻的引用关系。
+func (s *Store) pathStillReferenced(ctx context.Context, documents map[int64]config.StorageDocument, path string) (bool, error) {
+	clean := filepath.Clean(path)
+	if strings.HasPrefix(filepath.Base(clean), ".preview-") {
+		return true, nil
+	}
+	candidates := []string{clean}
+	if media, ok := strings.CutSuffix(clean, videoPosterSuffix); ok {
+		candidates = append(candidates, media)
+	}
+	for _, candidate := range candidates {
+		var n int
+		if err := s.db.GetContext(ctx, &n, `SELECT COUNT(*) FROM downloads WHERE file_path = ?`, candidate); err != nil {
+			return false, err
+		}
+		if n > 0 {
+			return true, nil
+		}
+		referenced, err := assetPathReferencedWith(ctx, s.db, documents, candidate, false)
+		if err != nil || referenced {
+			return referenced, err
+		}
+	}
+	return false, nil
+}
+
+// assetPathReferencedWith 报告是否有资产行解析到 path。linkedOnly=true 时只算仍被
+// download_assets 关联的资产。路径无法规范化时按已引用处理。
+func assetPathReferencedWith(ctx context.Context, q sqlxContextGetter, documents map[int64]config.StorageDocument, path string, linkedOnly bool) (bool, error) {
+	absPath, err := filepath.Abs(path)
+	if err != nil {
+		return true, nil
+	}
+	query := `SELECT COUNT(*) FROM assets a WHERE a.target_id = ? AND a.target_version = ? AND a.object_key = ?`
+	if linkedOnly {
+		query += ` AND EXISTS (SELECT 1 FROM download_assets da WHERE da.asset_id = a.id)`
+	}
+	for _, document := range documents {
+		for _, target := range document.Targets {
+			if target.Type == "s3" || strings.TrimSpace(target.Root) == "" {
+				continue
+			}
+			absRoot, err := filepath.Abs(target.Root)
+			if err != nil {
+				continue
+			}
+			rel, err := filepath.Rel(filepath.Clean(absRoot), absPath)
+			if err != nil || !filepath.IsLocal(rel) {
+				continue
+			}
+			var n int
+			if err := q.GetContext(ctx, &n, query, target.ID, target.Version, filepath.ToSlash(rel)); err != nil {
+				return false, err
+			}
+			if n > 0 {
+				return true, nil
+			}
+		}
+	}
+	return false, nil
 }
 
 func pathWithinAnyRoot(target string, roots []string) bool {
