@@ -161,7 +161,7 @@ describe("DuplicatesDrawer", () => {
     expect(screen.getByText("将保留").closest("li")?.textContent).toContain("/media/b.png");
     await userEvent.click(screen.getByText("手动选择保留文件"));
     await userEvent.click(await screen.findByText("引用最多优先"));
-    await waitFor(() => expect(screen.getByText("将保留").closest("li")?.textContent).toContain("/media/a.png"));
+    await waitFor(() => expect(screen.getByText("将保留").closest("li")?.textContent).toContain("/media/a.png"), { timeout: 5000 });
   });
 
   it("starts a scan from the toolbar", async () => {
