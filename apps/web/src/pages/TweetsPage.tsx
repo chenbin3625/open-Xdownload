@@ -858,6 +858,37 @@ export function TweetsPage({ realtimeConnected = true }: { realtimeConnected?: b
     </div>
 
     <div className="tweet-workspace-grid">
+      <aside className="tweet-author-nav" aria-label={t("推文库用户导航")}>
+        <div className="tweet-author-nav-heading">
+          <span>{t("按用户浏览")}</span>
+          <span className="text-xs text-fg-muted">{authors.data?.length ?? 0}</span>
+        </div>
+        <Button
+          type={!activeAuthorFilter ? "primary" : "tertiary"}
+          theme={!activeAuthorFilter ? "light" : "borderless"}
+          className="tweet-author-nav-item"
+          onClick={() => { setAuthor(""); change({ author: "" }); }}
+        >
+          {t("全部用户")}
+        </Button>
+        <div className="tweet-author-nav-list">
+          {(authors.data ?? []).slice(0, 100).map((option) => {
+            const selected = activeAuthorFilter.toLowerCase() === option.value.toLowerCase();
+            return (
+              <Button
+                key={option.value}
+                type={selected ? "primary" : "tertiary"}
+                theme={selected ? "light" : "borderless"}
+                className="tweet-author-nav-item"
+                onClick={() => handleFilterAuthor(option.value)}
+                title={option.label}
+              >
+                <span className="truncate">{option.label || `@${option.value}`}</span>
+              </Button>
+            );
+          })}
+        </div>
+      </aside>
       {/* 右侧粘性筛选与搜索栏（移动端折叠至时间线上方） */}
       <aside className="tweet-sidebar-col" aria-label={t("筛选条件")}>
         <div className={`page-toolbar archive-filters${filtersOpen ? " archive-filters-expanded" : ""}`}>

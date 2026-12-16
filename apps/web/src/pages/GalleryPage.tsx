@@ -5,6 +5,7 @@ import {
   CalendarDays,
   ChevronLeft,
   ChevronRight,
+  Columns3,
   Copy,
   Download,
   ExternalLink,
@@ -19,6 +20,7 @@ import {
   ScanSearch,
   Search,
   Star,
+  Rows3,
   Tag as TagIcon,
   Trash2,
   Users,
@@ -484,7 +486,12 @@ export function GalleryPage({ filter: controlledFilter, onFilterChange }: Galler
 
   const [previewId, setPreviewId] = useState<string | null>(null);
   const [previewZoomed, setPreviewZoomed] = useState(false);
-  const [view, setView] = useState(() => { try { return localStorage.getItem("gallery-view") === "list" ? "list" : "grid"; } catch { return "grid"; } });
+  const [view, setView] = useState<"grid" | "list" | "masonry" | "timeline">(() => {
+    try {
+      const stored = localStorage.getItem("gallery-view");
+      return stored === "list" || stored === "masonry" || stored === "timeline" ? stored : "grid";
+    } catch { return "grid"; }
+  });
   const [density, setDensity] = useState(() => { try { return localStorage.getItem("gallery-density") === "compact" ? "compact" : "standard"; } catch { return "standard"; } });
   const [thumbnailFit, setThumbnailFit] = useState<"contain" | "cover">(() => { try { return localStorage.getItem("gallery-thumbnail-fit") === "cover" ? "cover" : "contain"; } catch { return "contain"; } });
   const [selected, setSelected] = useState<Set<string>>(new Set());
@@ -699,6 +706,7 @@ export function GalleryPage({ filter: controlledFilter, onFilterChange }: Galler
 
   const categoryCounts = libraryQuery.data?.counts ?? { all: 0, images: 0, videos: 0, gifs: 0 };
   const userOptions = (libraryQuery.data?.users?.length ?? 0) > 0 ? libraryQuery.data!.users : cachedUserOptions;
+  const userNavOptions = userOptions.filter((option) => option.value && option.value !== "all").slice(0, 100);
   const allUsersLabel = t("全部用户");
   const userSelectOptions = useMemo(
     () => [{ value: "all", label: allUsersLabel }, ...userOptions],
@@ -986,6 +994,11 @@ export function GalleryPage({ filter: controlledFilter, onFilterChange }: Galler
     [totalPages, updateFilter],
   );
 
+  const timelineDate = (value: string) => {
+    const date = new Date(value);
+    return Number.isFinite(date.getTime()) ? date.toLocaleDateString(undefined, { year: "numeric", month: "short", day: "numeric" }) : value;
+  };
+
   return (
     <div className="workspace-page gallery-page">
       <div className="page-heading">
@@ -1005,11 +1018,48 @@ export function GalleryPage({ filter: controlledFilter, onFilterChange }: Galler
           {viewMode === "media" && <>
             <Button type="tertiary" icon={<FolderPlus size={16} />} onClick={() => { setOrganizeLoaded(true); setOrganizeOpen(true); }}>{t("标签与合集")}</Button>
             <Button type="tertiary" icon={<ScanSearch size={16} />} onClick={() => setDuplicatesOpen(true)}>{t("重复媒体")}</Button>
-            <RadioGroup type="button" buttonSize="middle" aria-label={t("媒体视图")} value={view} onChange={event => setView(event.target.value)} options={[{ value: "grid", label: <span title={t("网格视图")} aria-label={t("网格视图")}><LayoutGrid size={16} /></span> }, { value: "list", label: <span title={t("列表视图")} aria-label={t("列表视图")}><List size={16} /></span> }]} />
-            {view === "grid" && <><label id="gallery-density-label" className="sr-only">{t("缩略图大小")}</label><Select value={density} aria-labelledby="gallery-density-label" onChange={value => setDensity(String(value))} optionList={[{ value: "standard", label: t("标准缩略图") }, { value: "compact", label: t("紧凑缩略图") }]} /><label id="gallery-fit-label" className="sr-only">{t("缩略图显示方式")}</label><Select value={thumbnailFit} aria-labelledby="gallery-fit-label" onChange={value => setThumbnailFit(value as "contain" | "cover")} optionList={[{ value: "contain", label: t("完整显示") }, { value: "cover", label: t("填充裁剪") }]} /></>}
+            <RadioGroup type="button" buttonSize="middle" aria-label={t("媒体视图")} value={view} onChange={event => setView(event.target.value as typeof view)} options={[{ value: "grid", label: <span title={t("网格视图")} aria-label={t("网格视图")}><LayoutGrid size={16} /></span> }, { value: "masonry", label: <span title={t("瀑布流视图")} aria-label={t("瀑布流视图")}><Columns3 size={16} /></span> }, { value: "timeline", label: <span title={t("时间线视图")} aria-label={t("时间线视图")}><Rows3 size={16} /></span> }, { value: "list", label: <span title={t("列表视图")} aria-label={t("列表视图")}><List size={16} /></span> }]} />
+            {(view === "grid" || view === "masonry") && <><label id="gallery-density-label" className="sr-only">{t("缩略图大小")}</label><Select value={density} aria-labelledby="gallery-density-label" onChange={value => setDensity(String(value))} optionList={[{ value: "standard", label: t("标准缩略图") }, { value: "compact", label: t("紧凑缩略图") }]} /><label id="gallery-fit-label" className="sr-only">{t("缩略图显示方式")}</label><Select value={thumbnailFit} aria-labelledby="gallery-fit-label" onChange={value => setThumbnailFit(value as "contain" | "cover")} optionList={[{ value: "contain", label: t("完整显示") }, { value: "cover", label: t("填充裁剪") }]} /></>}
           </>}
         </div>
       </div>
+      <div className="gallery-workspace">
+        <aside className="gallery-user-nav" aria-label={t("媒体库用户导航")}>
+          <div className="gallery-user-nav-heading">
+            <span className="text-sm font-semibold text-fg">{t("按用户浏览")}</span>
+            <span className="text-xs text-fg-muted">{userNavOptions.length}</span>
+          </div>
+          <Button
+            type={filter.user === "all" ? "primary" : "tertiary"}
+            theme={filter.user === "all" ? "light" : "borderless"}
+            className="gallery-user-nav-item"
+            onClick={() => updateFilter({ user: "all", page: 1 })}
+          >
+            {t("全部用户")}
+          </Button>
+          <div className="gallery-user-nav-list">
+            {userNavOptions.map((option) => {
+              const screenName = option.value.replace(/^@/, "");
+              const label = option.label.replace(/\s*\(@[^)]*\)$/, "");
+              return (
+                <Button
+                  key={option.value}
+                  type={filter.user.toLowerCase() === screenName.toLowerCase() ? "primary" : "tertiary"}
+                  theme={filter.user.toLowerCase() === screenName.toLowerCase() ? "light" : "borderless"}
+                  className="gallery-user-nav-item"
+                  onClick={() => updateFilter({ user: screenName, page: 1 })}
+                  title={option.label}
+                >
+                  <span className="truncate">{label || `@${screenName}`}</span>
+                </Button>
+              );
+            })}
+          </div>
+          <Button type="tertiary" className="gallery-user-nav-more" onClick={() => setViewMode("users")}>
+            {t("查看账号卡片")}
+          </Button>
+        </aside>
+        <div className="gallery-main">
       {viewMode === "media" && <>
       <div className="page-toolbar gallery-toolbar">
         <div className="toolbar-status" role="radiogroup" aria-label={t("类型")}>
@@ -1173,6 +1223,13 @@ export function GalleryPage({ filter: controlledFilter, onFilterChange }: Galler
           updateFilter({ ...item.patch, page: 1 });
         }} aria-label={`${t("移除筛选")} ${item.label}`}>{item.label}</Button>)}
       </div>}
+      {tagsList.length > 0 && <div className="gallery-tag-nav" role="group" aria-label={t("按标签浏览")}>
+        <span className="gallery-tag-nav-label">{t("标签")}</span>
+        {tagsList.map((tag) => {
+          const active = filter.tagId === String(tag.id);
+          return <Button key={tag.id} size="small" type={active ? "primary" : "tertiary"} theme={active ? "light" : "borderless"} aria-pressed={active} onClick={() => updateFilter({ tagId: active ? "" : String(tag.id), page: 1 })}>{tag.name}</Button>;
+        })}
+      </div>}
       <div className={`gallery-result-bar${selectedEntries.length > 0 ? " gallery-result-bar-active" : ""}`}>
         <Checkbox checked={Boolean(visibleEntries.length) && selectedEntries.length === visibleEntries.length} indeterminate={selectedEntries.length > 0 && selectedEntries.length < visibleEntries.length} disabled={selectionDisabled || !visibleEntries.length} onChange={event => setSelected(event.target.checked ? new Set(visibleEntries.map(({ item }) => entryKey(item))) : new Set())}>{t("选择本页")}</Checkbox>
         <span className="text-xs text-fg-muted" aria-live="polite">{rangeError ? `${t("筛选结果")} —` : libraryQuery.isPlaceholderData && libraryQuery.isFetching ? t("正在应用筛选...") : `${t("筛选结果")} ${totalEntries} ${t("项")}`}</span>
@@ -1320,6 +1377,7 @@ export function GalleryPage({ filter: controlledFilter, onFilterChange }: Galler
             return (
             <div
               key={key}
+              data-timeline-date={view === "timeline" ? timelineDate(item.createdAt) : undefined}
               className={`gallery-entry${selected.has(key) ? " gallery-entry-selected" : ""}`}
               onClickCapture={(e) => { shiftSelectRef.current = e.shiftKey; }}
             >
@@ -1384,9 +1442,10 @@ export function GalleryPage({ filter: controlledFilter, onFilterChange }: Galler
           />
         </div>
       )}
-
         </>
       )}
+        </div>
+      </div>
 
       {/* 沉浸式多媒体灯箱预览弹窗 */}
       <MediaModal
