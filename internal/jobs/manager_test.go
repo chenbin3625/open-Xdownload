@@ -3614,3 +3614,70 @@ func TestYieldJobResetsDeferAfterProgress(t *testing.T) {
 		})
 	}
 }
+
+// followingSizeSource 返回指定关注数的 owner，关注列表为一页 2 人。
+type followingSizeSource struct {
+	*stubXSource
+	friends int
+}
+
+func (s *followingSizeSource) GetUserByInput(context.Context, string) (xapi.User, error) {
+	return xapi.User{ID: "42", ScreenName: "owner", FriendsCount: s.friends}, nil
+}
+
+func (s *followingSizeSource) GetFollowingPage(context.Context, xapi.User, string, string) (xapi.UserPage, error) {
+	return xapi.UserPage{Users: []xapi.User{{ID: "u1", ScreenName: "a"}, {ID: "u2", ScreenName: "b"}}}, nil
+}
+
+// TestLargeFollowingYieldsBehindWaitingJobs 覆盖 issue #55「其他任务退让」：关注数达到
+// 阈值的关注归档分段让出后，排序键推后，排队中的普通任务先执行；小关注列表照常排队。
+func TestLargeFollowingYieldsBehindWaitingJobs(t *testing.T) {
+	oldBudget, oldDelay := archiveSliceBudget, memberPageDelay
+	archiveSliceBudget, memberPageDelay = 0, 0
+	defer func() { archiveSliceBudget, memberPageDelay = oldBudget, oldDelay }()
+
+	for _, tc := range []struct {
+		name    string
+		friends int
+		delayed bool
+	}{
+		{name: "large", friends: largeFollowingThreshold, delayed: true},
+		{name: "small", friends: largeFollowingThreshold - 1, delayed: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			store, err := storage.Open(filepath.Join(t.TempDir(), "large-yield.db"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer store.Close()
+			if _, err := store.UpdateConfig(ctx, config.AppConfig{DownloadDir: t.TempDir()}); err != nil {
+				t.Fatal(err)
+			}
+			job, err := store.CreateJob(ctx, storage.JobKindFollowing, "owner", "following")
+			if err != nil {
+				t.Fatal(err)
+			}
+			manager := NewManager(store, parser.NewService(), NewEventBus())
+			src := &followingSizeSource{stubXSource: &stubXSource{}, friends: tc.friends}
+			manager.SetXSourceFactory(func(context.Context, config.AppConfig) (xapi.Source, error) { return src, nil })
+			manager.runOnce(ctx)
+			manager.wg.Wait()
+
+			got, err := store.GetJob(ctx, job.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.Status != storage.JobPending {
+				t.Fatalf("status = %s (%q), want pending after segment yield", got.Status, got.Error)
+			}
+			lead := time.Duration(got.EnqueueNS - got.EnqueuedAt.UnixNano())
+			if tc.delayed && lead < largeFollowingYieldDelay-time.Second {
+				t.Fatalf("large following sort key lead = %s, want ≈%s", lead, largeFollowingYieldDelay)
+			}
+			if !tc.delayed && lead != 0 {
+				t.Fatalf("small following sort key lead = %s, want 0", lead)
+			}
+		})
+	}
+}

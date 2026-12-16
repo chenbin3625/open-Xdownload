@@ -74,6 +74,7 @@ type Job struct {
 	EnqueuedAt time.Time `json:"enqueuedAt" db:"enqueued_at"`
 	// EnqueueNS 是 EnqueuedAt 的 UnixNano 整数排序键。SQLite 的日期函数不解析 Go
 	// 驱动写入的 RFC3339Nano（小数秒 9 位），用整数键保证排序与比较无格式依赖。
+	// 大关注列表分段让出时会比 EnqueuedAt 晚一段（见 RequeueJobSegment），让其他任务先执行。
 	EnqueueNS int64 `json:"-" db:"enqueue_ns"`
 	// AvailableAt 非空且未到期时任务不会被领取：限流冷却或分段让出时，调度器把
 	// 任务重新置为 pending 并在此时间之后才允许再次执行，从而释放唯一执行槽。

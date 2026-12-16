@@ -315,3 +315,46 @@ func TestCreateJobsAndScheduleSkipActiveDuplicates(t *testing.T) {
 		t.Fatalf("schedule dedupe = %+v %v, want only carol (alice already active as %d)", jobs, err, active.ID)
 	}
 }
+
+// TestSegmentYieldDelayLetsWaitingJobsRunFirst 覆盖大关注列表让出：排序键推后后，
+// 之前或之后入队的普通任务都先被领取；队列里只剩它时仍立即可领取，不设冷却。
+func TestSegmentYieldDelayLetsWaitingJobsRunFirst(t *testing.T) {
+	store, err := Open(filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	ctx := context.Background()
+
+	large, err := store.CreateJob(ctx, JobKindFollowing, "big", "following")
+	if err != nil {
+		t.Fatal(err)
+	}
+	claimed, err := store.ClaimPendingJobs(ctx, 1)
+	if err != nil || len(claimed) != 1 || claimed[0].ID != large.ID {
+		t.Fatalf("claim large: %+v %v", claimed, err)
+	}
+	requeued, err := store.RequeueJobSegment(ctx, large.ID, time.Now(), "分段", false, 30*time.Minute)
+	if err != nil || requeued == nil {
+		t.Fatalf("requeue segment: %+v %v", requeued, err)
+	}
+	if requeued.AvailableAt == nil || requeued.AvailableAt.After(time.Now()) {
+		t.Fatalf("segment yield must not add a cooldown: available_at=%v", requeued.AvailableAt)
+	}
+	if time.Since(requeued.EnqueuedAt) > time.Minute {
+		t.Fatalf("enqueued_at should record the real requeue time, got %v", requeued.EnqueuedAt)
+	}
+	small, err := store.CreateJob(ctx, JobKindUser, "small", "user")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	next, err := store.ClaimPendingJobs(ctx, 1)
+	if err != nil || len(next) != 1 || next[0].ID != small.ID {
+		t.Fatalf("waiting job should run before the yielded large job: %+v %v", next, err)
+	}
+	next, err = store.ClaimPendingJobs(ctx, 1)
+	if err != nil || len(next) != 1 || next[0].ID != large.ID {
+		t.Fatalf("yielded large job should still be claimable when alone: %+v %v", next, err)
+	}
+}

@@ -91,6 +91,8 @@ type pendingJobRequeue struct {
 	segment     bool
 	// resetDefer 表示任务本次执行已有进展，重排时清零累计推迟。
 	resetDefer bool
+	// yieldDelay 只用于分段重排：排序键推后的时长，见 Store.RequeueJobSegment。
+	yieldDelay time.Duration
 }
 
 // checkpointTasksSnapshot 记录已写入检查点的任务快照身份（切片首元素指针 + 长度）。
@@ -155,6 +157,12 @@ var (
 	sqliteBusyRequeueDelay = 15 * time.Second
 	// maxSQLiteBusyDefer 是单个任务因 SQLite 锁冲突累计推迟的上限，防止外部永久锁导致死循环。
 	maxSQLiteBusyDefer = 10 * time.Minute
+	// largeFollowingThreshold 与前端 LARGE_FOLLOWING_THRESHOLD 一致：关注数达到该值的
+	// 关注归档每次分段让出后排到其他等待任务之后。
+	largeFollowingThreshold = 200
+	// largeFollowingYieldDelay 是大关注归档让出时排序键推后的时长，与定时任务的
+	// 来源偏移同量级：手动任务和小任务先执行，大任务等够这段时间后仍会被领取。
+	largeFollowingYieldDelay = 30 * time.Minute
 	// maintenanceStartupDelay 延迟启动后的首次后台维护，避免刚重启恢复长任务时与 PRAGMA optimize / 清理抢 I/O。
 	maintenanceStartupDelay = time.Minute
 )
@@ -1222,6 +1230,11 @@ func (m *Manager) processFollowing(ctx context.Context, saveCtx context.Context,
 		m.fail(saveCtx, job, "", err)
 		return
 	}
+	// 大关注列表首轮要跑很久：每次分段让出后排到其他等待任务之后，避免长期占住唯一执行槽。
+	yield := m.yieldJob
+	if owner.FriendsCount >= largeFollowingThreshold {
+		yield = m.yieldLargeJob
+	}
 	// 旧版 following: 记录不再刷新链接，新集合单独标识并随用户改名维护。
 	followingEntity, err := m.ensureListEntity(saveCtx, cfg, "following", "following-owner:"+owner.ID, fmt.Sprintf("%s 的关注(%s)", fallbackUserName(owner), owner.ID))
 	if err != nil {
@@ -1245,7 +1258,7 @@ func (m *Manager) processFollowing(ctx context.Context, saveCtx context.Context,
 		})
 		if err != nil {
 			if errors.Is(err, errYieldExecution) {
-				m.yieldJob(saveCtx, job, fmt.Sprintf("%s已获取 %d 个关注用户，稍后继续", followingProgressPrefix(job), len(members)))
+				yield(saveCtx, job, fmt.Sprintf("%s已获取 %d 个关注用户，稍后继续", followingProgressPrefix(job), len(members)))
 				return
 			}
 			if isCancellation(ctx, err) {
@@ -1263,7 +1276,7 @@ func (m *Manager) processFollowing(ctx context.Context, saveCtx context.Context,
 	stats, err := m.archiveUsers(ctx, saveCtx, job, cfg, pool, members, &followingEntity, 0, 1)
 	if err != nil {
 		if errors.Is(err, errYieldExecution) {
-			m.yieldJob(saveCtx, job, followingProgressPrefix(job)+stats.followingProgress(stats.Users)+"，稍后继续")
+			yield(saveCtx, job, followingProgressPrefix(job)+stats.followingProgress(stats.Users)+"，稍后继续")
 			return
 		}
 		if isCancellation(ctx, err) {
@@ -2160,13 +2173,22 @@ func (m *Manager) persistCheckpointTasks(ctx context.Context, jobID int64, tasks
 // yieldJob 在安全边界把任务放回队列并立即允许再次领取。刷新 enqueued_at 让其他
 // 排队任务先获得执行槽；与本任务自身的检查点配合，恢复时不会重做已提交的用户。
 func (m *Manager) yieldJob(ctx context.Context, job storage.Job, message string) {
+	m.yieldJobAfter(ctx, job, message, 0)
+}
+
+// yieldLargeJob 与 yieldJob 相同，但下一轮排在其他等待任务之后（见 largeFollowingYieldDelay）。
+func (m *Manager) yieldLargeJob(ctx context.Context, job storage.Job, message string) {
+	m.yieldJobAfter(ctx, job, message, largeFollowingYieldDelay)
+}
+
+func (m *Manager) yieldJobAfter(ctx context.Context, job storage.Job, message string, yieldDelay time.Duration) {
 	// 本段已有进展时清零限流/锁冲突的累计推迟：上限只约束“连续没有进展”的等待，
 	// 否则大关注列表跨多个切片累积的旧推迟会在下一次限流时把任务判死。
 	resetDefer := m.hasProgress(job.ID)
 	var updated *storage.Job
 	var err error
 	for attempt := 0; attempt < 3; attempt++ {
-		updated, err = m.requeueSegment(ctx, job.ID, time.Now().UTC(), message, resetDefer)
+		updated, err = m.store.RequeueJobSegment(ctx, job.ID, time.Now().UTC(), message, resetDefer, yieldDelay)
 		if err == nil {
 			break
 		}
@@ -2184,6 +2206,7 @@ func (m *Manager) yieldJob(ctx context.Context, job storage.Job, message string)
 				message:    message,
 				segment:    true,
 				resetDefer: resetDefer,
+				yieldDelay: yieldDelay,
 			}
 			m.mu.Unlock()
 			log.Printf("defer yield requeue for job %d: %v", job.ID, err)
@@ -2200,14 +2223,6 @@ func (m *Manager) yieldJob(ctx context.Context, job storage.Job, message string)
 		m.addJobMetrics(job.ID, jobMetrics{Segments: 1})
 		m.publishJob(ctx, "job.updated", *updated)
 	}
-}
-
-// requeueSegment 把分段让出的任务放回队列；resetDefer 为 true 时同时清零累计推迟。
-func (m *Manager) requeueSegment(ctx context.Context, id int64, availableAt time.Time, message string, resetDefer bool) (*storage.Job, error) {
-	if resetDefer {
-		return m.store.RequeueJobAfterProgress(ctx, id, availableAt, message)
-	}
-	return m.store.RequeueJobAt(ctx, id, availableAt, message)
 }
 
 type archiveProgress struct {
@@ -4415,7 +4430,7 @@ func (m *Manager) requeueOrDefer(ctx context.Context, req pendingJobRequeue) err
 	case req.rateLimited:
 		updated, err = m.store.RequeueJobAtWithDefer(ctx, req.job.ID, req.retryAt, req.message, req.deferBy, req.resetDefer)
 	case req.segment:
-		updated, err = m.requeueSegment(ctx, req.job.ID, req.retryAt, req.message, req.resetDefer)
+		updated, err = m.store.RequeueJobSegment(ctx, req.job.ID, req.retryAt, req.message, req.resetDefer, req.yieldDelay)
 	default:
 		updated, err = m.store.RequeueJobForSQLiteBusy(ctx, req.job.ID, req.retryAt, req.message, req.deferBy, req.resetDefer)
 	}
