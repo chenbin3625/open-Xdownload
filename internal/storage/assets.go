@@ -356,7 +356,7 @@ func (s *Store) RecordDownloadedAsset(ctx context.Context, in RecordDownloadedAs
 		return Asset{}, DownloadRecord{}, err
 	}
 	if mutatedDownload {
-		s.markLibraryDownloadsCacheStale()
+		s.noteLibraryDownloadWrite(record.ID)
 	}
 	return asset, record, nil
 }

@@ -120,6 +120,8 @@ type libraryUserAggregate struct {
 type librarySnapshot struct {
 	gen              uint64
 	at               time.Time
+	maxDownloadID    int64
+	entryOrder       []int            // 按原始去重顺序访问 entries，保持同一账号首次出现的展示名
 	entries          []DownloadRecord // 去重并按 published_desc 排序后的下载记录（已按目录前缀补全归属），最多 librarySnapshotMaxEntries 条
 	entriesTruncated bool
 	sortMu           sync.Mutex
@@ -829,21 +831,23 @@ func libraryEntriesCTESQL(legacyTS bool) string {
 	if legacyTS {
 		rowOrder = `COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ', created_at), created_at) DESC, created_at DESC, id DESC`
 	}
+	// 只对下载 ID 排名，避免把 URL、哈希和推文信息复制到窗口排序中。
+	// 同一路径先取最新记录，再应用关键词等筛选，防止命中被覆盖的旧记录。
 	return `
-WITH filtered AS (
+WITH winners AS (
+	SELECT id, ROW_NUMBER() OVER (
+		PARTITION BY CASE WHEN file_path = '' THEN 'record:' || id ELSE file_path END
+		ORDER BY ` + rowOrder + `
+	) AS rn
+	FROM downloads
+), ranked AS (
 	SELECT d.id, d.job_id, d.tweet_id, d.media_url, d.preview_url, d.file_path, d.bytes,
 		d.created_at, d.media_key, d.content_hash, d.starred,
 		COALESCE(t.screen_name, '') AS user_screen_name, COALESCE(t.author_name, '') AS user_name,
 		CASE WHEN t.published_at IS NULL OR t.published_at = '' OR t.published_at LIKE '0001-%' THEN d.created_at ELSE t.published_at END AS published_at,
-		CASE WHEN d.file_path = '' THEN 'record:' || d.id ELSE d.file_path END AS entry_key
-	FROM downloads d
+		w.rn
+	FROM winners w JOIN downloads d ON d.id = w.id
 	LEFT JOIN tweets t ON t.id = d.tweet_id
-), ranked AS (
-	SELECT filtered.*, ROW_NUMBER() OVER (
-		PARTITION BY entry_key
-		ORDER BY ` + rowOrder + `
-	) AS rn
-	FROM filtered
 )`
 }
 
@@ -1064,19 +1068,29 @@ func (s *Store) librarySnapshot(ctx context.Context) (*librarySnapshot, error) {
 	s.libraryBuildMu.Lock()
 	defer s.libraryBuildMu.Unlock()
 	s.invalidateStaleLibraryDownloadsCache()
-	gen := s.libraryCacheGen.Load()
-	if snap := s.peekLibrarySnapshot(gen); snap != nil {
+	if snap := s.peekLibrarySnapshot(s.libraryCacheGen.Load()); snap != nil {
 		return snap, nil
 	}
-	snap, err := s.buildLibrarySnapshot(ctx, gen)
+	s.librarySnapMu.Lock()
+	base := s.librarySnap
+	if base != nil && (base.entriesTruncated || time.Since(base.at) >= libraryDownloadsCacheTTL || s.libraryMinChangedID <= base.maxDownloadID) {
+		base = nil
+	}
+	gen := s.libraryCacheGen.Load()
+	s.librarySnap = base
+	s.libraryMinChangedID = 0
+	s.librarySnapMu.Unlock()
+	snap, err := s.buildLibrarySnapshot(ctx, gen, base)
 	if err != nil {
 		return nil, err
 	}
-	if s.libraryCacheGen.Load() == gen && !s.libraryStale.Load() {
-		s.librarySnapMu.Lock()
+	s.librarySnapMu.Lock()
+	// 构建期间追加的下载使 gen 过期，快照仅用作下次增量读取的起点。
+	// 若写入与刚扫描的范围重叠，保留更早的 base，下次重读整个增量。
+	if !s.libraryStale.Load() && (s.libraryCacheGen.Load() == gen || s.libraryMinChangedID > snap.maxDownloadID) {
 		s.librarySnap = snap
-		s.librarySnapMu.Unlock()
 	}
+	s.librarySnapMu.Unlock()
 	return snap, nil
 }
 
@@ -1093,7 +1107,7 @@ func (s *Store) peekLibrarySnapshot(gen uint64) *librarySnapshot {
 	return snap
 }
 
-func (s *Store) buildLibrarySnapshot(ctx context.Context, gen uint64) (*librarySnapshot, error) {
+func (s *Store) buildLibrarySnapshot(ctx context.Context, gen uint64, base *librarySnapshot) (*librarySnapshot, error) {
 	snap := &librarySnapshot{
 		gen:            gen,
 		at:             time.Now(),
@@ -1170,13 +1184,23 @@ ORDER BY ue.id`); err != nil {
 
 	// 单次顺序扫描 downloads LEFT JOIN tweets，读取归属与发布时间，
 	// 在 Go 侧完成按 file_path 去重与排序，免去 SQLite 两次 TEMP B-TREE 与逐行 strftime。
-	rows, err := s.db.QueryContext(ctx, `
+	query := `
 SELECT d.id, d.job_id, d.tweet_id, d.media_url, d.preview_url, d.file_path, d.bytes,
 	d.created_at, d.media_key, d.content_hash, d.starred,
 	COALESCE(t.screen_name, '') AS user_screen_name, COALESCE(t.author_name, '') AS user_name,
 	COALESCE(NULLIF(t.published_at, ''), d.created_at) AS published_at
 FROM downloads d
-LEFT JOIN tweets t ON t.id = d.tweet_id`)
+LEFT JOIN tweets t ON t.id = d.tweet_id`
+	var args []any
+	capacity := 1024
+	if base != nil {
+		snap.at = base.at // 持续追加也不延长全量刷新期限
+		snap.maxDownloadID = base.maxDownloadID
+		query += " WHERE d.id > ?"
+		args = append(args, base.maxDownloadID)
+		capacity += len(base.entries)
+	}
+	rows, err := s.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -1198,8 +1222,20 @@ LEFT JOIN tweets t ON t.id = d.tweet_id`)
 		return a.filePath < b.filePath
 	}
 
-	byKey := make(map[string]int, 1024)
-	deduped := make([]DownloadRecord, 0, 1024)
+	entryKey := func(item *DownloadRecord) string {
+		if item.FilePath == "" {
+			return "record:" + strconv.FormatInt(item.ID, 10)
+		}
+		return item.FilePath
+	}
+	byKey := make(map[string]int, capacity)
+	deduped := make([]DownloadRecord, 0, capacity)
+	if base != nil {
+		for _, idx := range base.entryOrder {
+			byKey[entryKey(&base.entries[idx])] = len(deduped)
+			deduped = append(deduped, base.entries[idx])
+		}
+	}
 	var compact []compactSnapEntry
 	for rows.Next() {
 		var item DownloadRecord
@@ -1211,10 +1247,8 @@ LEFT JOIN tweets t ON t.id = d.tweet_id`)
 			rows.Close()
 			return nil, err
 		}
-		key := item.FilePath
-		if key == "" {
-			key = "record:" + strconv.FormatInt(item.ID, 10)
-		}
+		snap.maxDownloadID = max(snap.maxDownloadID, item.ID)
+		key := entryKey(&item)
 		if !snap.entriesTruncated {
 			if idx, exists := byKey[key]; exists {
 				if libraryEntryLess(item, deduped[idx], "date_desc") {
@@ -1324,6 +1358,10 @@ LEFT JOIN tweets t ON t.id = d.tweet_id`)
 		}
 		sort.Slice(deduped, func(i, j int) bool { return libraryEntryLess(deduped[i], deduped[j], "published_desc") })
 		snap.entries = deduped
+		snap.entryOrder = make([]int, len(deduped))
+		for i := range deduped {
+			snap.entryOrder[byKey[entryKey(&deduped[i])]] = i
+		}
 	} else {
 		for i := range compact {
 			c := &compact[i]

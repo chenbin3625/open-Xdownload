@@ -93,8 +93,10 @@ func (s *Store) invalidateTweetAuthorsCache() {
 }
 
 func (s *Store) hasLegacyTweetPublishedAt(ctx context.Context) bool {
+	// 未运行 ANALYZE 时 SQLite 可能选择扫描完整的 idx_tweets_starred。
+	// 这里仅需判断旧时间戳部分索引是否为空。
 	var exists bool
-	err := s.db.GetContext(ctx, &exists, `SELECT EXISTS(SELECT 1 FROM tweets WHERE `+legacyTweetPublishedAtPredicate+`)`)
+	err := s.db.GetContext(ctx, &exists, `SELECT EXISTS(SELECT 1 FROM tweets INDEXED BY idx_tweets_legacy_published_at WHERE `+legacyTweetPublishedAtPredicate+`)`)
 	return err != nil || exists
 }
 
@@ -858,7 +860,7 @@ func (s *Store) LinkRelatedTweetMedia(ctx context.Context, jobID int64, tweet pa
 	if err != nil {
 		return err
 	}
-	mutatedDownloads := false
+	var minChangedID int64
 	visited := map[string]struct{}{tweet.ID: {}}
 	var link func(parser.TweetData) error
 	link = func(related parser.TweetData) error {
@@ -887,7 +889,9 @@ func (s *Store) LinkRelatedTweetMedia(ctx context.Context, jobID int64, tweet pa
 			if err != nil {
 				return err
 			}
-			mutatedDownloads = true
+			if minChangedID == 0 || created.ID < minChangedID {
+				minChangedID = created.ID
+			}
 			for kind, assetID := range assets {
 				if err := linkDownloadAssetTx(ctx, tx, created.ID, kind, assetID); err != nil {
 					return err
@@ -926,8 +930,8 @@ func (s *Store) LinkRelatedTweetMedia(ctx context.Context, jobID int64, tweet pa
 	if err := tx.Commit(); err != nil {
 		return err
 	}
-	if mutatedDownloads {
-		s.markLibraryDownloadsCacheStale()
+	if minChangedID > 0 {
+		s.noteLibraryDownloadWrite(minChangedID)
 	}
 	return nil
 }
@@ -1416,7 +1420,8 @@ func (s *Store) ListTweets(ctx context.Context, f TweetFilter) (TweetPage, error
 		after = decoded
 	}
 	result := TweetPage{Items: []ArchivedTweet{}, Pagination: Pagination{Page: f.Page, PageSize: f.PageSize}}
-	if !f.CursorMode || after == nil {
+	searchCursor := f.CursorMode && strings.TrimSpace(f.Search) != ""
+	if !f.CursorMode || (after == nil && !searchCursor) {
 		if err := s.db.GetContext(ctx, &result.Pagination.Total, `SELECT COUNT(*) FROM tweets t WHERE `+clause, args...); err != nil {
 			return result, err
 		}
@@ -1449,9 +1454,10 @@ func (s *Store) ListTweets(ctx context.Context, f TweetFilter) (TweetPage, error
 		}
 		type cursorRow struct {
 			tweetRow
-			K0 any `db:"k0"`
-			K1 any `db:"k1"`
-			K2 any `db:"k2"`
+			Total int `db:"total"`
+			K0    any `db:"k0"`
+			K1    any `db:"k1"`
+			K2    any `db:"k2"`
 		}
 		selectKeys := []string{"NULL", "NULL", "NULL"}
 		for i, key := range sortKeys {
@@ -1459,10 +1465,29 @@ func (s *Store) ListTweets(ctx context.Context, f TweetFilter) (TweetPage, error
 		}
 		args = append(args, f.PageSize+1)
 		var keyed []cursorRow
-		if err := s.db.SelectContext(ctx, &keyed, `SELECT t.id,t.author_id,t.screen_name,t.author_name,t.body,t.published_at,t.payload,t.archived_at,t.starred,`+
-			selectKeys[0]+` AS k0,`+selectKeys[1]+` AS k1,`+selectKeys[2]+` AS k2 FROM tweets t WHERE `+clause+
-			` ORDER BY `+orderClause+` LIMIT ?`, args...); err != nil {
+		cols := `t.id,t.author_id,t.screen_name,t.author_name,t.body,t.published_at,t.payload,t.archived_at,t.starred,` +
+			selectKeys[0] + ` AS k0,` + selectKeys[1] + ` AS k1,` + selectKeys[2] + ` AS k2`
+		query := `SELECT ` + cols + ` FROM tweets t WHERE ` + clause + ` ORDER BY ` + orderClause + ` LIMIT ?`
+		if searchCursor {
+			// 短词匹配需逐行检查正文，首屏用同一批匹配结果计数和分页。
+			// 只排序行号和排序键，确定本页后再读取大字段 payload。
+			total := "0"
+			if after == nil {
+				total = "COUNT(*) OVER ()"
+			}
+			query = `WITH page AS MATERIALIZED (
+				SELECT t.rowid AS rid, ` + total + ` AS total FROM tweets t WHERE ` + clause +
+				` ORDER BY ` + orderClause + ` LIMIT ?
+			) SELECT ` + cols + `,page.total FROM page JOIN tweets t ON t.rowid=page.rid ORDER BY ` + orderClause
+		}
+		if err := s.db.SelectContext(ctx, &keyed, query, args...); err != nil {
 			return result, err
+		}
+		if searchCursor && after == nil {
+			if len(keyed) > 0 {
+				result.Pagination.Total = keyed[0].Total
+			}
+			result.Pagination.TotalPages = max(1, (result.Pagination.Total+f.PageSize-1)/f.PageSize)
 		}
 		if len(keyed) > f.PageSize {
 			keyed = keyed[:f.PageSize]
