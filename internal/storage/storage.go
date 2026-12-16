@@ -342,7 +342,8 @@ func (s *Store) reader() *sqlx.DB {
 // v21: 代理列表 proxies 表（用途/默认/流量上限/周期用量）与 x_accounts.proxy_id 绑定。
 // v22: 定时归档计划执行记录（archive_schedule_runs / archive_schedule_run_jobs）
 // 与独立保留的累计统计（archive_schedule_stats）。
-const schemaVersion = 22
+// v23: 非活动任务的关键词检索索引（jobs_fts）。
+const schemaVersion = 23
 
 // ErrSchemaTooNew 表示库由更新版本写入，当前二进制不认识。
 var ErrSchemaTooNew = errors.New("数据库结构版本高于当前程序")
@@ -873,6 +874,9 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
 		return err
 	}
 	if err := s.runMigrationOnce("backfill_tweets_is_root", backfillTweetsIsRoot); err != nil {
+		return err
+	}
+	if err := s.runMigrationOnce("index_job_search", indexJobSearch); err != nil {
 		return err
 	}
 	return s.setSchemaVersion()
@@ -2378,6 +2382,49 @@ LIMIT ? OFFSET ?`, limit, offset)
 	return hydrateJobs(jobs), err
 }
 
+func indexJobSearch(exec migrationExecutor) error {
+	// 对原始字节做十六进制编码，保留 NUL 和非 UTF-8 字节附近的子串。
+	// lower 与原 instr 使用同一个 SQLite 大小写规则，各字段用空格隔开。
+	insert := `INSERT INTO jobs_fts(rowid, search_text)
+SELECT id, hex(lower(title)) || ' ' || hex(lower(input)) || ' ' ||
+       hex(lower(message)) || ' ' || hex(lower(error)) || ' ' || hex(CAST(id AS TEXT))
+FROM jobs WHERE status NOT IN (` + activeJobStatusesSQL + `)`
+	// 活动任务的消息随进度频繁改变，搜索时通过状态索引读取这些行。
+	_, err := exec.Exec(`
+CREATE VIRTUAL TABLE jobs_fts USING fts5(search_text, content='', contentless_delete=1, tokenize='trigram case_sensitive 1');
+CREATE TRIGGER jobs_fts_insert AFTER INSERT ON jobs
+WHEN new.status NOT IN (` + activeJobStatusesSQL + `)
+BEGIN
+    ` + insert + ` AND id = new.id;
+END;
+CREATE TRIGGER jobs_fts_delete AFTER DELETE ON jobs
+WHEN old.status NOT IN (` + activeJobStatusesSQL + `)
+BEGIN
+    DELETE FROM jobs_fts WHERE rowid = old.id;
+END;
+CREATE TRIGGER jobs_fts_update AFTER UPDATE OF status, id, title, input, message, error ON jobs
+WHEN (old.status <> new.status AND
+        (old.status IN (` + activeJobStatusesSQL + `)) <> (new.status IN (` + activeJobStatusesSQL + `)))
+    OR (new.status NOT IN (` + activeJobStatusesSQL + `) AND (
+        old.id IS NOT new.id OR old.title IS NOT new.title OR old.input IS NOT new.input OR
+        old.message IS NOT new.message OR old.error IS NOT new.error
+    ))
+BEGIN
+    DELETE FROM jobs_fts WHERE rowid = old.id AND old.status NOT IN (` + activeJobStatusesSQL + `);
+    ` + insert + ` AND id = new.id;
+END;
+` + insert + `;`)
+	return err
+}
+
+const jobSearchMatchSQL = `jobs_fts MATCH ('"' || hex(lower(?)) || '"')`
+
+var jobSearchFromSQL = `(
+    SELECT rowid AS job_id FROM jobs_fts WHERE ` + jobSearchMatchSQL + `
+    UNION ALL
+    SELECT id FROM jobs WHERE status IN (` + activeJobStatusesSQL + `)
+) AS candidates CROSS JOIN jobs ON jobs.id = candidates.job_id`
+
 // ListJobsPageFiltered 返回服务端筛选后的任务页，以及同一类型/关键词条件下的全量状态计数。
 // 状态计数不受 filter.Status 影响，便于前端在状态标签上展示可用总数。
 func (s *Store) ListJobsPageFiltered(ctx context.Context, limit int, page int, filter JobListFilter) (JobListPage, error) {
@@ -2388,9 +2435,26 @@ func (s *Store) ListJobsPageFiltered(ctx context.Context, limit int, page int, f
 		page = 1
 	}
 
-	baseWhere, baseArgs := jobListWhere(filter, false)
+	keyword := strings.TrimSpace(filter.Keyword)
+	from := "jobs"
+	var fromArgs []any
+	if utf8.RuneCountInString(keyword) >= 3 {
+		// 长词用前缀查索引，完整子串由 jobListWhere 复核。
+		prefix := keyword[:min(len(keyword), 64)]
+		var broadMatch bool
+		// 高频词直接走原查询，避免分页为大量候选执行主键查询及排序。
+		if err := s.reader().GetContext(ctx, &broadMatch, `SELECT EXISTS(
+			SELECT 1 FROM jobs_fts WHERE `+jobSearchMatchSQL+` LIMIT 1 OFFSET 4096
+		)`, prefix); err != nil {
+			return JobListPage{}, err
+		}
+		if !broadMatch {
+			from = jobSearchFromSQL
+			fromArgs = []any{prefix}
+		}
+	}
 	result := JobListPage{Items: []Job{}, Page: page, PageSize: limit, Counts: JobListCounts{}}
-	if filter.Kind == "" && strings.TrimSpace(filter.Keyword) == "" {
+	if filter.Kind == "" && keyword == "" {
 		stats, _, err := s.DashboardMeta(ctx)
 		if err != nil {
 			return JobListPage{}, err
@@ -2407,8 +2471,8 @@ func (s *Store) ListJobsPageFiltered(ctx context.Context, limit int, page int, f
 	COALESCE(SUM(CASE WHEN status IN (%s) THEN 1 ELSE 0 END), 0),
 	COALESCE(SUM(CASE WHEN status = '%s' THEN 1 ELSE 0 END), 0),
 	COALESCE(SUM(CASE WHEN status IN (%s) THEN 1 ELSE 0 END), 0)
-	FROM jobs WHERE `+countWhere, activeJobStatusesSQL, JobCompleted, failedJobStatusesSQL)
-		if err := s.reader().QueryRowContext(ctx, countSQL, countArgs...).Scan(&result.Counts.All, &result.Counts.Active, &result.Counts.Completed, &result.Counts.Failed); err != nil {
+	FROM %s WHERE %s`, activeJobStatusesSQL, JobCompleted, failedJobStatusesSQL, from, countWhere)
+		if err := s.reader().QueryRowContext(ctx, countSQL, append(fromArgs, countArgs...)...).Scan(&result.Counts.All, &result.Counts.Active, &result.Counts.Completed, &result.Counts.Failed); err != nil {
 			return JobListPage{}, err
 		}
 	}
@@ -2430,11 +2494,12 @@ func (s *Store) ListJobsPageFiltered(ctx context.Context, limit int, page int, f
 	if offset >= result.Total {
 		return result, nil
 	}
+	baseWhere, baseArgs := jobListWhere(filter, false)
 	if err := s.reader().SelectContext(ctx, &result.Items, `
-SELECT * FROM jobs
+SELECT jobs.* FROM `+from+`
 WHERE `+baseWhere+`
 ORDER BY created_at DESC, id DESC
-LIMIT ? OFFSET ?`, append(baseArgs, limit, offset)...); err != nil {
+LIMIT ? OFFSET ?`, append(append(fromArgs, baseArgs...), limit, offset)...); err != nil {
 		return JobListPage{}, err
 	}
 	result.Items = hydrateJobs(result.Items)

@@ -906,6 +906,9 @@ func init() {
 			"archive_schedule_run_jobs(archive_mode,created_at,error,finished_at,id,input,job_id,kind,media,message,position,run_id,schedule_id,status,title,tweets,updated_at);"+
 			"archive_schedule_runs(canceled_jobs,error,failed_jobs,finished_at,id,job_count,media,message,running_jobs,schedule_id,schedule_name,started_at,status,success_jobs,trigger_source,tweets,updated_at);"+
 			"archive_schedule_stats(canceled_jobs,canceled_runs,failed_jobs,failed_runs,jobs,last_finished_at,last_run_at,media,runs,schedule_id,success_jobs,success_runs,tweets,updated_at);", 1)
+	// v23 新增任务检索 FTS5 虚拟表及其影子表。
+	schemaColumnsForVersion[23] = strings.Replace(schemaColumnsForVersion[22], ";list_entities(",
+		";jobs_fts(search_text);jobs_fts_config(k,v);jobs_fts_data(block,id);jobs_fts_docsize(id,origin,sz);jobs_fts_idx(pgno,segid,term);list_entities(", 1)
 }
 
 func TestMigrationFromV16PreservesJobAndCheckpoint(t *testing.T) {
