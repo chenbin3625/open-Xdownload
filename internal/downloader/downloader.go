@@ -475,6 +475,9 @@ func suffixedPath(path string, index int, maxFilenameLength int) string {
 }
 
 func (d *Downloader) Open(ctx context.Context, rawURL string, options Options) (*http.Response, error) {
+	if err := httpx.CheckProxy(options.ProxyURL); err != nil {
+		return nil, err
+	}
 	requestURL := strings.TrimSpace(rawURL)
 	if options.LargePhoto {
 		requestURL = largePhotoURL(requestURL)
@@ -585,6 +588,9 @@ func shouldRetryOpenError(ctx context.Context, err error) bool {
 		return false
 	}
 	if errors.Is(err, context.Canceled) || httpx.IsBlockedTargetError(err) {
+		return false
+	}
+	if errors.Is(err, httpx.ErrProxyQuotaExceeded) || errors.Is(err, httpx.ErrProxyDisabled) {
 		return false
 	}
 	var urlErr *url.Error

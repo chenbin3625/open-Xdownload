@@ -5,6 +5,7 @@ import {
   Download,
   HardDrive,
   KeyRound,
+  Network,
   RefreshCw,
   Save,
   Users,
@@ -22,11 +23,11 @@ import { Popconfirm, Tooltip } from "../semi/overlays";
 import { Tag } from "../semi/data";
 import { toast } from "../semi/toast";
 import { XAccountsSettings } from "./XAccountsSettings";
-import { readEnvOverridden } from "./EnvOverrideNote";
 import { DownloadSettingsFields } from "./DownloadSettings";
 import { StorageManagement } from "./StorageManagement";
 import { LanguageSettings } from "./LanguageSettings";
 import { AccountSecurity } from "./AccountSecurity";
+import { ProxySettings } from "./ProxySettings";
 import { WebhookSettings } from "./WebhookSettings";
 import { ApiTokensSettings } from "./ApiTokensSettings";
 import { MaintenanceSettings } from "./MaintenanceSettings";
@@ -48,9 +49,6 @@ export function ConfigForm({
     () => configSyncKey(normalizeConfig(draft)) !== configSyncKey(normalizeConfig(draftBase)),
     [draft, draftBase],
   );
-  // GET/PUT 响应可能带 envOverridden: string[]（camelCase 字段名），
-  // 用于在对应输入框下标注"由环境变量提供"。字段缺失时按空数组处理。
-  const envOverridden = readEnvOverridden(config);
   const latestConfigRef = useRef(config);
   latestConfigRef.current = config;
   // 保存成功后记录当时 props 里的旧快照键，直到真正收到不同的服务端新数据时才解除屏蔽；
@@ -192,6 +190,7 @@ export function ConfigForm({
 
       <nav className="settings-jump-nav" aria-label={t("快速跳转")}>
         <a href="#settings-download" className="settings-jump-link"><Download size={14} />{t("下载与归档")}</a>
+        <a href="#settings-proxies" className="settings-jump-link"><Network size={14} />{t("代理管理")}</a>
         <a href="#settings-storage" className="settings-jump-link"><HardDrive size={14} />{t("存储设置")}</a>
         <a href="#settings-x-accounts" className="settings-jump-link"><Users size={14} />{t("X 账号池")}</a>
         <a href="#settings-webhooks" className="settings-jump-link"><BellRing size={14} />{t("通知推送")}</a>
@@ -206,8 +205,10 @@ export function ConfigForm({
 
       <section id="settings-download" className="semi-settings-section settings-download">
         <h2 className="settings-section-title"><Download size={16} className="shrink-0" />{t("下载与归档")}</h2>
-        <DownloadSettingsFields draft={draft} onChange={updateDraft} envOverridden={envOverridden} />
+        <DownloadSettingsFields draft={draft} onChange={updateDraft} />
       </section>
+
+      <ProxySettings />
 
       <StorageManagement />
 

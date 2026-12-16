@@ -595,13 +595,9 @@
 
 .settings-download-grid {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(0, 2fr);
-  gap: 20px 32px;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 20px;
   align-items: start;
-}
-
-.settings-proxy-field {
-  min-width: 0;
 }
 
 .settings-filter-panel {

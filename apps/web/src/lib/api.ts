@@ -261,6 +261,46 @@ export interface WebhookPayload {
   enabled: boolean;
 }
 
+export interface ProxyView {
+  id: number;
+  name: string;
+  /** 已脱敏的代理地址（密码为 ***）。 */
+  url: string;
+  /** 用途：API 获取。 */
+  api: boolean;
+  /** 用途：媒体下载。 */
+  media: boolean;
+  /** 是否为全局默认代理。 */
+  isDefault: boolean;
+  enabled: boolean;
+  /** 0 表示不限流量。 */
+  trafficLimitBytes: number;
+  /** 每月重置日 1-28（UTC）。 */
+  resetDay: number;
+  usedBytes: number;
+  periodStart: string;
+  nextResetAt: string;
+  overLimit: boolean;
+  accountCount: number;
+}
+
+export interface ProxyCreateRequest {
+  name: string;
+  url: string;
+  api: boolean;
+  media: boolean;
+  isDefault?: boolean;
+  enabled?: boolean;
+  trafficLimitBytes?: number;
+  resetDay?: number;
+}
+
+export interface ProxyListResponse {
+  proxies: ProxyView[];
+  /** true 表示全局代理由环境变量 OPEN_XDOWNLOAD_PROXY_URL 接管。 */
+  envOverridden: boolean;
+}
+
 export interface KindStat {
   count: number;
   bytes: number;
@@ -427,6 +467,8 @@ export interface XAccountView {
   hasExtraCookies: boolean;
   userAgent: string;
   proxy: string;
+  /** 绑定的代理 ID；0 表示使用全局默认代理。 */
+  proxyId: number;
   isPrimary: boolean;
   source: XAccountSource;
   active: boolean;
@@ -447,6 +489,9 @@ export interface XAccountsResponse {
 export interface XAccountCreateRequest {
   cookie: string;
   userAgent?: string;
+  /** 绑定的代理 ID；0 表示使用全局默认代理。 */
+  proxyId?: number;
+  /** 兼容旧字段；新调用方应使用 proxyId。 */
   proxy?: string;
   isPrimary?: boolean;
 }
@@ -466,6 +511,9 @@ export interface XAccountPatch {
   active?: boolean;
   isPrimary?: boolean;
   userAgent?: string;
+  /** 绑定的代理 ID；0 表示使用全局默认代理。 */
+  proxyId?: number;
+  /** 兼容旧字段；新调用方应使用 proxyId。 */
   proxy?: string;
   /** 替换 Cookie；env 账号会被后端拒绝。 */
   cookie?: string;
@@ -633,6 +681,7 @@ export const xAccountsQueryRoot = ["x-accounts"] as const;
 export const tagsQueryRoot = ["tags"] as const;
 export const collectionsQueryRoot = ["collections"] as const;
 export const webhooksQueryRoot = ["webhooks"] as const;
+export const proxiesQueryRoot = ["proxies"] as const;
 export const apiTokensQueryRoot = ["api-tokens"] as const;
 export const maintenanceStatsQueryRoot = ["maintenance-stats"] as const;
 
@@ -1088,6 +1137,15 @@ export const updateWebhook = (id: number, payload: WebhookPayload) =>
 export const deleteWebhook = (id: number) => api<void>(`/api/webhooks/${id}`, { method: "DELETE" });
 export const testWebhook = (id: number) =>
   api<{ ok: boolean; webhook: Webhook }>(`/api/webhooks/${id}/test`, { method: "POST", timeoutMs: LONG_TIMEOUT_MS });
+
+// Proxies
+export const getProxies = (signal?: AbortSignal) =>
+  api<ProxyListResponse>("/api/proxies", { signal });
+export const createProxy = (request: ProxyCreateRequest) =>
+  api<ProxyView>("/api/proxies", { method: "POST", body: JSON.stringify(request) });
+export const updateProxy = (id: number, request: Partial<ProxyCreateRequest>) =>
+  api<ProxyView>(`/api/proxies/${id}`, { method: "PATCH", body: JSON.stringify(request) });
+export const deleteProxy = (id: number) => api<void>(`/api/proxies/${id}`, { method: "DELETE" });
 
 // Tags, Collections & Download management
 export const getTags = (signal?: AbortSignal) => api<TagRecord[]>("/api/tags", { signal });

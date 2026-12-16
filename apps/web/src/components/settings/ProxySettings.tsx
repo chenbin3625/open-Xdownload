@@ -1,0 +1,421 @@
+import React, { useState } from "react";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { Network, Pencil, Plus, Star, Trash2 } from "lucide-react";
+import Button from "@douyinfe/semi-ui/lib/es/button";
+import {
+  createProxy,
+  deleteProxy,
+  formatBytes,
+  getProxies,
+  proxiesQueryRoot,
+  updateProxy,
+  xAccountsQueryRoot,
+  type ProxyCreateRequest,
+  type ProxyView,
+} from "../../lib/api";
+import { t, useTranslation } from "../../lib/i18n";
+import { getErrorMessage, notifyError } from "../common/CommonUI";
+import { Alert } from "../semi/feedback";
+import { Checkbox, Field, Input, NumberInput, Switch } from "../semi/controls";
+import { Tag } from "../semi/data";
+import { Modal, Popconfirm } from "../semi/overlays";
+import { toast } from "../semi/toast";
+
+const GB = 1024 ** 3;
+
+export function proxyHostname(url: string) {
+  try {
+    return new URL(url).host;
+  } catch {
+    return url;
+  }
+}
+
+export function proxyDisplayName(proxy: Pick<ProxyView, "name" | "url">) {
+  return proxy.name.trim() || proxyHostname(proxy.url);
+}
+
+function gbToBytes(gb: number | null) {
+  if (gb === null || !Number.isFinite(gb) || gb <= 0) return 0;
+  return Math.round(gb * GB);
+}
+
+function bytesToGb(bytes: number) {
+  if (!bytes || bytes <= 0) return null;
+  return Math.round((bytes / GB) * 100) / 100;
+}
+
+function isSupportedProxyUrl(url: string) {
+  return /^(https?|socks5h?):\/\/\S+$/i.test(url.trim());
+}
+
+interface ProxyDraft {
+  name: string;
+  url: string;
+  api: boolean;
+  media: boolean;
+  isDefault: boolean;
+  enabled: boolean;
+  trafficLimitGb: number | null;
+  resetDay: number | null;
+}
+
+function emptyDraft(): ProxyDraft {
+  return {
+    name: "",
+    url: "",
+    api: true,
+    media: true,
+    isDefault: false,
+    enabled: true,
+    trafficLimitGb: null,
+    resetDay: 1,
+  };
+}
+
+function draftFromProxy(proxy: ProxyView): ProxyDraft {
+  return {
+    name: proxy.name,
+    url: proxy.url,
+    api: proxy.api,
+    media: proxy.media,
+    isDefault: proxy.isDefault,
+    enabled: proxy.enabled,
+    trafficLimitGb: bytesToGb(proxy.trafficLimitBytes),
+    resetDay: proxy.resetDay || 1,
+  };
+}
+
+export function ProxySettings() {
+  useTranslation();
+  const queryClient = useQueryClient();
+  const query = useQuery({
+    queryKey: proxiesQueryRoot,
+    queryFn: ({ signal }) => getProxies(signal),
+    retry: false,
+  });
+
+  const [modalOpen, setModalOpen] = useState(false);
+  const [editing, setEditing] = useState<ProxyView | null>(null);
+  const [draft, setDraft] = useState<ProxyDraft>(emptyDraft);
+
+  const proxies = query.data?.proxies ?? [];
+  const envOverridden = query.data?.envOverridden ?? false;
+
+  const trimmedUrl = draft.url.trim();
+  const urlValid = isSupportedProxyUrl(trimmedUrl);
+  const purposeValid = draft.api || draft.media;
+  const resetDayValid =
+    draft.resetDay !== null &&
+    Number.isInteger(draft.resetDay) &&
+    draft.resetDay >= 1 &&
+    draft.resetDay <= 28;
+  const limitValid =
+    draft.trafficLimitGb === null ||
+    (Number.isFinite(draft.trafficLimitGb) && draft.trafficLimitGb >= 0);
+  const apiLocked = editing !== null && editing.accountCount > 0 && draft.api;
+
+  const saveMutation = useMutation({
+    mutationFn: () => {
+      const request: ProxyCreateRequest = {
+        name: draft.name.trim() || proxyHostname(trimmedUrl),
+        url: trimmedUrl,
+        api: draft.api,
+        media: draft.media,
+        isDefault: draft.isDefault,
+        enabled: draft.enabled,
+        trafficLimitBytes: gbToBytes(draft.trafficLimitGb),
+        resetDay: draft.resetDay ?? 1,
+      };
+      return editing ? updateProxy(editing.id, request) : createProxy(request);
+    },
+    onSuccess: () => {
+      const wasEditing = editing !== null;
+      setModalOpen(false);
+      setEditing(null);
+      setDraft(emptyDraft());
+      void queryClient.invalidateQueries({ queryKey: proxiesQueryRoot });
+      void queryClient.invalidateQueries({ queryKey: xAccountsQueryRoot });
+      toast.success({ message: wasEditing ? t("代理已更新") : t("代理已添加") });
+    },
+    onError: notifyError(t("保存失败")),
+  });
+
+  const defaultMutation = useMutation({
+    mutationFn: (proxy: ProxyView) => updateProxy(proxy.id, { isDefault: true }),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: proxiesQueryRoot });
+      void queryClient.invalidateQueries({ queryKey: xAccountsQueryRoot });
+      toast.success({ message: t("已设为全局默认代理") });
+    },
+    onError: notifyError(t("更新失败")),
+  });
+
+  const deleteMutation = useMutation({
+    mutationFn: (id: number) => deleteProxy(id),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: proxiesQueryRoot });
+      void queryClient.invalidateQueries({ queryKey: xAccountsQueryRoot });
+      toast.success({ message: t("代理已删除") });
+    },
+    onError: notifyError(t("删除失败")),
+  });
+
+  const canSubmit =
+    urlValid && purposeValid && resetDayValid && limitValid && !saveMutation.isPending;
+
+  const modalTitle = editing ? t("编辑代理") : t("添加代理");
+
+  function openCreate() {
+    setEditing(null);
+    setDraft(emptyDraft());
+    setModalOpen(true);
+  }
+
+  function openEdit(proxy: ProxyView) {
+    setEditing(proxy);
+    setDraft(draftFromProxy(proxy));
+    setModalOpen(true);
+  }
+
+  function closeModal() {
+    if (saveMutation.isPending) return;
+    setModalOpen(false);
+    setEditing(null);
+    setDraft(emptyDraft());
+  }
+
+  return (
+    <section id="settings-proxies" className="semi-settings-section space-y-4">
+      <div className="settings-section-heading">
+        <h2 className="settings-section-title">
+          <Network size={16} className="shrink-0" />
+          {t("代理管理")}
+        </h2>
+        <Button type="tertiary" icon={<Plus size={16} />} onClick={openCreate}>
+          {t("添加代理")}
+        </Button>
+      </div>
+      <p className="text-xs text-fg-muted">
+        {t("管理用于 X API 获取与媒体下载的代理，可设置全局默认代理与每月流量上限。")}
+      </p>
+
+      {envOverridden && (
+        <Alert
+          type="warning"
+          message={t("全局默认代理由环境变量 OPEN_XDOWNLOAD_PROXY_URL 接管")}
+        />
+      )}
+
+      {query.isError ? (
+        <Alert
+          type="error"
+          message={t("加载代理列表失败")}
+          description={getErrorMessage(query.error)}
+          action={<Button type="tertiary" onClick={() => void query.refetch()}>{t("重试")}</Button>}
+        />
+      ) : proxies.length === 0 ? (
+        <div className="rounded-card border border-dashed border-line p-4 text-center text-xs text-fg-subtle">
+          {query.isLoading ? t("加载中") : t("尚未配置代理")}
+        </div>
+      ) : (
+        <div className="divide-y divide-line rounded-card border border-line">
+          {proxies.map((proxy) => {
+            const displayName = proxyDisplayName(proxy);
+            const limitLabel =
+              proxy.trafficLimitBytes > 0 ? formatBytes(proxy.trafficLimitBytes) : t("不限");
+            return (
+              <div key={proxy.id} className="flex flex-wrap items-start justify-between gap-3 p-3">
+                <div className="min-w-0 flex-1 space-y-1">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-sm font-semibold text-fg">{displayName}</span>
+                    {proxy.api && <Tag tone="brand" size="sm">{t("API 获取")}</Tag>}
+                    {proxy.media && <Tag tone="info" size="sm">{t("媒体下载")}</Tag>}
+                    {proxy.isDefault && <Tag tone="success" size="sm">{t("全局默认")}</Tag>}
+                    {proxy.enabled ? (
+                      <Tag size="sm">{t("已启用")}</Tag>
+                    ) : (
+                      <Tag tone="neutral" size="sm">{t("已停用")}</Tag>
+                    )}
+                    {proxy.overLimit && <Tag tone="danger" size="sm">{t("已超限")}</Tag>}
+                  </div>
+                  <div className="truncate font-mono text-xs text-fg-muted" title={proxy.url}>
+                    {proxy.url}
+                  </div>
+                  <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-fg-subtle">
+                    <span>
+                      {t("已用 {{value0}} / {{value1}}", {
+                        value0: formatBytes(proxy.usedBytes),
+                        value1: limitLabel,
+                      })}
+                    </span>
+                    <span>· {t("每月 {{value0}} 日重置", { value0: proxy.resetDay })}</span>
+                    <span>· {t("绑定账号 {{value0}} 个", { value0: proxy.accountCount })}</span>
+                  </div>
+                </div>
+                <div className="flex items-center gap-2">
+                  {!proxy.isDefault && (
+                    <Button
+                      size="small"
+                      type="tertiary"
+                      icon={<Star size={14} />}
+                      aria-label={`${t("设为默认")} ${displayName}`}
+                      loading={defaultMutation.isPending && defaultMutation.variables?.id === proxy.id}
+                      onClick={() => defaultMutation.mutate(proxy)}
+                    >
+                      {t("设为默认")}
+                    </Button>
+                  )}
+                  <Button
+                    size="small"
+                    theme="borderless"
+                    type="tertiary"
+                    icon={<Pencil size={14} />}
+                    aria-label={`${t("编辑代理")} ${displayName}`}
+                    onClick={() => openEdit(proxy)}
+                  />
+                  <Popconfirm
+                    title={t("删除代理")}
+                    description={t("确定删除代理 “{{value0}}”？", { value0: displayName })}
+                    okText={t("删除")}
+                    cancelText={t("取消")}
+                    danger
+                    onConfirm={() => deleteMutation.mutate(proxy.id)}
+                  >
+                    <Button
+                      size="small"
+                      theme="borderless"
+                      type="danger"
+                      icon={<Trash2 size={14} />}
+                      aria-label={`${t("删除代理")} ${displayName}`}
+                      loading={deleteMutation.isPending && deleteMutation.variables === proxy.id}
+                    />
+                  </Popconfirm>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+
+      <Modal
+        open={modalOpen}
+        onClose={closeModal}
+        title={modalTitle}
+        footer={
+          <div className="flex justify-end gap-2">
+            <Button type="tertiary" disabled={saveMutation.isPending} onClick={closeModal}>
+              {t("取消")}
+            </Button>
+            <Button
+              theme="solid"
+              disabled={!canSubmit}
+              loading={saveMutation.isPending}
+              onClick={() => saveMutation.mutate()}
+            >
+              {t("保存")}
+            </Button>
+          </div>
+        }
+      >
+        <div className="space-y-3">
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <Field label={t("代理名称")}>
+              <Input
+                value={draft.name}
+                onChange={(e) => setDraft((c) => ({ ...c, name: e.target.value }))}
+                placeholder={t("例如：住宅代理（留空显示主机名）")}
+              />
+            </Field>
+            <Field label={t("每月重置日")}>
+              <NumberInput
+                value={draft.resetDay}
+                onChange={(value) => setDraft((c) => ({ ...c, resetDay: value }))}
+                min={1}
+                max={28}
+                step={1}
+              />
+            </Field>
+          </div>
+          {!resetDayValid && (
+            <p className="text-xs text-danger">{t("重置日需在 1-28 之间")}</p>
+          )}
+          <Field label={t("代理地址")}>
+            <Input
+              value={draft.url}
+              onChange={(e) => setDraft((c) => ({ ...c, url: e.target.value }))}
+              placeholder={t("http://127.0.0.1:7890 或 socks5://127.0.0.1:1080")}
+              className="font-mono text-xs"
+            />
+            {editing && draft.url === editing.url && (
+              <p className="mt-1 text-xs text-fg-muted">
+                {t("当前显示脱敏地址，保持不变不会覆盖已保存的密码。")}
+              </p>
+            )}
+            {trimmedUrl !== "" && !urlValid && (
+              <p className="mt-1 text-xs text-danger">
+                {t("代理地址必须以 http://、https://、socks5:// 或 socks5h:// 开头")}
+              </p>
+            )}
+          </Field>
+          <div>
+            <div className="mb-2 text-xs font-semibold text-fg-muted">{t("用途")}</div>
+            <div className="flex flex-wrap items-center gap-4">
+              <Checkbox
+                checked={draft.api}
+                disabled={apiLocked}
+                onChange={(checked) => setDraft((c) => ({ ...c, api: checked }))}
+                label={t("API 获取")}
+              />
+              <Checkbox
+                checked={draft.media}
+                onChange={(checked) => setDraft((c) => ({ ...c, media: checked }))}
+                label={t("媒体下载")}
+              />
+            </div>
+            {apiLocked && editing && (
+              <p className="mt-1 text-xs text-fg-muted">
+                {t("仍有 {{value0}} 个账号绑定此代理，不能取消 API 获取用途", {
+                  value0: editing.accountCount,
+                })}
+              </p>
+            )}
+            {!purposeValid && (
+              <p className="mt-1 text-xs text-danger">{t("至少选择一个用途")}</p>
+            )}
+          </div>
+          <Field label={t("流量上限（GB）")}>
+            <NumberInput
+              value={draft.trafficLimitGb}
+              onChange={(value) => setDraft((c) => ({ ...c, trafficLimitGb: value }))}
+              min={0}
+              step={0.1}
+              placeholder={t("留空或 0 表示不限")}
+            />
+            {!limitValid && (
+              <p className="mt-1 text-xs text-danger">{t("流量上限不能小于 0")}</p>
+            )}
+          </Field>
+          <div className="flex flex-wrap items-center gap-6">
+            <div className="flex items-center gap-2">
+              <span className="text-xs font-semibold text-fg">{t("全局默认代理")}</span>
+              <Switch
+                checked={draft.isDefault}
+                ariaLabel={t("全局默认代理")}
+                onChange={(isDefault) => setDraft((c) => ({ ...c, isDefault }))}
+              />
+            </div>
+            <div className="flex items-center gap-2">
+              <span className="text-xs font-semibold text-fg">{t("启用此代理")}</span>
+              <Switch
+                checked={draft.enabled}
+                ariaLabel={t("启用此代理")}
+                onChange={(enabled) => setDraft((c) => ({ ...c, enabled }))}
+              />
+            </div>
+          </div>
+        </div>
+      </Modal>
+    </section>
+  );
+}

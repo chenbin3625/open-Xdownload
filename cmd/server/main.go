@@ -19,6 +19,7 @@ import (
 	"github.com/chenbin3625/open-Xdownload/internal/jobs"
 	"github.com/chenbin3625/open-Xdownload/internal/notify"
 	"github.com/chenbin3625/open-Xdownload/internal/parser"
+	"github.com/chenbin3625/open-Xdownload/internal/proxy"
 	"github.com/chenbin3625/open-Xdownload/internal/storage"
 )
 
@@ -126,12 +127,18 @@ func run() int {
 		purgeExpiredXAccountLocks(ctx, store)
 	}()
 
+	// 代理池：加载代理列表、安装流量闸门并周期落库；任务与 HTTP 层共用同一个实例。
+	proxyManager := proxy.NewManager(store)
+	proxyManager.Start(ctx)
+	defer proxyManager.Close()
+
 	eventBus := jobs.NewEventBus()
 	notifier := notify.NewDispatcher(store)
 	defer notifier.Close()
 	resolver := parser.NewService()
 	manager := jobs.NewManager(store, resolver, eventBus)
 	manager.SetNotifier(notifier)
+	manager.SetProxyPool(proxyManager)
 	// 账号检测始终用 xscrape 引擎的探测（独立的账号接口，不碰生产池）；数据源工厂
 	// 默认就是 xscrape，只有显式 legacy 才保留 Manager 的 xclient 工厂。
 	engine := newXScrapeEngine(store)
@@ -173,6 +180,7 @@ func run() int {
 	boundAddr := ln.Addr().String()
 	api := httpapi.NewServer(store, resolver, manager, eventBus)
 	api.SetNotifier(notifier)
+	api.SetProxyPool(proxyManager)
 	if prober := homeProber(engine); prober != nil {
 		api.SetHomeProber(prober)
 	}

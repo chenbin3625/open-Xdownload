@@ -1,0 +1,368 @@
+package proxy
+
+import (
+	"context"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/chenbin3625/open-Xdownload/internal/httpx"
+	"github.com/chenbin3625/open-Xdownload/internal/storage"
+)
+
+func openProxyStore(t *testing.T) *storage.Store {
+	t.Helper()
+	store, err := storage.Open(filepath.Join(t.TempDir(), "proxy.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { store.Close() })
+	return store
+}
+
+func createTestProxy(t *testing.T, store *storage.Store, p storage.Proxy) storage.Proxy {
+	t.Helper()
+	if p.ResetDay == 0 {
+		p.ResetDay = 1
+	}
+	if !p.Enabled {
+		p.Enabled = true
+	}
+	created, err := store.CreateProxy(context.Background(), p)
+	if err != nil {
+		t.Fatalf("CreateProxy(%+v): %v", p, err)
+	}
+	return created
+}
+
+func markProxyOverLimit(t *testing.T, store *storage.Store, p storage.Proxy, limit int64, now time.Time) {
+	t.Helper()
+	if _, err := store.UpdateProxy(context.Background(), p.ID, storage.ProxyPatch{TrafficLimitBytes: &limit}); err != nil {
+		t.Fatal(err)
+	}
+	period := storage.ProxyPeriodStart(p.ResetDay, now)
+	if err := store.AddProxyUsage(context.Background(), p.ID, period, limit, now); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestSelectMediaOrderingFailoverAndErrors(t *testing.T) {
+	store := openProxyStore(t)
+	ctx := context.Background()
+	m := NewManager(store)
+	now := time.Date(2026, 12, 16, 8, 0, 0, 0, time.UTC)
+	m.now = func() time.Time { return now }
+
+	// 没有任何代理：直连。
+	if url, err := m.SelectMedia(); err != nil || url != "" {
+		t.Fatalf("no proxies: url=%q err=%v", url, err)
+	}
+	apiOnly := createTestProxy(t, store, storage.Proxy{Name: "仅API", URL: "http://127.0.0.1:17890", API: true})
+	if err := m.Refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+	// 只有 API 用途代理：media 没有候选，直连。
+	if url, err := m.SelectMedia(); err != nil || url != "" {
+		t.Fatalf("api-only: url=%q err=%v", url, err)
+	}
+	_ = apiOnly
+	other := createTestProxy(t, store, storage.Proxy{Name: "备用媒体", URL: "http://127.0.0.1:17891", Media: true})
+	def := createTestProxy(t, store, storage.Proxy{Name: "默认", URL: "http://127.0.0.1:17892", Media: true, IsDefault: true})
+	if err := m.Refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if url, err := m.SelectMedia(); err != nil || url != def.URL {
+		t.Fatalf("default should win: url=%q err=%v", url, err)
+	}
+
+	// 默认代理超限 → 自动切换到其他 media 代理。
+	markProxyOverLimit(t, store, def, 100, now)
+	if err := m.Refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if url, err := m.SelectMedia(); err != nil || url != other.URL {
+		t.Fatalf("failover to other: url=%q err=%v", url, err)
+	}
+
+	// 全部超限 → 明确错误，带最早重置时间。
+	markProxyOverLimit(t, store, other, 100, now)
+	if err := m.Refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+	url, err := m.SelectMedia()
+	if url != "" || !errors.Is(err, ErrNoAvailableProxy) {
+		t.Fatalf("all over limit: url=%q err=%v", url, err)
+	}
+	var noAvail *NoAvailableProxyError
+	if !errors.As(err, &noAvail) || noAvail.Purpose != PurposeMedia {
+		t.Fatalf("error type = %#v", err)
+	}
+	wantReset := storage.NextProxyResetAt(1, now)
+	if !noAvail.NextResetAt.Equal(wantReset) {
+		t.Fatalf("NextResetAt = %v, want %v", noAvail.NextResetAt, wantReset)
+	}
+	if !strings.Contains(err.Error(), "媒体下载") {
+		t.Fatalf("message = %q", err.Error())
+	}
+
+	// 全部停用 → 明确错误（无重置时间）。
+	no := false
+	for _, id := range []int64{def.ID, other.ID} {
+		if _, err := store.UpdateProxy(ctx, id, storage.ProxyPatch{Enabled: &no}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := m.Refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+	_, err = m.SelectMedia()
+	if !errors.Is(err, ErrNoAvailableProxy) {
+		t.Fatalf("all disabled: err=%v", err)
+	}
+	noAvail = nil
+	if errors.As(err, &noAvail) && !noAvail.NextResetAt.IsZero() {
+		t.Fatalf("disabled-only error should not carry reset time: %+v", noAvail)
+	}
+
+	// 删除全部 media 代理 → 直连。
+	for _, id := range []int64{def.ID, other.ID} {
+		if err := store.DeleteProxy(ctx, id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := m.Refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if url, err := m.SelectMedia(); err != nil || url != "" {
+		t.Fatalf("no media proxies left: url=%q err=%v", url, err)
+	}
+}
+
+func TestSelectAPIUsesOnlyDefaultWithAPIPurpose(t *testing.T) {
+	store := openProxyStore(t)
+	ctx := context.Background()
+	m := NewManager(store)
+	now := time.Date(2026, 12, 16, 8, 0, 0, 0, time.UTC)
+	m.now = func() time.Time { return now }
+
+	if url, err := m.Select(PurposeAPI); err != nil || url != "" {
+		t.Fatalf("no proxies: url=%q err=%v", url, err)
+	}
+	// 非默认的 api 代理只用于账号绑定，不作为未绑定账号出口。
+	acct := createTestProxy(t, store, storage.Proxy{Name: "账号代理", URL: "http://u:secret@127.0.0.1:27890", API: true})
+	if err := m.Refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if url, err := m.Select(PurposeAPI); err != nil || url != "" {
+		t.Fatalf("non-default api proxy should not be global: url=%q err=%v", url, err)
+	}
+	// 默认代理未勾选 API 用途 → 未绑定账号直连。
+	def := createTestProxy(t, store, storage.Proxy{Name: "媒体默认", URL: "http://127.0.0.1:27891", Media: true, IsDefault: true})
+	if err := m.Refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if url, err := m.Select(PurposeAPI); err != nil || url != "" {
+		t.Fatalf("default without api purpose: url=%q err=%v", url, err)
+	}
+	yes := true
+	if _, err := store.UpdateProxy(ctx, def.ID, storage.ProxyPatch{API: &yes}); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if url, err := m.Select(PurposeAPI); err != nil || url != def.URL {
+		t.Fatalf("default api: url=%q err=%v", url, err)
+	}
+
+	// 默认代理超限：明确报错（不切换到其他账号的绑定代理），文案不含地址与密码。
+	markProxyOverLimit(t, store, def, 50, now)
+	if err := m.Refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+	url, err := m.Select(PurposeAPI)
+	if url != "" || !errors.Is(err, httpx.ErrProxyQuotaExceeded) {
+		t.Fatalf("default over limit: url=%q err=%v", url, err)
+	}
+	var unavailable *UnavailableError
+	if !errors.As(err, &unavailable) || !unavailable.Quota || unavailable.ProxyID != def.ID {
+		t.Fatalf("error = %#v", err)
+	}
+	if !unavailable.RetryAt().Equal(storage.NextProxyResetAt(1, now)) {
+		t.Fatalf("RetryAt = %v", unavailable.RetryAt())
+	}
+	if strings.Contains(err.Error(), "127.0.0.1") || strings.Contains(err.Error(), "secret") {
+		t.Fatalf("error leaks proxy url: %q", err.Error())
+	}
+	if !strings.Contains(err.Error(), "媒体默认") {
+		t.Fatalf("error should name proxy: %q", err.Error())
+	}
+
+	// 停用默认代理。
+	no := false
+	if _, err := store.UpdateProxy(ctx, def.ID, storage.ProxyPatch{Enabled: &no}); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+	_, err = m.Select(PurposeAPI)
+	if !errors.Is(err, httpx.ErrProxyDisabled) {
+		t.Fatalf("disabled default: err=%v", err)
+	}
+
+	// 环境变量覆盖所有选路。
+	t.Setenv("OPEN_XDOWNLOAD_PROXY_URL", "http://env-proxy:3128")
+	if url, err := m.Select(PurposeAPI); err != nil || url != "http://env-proxy:3128" {
+		t.Fatalf("env api: url=%q err=%v", url, err)
+	}
+	if url, err := m.SelectMedia(); err != nil || url != "http://env-proxy:3128" {
+		t.Fatalf("env media: url=%q err=%v", url, err)
+	}
+	_ = acct
+}
+
+func TestGateMeteringFlushAndPeriodRollover(t *testing.T) {
+	store := openProxyStore(t)
+	ctx := context.Background()
+	m := NewManager(store)
+	now := time.Date(2026, 12, 16, 8, 0, 0, 0, time.UTC)
+	m.now = func() time.Time { return now }
+
+	// 本地 HTTP 服务器充当代理：返回固定响应，客户端经它发出的字节计入代理流量。
+	proxyServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, "hello from proxy")
+	}))
+	defer proxyServer.Close()
+
+	p := createTestProxy(t, store, storage.Proxy{Name: "主代理", URL: proxyServer.URL, API: true, Media: true, IsDefault: true, TrafficLimitBytes: 1 << 20, ResetDay: 20})
+	account, err := store.CreateXAccount(ctx, storage.XAccount{AuthToken: "gate-token", CSRFToken: "ct0", ProxyID: p.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+	httpx.SetProxyGate(m.checkProxy)
+	t.Cleanup(func() { httpx.SetProxyGate(nil) })
+
+	if err := httpx.CheckProxy(p.URL); err != nil {
+		t.Fatalf("fresh proxy should pass gate: %v", err)
+	}
+
+	// 经代理发一次请求：拨号被闸门放行并计量。
+	client := httpx.Client(p.URL, 3*time.Second)
+	resp, err := client.Get("http://example.invalid/media")
+	if err != nil {
+		t.Fatalf("request through proxy: %v", err)
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	_ = resp.Body.Close()
+	if used := m.Usage(p); used <= 0 {
+		t.Fatalf("usage after request = %d, want > 0", used)
+	}
+	if err := m.Flush(ctx); err != nil {
+		t.Fatalf("flush: %v", err)
+	}
+	stored, err := store.GetProxy(ctx, p.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored.UsedBytes <= 0 {
+		t.Fatalf("persisted used_bytes = %d, want > 0", stored.UsedBytes)
+	}
+	if stored.PeriodStart != storage.ProxyPeriodStart(20, now) {
+		t.Fatalf("period_start = %q", stored.PeriodStart)
+	}
+
+	// 模拟超限：闸门拒绝、CheckProxy 返回带代理名的错误且不泄露地址/密码。
+	m.mu.Lock()
+	m.pending[p.ID] = p.TrafficLimitBytes
+	m.mu.Unlock()
+	if !m.OverLimit(p) {
+		t.Fatalf("proxy should be over limit")
+	}
+	gateErr := httpx.CheckProxy(p.URL)
+	if !errors.Is(gateErr, httpx.ErrProxyQuotaExceeded) {
+		t.Fatalf("gate err = %v", gateErr)
+	}
+	if strings.Contains(gateErr.Error(), "127.0.0.1") || strings.Contains(gateErr.Error(), "主代理") == false {
+		t.Fatalf("gate err text = %q", gateErr.Error())
+	}
+	_, err = client.Get("http://example.invalid/next")
+	if err == nil || !errors.Is(err, httpx.ErrProxyQuotaExceeded) {
+		t.Fatalf("request over limit err = %v", err)
+	}
+
+	// 账号被锁定后，进入新计费周期：Flush 清零用量并解锁账号。
+	nextReset := storage.NextProxyResetAt(20, now)
+	if err := store.LockXAccount(ctx, account.ID, "*", nextReset, storage.ProxyQuotaLockReason); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Flush(ctx); err != nil {
+		t.Fatalf("flush over limit: %v", err)
+	}
+	stored, _ = store.GetProxy(ctx, p.ID)
+	if stored.UsedBytes < p.TrafficLimitBytes {
+		t.Fatalf("persisted used_bytes = %d, want >= %d", stored.UsedBytes, p.TrafficLimitBytes)
+	}
+	// 锁仍在（未跨周期）。
+	locks, err := store.ListXAccountLocks(ctx, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(locks) != 1 {
+		t.Fatalf("lock should remain before reset: %+v", locks)
+	}
+
+	now = time.Date(2026, 12, 20, 0, 0, 0, 0, time.UTC)
+	if err := m.Flush(ctx); err != nil {
+		t.Fatalf("flush after reset: %v", err)
+	}
+	stored, _ = store.GetProxy(ctx, p.ID)
+	if stored.UsedBytes != 0 || stored.PeriodStart != "2026-12-20" {
+		t.Fatalf("after rollover = used %d period %q", stored.UsedBytes, stored.PeriodStart)
+	}
+	locks, err = store.ListXAccountLocks(ctx, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(locks) != 0 {
+		t.Fatalf("quota lock should be cleared after rollover: %+v", locks)
+	}
+	if err := httpx.CheckProxy(p.URL); err != nil {
+		t.Fatalf("gate after rollover: %v", err)
+	}
+
+	// 停用 → 闸门返回 ErrProxyDisabled；重新启用后恢复。
+	no := false
+	if _, err := store.UpdateProxy(ctx, p.ID, storage.ProxyPatch{Enabled: &no}); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := httpx.CheckProxy(p.URL); !errors.Is(err, httpx.ErrProxyDisabled) {
+		t.Fatalf("disabled gate err = %v", err)
+	}
+	yes := true
+	if _, err := store.UpdateProxy(ctx, p.ID, storage.ProxyPatch{Enabled: &yes}); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := httpx.CheckProxy(p.URL); err != nil {
+		t.Fatalf("re-enabled gate err = %v", err)
+	}
+
+	// 未登记的代理地址不拦截（测试 / 环境变量代理）。
+	if err := httpx.CheckProxy("http://unregistered.invalid:1234"); err != nil {
+		t.Fatalf("unregistered proxy gate err = %v", err)
+	}
+}

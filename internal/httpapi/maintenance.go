@@ -1,11 +1,13 @@
 package httpapi
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/chenbin3625/open-Xdownload/internal/config"
@@ -86,6 +88,19 @@ func (s *Server) downloadBackup(w http.ResponseWriter, r *http.Request) {
 	http.ServeContent(w, r, filename, info.ModTime(), f)
 }
 
+// configExportProxy 是配置导出中的代理记录。URL 为脱敏值（不含密码），导入时按脱敏
+// 地址匹配已有代理；无法还原凭据的新代理会被跳过并在结果中计数。
+type configExportProxy struct {
+	Name              string `json:"name"`
+	URL               string `json:"url"`
+	API               bool   `json:"api"`
+	Media             bool   `json:"media"`
+	IsDefault         bool   `json:"isDefault"`
+	Enabled           bool   `json:"enabled"`
+	TrafficLimitBytes int64  `json:"trafficLimitBytes"`
+	ResetDay          int    `json:"resetDay"`
+}
+
 type configExportBundle struct {
 	Version              int                       `json:"version"`
 	ExportedAt           time.Time                 `json:"exportedAt"`
@@ -95,6 +110,7 @@ type configExportBundle struct {
 	Schedules            []storage.ArchiveSchedule `json:"schedules"`
 	Tags                 []storage.Tag             `json:"tags"`
 	Collections          []storage.Collection      `json:"collections"`
+	Proxies              []configExportProxy       `json:"proxies,omitempty"`
 }
 
 func (s *Server) exportConfigBundle(w http.ResponseWriter, r *http.Request) {
@@ -110,8 +126,22 @@ func (s *Server) exportConfigBundle(w http.ResponseWriter, r *http.Request) {
 	}
 	tags, _ := s.store.ListTags(r.Context())
 	collections, _ := s.store.ListCollections(r.Context())
+	proxies, _ := s.store.ListProxies(r.Context())
+	exportProxies := make([]configExportProxy, 0, len(proxies))
+	for _, p := range proxies {
+		exportProxies = append(exportProxies, configExportProxy{
+			Name:              p.Name,
+			URL:               config.RedactURLUserinfo(p.URL),
+			API:               p.API,
+			Media:             p.Media,
+			IsDefault:         p.IsDefault,
+			Enabled:           p.Enabled,
+			TrafficLimitBytes: p.TrafficLimitBytes,
+			ResetDay:          p.ResetDay,
+		})
+	}
 	bundle := configExportBundle{
-		Version:              1,
+		Version:              2,
 		ExportedAt:           time.Now().UTC(),
 		ArchiveFilter:        cfg.ArchiveFilter,
 		WriteMetadataSidecar: cfg.WriteMetadataSidecar,
@@ -119,6 +149,7 @@ func (s *Server) exportConfigBundle(w http.ResponseWriter, r *http.Request) {
 		Schedules:            schedules,
 		Tags:                 tags,
 		Collections:          collections,
+		Proxies:              exportProxies,
 	}
 	filename := fmt.Sprintf("open-xdownload-config-%s.json", time.Now().UTC().Format("2006-01-02"))
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
@@ -156,6 +187,18 @@ func (s *Server) importConfigBundle(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	createdProxies, updatedProxies, skippedProxies := 0, 0, 0
+	if len(bundle.Proxies) > 0 {
+		var proxyErr error
+		createdProxies, updatedProxies, skippedProxies, proxyErr = s.importProxies(r.Context(), bundle.Proxies)
+		if proxyErr != nil {
+			writeStorageError(w, proxyErr)
+			return
+		}
+		if createdProxies+updatedProxies > 0 {
+			s.afterProxyChange(r.Context())
+		}
+	}
 	createdSchedules, createdTags, createdCollections := 0, 0, 0
 	for _, sc := range bundle.Schedules {
 		sc.ID = 0
@@ -178,6 +221,73 @@ func (s *Server) importConfigBundle(w http.ResponseWriter, r *http.Request) {
 		"createdSchedules":   createdSchedules,
 		"createdTags":        createdTags,
 		"createdCollections": createdCollections,
+		"createdProxies":     createdProxies,
+		"updatedProxies":     updatedProxies,
+		"skippedProxies":     skippedProxies,
 		"backupDir":          filepath.Base(s.store.DataDir()),
 	})
+}
+
+// importProxies 把配置导出里的代理合并进当前代理列表：按脱敏地址匹配已有代理并更新
+// 名称/用途/上限/默认标记（保留库内密码）；匹配不到且地址含脱敏占位符的新代理无法还原
+// 凭据，跳过并计数；其余新建。
+func (s *Server) importProxies(ctx context.Context, exported []configExportProxy) (created, updated, skipped int, err error) {
+	existing, err := s.store.ListProxies(ctx)
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	for _, item := range exported {
+		rawURL := strings.TrimSpace(item.URL)
+		if rawURL == "" {
+			skipped++
+			continue
+		}
+		var matched *storage.Proxy
+		for i := range existing {
+			if existing[i].URL == rawURL || config.RedactURLUserinfo(existing[i].URL) == rawURL {
+				matched = &existing[i]
+				break
+			}
+		}
+		if matched != nil {
+			api, media, isDefault, enabled := item.API, item.Media, item.IsDefault, item.Enabled
+			name, limit, resetDay := item.Name, item.TrafficLimitBytes, item.ResetDay
+			if _, updateErr := s.store.UpdateProxy(ctx, matched.ID, storage.ProxyPatch{
+				Name:              &name,
+				API:               &api,
+				Media:             &media,
+				IsDefault:         &isDefault,
+				Enabled:           &enabled,
+				TrafficLimitBytes: &limit,
+				ResetDay:          &resetDay,
+			}); updateErr != nil {
+				skipped++
+				continue
+			}
+			updated++
+			continue
+		}
+		if strings.Contains(rawURL, config.SecretPlaceholder) {
+			// 导出脱敏后的新代理没有可用密码，跳过而不是写入不可用的代理。
+			skipped++
+			continue
+		}
+		p := storage.Proxy{
+			Name:              item.Name,
+			URL:               rawURL,
+			API:               item.API,
+			Media:             item.Media,
+			IsDefault:         item.IsDefault,
+			Enabled:           item.Enabled,
+			TrafficLimitBytes: item.TrafficLimitBytes,
+			ResetDay:          item.ResetDay,
+		}
+		if createdProxy, createErr := s.store.CreateProxy(ctx, p); createErr == nil {
+			existing = append(existing, createdProxy)
+			created++
+		} else {
+			skipped++
+		}
+	}
+	return created, updated, skipped, nil
 }

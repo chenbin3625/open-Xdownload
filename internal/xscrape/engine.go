@@ -162,7 +162,7 @@ func (e *Engine) transport(proxy string) (http.RoundTripper, error) {
 	if cached, ok := e.transports[key]; ok {
 		e.touchTransportOrderLocked(key)
 		e.transportMu.Unlock()
-		return cached, nil
+		return httpx.GuardProxy(key, cached), nil
 	}
 	e.transportMu.Unlock()
 
@@ -177,7 +177,7 @@ func (e *Engine) transport(proxy string) (http.RoundTripper, error) {
 	if cached, ok := e.transports[key]; ok {
 		cloned.CloseIdleConnections()
 		e.touchTransportOrderLocked(key)
-		return cached, nil
+		return httpx.GuardProxy(key, cached), nil
 	}
 	if e.transports == nil {
 		e.transports = make(map[string]*http.Transport, maxCachedTransports)
@@ -192,7 +192,7 @@ func (e *Engine) transport(proxy string) (http.RoundTripper, error) {
 	}
 	e.transports[key] = cloned
 	e.transportOrder = append(e.transportOrder, key)
-	return cloned, nil
+	return httpx.GuardProxy(key, cloned), nil
 }
 
 func (e *Engine) touchTransportOrderLocked(key string) {

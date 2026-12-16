@@ -7,10 +7,12 @@ import {
   checkAllXAccounts,
   checkXAccount,
   deleteXAccount,
+  getProxies,
   getXAccounts,
   importXAccounts,
   unlockXAccount,
   updateXAccount,
+  type ProxyView,
   type XAccountCheckAllResult,
   type XAccountView,
 } from "../../lib/api";
@@ -20,6 +22,7 @@ import { XAccountsSettings } from "./XAccountsSettings";
 vi.mock("../../lib/api", async (importOriginal) => ({
   ...await importOriginal<typeof import("../../lib/api")>(),
   getXAccounts: vi.fn(),
+  getProxies: vi.fn(),
   importXAccounts: vi.fn(),
   checkXAccount: vi.fn(),
   checkAllXAccounts: vi.fn(),
@@ -37,6 +40,7 @@ function makeAccount(overrides: Partial<XAccountView> = {}): XAccountView {
     hasExtraCookies: false,
     userAgent: "",
     proxy: "",
+    proxyId: 0,
     isPrimary: true,
     source: "db",
     active: true,
@@ -47,6 +51,26 @@ function makeAccount(overrides: Partial<XAccountView> = {}): XAccountView {
     locks: [],
     requestsToday: 0,
     requestsByQueue: [],
+    ...overrides,
+  };
+}
+
+function makeProxy(overrides: Partial<ProxyView> = {}): ProxyView {
+  return {
+    id: 1,
+    name: "主代理",
+    url: "http://***@127.0.0.1:7890",
+    api: true,
+    media: true,
+    isDefault: false,
+    enabled: true,
+    trafficLimitBytes: 0,
+    resetDay: 1,
+    usedBytes: 0,
+    periodStart: "2026-12-01",
+    nextResetAt: "2027-01-01T00:00:00Z",
+    overLimit: false,
+    accountCount: 0,
     ...overrides,
   };
 }
@@ -66,6 +90,7 @@ beforeEach(() => {
     scraper: "legacy",
     accounts: [makeAccount()],
   });
+  vi.mocked(getProxies).mockResolvedValue({ proxies: [], envOverridden: false });
 });
 
 it("renders the scraper badge and account rows", async () => {
@@ -236,21 +261,74 @@ it("sends a patch when toggling an account", async () => {
   await waitFor(() => expect(getXAccounts).toHaveBeenCalledTimes(2));
 });
 
-it.each([
-  "http://********@127.0.0.1:7890",
-  "http://********@127.0.0.1:7890/?note=legacy ",
-])("omits the displayed proxy %j when replacing only the cookie", async (maskedProxy) => {
+it("lists only API proxies in the edit dialog and patches proxyId when the binding changes", async () => {
+  const apiProxy = makeProxy({ id: 1, name: "主代理", isDefault: true });
+  const mediaOnlyProxy = makeProxy({ id: 2, name: "仅媒体", api: false, url: "http://***@127.0.0.1:7891" });
+  vi.mocked(getProxies).mockResolvedValue({
+    proxies: [apiProxy, mediaOnlyProxy],
+    envOverridden: false,
+  });
+  vi.mocked(updateXAccount).mockResolvedValue(makeAccount({ proxyId: 1 }));
+  const user = userEvent.setup();
+  renderAccounts();
+  await screen.findByText("@alice");
+
+  // 未绑定代理的账号在表格中显示「全局默认」
+  expect(screen.getByText("全局默认")).toBeTruthy();
+
+  await user.click(screen.getByRole("button", { name: "编辑 @alice" }));
+  await user.click(screen.getByRole("combobox", { name: "代理" }));
+  expect(screen.getByRole("option", { name: "使用全局默认代理" })).toBeTruthy();
+  expect(screen.queryByRole("option", { name: /仅媒体/ })).toBeNull();
+  await user.click(screen.getByRole("option", { name: /主代理/ }));
+  await user.click(screen.getByRole("button", { name: "保存" }));
+
+  await waitFor(() => expect(updateXAccount).toHaveBeenCalledWith(1, { proxyId: 1 }));
+  await waitFor(() => expect(getXAccounts).toHaveBeenCalledTimes(2));
+});
+
+it("shows the bound proxy name and sends proxyId 0 when switching back to global default", async () => {
+  vi.mocked(getProxies).mockResolvedValue({
+    proxies: [makeProxy({ id: 1, name: "主代理" })],
+    envOverridden: false,
+  });
   vi.mocked(getXAccounts).mockResolvedValue({
     scraper: "legacy",
-    accounts: [makeAccount({ proxy: maskedProxy })],
+    accounts: [makeAccount({ proxyId: 1, proxy: "http://***@127.0.0.1:7890" })],
   });
-  vi.mocked(updateXAccount).mockResolvedValue(makeAccount({ proxy: maskedProxy }));
+  vi.mocked(updateXAccount).mockResolvedValue(makeAccount({ proxyId: 0 }));
+  const user = userEvent.setup();
+  renderAccounts();
+  await screen.findByText("@alice");
+  expect(screen.getByText("主代理")).toBeTruthy();
+
+  await user.click(screen.getByRole("button", { name: "编辑 @alice" }));
+  await user.click(screen.getByRole("combobox", { name: "代理" }));
+  await user.click(screen.getByRole("option", { name: "使用全局默认代理" }));
+  await user.click(screen.getByRole("button", { name: "保存" }));
+
+  await waitFor(() => expect(updateXAccount).toHaveBeenCalledWith(1, { proxyId: 0 }));
+});
+
+it("keeps an unknown bound proxy option and omits proxyId when replacing only the cookie", async () => {
+  const maskedProxy = "http://********@127.0.0.1:7890/?note=legacy";
+  vi.mocked(getProxies).mockResolvedValue({
+    proxies: [makeProxy({ id: 1, name: "主代理" })],
+    envOverridden: false,
+  });
+  vi.mocked(getXAccounts).mockResolvedValue({
+    scraper: "legacy",
+    accounts: [makeAccount({ proxyId: 7, proxy: maskedProxy })],
+  });
+  vi.mocked(updateXAccount).mockResolvedValue(makeAccount({ proxyId: 7, proxy: maskedProxy }));
   const user = userEvent.setup();
   renderAccounts();
   await screen.findByText("@alice");
 
   await user.click(screen.getByRole("button", { name: "编辑 @alice" }));
-  expect((screen.getByRole("textbox", { name: "代理" }) as HTMLInputElement).value).toBe(maskedProxy);
+  await user.click(screen.getByRole("combobox", { name: "代理" }));
+  expect(screen.getByRole("option", { name: new RegExp("当前绑定代理") })).toBeTruthy();
+  await user.click(screen.getByRole("option", { name: new RegExp("当前绑定代理") }));
   await user.type(
     screen.getByRole("textbox", { name: "替换 Cookie" }),
     "auth_token=new-auth-token; ct0=new-ct0-token",
@@ -262,24 +340,6 @@ it.each([
       cookie: "auth_token=new-auth-token; ct0=new-ct0-token",
     }),
   );
-});
-
-it("sends an empty proxy when the user clears it explicitly", async () => {
-  const maskedProxy = "http://********@127.0.0.1:7890";
-  vi.mocked(getXAccounts).mockResolvedValue({
-    scraper: "legacy",
-    accounts: [makeAccount({ proxy: maskedProxy })],
-  });
-  vi.mocked(updateXAccount).mockResolvedValue(makeAccount({ proxy: "" }));
-  const user = userEvent.setup();
-  renderAccounts();
-  await screen.findByText("@alice");
-
-  await user.click(screen.getByRole("button", { name: "编辑 @alice" }));
-  await user.clear(screen.getByRole("textbox", { name: "代理" }));
-  await user.click(screen.getByRole("button", { name: "保存" }));
-
-  await waitFor(() => expect(updateXAccount).toHaveBeenCalledWith(1, { proxy: "" }));
 });
 
 it("enforces mutex between checkAll and row actions, and disables spellcheck/autocomplete on cookie textareas", async () => {

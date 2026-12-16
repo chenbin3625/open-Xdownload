@@ -333,7 +333,8 @@ func (s *Store) reader() *sqlx.DB {
 // v16: 媒体库去重（扫描/分组/哈希缓存表）。
 // v17: 数据库锁冲突独立退避计时、归档目标封禁记录与任务目标账户状态。
 // v18: 重复分组绑定实际清理任务，避免按扫描编号跨任务清理。
-const schemaVersion = 18
+// v19: 代理列表 proxies 表（用途/默认/流量上限/周期用量）与 x_accounts.proxy_id 绑定。
+const schemaVersion = 19
 
 // ErrSchemaTooNew 表示库由更新版本写入，当前二进制不认识。
 var ErrSchemaTooNew = errors.New("数据库结构版本高于当前程序")
@@ -824,6 +825,13 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
 	}
 	// 旧 app_config Cookie 列一次性导入账号池；旧列保留到下一个版本再删。
 	if err := s.runMigrationOnce("migrate_cookies_to_x_accounts", s.migrateCookiesToXAccounts); err != nil {
+		return err
+	}
+	// v19：代理列表与账号代理绑定；随后把旧全局代理 / 账号手填代理导入代理列表。
+	if err := s.migrateProxies(); err != nil {
+		return err
+	}
+	if err := s.runMigrationOnce("migrate_proxies_from_legacy", s.migrateProxiesFromLegacy); err != nil {
 		return err
 	}
 	if err := s.migrateAPITokens(); err != nil {
@@ -1837,6 +1845,16 @@ func (s *Store) updateConfig(ctx context.Context, cfg config.AppConfig, fields m
 	if err := validateTrustedDownloadRoot(cfg.DownloadDir); err != nil {
 		return config.AppConfig{}, ErrValidation(err.Error())
 	}
+	// 旧 proxyUrl 字段兼容：提交值同步到代理列表的默认代理，随后把 app_config.proxy_url
+	// 写回兼容镜像（默认代理或第一个启用的 API 代理），保证所有读取 cfg.ProxyURL 的旧调用点一致。
+	if err := syncProxyFromLegacyURL(tx, current.ProxyURL, cfg.ProxyURL, time.Now().UTC()); err != nil {
+		return config.AppConfig{}, err
+	}
+	mirror, err := legacyAPIProxyURL(tx)
+	if err != nil {
+		return config.AppConfig{}, err
+	}
+	cfg.ProxyURL = mirror
 	// Keep the trusted roots with the config change; existing files stay at
 	// their original absolute paths, including downloads still in flight.
 	// 旧根与新根都必须通过安全校验：历史遗留的 `/`/家目录会被跳过而不是登记成可信根，

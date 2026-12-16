@@ -28,6 +28,7 @@ import (
 	"github.com/chenbin3625/open-Xdownload/internal/jobs"
 	"github.com/chenbin3625/open-Xdownload/internal/notify"
 	"github.com/chenbin3625/open-Xdownload/internal/parser"
+	"github.com/chenbin3625/open-Xdownload/internal/proxy"
 	"github.com/chenbin3625/open-Xdownload/internal/storage"
 	"github.com/chenbin3625/open-Xdownload/internal/xapi"
 	"github.com/go-chi/chi/v5"
@@ -72,6 +73,8 @@ type Server struct {
 	// xAccountMu 串行化账号代理还原更新与探测结果写回，避免并发 TOCTOU 覆写。
 	xAccountMu sync.Mutex
 	notifier   *notify.Dispatcher
+	// proxyPool 是代理池（internal/proxy.Manager）；nil 表示未注入（测试），回退配置全局代理。
+	proxyPool *proxy.Manager
 
 	// storageVersions 缓存不可变的 storage_versions 快照（按 PolicyVersion 索引）。
 	storageVerMu    sync.RWMutex
@@ -169,6 +172,11 @@ func (s *Server) Routes() http.Handler {
 	read("/api/local-directories", s.listLocalDirectories)
 	r.Post("/api/local-directories", s.createLocalDirectory)
 	r.Post("/api/auth/check", s.checkAuth)
+	// 代理列表：用途（API 获取 / 媒体下载）、全局默认与流量上限。
+	read("/api/proxies", s.listProxies)
+	r.Post("/api/proxies", s.createProxy)
+	r.Patch("/api/proxies/{id}", s.updateProxy)
+	r.Delete("/api/proxies/{id}", s.deleteProxy)
 	// 账号池：Cookie 的唯一录入入口（/api/config 的旧 Cookie 字段已拒绝写入）。
 	read("/api/x-accounts", s.listXAccounts)
 	r.Post("/api/x-accounts", s.createXAccount)
@@ -306,6 +314,7 @@ func (s *Server) updateConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	hasDownloadDir := canonicalizeFieldKey(fields, "downloadDir")
+	hasProxyURL := canonicalizeFieldKey(fields, "proxyUrl")
 	// 环境变量接管的字段：请求里回显的值不能参与校验（见下方 ProxyURL/DownloadDir），
 	// 落库值由 storage 的 ResolveSubmission 保证保留库内值，这里原样透传 patch。
 	cfg := stored
@@ -378,6 +387,9 @@ func (s *Server) updateConfig(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err)
 		return
+	}
+	if hasProxyURL {
+		s.afterProxyChange(r.Context())
 	}
 	s.invalidateRootCache()
 	// 响应也要套一层 env 覆盖：GET 返回的是 env 生效值，若 PUT 响应回库内值，
@@ -1556,7 +1568,12 @@ func (s *Server) serveDownloadPreview(w http.ResponseWriter, r *http.Request) {
 		writeError(w, failure.status, &posterStatusError{status: failure.status, message: failure.message})
 		return
 	}
-	client := httpx.Client(cfg.ProxyURL, 20*time.Second)
+	posterProxyURL, proxyErr := s.mediaProxyURL(cfg)
+	if proxyErr != nil {
+		writeError(w, http.StatusServiceUnavailable, &posterStatusError{status: http.StatusServiceUnavailable, message: proxyErr.Error()})
+		return
+	}
+	client := httpx.Client(posterProxyURL, 20*time.Second)
 	httpx.RestrictRedirects(client, isAllowedPreviewHost)
 	// 回源用与会话解绑的 ctx：single-flight 的 leader 如果因为浏览器取消而中断，
 	// 其它等待同一张海报的请求不应该跟着失败。超时由 client.Timeout 兜底。

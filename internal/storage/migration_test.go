@@ -884,6 +884,14 @@ func init() {
 		";tags(", ";suspended_targets(screen_name,user_id);tags(",
 	).Replace(schemaColumnsForVersion[16])
 	schemaColumnsForVersion[18] = strings.Replace(schemaColumnsForVersion[17], "media_dedup_groups(created_at,", "media_dedup_groups(cleanup_job_id,created_at,", 1)
+	// v19 新增代理列表 proxies，x_accounts 增加 proxy_id 绑定列。
+	schemaColumnsForVersion[19] = strings.NewReplacer(
+		"x_accounts(active,auth_token,created_at,ct0,error_msg,extra_cookies,id,is_primary,last_used,proxy,screen_name,source,updated_at,user_agent,verified_at)",
+		"x_accounts(active,auth_token,created_at,ct0,error_msg,extra_cookies,id,is_primary,last_used,proxy,proxy_id,screen_name,source,updated_at,user_agent,verified_at)",
+		"media_sync(count,cursor,error,last_seen_tweet_id,status,stop_id,updated_at,user_id);",
+		"media_sync(count,cursor,error,last_seen_tweet_id,status,stop_id,updated_at,user_id);"+
+			"proxies(api,created_at,enabled,id,is_default,media,name,period_start,reset_day,traffic_limit_bytes,updated_at,url,used_bytes);",
+	).Replace(schemaColumnsForVersion[18])
 }
 
 func TestMigrationFromV16PreservesJobAndCheckpoint(t *testing.T) {

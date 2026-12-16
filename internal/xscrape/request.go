@@ -118,12 +118,39 @@ func isDeactivatingAPICode(code int) bool {
 	return xapi.IsFatalAPIErrorCode(code) || code == 353
 }
 
+// isProxyUnavailableError 报告 err 是否为代理停用/流量超限（不是账号自身或目标的问题）。
+func isProxyUnavailableError(err error) bool {
+	return errors.Is(err, httpx.ErrProxyQuotaExceeded) || errors.Is(err, httpx.ErrProxyDisabled)
+}
+
+// pauseAccountForProxy 在账号所用代理停用或流量超限时锁定该账号，避免后续请求反复撞同一个
+// 不可用代理。流量超限锁到该代理的重置时间；停用给短冷却（重新启用时由代理更新清除锁）。
+func (e *Engine) pauseAccountForProxy(ctx context.Context, account storage.XAccount, err error, pinned bool) {
+	if pinned {
+		return
+	}
+	reason := storage.ProxyDisabledLockReason
+	until := e.now().Add(proxyDialLock)
+	if errors.Is(err, httpx.ErrProxyQuotaExceeded) {
+		reason = storage.ProxyQuotaLockReason
+		var retry interface{ RetryAt() time.Time }
+		if errors.As(err, &retry) && retry.RetryAt().After(e.now()) {
+			until = retry.RetryAt()
+		}
+	}
+	_ = e.store.LockXAccount(ctx, account.ID, "*", until, reason)
+	_ = e.store.SetXAccountError(ctx, account.ID, err.Error())
+}
+
 func shouldSwitchAccount(ctx context.Context, err error) bool {
 	if err == nil || ctx.Err() != nil {
 		return false
 	}
 	if errors.Is(err, context.Canceled) {
 		return false
+	}
+	if isProxyUnavailableError(err) {
+		return true
 	}
 	if errors.Is(err, context.DeadlineExceeded) {
 		// 调用方 ctx 未超时但单次请求超时（例如坏代理挂起），允许切换其他账号。
@@ -427,6 +454,11 @@ func (s *source) executeAccountRequest(ctx context.Context, account storage.XAcc
 		_ = e.store.MarkXAccountUsed(ctx, account.ID, e.now())
 	}
 	proxy := e.proxyFor(account.Proxy)
+	if err := httpx.CheckProxy(proxy); err != nil {
+		// 代理停用或流量超限：固定走绑定代理的账号不切换出口，锁定该账号并由池子改选其他账号。
+		e.pauseAccountForProxy(ctx, account, err, pinned)
+		return nil, err
+	}
 	transport, err := e.transport(proxy)
 	if err != nil {
 		return nil, err
@@ -452,6 +484,10 @@ func (s *source) executeAccountRequest(ctx context.Context, account storage.XAcc
 		reply := doRequest(client, request)
 
 		if reply.err != nil {
+			if isProxyUnavailableError(reply.err) {
+				e.pauseAccountForProxy(ctx, account, reply.err, pinned)
+				return nil, reply.err
+			}
 			var dialTimeout *proxyDialTimeoutError
 			if !pinned && errors.As(reply.err, &dialTimeout) {
 				// 池化请求遇到死代理/建连超时：短冷却该账号后立即交还池子换号，

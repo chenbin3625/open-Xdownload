@@ -354,6 +354,9 @@ func Transport(proxyURL string) (*http.Transport, error) {
 			return nil, err
 		}
 		transport.Proxy = http.ProxyURL(parsed)
+		// 经代理的连接统一走带闸门与流量计数的拨号函数；Clone 会保留 DialContext，
+		// xscrape / xclient 的克隆 Transport 因此同样受计量与上限约束。
+		transport.DialContext = meteredDialContext(proxyURL)
 	}
 	if len(transports) >= maxProxyTransports {
 		var oldestKey string
@@ -382,7 +385,7 @@ func Client(proxyURL string, timeout time.Duration) *http.Client {
 	if err != nil || transport == nil {
 		return &http.Client{Timeout: timeout, Transport: errorRoundTripper{err: err}}
 	}
-	return &http.Client{Timeout: timeout, Transport: guardedRoundTripper{base: transport}}
+	return &http.Client{Timeout: timeout, Transport: GuardProxy(proxyURL, guardedRoundTripper{base: transport})}
 }
 
 // GuardedRoundTripper 给任意 RoundTripper 套上"目标主机字面量为链路本地 IP 时拒绝"
