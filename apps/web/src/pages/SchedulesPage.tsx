@@ -25,6 +25,7 @@ import { Field } from "../components/semi/controls";
 import { Drawer, Modal, Popconfirm, Tooltip } from "../components/semi/overlays";
 import { Tag } from "../components/semi/data";
 import { toast } from "../components/semi/toast";
+import { ArchiveFilterFields } from "../components/common/ArchiveFilterFields";
 
 type EditingSchedule = Omit<ArchiveSchedule, "intervalMinutes"> & {
   intervalMinutes: number | string;
@@ -613,6 +614,20 @@ export function SchedulesPage({
                     }
                   />
                 </Tooltip>
+                <div className="schedule-edit-filter">
+                  <div className="text-xs font-semibold text-fg-muted">{t("归档过滤规则")}</div>
+                  <ArchiveFilterFields
+                    value={item.filter}
+                    onChange={(filter) =>
+                      setEditing({
+                        ...editing,
+                        items: editing.items.map((current, position) =>
+                          position === index ? { ...current, filter } : current,
+                        ),
+                      })
+                    }
+                  />
+                </div>
               </div>
             ))}
             <Button

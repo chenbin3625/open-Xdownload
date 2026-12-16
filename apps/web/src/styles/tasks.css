@@ -414,8 +414,15 @@
 
 .schedule-edit-target {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 8px;
+}
+
+.schedule-edit-filter {
+  flex: 1 0 100%;
+  border-top: 1px solid var(--color-line);
+  padding-top: 8px;
 }
 
 .schedule-edit-target .semi-input-wrapper {
