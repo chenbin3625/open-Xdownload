@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/chenbin3625/open-Xdownload/internal/config"
+	"github.com/chenbin3625/open-Xdownload/internal/httpx"
 	"github.com/chenbin3625/open-Xdownload/internal/xapi"
 	"github.com/tidwall/gjson"
 )
@@ -88,6 +89,9 @@ func (e *Engine) probe(ctx context.Context, creds xapi.AccountCredentials) xapi.
 		return xapi.HomeProbeResult{Err: errors.New("缺少 auth_token 或 ct0")}
 	}
 	proxy := e.proxyFor(creds.Proxy)
+	if err := httpx.CheckProxy(proxy); err != nil {
+		return xapi.HomeProbeResult{Err: err}
+	}
 	transport, err := e.transport(proxy)
 	if err != nil {
 		return xapi.HomeProbeResult{Err: err}

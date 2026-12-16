@@ -199,7 +199,15 @@ func TestAccountProxyFallsBackToGlobalProxy(t *testing.T) {
 	pool := source.(*Pool)
 	request := httptest.NewRequest(http.MethodGet, "https://x.com/home", nil)
 	for index, want := range []string{"socks5://127.0.0.1:1080", "http://127.0.0.1:7890"} {
-		transport, ok := pool.clients[index].http.Transport.(*http.Transport)
+		rawTransport := pool.clients[index].http.Transport
+		for {
+			unwrapper, ok := rawTransport.(interface{ Unwrap() http.RoundTripper })
+			if !ok {
+				break
+			}
+			rawTransport = unwrapper.Unwrap()
+		}
+		transport, ok := rawTransport.(*http.Transport)
 		if !ok || transport.Proxy == nil {
 			t.Fatalf("client %d transport = %T", index, pool.clients[index].http.Transport)
 		}

@@ -30,6 +30,7 @@ import (
 	"github.com/chenbin3625/open-Xdownload/internal/httpx"
 	"github.com/chenbin3625/open-Xdownload/internal/notify"
 	"github.com/chenbin3625/open-Xdownload/internal/parser"
+	"github.com/chenbin3625/open-Xdownload/internal/proxy"
 	"github.com/chenbin3625/open-Xdownload/internal/storage"
 	"github.com/chenbin3625/open-Xdownload/internal/xapi"
 	"github.com/chenbin3625/open-Xdownload/internal/xclient"
@@ -80,6 +81,14 @@ type Manager struct {
 	checkpointTasksMu    sync.Mutex
 	checkpointTasksCache checkpointTasksSnapshot
 	notifier             *notify.Dispatcher
+	// proxyPool 是代理池（internal/proxy.Manager）；nil 时回退到 cfg.ProxyURL（测试/未注入）。
+	proxyPool ProxyPool
+}
+
+// ProxyPool 是任务层需要的代理选路能力（*proxy.Manager 实现）。
+type ProxyPool interface {
+	Select(purpose proxy.Purpose) (string, error)
+	SelectMedia() (string, error)
 }
 
 type pendingJobRequeue struct {
@@ -923,7 +932,7 @@ func (m *Manager) processTweetLink(ctx context.Context, saveCtx context.Context,
 				return
 			}
 			var databaseError interface{ Code() int }
-			if manualRetry && !isDiskFatalError(err) && !errors.As(err, &databaseError) {
+			if manualRetry && !isFatalMediaError(err) && !errors.As(err, &databaseError) {
 				if _, recordErr := m.store.CreateFailedMedia(saveCtx, storage.FailedMedia{JobID: job.ID, MediaURL: mediaURL, Error: err.Error()}); recordErr != nil {
 					m.fail(saveCtx, job, "", recordErr)
 					return
@@ -1438,10 +1447,14 @@ func (m *Manager) downloadLegacyMedia(ctx, saveCtx context.Context, job storage.
 	if skipRemote.unavailable {
 		return skipRemote, nil
 	}
+	mediaProxyURL, err := m.selectMediaProxy(cfg)
+	if err != nil {
+		return mediaDownloadResult{}, err
+	}
 	options := downloader.Options{
 		ModTime:           modTime,
 		LargePhoto:        largePhoto,
-		ProxyURL:          cfg.ProxyURL,
+		ProxyURL:          mediaProxyURL,
 		MaxFilenameLength: cfg.MaxFilenameLength,
 	}
 	if existing != nil {
@@ -1957,9 +1970,41 @@ func (m *Manager) InvalidateXSource() {
 	m.xSourceKey = ""
 }
 
+// SetProxyPool 注入代理池。须在任务开始执行前调用；nil 表示回退到配置里的全局代理。
+func (m *Manager) SetProxyPool(pool ProxyPool) {
+	m.proxyPool = pool
+}
+
+// selectMediaProxy 为一次媒体下载选择代理 URL：注入了代理池时按 media 用途选路
+// （默认代理优先、超限自动切换、全部不可用时返回明确错误）；否则回退 cfg.ProxyURL。
+func (m *Manager) selectMediaProxy(cfg config.AppConfig) (string, error) {
+	if m.proxyPool != nil {
+		return m.proxyPool.SelectMedia()
+	}
+	return cfg.ProxyURL, nil
+}
+
+// resolveAPIProxy 为未绑定账号的全局 API 出口选路，并写回 cfg.ProxyURL 供数据源使用。
+func (m *Manager) resolveAPIProxy(cfg config.AppConfig) (config.AppConfig, error) {
+	if m.proxyPool == nil {
+		return cfg, nil
+	}
+	proxyURL, err := m.proxyPool.Select(proxy.PurposeAPI)
+	if err != nil {
+		return cfg, err
+	}
+	cfg.ProxyURL = proxyURL
+	return cfg, nil
+}
+
 // NewXSource 用当前工厂构建一个不进入缓存的新 source，供 /api/auth/check 等
 // 非破坏性探测使用（探测会 disable 账号，不能打在生产池上）。
 func (m *Manager) NewXSource(ctx context.Context, cfg config.AppConfig) (xapi.Source, error) {
+	resolved, err := m.resolveAPIProxy(cfg)
+	if err != nil {
+		return nil, err
+	}
+	cfg = resolved
 	m.xSourceMu.Lock()
 	factory := m.xSourceFactory
 	m.xSourceMu.Unlock()
@@ -1971,6 +2016,11 @@ func (m *Manager) NewXSource(ctx context.Context, cfg config.AppConfig) (xapi.So
 
 // XSource shares credential cooldowns and successful checks with running jobs.
 func (m *Manager) XSource(ctx context.Context, cfg config.AppConfig) (xapi.Source, error) {
+	resolved, err := m.resolveAPIProxy(cfg)
+	if err != nil {
+		return nil, err
+	}
+	cfg = resolved
 	key := xPoolConfigKey(cfg)
 	m.xSourceMu.Lock()
 	defer m.xSourceMu.Unlock()
@@ -3337,7 +3387,7 @@ func (m *Manager) archiveTweetsBatch(ctx context.Context, saveCtx context.Contex
 				outcomes[i] = mediaDownloadOutcome{result: res, err: dlErr}
 				if dlErr != nil {
 					var databaseError interface{ Code() int }
-					if isCancellation(ctx, dlErr) || errors.As(dlErr, &databaseError) || isDiskFatalError(dlErr) {
+					if isCancellation(ctx, dlErr) || errors.As(dlErr, &databaseError) || isFatalMediaError(dlErr) {
 						batchFatalErr = dlErr
 						break
 					}
@@ -3376,7 +3426,7 @@ func (m *Manager) archiveTweetsBatch(ctx context.Context, saveCtx context.Contex
 						outcomes[i] = mediaDownloadOutcome{result: res, err: dlErr}
 						if dlErr != nil {
 							var databaseError interface{ Code() int }
-							if isCancellation(ctx, dlErr) || errors.As(dlErr, &databaseError) || isDiskFatalError(dlErr) {
+							if isCancellation(ctx, dlErr) || errors.As(dlErr, &databaseError) || isFatalMediaError(dlErr) {
 								setFatal(dlErr)
 							}
 						}
@@ -3425,6 +3475,11 @@ func (m *Manager) archiveTweetsBatch(ctx context.Context, saveCtx context.Contex
 					_ = flushResults()
 					return stats, out.err
 				}
+				// 代理不可用：继续下载只会持续失败，直接中止并给出明确文案。
+				if isProxyFatalError(out.err) {
+					_ = flushResults()
+					return stats, fmt.Errorf("媒体下载代理不可用，中止归档: %w", out.err)
+				}
 				// 磁盘/文件系统致命错误：继续下载只会持续失败并刷满失败记录。
 				if isDiskFatalError(out.err) {
 					_ = flushResults()
@@ -3434,6 +3489,9 @@ func (m *Manager) archiveTweetsBatch(ctx context.Context, saveCtx context.Contex
 				// 不把被连带取消的正常媒体记入失败队列。
 				if errors.Is(out.err, context.Canceled) && batchFatalErr != nil {
 					_ = flushResults()
+					if isProxyFatalError(batchFatalErr) {
+						return stats, fmt.Errorf("媒体下载代理不可用，中止归档: %w", batchFatalErr)
+					}
 					if isDiskFatalError(batchFatalErr) {
 						return stats, fmt.Errorf("磁盘写入失败，中止归档: %w", batchFatalErr)
 					}
@@ -3763,6 +3821,9 @@ func (m *Manager) retryFailedTweets(ctx context.Context, saveCtx context.Context
 				if isCancellation(ctx, err) || errors.As(err, &databaseError) {
 					return retried, err
 				}
+				if isProxyFatalError(err) {
+					return retried, err
+				}
 				if isDiskFatalError(err) {
 					return retried, fmt.Errorf("磁盘写入失败，中止重试: %w", err)
 				}
@@ -3834,7 +3895,7 @@ func parserOptionsFromConfig(cfg config.AppConfig) parser.ParseOptions {
 }
 
 func shouldAbortArchiveUsers(err error) bool {
-	if isDiskFatalError(err) {
+	if isFatalMediaError(err) {
 		return true
 	}
 	// X 轮换 queryId 后，逐个用户重试只会把同一个 404 重复 N 次并刷满 Issues；
@@ -3919,6 +3980,19 @@ func isPermanentlyUnavailableMediaError(err error) bool {
 		return true
 	}
 	return statusErr.StatusCode == http.StatusForbidden && strings.Contains(strings.ToLower(statusErr.Payload), "dmca")
+}
+
+// isProxyFatalError 报告 err 是否为代理不可用（没有可用媒体代理、代理流量超限或停用）。
+// 这类错误继续逐个媒体重试只会持续失败，应直接中止任务并给出明确文案。
+func isProxyFatalError(err error) bool {
+	return errors.Is(err, proxy.ErrNoAvailableProxy) ||
+		errors.Is(err, httpx.ErrProxyQuotaExceeded) ||
+		errors.Is(err, httpx.ErrProxyDisabled)
+}
+
+// isFatalMediaError 报告媒体下载错误是否应立即中止当前任务（磁盘致命错误或代理不可用）。
+func isFatalMediaError(err error) bool {
+	return isDiskFatalError(err) || isProxyFatalError(err)
 }
 
 // isDiskFatalError 报告 err 是否为磁盘/文件系统致命错误（空间不足/权限/只读），

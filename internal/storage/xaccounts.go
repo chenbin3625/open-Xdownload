@@ -17,21 +17,23 @@ import (
 //
 // 用于选号的 last_used 按定宽 UTC 文本存储，SQL 可以直接比较。
 type XAccount struct {
-	ID           int64        `db:"id"`
-	ScreenName   string       `db:"screen_name"`
-	AuthToken    string       `db:"auth_token"`
-	CSRFToken    string       `db:"ct0"`
-	ExtraCookies string       `db:"extra_cookies"`
-	UserAgent    string       `db:"user_agent"`
-	Proxy        string       `db:"proxy"`
-	IsPrimary    bool         `db:"is_primary"`
-	Source       string       `db:"source"`
-	Active       bool         `db:"active"`
-	ErrorMsg     string       `db:"error_msg"`
-	LastUsed     sql.NullTime `db:"last_used"`
-	VerifiedAt   sql.NullTime `db:"verified_at"`
-	CreatedAt    time.Time    `db:"created_at"`
-	UpdatedAt    time.Time    `db:"updated_at"`
+	ID           int64  `db:"id"`
+	ScreenName   string `db:"screen_name"`
+	AuthToken    string `db:"auth_token"`
+	CSRFToken    string `db:"ct0"`
+	ExtraCookies string `db:"extra_cookies"`
+	UserAgent    string `db:"user_agent"`
+	Proxy        string `db:"proxy"`
+	// ProxyID 是绑定的代理列表记录 id；0 表示未绑定，使用全局默认代理。
+	ProxyID    int64        `db:"proxy_id"`
+	IsPrimary  bool         `db:"is_primary"`
+	Source     string       `db:"source"`
+	Active     bool         `db:"active"`
+	ErrorMsg   string       `db:"error_msg"`
+	LastUsed   sql.NullTime `db:"last_used"`
+	VerifiedAt sql.NullTime `db:"verified_at"`
+	CreatedAt  time.Time    `db:"created_at"`
+	UpdatedAt  time.Time    `db:"updated_at"`
 }
 
 // XAccountLock 是某个账号在某个 queue 上的限流/冷却锁。
@@ -56,6 +58,9 @@ type XAccountPatch struct {
 	IsPrimary *bool // true 时清掉其他账号的 primary
 	UserAgent *string
 	Proxy     *string
+	// ProxyID 绑定到代理列表中的记录；0 表示解绑（使用全局默认代理）。
+	// 非 nil 时优先于 Proxy / ProxyResolver，并在同一事务内同步 proxy 冗余列。
+	ProxyID *int64
 	// ProxyResolver 非 nil 时在 UpdateXAccount 的同一 SQLite 事务里以当前持久化
 	// proxy 为入参解析最终代理（用于打码代理凭据的原子还原，消除先读后写 TOCTOU）。
 	// 优先于 Proxy 字段。
@@ -84,6 +89,7 @@ CREATE TABLE IF NOT EXISTS x_accounts (
   extra_cookies TEXT NOT NULL DEFAULT '',
   user_agent TEXT NOT NULL DEFAULT '',
   proxy TEXT NOT NULL DEFAULT '',
+  proxy_id INTEGER NOT NULL DEFAULT 0,
   is_primary INTEGER NOT NULL DEFAULT 0,
   source TEXT NOT NULL DEFAULT 'db',
   active INTEGER NOT NULL DEFAULT 1,
@@ -285,15 +291,37 @@ func (s *Store) CreateXAccount(ctx context.Context, account XAccount) (XAccount,
 	if account.VerifiedAt.Valid {
 		account.VerifiedAt.Time = account.VerifiedAt.Time.UTC()
 	}
+	proxyCreated := false
+	if account.ProxyID > 0 {
+		bound, err := lookupAPIProxyTx(ctx, tx, account.ProxyID)
+		if err != nil {
+			return XAccount{}, err
+		}
+		account.Proxy = bound.URL
+	} else if strings.TrimSpace(account.Proxy) != "" {
+		// 旧调用方直接传代理 URL：在同一事务里绑定到代理列表（复用或新建 API 用途代理）。
+		bound, createdProxy, err := resolveOrCreateAPIProxyTx(ctx, tx, account.Proxy, "")
+		if err != nil {
+			return XAccount{}, err
+		}
+		account.ProxyID = bound.ID
+		account.Proxy = bound.URL
+		proxyCreated = createdProxy
+		if proxyCreated {
+			if err := syncLegacyProxyMirror(tx); err != nil {
+				return XAccount{}, err
+			}
+		}
+	}
 	created := XAccount{}
 	err = tx.GetContext(ctx, &created, `
 INSERT INTO x_accounts (
-	screen_name, auth_token, ct0, extra_cookies, user_agent, proxy,
+	screen_name, auth_token, ct0, extra_cookies, user_agent, proxy, proxy_id,
 	is_primary, source, active, error_msg, last_used, verified_at, created_at, updated_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?)
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?)
 RETURNING *`,
 		account.ScreenName, account.AuthToken, account.CSRFToken, account.ExtraCookies,
-		account.UserAgent, account.Proxy, makePrimary, account.Source, account.ErrorMsg,
+		account.UserAgent, account.Proxy, account.ProxyID, makePrimary, account.Source, account.ErrorMsg,
 		lastUsedArg, account.VerifiedAt, now, now)
 	if err != nil {
 		if isSQLiteUniqueViolation(err) {
@@ -303,6 +331,9 @@ RETURNING *`,
 	}
 	if err := tx.Commit(); err != nil {
 		return XAccount{}, err
+	}
+	if proxyCreated {
+		s.invalidateStoredConfigCache()
 	}
 	return created, nil
 }
@@ -402,14 +433,44 @@ func (s *Store) UpdateXAccount(ctx context.Context, id int64, patch XAccountPatc
 		sets = append(sets, "user_agent = ?")
 		args = append(args, *patch.UserAgent)
 	}
-	if patch.ProxyResolver != nil {
+	proxyCreated := false
+	if patch.ProxyID != nil {
+		if *patch.ProxyID > 0 {
+			bound, bindErr := lookupAPIProxyTx(ctx, tx, *patch.ProxyID)
+			if bindErr != nil {
+				return XAccount{}, bindErr
+			}
+			sets = append(sets, "proxy_id = ?", "proxy = ?")
+			args = append(args, bound.ID, bound.URL)
+		} else {
+			sets = append(sets, "proxy_id = ?", "proxy = ?")
+			args = append(args, int64(0), "")
+		}
+	} else if patch.ProxyResolver != nil {
 		resolvedProxy, resolveErr := patch.ProxyResolver(current.Proxy)
 		if resolveErr != nil {
 			return XAccount{}, resolveErr
 		}
-		if resolvedProxy != current.Proxy {
-			sets = append(sets, "proxy = ?")
-			args = append(args, resolvedProxy)
+		// 同一写事务内把最终代理地址映射到代理列表（复用已有记录或新建 API 用途代理），
+		// 并同步 proxy_id 与 proxy 冗余列，保证并发打码回传不会丢失凭据更新。
+		if resolvedProxy != current.Proxy || resolvedProxy != "" {
+			if strings.TrimSpace(resolvedProxy) == "" {
+				sets = append(sets, "proxy_id = ?", "proxy = ?")
+				args = append(args, int64(0), "")
+			} else {
+				bound, createdProxy, bindErr := resolveOrCreateAPIProxyTx(ctx, tx, resolvedProxy, current.Proxy)
+				if bindErr != nil {
+					return XAccount{}, bindErr
+				}
+				if createdProxy {
+					proxyCreated = true
+					if err := syncLegacyProxyMirror(tx); err != nil {
+						return XAccount{}, err
+					}
+				}
+				sets = append(sets, "proxy_id = ?", "proxy = ?")
+				args = append(args, bound.ID, bound.URL)
+			}
 		}
 	} else if patch.Proxy != nil {
 		sets = append(sets, "proxy = ?")
@@ -463,6 +524,9 @@ func (s *Store) UpdateXAccount(ctx context.Context, id int64, patch XAccountPatc
 	}
 	if err := tx.Commit(); err != nil {
 		return XAccount{}, err
+	}
+	if proxyCreated {
+		s.invalidateStoredConfigCache()
 	}
 	return updated, nil
 }
@@ -890,6 +954,7 @@ func xAccountCredentialsChanged(a, b XAccount) bool {
 		a.CSRFToken != b.CSRFToken ||
 		a.ExtraCookies != b.ExtraCookies ||
 		a.Proxy != b.Proxy ||
+		a.ProxyID != b.ProxyID ||
 		a.UserAgent != b.UserAgent
 }
 

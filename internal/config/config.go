@@ -93,6 +93,12 @@ func EffectiveDownloadDir(stored AppConfig) string {
 	return strings.TrimSpace(stored.DownloadDir)
 }
 
+// ProxyURLFromEnv 返回环境变量提供的全局代理（已 trim），未设置时为空。
+// 代理池选路时若存在该值，直接作为全局出口覆盖代理列表（不计量、无上限）。
+func ProxyURLFromEnv() string {
+	return envValue(EnvProxyURL)
+}
+
 // ApplyEnvOverrides 用环境变量覆盖敏感配置字段。环境变量为空（或纯空白）时保持原值。
 func ApplyEnvOverrides(cfg AppConfig) AppConfig {
 	if value := envValue(EnvDownloadDir); value != "" {

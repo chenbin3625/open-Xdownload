@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/chenbin3625/open-Xdownload/internal/httpx"
 	"github.com/chenbin3625/open-Xdownload/internal/xapi"
 	"github.com/tidwall/gjson"
 )
@@ -231,6 +232,9 @@ func (s *source) doGuestRequest(ctx context.Context, path string, values url.Val
 		if _, _, ok := splitGraphQLPath(path); ok {
 			s.engine.queryIDs.ensureFresh(ctx, s.engine, s.proxy)
 		}
+	}
+	if err := httpx.CheckProxy(s.proxy); err != nil {
+		return nil, err
 	}
 	transport, err := s.engine.transport(s.proxy)
 	if err != nil {

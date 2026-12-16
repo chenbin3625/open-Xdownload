@@ -188,7 +188,7 @@ func newAccountClient(account Account, proxyURL string, opts Options) (*Client, 
 		if err != nil {
 			return nil, err
 		}
-		transport = shared
+		transport = httpx.GuardProxy(proxyURL, shared)
 	}
 	client := &Client{
 		http:             newHTTPClient(transport),

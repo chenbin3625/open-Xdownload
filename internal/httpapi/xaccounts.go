@@ -54,6 +54,7 @@ type xAccountView struct {
 	HasExtraCookies bool                    `json:"hasExtraCookies"`
 	UserAgent       string                  `json:"userAgent"`
 	Proxy           string                  `json:"proxy"`
+	ProxyID         int64                   `json:"proxyId"`
 	IsPrimary       bool                    `json:"isPrimary"`
 	Source          string                  `json:"source"`
 	Active          bool                    `json:"active"`
@@ -86,6 +87,7 @@ type xAccountCreateRequest struct {
 	Cookie    string `json:"cookie"`
 	UserAgent string `json:"userAgent"`
 	Proxy     string `json:"proxy"`
+	ProxyID   *int64 `json:"proxyId"`
 	IsPrimary bool   `json:"isPrimary"`
 }
 
@@ -109,6 +111,7 @@ type xAccountPatchRequest struct {
 	IsPrimary *bool   `json:"isPrimary"`
 	UserAgent *string `json:"userAgent"`
 	Proxy     *string `json:"proxy"`
+	ProxyID   *int64  `json:"proxyId"`
 	Cookie    *string `json:"cookie"`
 }
 
@@ -161,20 +164,30 @@ func (s *Server) createXAccount(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err)
 		return
 	}
-	// 新账号没有库内代理可还原：打码占位符会被去掉，不会被当成真实凭据保存。
-	proxy, err := normalizeXAccountProxy(req.Proxy, "")
-	if err != nil {
-		writeError(w, http.StatusBadRequest, err)
-		return
-	}
 	account, err := xAccountFromCookieInput(input)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
 	account.UserAgent = userAgent
-	account.Proxy = proxy
 	account.IsPrimary = req.IsPrimary
+	if req.ProxyID != nil {
+		if *req.ProxyID < 0 {
+			writeError(w, http.StatusBadRequest, storage.ErrValidation("代理 ID 无效"))
+			return
+		}
+		account.ProxyID = *req.ProxyID
+	} else if strings.TrimSpace(req.Proxy) != "" {
+		// 旧接口：直接提交代理地址。映射到代理列表（复用或新建 API 用途代理）。
+		bound, resolveErr := s.store.ResolveOrCreateAPIProxy(r.Context(), req.Proxy, "")
+		if resolveErr != nil {
+			writeStorageError(w, resolveErr)
+			return
+		}
+		account.ProxyID = bound.ID
+		account.Proxy = bound.URL
+		s.afterProxyChange(r.Context())
+	}
 	created, err := s.store.CreateXAccount(r.Context(), account)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err)
@@ -280,7 +293,14 @@ func (s *Server) updateXAccount(w http.ResponseWriter, r *http.Request) {
 		patch.CSRFToken = &input.CSRFToken
 		patch.ExtraCookies = &extra
 	}
-	if req.Proxy != nil {
+	if req.ProxyID != nil {
+		if *req.ProxyID < 0 {
+			writeError(w, http.StatusBadRequest, storage.ErrValidation("代理 ID 无效"))
+			return
+		}
+		proxyID := *req.ProxyID
+		patch.ProxyID = &proxyID
+	} else if req.Proxy != nil {
 		submittedProxy := *req.Proxy
 		patch.ProxyResolver = func(currentProxy string) (string, error) {
 			return normalizeXAccountProxy(submittedProxy, currentProxy)
@@ -294,7 +314,12 @@ func (s *Server) updateXAccount(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
-	s.invalidateXSource()
+	if req.Proxy != nil && req.ProxyID == nil {
+		// 旧接口提交代理地址可能在事务内新建了代理记录，刷新代理池快照。
+		s.afterProxyChange(r.Context())
+	} else {
+		s.invalidateXSource()
+	}
 	s.writeXAccountView(w, r, http.StatusOK, updated)
 }
 
@@ -664,6 +689,7 @@ func newXAccountView(account storage.XAccount, locks []xAccountLockView, stats [
 		HasExtraCookies: err == nil && len(extra) > 0,
 		UserAgent:       account.UserAgent,
 		Proxy:           config.RedactURLUserinfo(account.Proxy),
+		ProxyID:         account.ProxyID,
 		IsPrimary:       account.IsPrimary,
 		Source:          account.Source,
 		Active:          account.Active,

@@ -891,6 +891,14 @@ func init() {
 			";asset_migration_progress(", 1)
 	// v20 新增 tweets.is_root。
 	schemaColumnsForVersion[20] = strings.Replace(schemaColumnsForVersion[19], "conversation_id,id,like_count,", "conversation_id,id,is_root,like_count,", 1)
+	// v21 新增代理列表 proxies 与 x_accounts.proxy_id。
+	schemaColumnsForVersion[21] = strings.NewReplacer(
+		"x_accounts(active,auth_token,created_at,ct0,error_msg,extra_cookies,id,is_primary,last_used,proxy,screen_name,source,updated_at,user_agent,verified_at)",
+		"x_accounts(active,auth_token,created_at,ct0,error_msg,extra_cookies,id,is_primary,last_used,proxy,proxy_id,screen_name,source,updated_at,user_agent,verified_at)",
+		"media_sync(count,cursor,error,last_seen_tweet_id,status,stop_id,updated_at,user_id);",
+		"media_sync(count,cursor,error,last_seen_tweet_id,status,stop_id,updated_at,user_id);"+
+			"proxies(api,created_at,enabled,id,is_default,media,name,period_start,reset_day,traffic_limit_bytes,updated_at,url,used_bytes);",
+	).Replace(schemaColumnsForVersion[20])
 }
 
 func TestMigrationFromV16PreservesJobAndCheckpoint(t *testing.T) {

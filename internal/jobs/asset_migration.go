@@ -64,6 +64,10 @@ func (m *Manager) processAssetMigration(ctx, saveCtx context.Context, job storag
 					m.handleInterrupt(ctx, saveCtx, job)
 					return
 				}
+				if isProxyFatalError(err) {
+					m.fail(saveCtx, job, record.MediaURL, fmt.Errorf("媒体下载代理不可用，中止迁移: %w", err))
+					return
+				}
 				if isDiskFatalError(err) {
 					m.fail(saveCtx, job, record.MediaURL, fmt.Errorf("磁盘写入失败，中止迁移: %w", err))
 					return

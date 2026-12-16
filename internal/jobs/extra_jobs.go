@@ -140,7 +140,11 @@ func (m *Manager) cacheAuthorAvatar(ctx context.Context, cfg config.AppConfig, u
 		return
 	}
 	req.Header.Set("User-Agent", xapi.UserAgent)
-	client := httpx.Client(cfg.ProxyURL, 5*time.Second)
+	avatarProxyURL, proxyErr := m.selectMediaProxy(cfg)
+	if proxyErr != nil {
+		return
+	}
+	client := httpx.Client(avatarProxyURL, 5*time.Second)
 	resp, err := client.Do(req)
 	if err != nil {
 		return
