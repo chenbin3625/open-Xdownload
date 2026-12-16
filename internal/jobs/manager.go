@@ -1116,6 +1116,11 @@ func (m *Manager) processFollowing(ctx context.Context, saveCtx context.Context,
 		m.fail(saveCtx, job, "", err)
 		return
 	}
+	followingEntity, err := m.ensureListEntity(saveCtx, cfg, "following", "following:"+owner.ID, fmt.Sprintf("%s 的关注", fallbackUserName(owner)))
+	if err != nil {
+		m.fail(saveCtx, job, "", err)
+		return
+	}
 	var members []xapi.User
 	if cp, ok, checkpointErr := m.loadArchiveCheckpoint(saveCtx, job.ID); checkpointErr != nil {
 		m.fail(saveCtx, job, "", checkpointErr)
@@ -1145,7 +1150,16 @@ func (m *Manager) processFollowing(ctx context.Context, saveCtx context.Context,
 			return
 		}
 	}
-	stats, err := m.archiveUsers(ctx, saveCtx, job, cfg, pool, members, nil, 0.18, 0.94)
+	if len(members) > 0 {
+		incrementalHint := ""
+		if job.BatchSize > 0 || job.ArchiveMode == storage.ArchiveMedia {
+			incrementalHint = "增量"
+		}
+		job.Message = fmt.Sprintf("关注 @%s：已获取 %d 个关注用户，准备%s归档", fallbackUserName(owner), len(members), incrementalHint)
+		job.Progress = 0.18
+		m.save(saveCtx, job)
+	}
+	stats, err := m.archiveUsers(ctx, saveCtx, job, cfg, pool, members, &followingEntity, 0.18, 0.94)
 	if err != nil {
 		if errors.Is(err, errYieldExecution) {
 			m.yieldJob(saveCtx, job, "分段执行中，稍后继续剩余用户")
@@ -1716,6 +1730,7 @@ type archiveUserTask struct {
 	order        int
 	missingMedia int
 	primaryOnly  bool
+	overlap      bool
 	user         xapi.User
 }
 
@@ -1796,6 +1811,7 @@ type archiveCheckpointTask struct {
 	Order        int       `json:"order"`
 	MissingMedia int       `json:"missingMedia"`
 	PrimaryOnly  bool      `json:"primaryOnly"`
+	Overlap      bool      `json:"overlap,omitempty"`
 	User         xapi.User `json:"user"`
 }
 
@@ -1832,6 +1848,7 @@ func checkpointTasks(tasks []archiveUserTask) []archiveCheckpointTask {
 			Order:        task.order,
 			MissingMedia: task.missingMedia,
 			PrimaryOnly:  task.primaryOnly,
+			Overlap:      task.overlap,
 			User:         task.user,
 		}
 	}
@@ -1846,6 +1863,7 @@ func (cp archiveCheckpoint) userTasks() []archiveUserTask {
 			order:        item.Order,
 			missingMedia: item.MissingMedia,
 			primaryOnly:  item.PrimaryOnly,
+			overlap:      item.Overlap,
 			user:         item.User,
 		}
 	}
@@ -2074,6 +2092,33 @@ func (m *Manager) archiveUsers(ctx context.Context, saveCtx context.Context, job
 		}
 		stats.SkippedUsers += skippedUsers
 		stats.mergeIssues(skippedIssues, 0)
+		if job.Kind == storage.JobKindFollowing {
+			inputs, overlapErr := m.store.UserArchiveInputs(saveCtx, job.ID)
+			if overlapErr != nil {
+				return stats, overlapErr
+			}
+			overlaps := make(map[string]struct{}, len(inputs))
+			for _, input := range inputs {
+				overlaps[strings.TrimPrefix(strings.ToLower(strings.TrimSpace(input)), "@")] = struct{}{}
+			}
+			filtered := tasks[:0]
+			for _, task := range tasks {
+				name := strings.ToLower(strings.TrimSpace(task.user.ScreenName))
+				_, task.overlap = overlaps[name]
+				if !task.overlap {
+					_, task.overlap = overlaps[strings.ToLower(strings.TrimSpace(task.user.ID))]
+				}
+				if task.overlap {
+					stats.addIssue(fmt.Sprintf("关注归档 @%s 与单用户归档重叠", fallbackUserName(task.user)))
+					if job.Filter != nil && job.Filter.SkipFollowingOverlap {
+						stats.SkippedUsers++
+						continue
+					}
+				}
+				filtered = append(filtered, task)
+			}
+			tasks = filtered
+		}
 		if len(tasks) == 0 {
 			return stats, nil
 		}
@@ -2107,6 +2152,9 @@ func (m *Manager) archiveUsers(ctx context.Context, saveCtx context.Context, job
 		}
 		progressJob.Status = status
 		progressJob.Progress = start + (end-start)*float64(completed)/float64(len(tasks))
+		if job.Kind == storage.JobKindFollowing {
+			message = fmt.Sprintf("关注 @%s：%s", strings.TrimPrefix(strings.TrimSpace(job.Input), "@"), message)
+		}
 		progressJob.Message = message
 		progressJob.Error = ""
 		m.save(saveCtx, progressJob)
@@ -2118,7 +2166,7 @@ func (m *Manager) archiveUsers(ctx context.Context, saveCtx context.Context, job
 		stats.Users++
 		progressJob.Status = storage.JobResolving
 		progressJob.Progress = start + (end-start)*float64(completed)/float64(len(tasks))
-		progressJob.Message = fmt.Sprintf("已同步用户 %d/%d", completed, len(tasks))
+		progressJob.Message = fmt.Sprintf("%s已同步用户 %d/%d", followingProgressPrefix(job), completed, len(tasks))
 		progressJob.Error = ""
 		m.save(saveCtx, progressJob)
 		return m.saveArchiveCheckpoint(saveCtx, job.ID, tasks, done, stats)
@@ -2170,10 +2218,11 @@ func (m *Manager) archiveUsers(ctx context.Context, saveCtx context.Context, job
 			_ = m.saveArchiveCheckpoint(saveCtx, job.ID, tasks, index, stats)
 			return stats, err
 		}
-		saveProgress(
-			storage.JobResolving,
-			fmt.Sprintf("同步用户 %d/%d @%s", task.order+1, len(tasks), fallbackUserName(task.user)),
-		)
+		message := fmt.Sprintf("同步用户 %d/%d @%s", task.order+1, len(tasks), fallbackUserName(task.user))
+		if task.overlap {
+			message += "（与单用户归档重叠）"
+		}
+		saveProgress(storage.JobResolving, message)
 		if task.user.Protected && task.user.ID != "" && pool != nil && pool.HasPrimary() {
 			// 私密时间线固定使用主账号；在主循环内按用户惰性刷新关系，支持检查点断点续跑。
 			refreshed, err := pool.GetUserByIDAsPrimary(ctx, task.user.ID)
@@ -2270,6 +2319,13 @@ func (m *Manager) archiveUsers(ctx context.Context, saveCtx context.Context, job
 	}
 	m.clearCheckpointTasksCache(job.ID)
 	return stats, nil
+}
+
+func followingProgressPrefix(job storage.Job) string {
+	if job.Kind != storage.JobKindFollowing {
+		return ""
+	}
+	return fmt.Sprintf("关注 @%s：", strings.TrimPrefix(strings.TrimSpace(job.Input), "@"))
 }
 
 // archiveUserTasks 过滤/去重待归档用户，返回任务列表、被跳过的用户数以及跳过的原因

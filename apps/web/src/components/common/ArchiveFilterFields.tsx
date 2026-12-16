@@ -14,6 +14,7 @@ export function isArchiveFilterEmpty(filter?: ArchiveFilter | null): boolean {
     !(filter.minHeight && filter.minHeight > 0) &&
     !(filter.sinceDate && filter.sinceDate.trim()) &&
     !(filter.untilDate && filter.untilDate.trim())
+    && !filter.skipFollowingOverlap
   );
 }
 
@@ -28,6 +29,7 @@ export function cleanArchiveFilter(filter?: ArchiveFilter | null): ArchiveFilter
   if (filter.minHeight && filter.minHeight > 0) out.minHeight = Math.round(filter.minHeight);
   if (filter.sinceDate?.trim()) out.sinceDate = filter.sinceDate.trim();
   if (filter.untilDate?.trim()) out.untilDate = filter.untilDate.trim();
+  if (filter.skipFollowingOverlap) out.skipFollowingOverlap = true;
   return out;
 }
 
@@ -40,15 +42,18 @@ export function countArchiveFilterRules(filter?: ArchiveFilter | null): number {
   if (filter.minBytes && filter.minBytes > 0) count += 1;
   if ((filter.minWidth && filter.minWidth > 0) || (filter.minHeight && filter.minHeight > 0)) count += 1;
   if (filter.sinceDate?.trim() || filter.untilDate?.trim()) count += 1;
+  if (filter.skipFollowingOverlap) count += 1;
   return count;
 }
 
 export function ArchiveFilterFields({
   value,
   onChange,
+  showFollowingOverlap = false,
 }: {
   value?: ArchiveFilter | null;
   onChange: (next: ArchiveFilter | null) => void;
+  showFollowingOverlap?: boolean;
 }) {
   useTranslation();
   const minBytesId = useId();
@@ -96,6 +101,12 @@ export function ArchiveFilterFields({
         />
         <span className="text-fg-subtle">{t("全不选表示不限制")}</span>
       </div>
+
+      {showFollowingOverlap && <Checkbox
+          checked={Boolean(current.skipFollowingOverlap)}
+          onChange={(checked) => patch({ skipFollowingOverlap: checked || undefined })}
+          label={t("关注归档中跳过已有单用户归档")}
+        />}
 
       <div className="flex flex-wrap items-center gap-4">
         <Checkbox

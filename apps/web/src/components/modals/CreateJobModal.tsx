@@ -1045,7 +1045,7 @@ export const CreateJobModal = React.memo(function CreateJobModal({
           </div>
           {filterOpen && (
             <div className="mt-3 border-t border-line pt-3">
-              <ArchiveFilterFields value={archiveFilter} onChange={setArchiveFilter} />
+              <ArchiveFilterFields value={archiveFilter} onChange={setArchiveFilter} showFollowingOverlap={activeTab === "following"} />
             </div>
           )}
         </div>

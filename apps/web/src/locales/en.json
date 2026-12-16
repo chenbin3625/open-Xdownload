@@ -1054,6 +1054,7 @@
   "跟随系统": "System",
   "跳过回复": "Exclude replies",
   "跳过转推": "Exclude retweets",
+  "关注归档中跳过已有单用户归档": "Skip users already archived individually",
   "转发": "Retweets",
   "输入长串中任意一条推文的链接或 ID，自动抓取整条作者对话线程": "Enter any tweet URL or ID from a thread to archive the full conversation",
   "过期时间": "Expires",

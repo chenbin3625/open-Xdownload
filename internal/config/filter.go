@@ -24,6 +24,9 @@ type ArchiveFilter struct {
 	// SinceDate / UntilDate 限制推文发布日期范围（YYYY-MM-DD，UTC，闭区间）。
 	SinceDate string `json:"sinceDate,omitempty"`
 	UntilDate string `json:"untilDate,omitempty"`
+	// SkipFollowingOverlap 在关注归档中跳过已有单用户归档任务的用户。
+	// 默认关闭，保持旧任务行为。
+	SkipFollowingOverlap bool `json:"skipFollowingOverlap,omitempty"`
 }
 
 // IsEmpty 报告过滤规则是否未启用任何条件。
@@ -38,7 +41,8 @@ func (f *ArchiveFilter) IsEmpty() bool {
 		f.MinWidth <= 0 &&
 		f.MinHeight <= 0 &&
 		strings.TrimSpace(f.SinceDate) == "" &&
-		strings.TrimSpace(f.UntilDate) == ""
+		strings.TrimSpace(f.UntilDate) == "" &&
+		!f.SkipFollowingOverlap
 }
 
 // NormalizeAndValidate 规范化并校验过滤规则。
@@ -47,13 +51,14 @@ func (f *ArchiveFilter) NormalizeAndValidate() (*ArchiveFilter, error) {
 		return nil, nil
 	}
 	out := &ArchiveFilter{
-		ExcludeRetweets: f.ExcludeRetweets,
-		ExcludeReplies:  f.ExcludeReplies,
-		MinBytes:        f.MinBytes,
-		MinWidth:        f.MinWidth,
-		MinHeight:       f.MinHeight,
-		SinceDate:       strings.TrimSpace(f.SinceDate),
-		UntilDate:       strings.TrimSpace(f.UntilDate),
+		ExcludeRetweets:      f.ExcludeRetweets,
+		ExcludeReplies:       f.ExcludeReplies,
+		MinBytes:             f.MinBytes,
+		MinWidth:             f.MinWidth,
+		MinHeight:            f.MinHeight,
+		SinceDate:            strings.TrimSpace(f.SinceDate),
+		UntilDate:            strings.TrimSpace(f.UntilDate),
+		SkipFollowingOverlap: f.SkipFollowingOverlap,
 	}
 	if out.MinBytes < 0 {
 		return nil, fmt.Errorf("最小文件体积不能为负数")
