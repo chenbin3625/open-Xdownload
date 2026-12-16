@@ -899,6 +899,13 @@ func init() {
 		"media_sync(count,cursor,error,last_seen_tweet_id,status,stop_id,updated_at,user_id);"+
 			"proxies(api,created_at,enabled,id,is_default,media,name,period_start,reset_day,traffic_limit_bytes,updated_at,url,used_bytes);",
 	).Replace(schemaColumnsForVersion[20])
+	// v22 新增定时归档计划的执行记录、任务明细与独立保留的累计统计。
+	schemaColumnsForVersion[22] = strings.Replace(schemaColumnsForVersion[21],
+		"archive_media(id,media_type,payload,source_url);",
+		"archive_media(id,media_type,payload,source_url);"+
+			"archive_schedule_run_jobs(archive_mode,created_at,error,finished_at,id,input,job_id,kind,media,message,position,run_id,schedule_id,status,title,tweets,updated_at);"+
+			"archive_schedule_runs(canceled_jobs,error,failed_jobs,finished_at,id,job_count,media,message,running_jobs,schedule_id,schedule_name,started_at,status,success_jobs,trigger_source,tweets,updated_at);"+
+			"archive_schedule_stats(canceled_jobs,canceled_runs,failed_jobs,failed_runs,jobs,last_finished_at,last_run_at,media,runs,schedule_id,success_jobs,success_runs,tweets,updated_at);", 1)
 }
 
 func TestMigrationFromV16PreservesJobAndCheckpoint(t *testing.T) {

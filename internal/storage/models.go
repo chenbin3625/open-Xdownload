@@ -95,6 +95,11 @@ type Job struct {
 	Filter     *config.ArchiveFilter `json:"filter,omitempty" db:"-"`
 	// TargetStatus 是本次查询到的目标账户状态，空值表示尚未确认。
 	TargetStatus string `json:"targetStatus,omitempty" db:"target_status"`
+	// CollectedTweets / CollectedMedia 是任务完成时采集的推文与新媒体数量，仅用于
+	// 在同一个终态事务里快照进调度执行记录；不落 jobs 表，也不对外暴露。
+	CollectedTweets     int  `json:"-" db:"-"`
+	CollectedMedia      int  `json:"-" db:"-"`
+	CollectedStatsKnown bool `json:"-" db:"-"`
 }
 
 type JobDraft struct {
@@ -135,8 +140,11 @@ type ArchiveSchedule struct {
 	LastRunStatus   string                `json:"lastRunStatus,omitempty" db:"-"`
 	LastRunMessage  string                `json:"lastRunMessage,omitempty" db:"-"`
 	LastJobIDsJSON  string                `json:"-" db:"last_job_ids"`
-	CreatedAt       time.Time             `json:"createdAt" db:"created_at"`
-	UpdatedAt       time.Time             `json:"updatedAt" db:"updated_at"`
+	// Stats 是该计划累计的执行统计（历史执行次数、成功/失败、采集量汇总），
+	// 清理执行明细后仍保留。
+	Stats     ArchiveScheduleStats `json:"stats" db:"-"`
+	CreatedAt time.Time            `json:"createdAt" db:"created_at"`
+	UpdatedAt time.Time            `json:"updatedAt" db:"updated_at"`
 	// ClaimVersion 是计划领取的乐观锁版本号，不对外暴露。领取（claimArchiveScheduleJobs）、
 	// 重新排期与任何改变 next_run_at 的编辑都会使其递增，从而让"读到快照 → 领取"之间的
 	// 并发/过期快照自然失效。用整数而不是比较 next_run_at 时间：时间以 TEXT 存储，格式、

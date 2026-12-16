@@ -340,7 +340,9 @@ func (s *Store) reader() *sqlx.DB {
 // v19: archive_user_runs / archive_user_firsts（用户与关注归档的逐用户首次/增量采集记录）。
 // v20: tweets.is_root（区分任务直接抓取的推文与转推原文/引用/回复父推文等关联推文）。
 // v21: 代理列表 proxies 表（用途/默认/流量上限/周期用量）与 x_accounts.proxy_id 绑定。
-const schemaVersion = 21
+// v22: 定时归档计划执行记录（archive_schedule_runs / archive_schedule_run_jobs）
+// 与独立保留的累计统计（archive_schedule_stats）。
+const schemaVersion = 22
 
 // ErrSchemaTooNew 表示库由更新版本写入，当前二进制不认识。
 var ErrSchemaTooNew = errors.New("数据库结构版本高于当前程序")
@@ -853,6 +855,12 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
 		return err
 	}
 	if err := s.migrateArchiveRuns(); err != nil {
+		return err
+	}
+	if err := s.migrateArchiveScheduleRuns(); err != nil {
+		return err
+	}
+	if err := s.runMigrationOnce("backfill_archive_schedule_runs", s.backfillArchiveScheduleRuns); err != nil {
 		return err
 	}
 	if err := s.runMigrationOnce("backfill_tweets_fts", s.backfillTweetsFTS); err != nil {
@@ -2583,6 +2591,11 @@ RETURNING *`, job.Status, job.Title, job.Progress, job.Message, job.Error, job.T
 		if err := deleteJobCheckpointTx(ctx, tx, job.ID); err != nil {
 			return nil, err
 		}
+		if err == nil {
+			if err := s.syncArchiveScheduleRunJobTx(ctx, tx, &updated, job.CollectedStatsKnown, job.CollectedTweets, job.CollectedMedia); err != nil {
+				return nil, err
+			}
+		}
 		if err := tx.Commit(); err != nil {
 			return nil, err
 		}
@@ -2596,18 +2609,30 @@ RETURNING *`, job.Status, job.Title, job.Progress, job.Message, job.Error, job.T
 func (s *Store) CancelJob(ctx context.Context, id int64) (Job, error) {
 	// 单条条件 UPDATE：只把非终态（=活动状态集合）任务改为 canceled，避免 GetJob→UpdateJob
 	// 两步之间与 worker 的终态保存竞争（worker 把任务标为 completed 后，这里不会再覆盖）。
+	tx, err := s.db.BeginTxx(ctx, nil)
+	if err != nil {
+		return Job{}, err
+	}
+	defer tx.Rollback()
 	job := Job{}
-	err := s.db.GetContext(ctx, &job, `
+	err = tx.GetContext(ctx, &job, `
 UPDATE jobs SET status = ?, message = ?, progress = 1, error = '', available_at = NULL, available_ns = 0, updated_at = ?
 	WHERE id = ? AND status IN (`+activeJobStatusesSQL+`)
 	RETURNING *`,
 		JobCanceled, "已取消", time.Now().UTC(), id)
 	if err == nil {
+		if err := s.syncArchiveScheduleRunJobTx(ctx, tx, &job, false, 0, 0); err != nil {
+			return Job{}, err
+		}
+		if err := tx.Commit(); err != nil {
+			return Job{}, err
+		}
 		return job, nil
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
 		return Job{}, err
 	}
+	_ = tx.Rollback()
 	// 已是终态或任务不存在时，返回当前状态以保留原有语义。
 	return s.GetJob(ctx, id)
 }
@@ -3109,6 +3134,17 @@ func (s *Store) enrichArchiveScheduleRunStatuses(ctx context.Context, schedules 
 	if len(schedules) == 0 {
 		return schedules, nil
 	}
+	statsIDs := make([]int64, 0, len(schedules))
+	for _, schedule := range schedules {
+		statsIDs = append(statsIDs, schedule.ID)
+	}
+	statsByID, err := s.archiveScheduleStatsByIDs(ctx, statsIDs)
+	if err != nil {
+		return nil, err
+	}
+	for i := range schedules {
+		schedules[i].Stats = statsByID[schedules[i].ID]
+	}
 	seenIDs := make(map[int64]struct{})
 	var allIDs []int64
 	for _, sc := range schedules {
@@ -3337,6 +3373,13 @@ WHERE id = ?`,
 		if _, err = tx.ExecContext(ctx, `
 UPDATE archive_schedules SET last_job_ids = ?, updated_at = ? WHERE id = ?`,
 			string(lastJobIDs), runAt, schedule.ID); err != nil {
+			return nil, err
+		}
+		trigger := "manual"
+		if source == JobSourceSchedule {
+			trigger = "schedule"
+		}
+		if err := insertArchiveScheduleRunTx(ctx, tx, schedule, jobs, trigger, runAt); err != nil {
 			return nil, err
 		}
 	}

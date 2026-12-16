@@ -100,6 +100,78 @@ export interface ArchiveScheduleItem {
   filter?: ArchiveFilter | null;
 }
 
+export interface ArchiveScheduleStats {
+  runs: number;
+  successRuns: number;
+  failedRuns: number;
+  canceledRuns: number;
+  jobs: number;
+  successJobs: number;
+  failedJobs: number;
+  canceledJobs: number;
+  tweets: number;
+  media: number;
+  lastRunAt?: string;
+  lastFinishedAt?: string;
+  updatedAt?: string;
+}
+
+export interface ArchiveScheduleRunJob {
+  id: number;
+  runId: number;
+  scheduleId: number;
+  jobId: number;
+  position: number;
+  kind: JobKind;
+  input: string;
+  title: string;
+  archiveMode?: ArchiveMode;
+  status: Job["status"];
+  tweets: number;
+  media: number;
+  message?: string;
+  error?: string;
+  createdAt: string;
+  updatedAt: string;
+  finishedAt?: string;
+}
+
+export interface ArchiveScheduleRun {
+  id: number;
+  scheduleId: number;
+  scheduleName: string;
+  trigger: "schedule" | "manual" | string;
+  status: "running" | "success" | "failed" | "canceled" | string;
+  startedAt: string;
+  finishedAt?: string;
+  jobCount: number;
+  successJobs: number;
+  failedJobs: number;
+  canceledJobs: number;
+  runningJobs: number;
+  tweets: number;
+  media: number;
+  message?: string;
+  error?: string;
+  updatedAt: string;
+  jobs: ArchiveScheduleRunJob[];
+}
+
+export interface ArchiveScheduleRunPage {
+  items: ArchiveScheduleRun[];
+  page: number;
+  pageSize: number;
+  total: number;
+  stats: ArchiveScheduleStats;
+}
+
+export interface ArchiveScheduleCleanupResult {
+  ok: boolean;
+  deletedRuns: number;
+  deletedJobs: number;
+  stats: ArchiveScheduleStats;
+}
+
 export interface ArchiveSchedule {
   id: number;
   name: string;
@@ -113,6 +185,7 @@ export interface ArchiveSchedule {
   lastRunMessage?: string;
   nextRunAt: string;
   lastJobIds: number[];
+  stats?: ArchiveScheduleStats;
   createdAt: string;
   updatedAt: string;
 }
@@ -1078,6 +1151,26 @@ export const deleteArchiveSchedule = (id: number) =>
 
 export const runArchiveSchedule = (id: number) =>
   api<Job[]>(`/api/archive-schedules/${id}/run`, { method: "POST", timeoutMs: LONG_TIMEOUT_MS });
+
+export const getArchiveScheduleRuns = (
+  id: number,
+  options?: { page?: number; pageSize?: number; signal?: AbortSignal },
+) => {
+  const params = new URLSearchParams();
+  if (options?.page) params.set("page", String(options.page));
+  if (options?.pageSize) params.set("pageSize", String(options.pageSize));
+  const query = params.toString();
+  return api<ArchiveScheduleRunPage>(
+    `/api/archive-schedules/${id}/runs${query ? `?${query}` : ""}`,
+    { signal: options?.signal },
+  );
+};
+
+export const cleanupArchiveScheduleRuns = (id: number) =>
+  api<ArchiveScheduleCleanupResult>(`/api/archive-schedules/${id}/runs/cleanup`, {
+    method: "POST",
+    timeoutMs: LONG_TIMEOUT_MS,
+  });
 
 export interface FollowingPreview {
   input: string;
