@@ -76,8 +76,13 @@ func TestSelectMediaOrderingFailoverAndErrors(t *testing.T) {
 	if err := m.Refresh(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if url, err := m.SelectMedia(); err != nil || url != def.URL {
-		t.Fatalf("default should win: url=%q err=%v", url, err)
+	for i, want := range []string{other.URL, def.URL, other.URL, def.URL} {
+		if url, err := m.SelectMedia(); err != nil || url != want {
+			t.Fatalf("selection %d: url=%q err=%v, want %q", i, url, err, want)
+		}
+		if url, err := m.Select(PurposeMediaDownload); err != nil || url != want {
+			t.Fatalf("original media selection %d: url=%q err=%v, want %q", i, url, err, want)
+		}
 	}
 
 	// 默认代理超限 → 自动切换到其他 media 代理。

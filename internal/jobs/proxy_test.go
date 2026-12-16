@@ -3,12 +3,20 @@ package jobs
 import (
 	"context"
 	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/chenbin3625/open-Xdownload/internal/config"
 	"github.com/chenbin3625/open-Xdownload/internal/httpx"
+	"github.com/chenbin3625/open-Xdownload/internal/parser"
 	"github.com/chenbin3625/open-Xdownload/internal/proxy"
+	"github.com/chenbin3625/open-Xdownload/internal/storage"
 	"github.com/chenbin3625/open-Xdownload/internal/xapi"
 )
 
@@ -28,12 +36,68 @@ func (f *fakeProxyPool) Select(purpose proxy.Purpose) (string, error) {
 
 func (f *fakeProxyPool) SelectMedia() (string, error) { return f.mediaURL, f.mediaErr }
 
+func TestDownloadMediaBalancesVideosWhenPostersAlsoUseProxyPool(t *testing.T) {
+	t.Setenv("OPEN_XDOWNLOAD_PROXY_URL", "")
+	ctx := context.Background()
+	root := t.TempDir()
+	store, err := storage.Open(filepath.Join(t.TempDir(), "media-proxies.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	useLegacyStorage(t, store)
+	job, err := store.CreateJob(ctx, storage.JobKindList, "list-1", "list")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var videos, posters [2]atomic.Int32
+	for i := range videos {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Host {
+			case "video.twimg.com":
+				videos[i].Add(1)
+				w.Header().Set("Content-Type", "video/mp4")
+			case "pbs.twimg.com":
+				posters[i].Add(1)
+				w.Header().Set("Content-Type", "image/jpeg")
+			default:
+				http.NotFound(w, r)
+				return
+			}
+			_, _ = fmt.Fprint(w, r.URL.Path)
+		}))
+		t.Cleanup(server.Close)
+		if _, err := store.CreateProxy(ctx, storage.Proxy{URL: server.URL, Enabled: true, Media: true, IsDefault: i == 0}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pool := proxy.NewManager(store)
+	if err := pool.Refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+	manager := NewManager(store, parser.NewService(), NewEventBus())
+	manager.SetProxyPool(pool)
+	cfg := config.AppConfig{DownloadDir: root, MaxFilenameLength: config.DefaultMaxFilenameLength}
+	for i := 1; i <= 4; i++ {
+		video := fmt.Sprintf("http://video.twimg.com/ext_tw_video/%d/pu/vid/1280x720/video.mp4", i)
+		poster := fmt.Sprintf("http://pbs.twimg.com/media/poster-%d.jpg", i)
+		if _, err := manager.downloadMedia(ctx, ctx, job, cfg, video, fmt.Sprint(i), root, "video", false, time.Time{}, poster); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := range videos {
+		if videos[i].Load() != 2 || posters[i].Load() != 2 {
+			t.Errorf("proxy %d received %d videos and %d posters, want two each", i, videos[i].Load(), posters[i].Load())
+		}
+	}
+}
+
 func TestManagerProxySelectionHelpers(t *testing.T) {
 	cfg := config.AppConfig{ProxyURL: "http://cfg-proxy:7890"}
 
 	// 未注入代理池：回退配置里的全局代理。
 	m := &Manager{}
-	if url, err := m.selectMediaProxy(cfg); err != nil || url != cfg.ProxyURL {
+	if url, err := m.selectMediaProxy(cfg, true); err != nil || url != cfg.ProxyURL {
 		t.Fatalf("fallback media = %q, %v", url, err)
 	}
 	if resolved, err := m.resolveAPIProxy(cfg); err != nil || resolved.ProxyURL != cfg.ProxyURL {
@@ -43,7 +107,7 @@ func TestManagerProxySelectionHelpers(t *testing.T) {
 	// 注入代理池：媒体与 API 分别按用途选路。
 	pool := &fakeProxyPool{apiURL: "http://api-proxy:1", mediaURL: "http://media-proxy:2"}
 	m.SetProxyPool(pool)
-	if url, err := m.selectMediaProxy(cfg); err != nil || url != "http://media-proxy:2" {
+	if url, err := m.selectMediaProxy(cfg, true); err != nil || url != "http://media-proxy:2" {
 		t.Fatalf("pool media = %q, %v", url, err)
 	}
 	resolved, err := m.resolveAPIProxy(cfg)
@@ -58,7 +122,7 @@ func TestManagerProxySelectionHelpers(t *testing.T) {
 	// 池返回错误：原样上抛（没有可用代理/默认代理超限）。
 	noProxy := &proxy.NoAvailableProxyError{Purpose: proxy.PurposeMedia}
 	pool.mediaErr = noProxy
-	if _, err := m.selectMediaProxy(cfg); !errors.Is(err, proxy.ErrNoAvailableProxy) {
+	if _, err := m.selectMediaProxy(cfg, true); !errors.Is(err, proxy.ErrNoAvailableProxy) {
 		t.Fatalf("media error = %v", err)
 	}
 	quotaErr := &proxy.UnavailableError{ProxyID: 1, ProxyName: "主代理", Reason: "流量已达上限", Quota: true}

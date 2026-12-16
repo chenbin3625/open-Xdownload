@@ -1447,7 +1447,7 @@ func (m *Manager) downloadLegacyMedia(ctx, saveCtx context.Context, job storage.
 	if skipRemote.unavailable {
 		return skipRemote, nil
 	}
-	mediaProxyURL, err := m.selectMediaProxy(cfg)
+	mediaProxyURL, err := m.selectMediaProxy(cfg, true)
 	if err != nil {
 		return mediaDownloadResult{}, err
 	}
@@ -1975,10 +1975,12 @@ func (m *Manager) SetProxyPool(pool ProxyPool) {
 	m.proxyPool = pool
 }
 
-// selectMediaProxy 为一次媒体下载选择代理 URL：注入了代理池时按 media 用途选路
-// （默认代理优先、超限自动切换、全部不可用时返回明确错误）；否则回退 cfg.ProxyURL。
-func (m *Manager) selectMediaProxy(cfg config.AppConfig) (string, error) {
+// selectMediaProxy 为原始媒体或辅助媒体选择代理；未注入代理池时使用配置地址。
+func (m *Manager) selectMediaProxy(cfg config.AppConfig, original bool) (string, error) {
 	if m.proxyPool != nil {
+		if original {
+			return m.proxyPool.Select(proxy.PurposeMediaDownload)
+		}
 		return m.proxyPool.SelectMedia()
 	}
 	return cfg.ProxyURL, nil
