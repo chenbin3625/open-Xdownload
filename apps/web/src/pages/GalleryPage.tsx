@@ -670,7 +670,7 @@ export function GalleryPage({ filter: controlledFilter, onFilterChange }: Galler
     },
     // 翻页/切筛选时保留上一页内容，避免整块骨架闪烁与分页条消失。
     placeholderData: keepPreviousData,
-    enabled: !rangeError,
+    enabled: viewMode === "media" && !rangeError,
     staleTime: 10 * 60_000,
     gcTime: 30 * 60_000,
     refetchOnWindowFocus: false,
