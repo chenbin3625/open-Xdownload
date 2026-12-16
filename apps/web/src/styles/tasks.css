@@ -425,7 +425,6 @@
 }
 
 .schedule-edit-filter {
-  flex: 1 0 100%;
   border-top: 1px solid var(--color-line);
   padding-top: 8px;
 }

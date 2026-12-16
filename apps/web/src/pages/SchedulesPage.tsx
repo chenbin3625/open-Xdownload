@@ -11,6 +11,7 @@ import {
   deleteArchiveSchedule,
   runArchiveSchedule,
   updateArchiveSchedule,
+  type ArchiveFilter,
   type ArchiveSchedule,
 } from "../lib/api";
 import {
@@ -21,7 +22,7 @@ import {
 } from "../components/common/CommonUI";
 import { invalidateWorkbenchQueries } from "../lib/useDashboardEvents";
 import { Alert, Empty, ListSkeleton } from "../components/semi/feedback";
-import { Field } from "../components/semi/controls";
+import { Checkbox, Field } from "../components/semi/controls";
 import { Drawer, Modal, Popconfirm, Tooltip } from "../components/semi/overlays";
 import { Tag } from "../components/semi/data";
 import { toast } from "../components/semi/toast";
@@ -30,7 +31,33 @@ import { ArchiveFilterFields, cleanArchiveFilter } from "../components/common/Ar
 type EditingSchedule = Omit<ArchiveSchedule, "intervalMinutes"> & {
   intervalMinutes: number | string;
   hadCron?: boolean;
+  sharedFilter: ArchiveFilter | null;
+  mixedFilters: boolean;
+  applySharedFilter: boolean;
 };
+
+function editSchedule(schedule: ArchiveSchedule): EditingSchedule {
+  const { items } = schedule;
+  // 关注去重只在关注目标之间比较，媒体类型的选择顺序不影响规则。
+  const skipFollowingOverlap = items.find((item) => item.kind === "following")?.filter?.skipFollowingOverlap;
+  const sharedFilter = cleanArchiveFilter({ ...items[0]?.filter, skipFollowingOverlap });
+  const rules = items.map(({ filter }) => JSON.stringify(cleanArchiveFilter({
+    ...filter,
+    mediaTypes: filter?.mediaTypes?.slice().sort(),
+    skipFollowingOverlap: undefined,
+  })));
+  const mixedFilters = items.some((item, index) =>
+    rules[index] !== rules[0] ||
+    (item.kind === "following" && Boolean(item.filter?.skipFollowingOverlap) !== Boolean(skipFollowingOverlap)),
+  );
+  return {
+    ...schedule,
+    hadCron: Boolean(schedule.cronExpr),
+    sharedFilter: sharedFilter ?? null,
+    mixedFilters,
+    applySharedFilter: !mixedFilters,
+  };
+}
 
 function formatScheduleFrequency(schedule: Pick<ArchiveSchedule, "intervalMinutes" | "cronExpr" | "timezone">) {
   if (schedule.cronExpr?.trim()) {
@@ -122,7 +149,14 @@ export function SchedulesPage({
         throw new Error(t("调度频率需在 5 至 43200 分钟之间"));
       }
       const trimmedName = schedule.name.trim();
-      const trimmedItems = schedule.items.flatMap((item) => {
+      const trimmedItems = schedule.items.flatMap((target) => {
+        const item = schedule.applySharedFilter ? {
+          ...target,
+          filter: cleanArchiveFilter({
+            ...schedule.sharedFilter,
+            skipFollowingOverlap: target.kind === "following" && schedule.sharedFilter?.skipFollowingOverlap,
+          }),
+        } : target;
         const raw = item.input.trim();
         if (!raw) return [{ ...item, input: "" }];
         if (item.kind === "user" || item.kind === "list" || item.kind === "following") {
@@ -352,13 +386,7 @@ export function SchedulesPage({
                     icon={<Pencil size={16} />}
                     aria-label={`${t("编辑计划")} ${schedule.name}`}
                     disabled={toggle.isPending || save.isPending}
-                    onClick={() =>
-                      setEditing({
-                        ...schedule,
-                        hadCron: Boolean(schedule.cronExpr),
-                        items: schedule.items.map((item) => ({ ...item })),
-                      })
-                    }
+                    onClick={() => setEditing(editSchedule(schedule))}
                   />
                 </Tooltip>
                 <Button
@@ -469,11 +497,7 @@ export function SchedulesPage({
                 type="tertiary"
                 icon={<Pencil size={16} />}
                 onClick={() => {
-                  setEditing({
-                    ...detail,
-                    hadCron: Boolean(detail.cronExpr),
-                    items: detail.items.map((item) => ({ ...item })),
-                  });
+                  setEditing(editSchedule(detail));
                   setDetailId(null);
                 }}
               >
@@ -560,6 +584,32 @@ export function SchedulesPage({
                 />
               </Field>
             </div>
+            <fieldset className="schedule-edit-filter space-y-3" disabled={save.isPending}>
+              <legend className="text-sm font-semibold text-fg">{t("归档过滤规则")}</legend>
+              {editing.mixedFilters ? (
+                <>
+                  <Alert
+                    type="warning"
+                    message={t("各目标的过滤规则不同，默认保留各自的规则。")}
+                    description={t("下方以首个目标的规则为基础，关注去重取自首个关注目标。")}
+                  />
+                  <Checkbox
+                    label={t("用下方规则覆盖所有目标的过滤规则")}
+                    checked={editing.applySharedFilter}
+                    onChange={(applySharedFilter) => setEditing({ ...editing, applySharedFilter })}
+                  />
+                </>
+              ) : (
+                <p className="text-xs text-fg-muted">{t("以下规则适用于计划中的所有目标。")}</p>
+              )}
+              <fieldset disabled={!editing.applySharedFilter} className="disabled:opacity-50">
+                <ArchiveFilterFields
+                  value={editing.sharedFilter}
+                  showFollowingOverlap={editing.items.some((item) => item.kind === "following")}
+                  onChange={(sharedFilter) => setEditing({ ...editing, sharedFilter })}
+                />
+              </fieldset>
+            </fieldset>
             <h3 className="text-sm font-semibold text-fg">{t("目标清单")}</h3>
             {editing.items.map((item, index) => (
               <div className="schedule-edit-target" key={index}>
@@ -620,21 +670,6 @@ export function SchedulesPage({
                     }
                   />
                 </Tooltip>
-                <fieldset className="schedule-edit-filter" disabled={save.isPending}>
-                  <legend className="text-xs font-semibold text-fg-muted">{t("归档过滤规则")}</legend>
-                  <ArchiveFilterFields
-                    value={item.filter}
-                    showFollowingOverlap={item.kind === "following"}
-                    onChange={(filter) =>
-                      setEditing({
-                        ...editing,
-                        items: editing.items.map((current, position) =>
-                          position === index ? { ...current, filter } : current,
-                        ),
-                      })
-                    }
-                  />
-                </fieldset>
               </div>
             ))}
             <Button
