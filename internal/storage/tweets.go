@@ -113,6 +113,8 @@ type archivedTweetAuthor struct {
 	authorID   string
 	screenName string
 	authorName string
+	// root 为 false 表示关联推文的作者：它们不会单独出现在作者列表里。
+	root bool
 }
 
 type archivedTweetSummary struct {
@@ -138,6 +140,10 @@ func (s *Store) noteArchivedTweetAuthors(ctx context.Context, authors []archived
 			key = "sn:" + strings.ToLower(a.screenName)
 		}
 		existing, ok := s.tweetAuthorsIndex[key]
+		if !ok && !a.root {
+			// 只经由转推/引用/回复出现的作者不进入列表；已在列表中的作者改名仍需失效。
+			continue
+		}
 		if !ok || existing.Value != a.screenName || existing.Label != a.authorName {
 			s.tweetAuthorsGen.Add(1)
 			s.tweetAuthorsCache = nil
@@ -209,6 +215,7 @@ SELECT author_key, value, label FROM (
 			) AS rn
 		FROM tweets
 		WHERE screen_name <> '' AND author_id <> ''
+			AND author_id IN (SELECT author_id FROM tweets WHERE is_root = 1 AND author_id <> '')
 	)
 	WHERE rn = 1
 	UNION ALL
@@ -221,6 +228,7 @@ SELECT author_key, value, label FROM (
 			) AS rn
 		FROM tweets
 		WHERE screen_name <> '' AND author_id = ''
+			AND lower(screen_name) IN (SELECT lower(screen_name) FROM tweets WHERE is_root = 1 AND author_id = '')
 	)
 	WHERE rn = 1
 )
@@ -240,7 +248,10 @@ FROM (
 				id DESC
 		) AS rn
 	FROM tweets
-	WHERE screen_name <> ''
+	WHERE screen_name <> '' AND (
+		(author_id <> '' AND author_id IN (SELECT author_id FROM tweets WHERE is_root = 1 AND author_id <> ''))
+		OR (author_id = '' AND lower(screen_name) IN (SELECT lower(screen_name) FROM tweets WHERE is_root = 1 AND author_id = ''))
+	)
 )
 WHERE rn = 1
 ORDER BY lower(screen_name), screen_name`
@@ -269,6 +280,41 @@ ORDER BY lower(screen_name), screen_name`
 		s.tweetAuthorsMu.Unlock()
 	}
 	return authors, nil
+}
+
+// backfillTweetsIsRoot 为 v19 之前的库推断 is_root。旧库没有记录推文是被直接抓取还是
+// 作为关联推文写入，这里按 tweet_relations 推断：被其他推文引用（转推原文、引用、
+// 回复父推文）的推文，若其作者没有任何未被引用的推文、也不是单条链接/长串任务直接
+// 指向的作者，则标为关联推文。作者列表按"作者是否有 is_root=1 的推文"过滤，因此只要
+// 作者判定正确即可，不需要逐条精确。旧库里长串任务中他人的回复无法与目标区分，保持 1。
+func backfillTweetsIsRoot(exec migrationExecutor) error {
+	for _, stmt := range []string{
+		`DROP TABLE IF EXISTS temp.backfill_related_ids`,
+		`DROP TABLE IF EXISTS temp.backfill_root_authors`,
+		`CREATE TEMP TABLE backfill_related_ids(id TEXT PRIMARY KEY) WITHOUT ROWID`,
+		`INSERT OR IGNORE INTO backfill_related_ids(id) SELECT related_id FROM tweet_relations WHERE related_id <> ''`,
+		`CREATE TEMP TABLE backfill_root_authors(author_key TEXT PRIMARY KEY) WITHOUT ROWID`,
+		`INSERT OR IGNORE INTO backfill_root_authors(author_key)
+SELECT CASE WHEN author_id <> '' THEN author_id ELSE 'sn:' || lower(screen_name) END
+FROM tweets WHERE id NOT IN (SELECT id FROM backfill_related_ids)`,
+		// 单条链接/长串任务直接指向的推文即使也被别人转推过，仍是任务目标。
+		`INSERT OR IGNORE INTO backfill_root_authors(author_key)
+SELECT CASE WHEN t.author_id <> '' THEN t.author_id ELSE 'sn:' || lower(t.screen_name) END
+FROM tweets t
+JOIN tweet_jobs tj ON tj.tweet_id = t.id
+JOIN jobs j ON j.id = tj.job_id
+WHERE j.kind IN ('tweet_link', 'thread') AND instr(j.input, t.id) > 0`,
+		`UPDATE tweets SET is_root = 0
+WHERE id IN (SELECT id FROM backfill_related_ids)
+	AND (CASE WHEN author_id <> '' THEN author_id ELSE 'sn:' || lower(screen_name) END) NOT IN (SELECT author_key FROM backfill_root_authors)`,
+		`DROP TABLE temp.backfill_related_ids`,
+		`DROP TABLE temp.backfill_root_authors`,
+	} {
+		if _, err := exec.Exec(stmt); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 type TweetSync struct {
@@ -346,6 +392,10 @@ CREATE TABLE IF NOT EXISTS tweet_sync (
 		{"starred", "BOOLEAN NOT NULL DEFAULT 0"},
 		{"conversation_id", "TEXT NOT NULL DEFAULT ''"},
 		{"alt_texts", "TEXT NOT NULL DEFAULT ''"},
+		// is_root 标记任务直接抓取的推文（时间线/搜索/书签/单条链接等的条目本身）；
+		// 仅作为转推原文、引用或回复父推文写入的关联推文为 0。旧库由
+		// backfill_tweets_is_root 迁移推断。
+		{"is_root", "BOOLEAN NOT NULL DEFAULT 1"},
 	} {
 		var count int
 		if err := tx.Get(&count, `SELECT COUNT(*) FROM pragma_table_info('tweets') WHERE name=?`, col.name); err != nil {
@@ -371,6 +421,8 @@ CREATE INDEX IF NOT EXISTS idx_tweets_likes_date ON tweets(like_count DESC, publ
 CREATE INDEX IF NOT EXISTS idx_tweets_retweets_date ON tweets(retweet_count DESC, published_at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_tweets_views_date ON tweets(view_count DESC, published_at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_tweets_authors_cover ON tweets(author_id, published_at DESC, updated_at DESC, id DESC, screen_name, author_name) WHERE screen_name <> '';
+-- 作者列表只收录有任务直接抓取推文（is_root=1）的作者。
+CREATE INDEX IF NOT EXISTS idx_tweets_root_author ON tweets(author_id, screen_name) WHERE is_root = 1;
 CREATE INDEX IF NOT EXISTS idx_tweet_relations_rel_tweet ON tweet_relations(relation, tweet_id);
 CREATE INDEX IF NOT EXISTS idx_archive_media_type_id ON archive_media(media_type, id);
 CREATE INDEX IF NOT EXISTS idx_tweet_media_media_tweet ON tweet_media(media_id, tweet_id);
@@ -470,7 +522,7 @@ func (s *Store) archiveTweet(ctx context.Context, jobID int64, tweet parser.Twee
 	}
 	defer tx.Rollback()
 	summary := &archivedTweetSummary{}
-	if err := archiveTweetTx(ctx, tx, jobID, tweet, bodyStatus, mediaStatus, mediaStatus, tweet.Media, map[string]struct{}{}, false, summary); err != nil {
+	if err := archiveTweetTx(ctx, tx, jobID, tweet, bodyStatus, mediaStatus, mediaStatus, tweet.Media, map[string]struct{}{}, false, false, summary); err != nil {
 		return err
 	}
 	if err := tx.Commit(); err != nil {
@@ -485,7 +537,10 @@ func (s *Store) archiveTweet(ctx context.Context, jobID int64, tweet parser.Twee
 	return nil
 }
 
-func archiveTweetTx(ctx context.Context, tx *sqlx.Tx, jobID int64, tweet parser.TweetData, bodyStatus, mediaStatus, rootMediaStatus string, requestedMedia []parser.Media, ancestors map[string]struct{}, isRelated bool, summary *archivedTweetSummary) error {
+// isRelated 表示 tweet 只是另一条推文的转推原文/引用/回复父推文；notRoot 表示 tweet
+// 虽由任务直接抓取，但作者不是任务目标（例如长串归档里他人的回复）。两者都会写入
+// is_root=0，使作者不进入推文页左侧的用户列表。
+func archiveTweetTx(ctx context.Context, tx *sqlx.Tx, jobID int64, tweet parser.TweetData, bodyStatus, mediaStatus, rootMediaStatus string, requestedMedia []parser.Media, ancestors map[string]struct{}, isRelated, notRoot bool, summary *archivedTweetSummary) error {
 	if tweet.ID == "" {
 		return ErrValidation("推文缺少 ID")
 	}
@@ -514,7 +569,7 @@ func archiveTweetTx(ctx context.Context, tx *sqlx.Tx, jobID int64, tweet parser.
 				}
 			}
 		}
-		if err := archiveTweetTx(ctx, tx, jobID, related, bodyStatus, relatedStatus, rootMediaStatus, requestedMedia, ancestors, true, summary); err != nil {
+		if err := archiveTweetTx(ctx, tx, jobID, related, bodyStatus, relatedStatus, rootMediaStatus, requestedMedia, ancestors, true, false, summary); err != nil {
 			return err
 		}
 	}
@@ -522,6 +577,7 @@ func archiveTweetTx(ctx context.Context, tx *sqlx.Tx, jobID int64, tweet parser.
 	if err != nil {
 		return err
 	}
+	isRoot := !isRelated && !notRoot
 	now := time.Now().UTC()
 	publishedAt := formatSortableTime(tweet.CreatedAt)
 	updatedAt := formatSortableTime(now)
@@ -548,8 +604,8 @@ func archiveTweetTx(ctx context.Context, tx *sqlx.Tx, jobID int64, tweet parser.
 		convID := strings.TrimSpace(tweet.ConversationID)
 		var rowID int64
 		var storedAltTexts string
-		err = tx.QueryRowxContext(ctx, `INSERT INTO tweets(id,author_id,screen_name,author_name,body,published_at,payload,archived_at,updated_at,like_count,retweet_count,reply_count,bookmark_count,view_count,conversation_id,alt_texts)
-VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET author_id=excluded.author_id,screen_name=excluded.screen_name,
+		err = tx.QueryRowxContext(ctx, `INSERT INTO tweets(id,author_id,screen_name,author_name,body,published_at,payload,archived_at,updated_at,like_count,retweet_count,reply_count,bookmark_count,view_count,conversation_id,alt_texts,is_root)
+VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET author_id=excluded.author_id,screen_name=excluded.screen_name,
 author_name=excluded.author_name,body=excluded.body,published_at=excluded.published_at,payload=excluded.payload,updated_at=excluded.updated_at,
 like_count=CASE WHEN excluded.like_count>0 THEN excluded.like_count ELSE tweets.like_count END,
 retweet_count=CASE WHEN excluded.retweet_count>0 THEN excluded.retweet_count ELSE tweets.retweet_count END,
@@ -557,10 +613,11 @@ reply_count=CASE WHEN excluded.reply_count>0 THEN excluded.reply_count ELSE twee
 bookmark_count=CASE WHEN excluded.bookmark_count>0 THEN excluded.bookmark_count ELSE tweets.bookmark_count END,
 view_count=CASE WHEN excluded.view_count>0 THEN excluded.view_count ELSE tweets.view_count END,
 conversation_id=CASE WHEN excluded.conversation_id<>'' THEN excluded.conversation_id ELSE tweets.conversation_id END,
-alt_texts=CASE WHEN excluded.alt_texts<>'' THEN excluded.alt_texts ELSE tweets.alt_texts END
+alt_texts=CASE WHEN excluded.alt_texts<>'' THEN excluded.alt_texts ELSE tweets.alt_texts END,
+is_root=CASE WHEN excluded.is_root THEN 1 ELSE tweets.is_root END
 RETURNING rowid, alt_texts`,
 			tweet.ID, tweet.Author.ID, tweet.Author.ScreenName, tweet.Author.Name, tweet.Text, publishedAt, string(payload), now, updatedAt,
-			likeCount, retweetCount, replyCount, bookmarkCount, viewCount, convID, altTexts).Scan(&rowID, &storedAltTexts)
+			likeCount, retweetCount, replyCount, bookmarkCount, viewCount, convID, altTexts, isRoot).Scan(&rowID, &storedAltTexts)
 		if err != nil {
 			return err
 		}
@@ -570,6 +627,7 @@ RETURNING rowid, alt_texts`,
 				authorID:   tweet.Author.ID,
 				screenName: tweet.Author.ScreenName,
 				authorName: tweet.Author.Name,
+				root:       isRoot,
 			})
 		}
 		if _, err = tx.ExecContext(ctx, `DELETE FROM tweets_fts WHERE rowid=?`, rowID); err != nil {
@@ -642,6 +700,8 @@ type ArchiveTweetBatchItem struct {
 	Tweet       parser.TweetData
 	BodyStatus  string
 	MediaStatus string
+	// NotRoot 表示作者不是任务目标（如长串归档里他人的回复），不进入作者列表。
+	NotRoot bool
 }
 
 func (s *Store) CountArchivedPageTweets(ctx context.Context, jobID int64, tweets []parser.TweetData) (int, error) {
@@ -683,7 +743,7 @@ func (s *Store) PrepareArchiveTweetsBatch(ctx context.Context, jobID int64, item
 				}
 			}
 		}
-		if err := archiveTweetTx(ctx, tx, jobID, item.Tweet, item.BodyStatus, item.MediaStatus, item.MediaStatus, item.Tweet.Media, map[string]struct{}{}, false, summary); err != nil {
+		if err := archiveTweetTx(ctx, tx, jobID, item.Tweet, item.BodyStatus, item.MediaStatus, item.MediaStatus, item.Tweet.Media, map[string]struct{}{}, false, item.NotRoot, summary); err != nil {
 			return err
 		}
 	}

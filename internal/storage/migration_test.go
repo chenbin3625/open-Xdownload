@@ -884,6 +884,7 @@ func init() {
 		";tags(", ";suspended_targets(screen_name,user_id);tags(",
 	).Replace(schemaColumnsForVersion[16])
 	schemaColumnsForVersion[18] = strings.Replace(schemaColumnsForVersion[17], "media_dedup_groups(created_at,", "media_dedup_groups(cleanup_job_id,created_at,", 1)
+	schemaColumnsForVersion[19] = strings.Replace(schemaColumnsForVersion[18], "conversation_id,id,like_count,", "conversation_id,id,is_root,like_count,", 1)
 }
 
 func TestMigrationFromV16PreservesJobAndCheckpoint(t *testing.T) {

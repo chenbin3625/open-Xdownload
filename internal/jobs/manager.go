@@ -3163,6 +3163,8 @@ func (m *Manager) archiveTweetsBatch(ctx context.Context, saveCtx context.Contex
 	var works []mediaDownloadWork
 	workIndexByPos := make([][]int, len(tweets))
 	for tweetIdx, tweet := range tweets {
+		// 长串归档可能包含他人的回复：它们照常归档，但作者不是任务目标。
+		notRoot := job.Kind == storage.JobKindThread && user.ID != "" && tweet.Author.ID != user.ID
 		if job.ArchiveMode.IncludesTweets() {
 			status := "pending"
 			if job.ArchiveMode == storage.ArchiveTweets || len(tweet.Media) == 0 {
@@ -3172,6 +3174,7 @@ func (m *Manager) archiveTweetsBatch(ctx context.Context, saveCtx context.Contex
 				Tweet:       tweet,
 				BodyStatus:  "archived",
 				MediaStatus: status,
+				NotRoot:     notRoot,
 			})
 			if job.ArchiveMode == storage.ArchiveTweets {
 				continue
@@ -3185,6 +3188,7 @@ func (m *Manager) archiveTweetsBatch(ctx context.Context, saveCtx context.Contex
 				Tweet:       tweet,
 				BodyStatus:  "not_requested",
 				MediaStatus: status,
+				NotRoot:     notRoot,
 			})
 		}
 		if len(tweet.Media) == 0 {

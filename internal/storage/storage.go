@@ -333,7 +333,8 @@ func (s *Store) reader() *sqlx.DB {
 // v16: 媒体库去重（扫描/分组/哈希缓存表）。
 // v17: 数据库锁冲突独立退避计时、归档目标封禁记录与任务目标账户状态。
 // v18: 重复分组绑定实际清理任务，避免按扫描编号跨任务清理。
-const schemaVersion = 18
+// v19: tweets.is_root（区分任务直接抓取的推文与转推原文/引用/回复父推文等关联推文）。
+const schemaVersion = 19
 
 // ErrSchemaTooNew 表示库由更新版本写入，当前二进制不认识。
 var ErrSchemaTooNew = errors.New("数据库结构版本高于当前程序")
@@ -845,6 +846,9 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
 		return err
 	}
 	if err := s.runMigrationOnce("normalize_sortable_timestamps", s.normalizeSortableTimestamps); err != nil {
+		return err
+	}
+	if err := s.runMigrationOnce("backfill_tweets_is_root", backfillTweetsIsRoot); err != nil {
 		return err
 	}
 	return s.setSchemaVersion()
