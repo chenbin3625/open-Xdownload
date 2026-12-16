@@ -74,6 +74,27 @@ beforeEach(() => {
   vi.mocked(api).mockResolvedValue(job);
 });
 
+it("loads the first tweets before requesting months and authors", async () => {
+  let finishFeed!: () => void;
+  const feedReady = new Promise<void>(resolve => { finishFeed = resolve; });
+  vi.mocked(getTweets).mockImplementation(async () => {
+    await feedReady;
+    return { items: [tweet], pagination: { page: 1, pageSize: 30, total: 1, totalPages: 1 } };
+  });
+  renderArchive();
+
+  await waitFor(() => expect(getTweets).toHaveBeenCalledTimes(1));
+  expect(getTweetMonths).not.toHaveBeenCalled();
+  expect(getTweetAuthors).not.toHaveBeenCalled();
+
+  finishFeed();
+  await screen.findByText("Quoted text available offline");
+  await waitFor(() => {
+    expect(getTweetMonths).toHaveBeenCalledTimes(1);
+    expect(getTweetAuthors).toHaveBeenCalledTimes(1);
+  });
+});
+
 it("renders legacy records whose array fields are missing instead of crashing", async () => {
   vi.mocked(getTweets).mockResolvedValue({
     items: [{
@@ -128,7 +149,7 @@ it("显示全量作者候选，搜索正文时高亮命中并切换预览媒体"
   });
   const user = userEvent.setup(); renderArchive();
   await screen.findByText("Offline note and offline update");
-  expect(document.querySelector('#archive-author-options option[value="bob"]')).not.toBeNull();
+  await waitFor(() => expect(document.querySelector('#archive-author-options option[value="bob"]')).not.toBeNull());
   await user.type(screen.getByRole("textbox", { name: "搜索正文" }), "offline");
   await waitFor(() => expect(document.querySelectorAll(".tweet-body mark").length).toBe(3));
   await user.click(screen.getByRole("button", { name: /查看图片.*alice.*123.*7/ }));

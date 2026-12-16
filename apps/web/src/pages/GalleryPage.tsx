@@ -622,6 +622,7 @@ export function GalleryPage({ filter: controlledFilter, onFilterChange }: Galler
     !filter.tagId &&
     !filter.collectionId;
   const shouldOmitUsers = cachedUserOptions.length > 0 && !isDefaultUnfilteredFirstPage;
+  const [initialLibraryItems, setInitialLibraryItems] = useState<DownloadRecord[]>();
 
   const libraryQuery = useQuery({
     queryKey: [
@@ -641,26 +642,32 @@ export function GalleryPage({ filter: controlledFilter, onFilterChange }: Galler
         collectionId: filter.collectionId ?? "",
       },
     ],
-    queryFn: ({ signal }) =>
-      getLibraryDownloadsPage(
-        {
-          page: filter.page,
-          pageSize,
-          kind: filter.kind,
-          user: filter.user,
-          search: debouncedSearch,
-          sort: filter.sort,
-          from: filter.from,
-          to: filter.to,
-          minBytes: debouncedMinBytes,
-          maxBytes: debouncedMaxBytes,
-          starred: filter.starred || undefined,
-          tagId: filter.tagId || undefined,
-          collectionId: filter.collectionId || undefined,
-          omitUsers: shouldOmitUsers,
-        },
-        signal,
-      ),
+    queryFn: async ({ signal, queryKey }) => {
+      const options = {
+        page: filter.page,
+        pageSize,
+        kind: filter.kind,
+        user: filter.user,
+        search: debouncedSearch,
+        sort: filter.sort,
+        from: filter.from,
+        to: filter.to,
+        minBytes: debouncedMinBytes,
+        maxBytes: debouncedMaxBytes,
+        starred: filter.starred || undefined,
+        tagId: filter.tagId || undefined,
+        collectionId: filter.collectionId || undefined,
+        omitUsers: shouldOmitUsers,
+      };
+      if (viewMode === "media" && isDefaultUnfilteredFirstPage && !queryClient.getQueryData(queryKey)) {
+        // 保留完整查询的缓存契约，临时列表只在完整首页加载期间显示。
+        const initial = await getLibraryDownloadsPage({ ...options, initial: true }, signal);
+        if (!initial.partial) return initial;
+        signal.throwIfAborted();
+        setInitialLibraryItems(initial.items);
+      }
+      return getLibraryDownloadsPage(options, signal);
+    },
     // 翻页/切筛选时保留上一页内容，避免整块骨架闪烁与分页条消失。
     placeholderData: keepPreviousData,
     enabled: !rangeError,
@@ -668,6 +675,10 @@ export function GalleryPage({ filter: controlledFilter, onFilterChange }: Galler
     gcTime: 30 * 60_000,
     refetchOnWindowFocus: false,
   });
+  const showingInitialPage = libraryQuery.isLoading && isDefaultUnfilteredFirstPage && Boolean(initialLibraryItems?.length);
+  useEffect(() => {
+    if (!libraryQuery.isLoading || !isDefaultUnfilteredFirstPage) setInitialLibraryItems(undefined);
+  }, [libraryQuery.isLoading, isDefaultUnfilteredFirstPage]);
 
   useEffect(() => {
     const incomingUsers = libraryQuery.data?.users;
@@ -676,7 +687,7 @@ export function GalleryPage({ filter: controlledFilter, onFilterChange }: Galler
     }
   }, [libraryQuery.data?.users]);
 
-  const allDownloads = libraryQuery.data?.items ?? [];
+  const allDownloads = libraryQuery.data?.items ?? (showingInitialPage ? initialLibraryItems : undefined) ?? [];
   const tagsQuery = useQuery({
     queryKey: tagsQueryRoot,
     queryFn: ({ signal }) => getTags(signal),
@@ -750,7 +761,7 @@ export function GalleryPage({ filter: controlledFilter, onFilterChange }: Galler
     () => visibleEntries.filter(({ item }) => selected.has(entryKey(item))),
     [selected, visibleEntries],
   );
-  const selectionDisabled = libraryQuery.isPlaceholderData || Boolean(rangeError) || filtersPendingDebounce;
+  const selectionDisabled = showingInitialPage || libraryQuery.isPlaceholderData || Boolean(rangeError) || filtersPendingDebounce;
   const hasActiveFilter =
     filter.kind !== "all" || filter.user !== "all" || searchInput.trim() !== "" ||
     filter.from !== "" || filter.to !== "" || minBytesInput !== "" || maxBytesInput !== "" ||
@@ -1074,10 +1085,10 @@ export function GalleryPage({ filter: controlledFilter, onFilterChange }: Galler
             value={filter.kind}
             onChange={(event) => updateFilter({ kind: String(event.target.value), page: 1 })}
             options={[
-              { label: t("全部 ({{value0}})", { value0: categoryCounts.all }), value: "all" },
-              { label: t("图片 ({{value0}})", { value0: categoryCounts.images }), value: "images" },
-              { label: t("视频 ({{value0}})", { value0: categoryCounts.videos }), value: "videos" },
-              { label: t("动图 ({{value0}})", { value0: categoryCounts.gifs }), value: "gifs" },
+              { label: showingInitialPage ? t("全部") : t("全部 ({{value0}})", { value0: categoryCounts.all }), value: "all" },
+              { label: showingInitialPage ? t("图片") : t("图片 ({{value0}})", { value0: categoryCounts.images }), value: "images" },
+              { label: showingInitialPage ? t("视频") : t("视频 ({{value0}})", { value0: categoryCounts.videos }), value: "videos" },
+              { label: showingInitialPage ? t("动图") : t("动图 ({{value0}})", { value0: categoryCounts.gifs }), value: "gifs" },
             ]}
           />
         </div>
@@ -1237,7 +1248,7 @@ export function GalleryPage({ filter: controlledFilter, onFilterChange }: Galler
       </div>}
       <div className={`gallery-result-bar${selectedEntries.length > 0 ? " gallery-result-bar-active" : ""}`}>
         <Checkbox checked={Boolean(visibleEntries.length) && selectedEntries.length === visibleEntries.length} indeterminate={selectedEntries.length > 0 && selectedEntries.length < visibleEntries.length} disabled={selectionDisabled || !visibleEntries.length} onChange={event => setSelected(event.target.checked ? new Set(visibleEntries.map(({ item }) => entryKey(item))) : new Set())}>{t("选择本页")}</Checkbox>
-        <span className="gallery-result-count text-xs text-fg-muted" aria-live="polite">{rangeError ? `${t("筛选结果")} —` : libraryQuery.isPlaceholderData && libraryQuery.isFetching ? t("正在应用筛选...") : `${t("筛选结果")} ${totalEntries} ${t("项")}`}</span>
+        <span className="gallery-result-count text-xs text-fg-muted" aria-live="polite">{rangeError ? `${t("筛选结果")} —` : showingInitialPage ? t("加载中...") : libraryQuery.isPlaceholderData && libraryQuery.isFetching ? t("正在应用筛选...") : `${t("筛选结果")} ${totalEntries} ${t("项")}`}</span>
         {selectedEntries.length > 0 && <div className="gallery-batch-actions"><span className="gallery-selected-label text-xs">{t("已选")} <span className="gallery-selected-count">{selectedEntries.length}</span></span><Button size="small" type="tertiary" icon={<Copy size={14} />} disabled={selectionDisabled} onClick={() => void copyToClipboard(selectedEntries.map(({ item }) => item.filePath).join("\n"), t("所选文件路径"))}>{t("复制路径")}</Button><Button size="small" type="tertiary" icon={<Download size={14} />} disabled={selectionDisabled} onClick={downloadSelected}>{t("批量下载")}</Button><Button size="small" type="tertiary" icon={<Archive size={14} />} disabled={selectionDisabled || zipExportMutation.isPending} loading={zipExportMutation.isPending} onClick={() => zipExportMutation.mutate()}>{t("打包 ZIP")}</Button><Button size="small" type="tertiary" icon={<FolderPlus size={14} />} disabled={selectionDisabled} onClick={() => { setOrganizeLoaded(true); setSelectedCollectionId(""); setBatchCollectionOpen(true); }}>{t("加入合集")}</Button><Button size="small" type="tertiary" icon={<ExternalLink size={14} />} disabled={selectionDisabled} onClick={exportSelected}>{t("导出清单")}</Button><Button size="small" type="danger" icon={<Trash2 size={14} />} disabled={selectionDisabled} onClick={() => { const ids = selectedEntries.map(({ item }) => item.id).filter((id) => id > 0); if (ids.length > 0) { setDeleteLocalFiles(false); setDeletingIds(ids); } }}>{t("批量删除")}</Button><Button size="small" theme="borderless" type="tertiary" icon={<X size={14} />} aria-label={t("取消选择")} onClick={() => setSelected(new Set())} /></div>}
       </div>
       {rangeError && <Alert type="warning" message={rangeError} />}
@@ -1338,7 +1349,7 @@ export function GalleryPage({ filter: controlledFilter, onFilterChange }: Galler
       ) : (
         <>
       {/* 媒体内容流展示 */}
-      {libraryQuery.isLoading ? (
+      {libraryQuery.isLoading && !showingInitialPage ? (
         <div className="gallery-grid">
           {Array.from({ length: 12 }, (_, index) => (
             <Card key={index} className="gallery-card gallery-skeleton-card">
@@ -1520,7 +1531,7 @@ export function GalleryPage({ filter: controlledFilter, onFilterChange }: Galler
                   <ChevronRight className="size-5" />
                 </button>
               </div>
-              <div className="gallery-preview-details"><span className="tabular-nums">{pendingPreviewEdge || libraryQuery.isPlaceholderData ? t("加载中...") : `${((libraryQuery.data?.pagination.page ?? filter.page) - 1) * pageSize + previewIndex + 1} / ${totalEntries}`}</span><span className="text-fg-subtle">{isVideo ? t("按 ← / → 切换") : t("按 ← / → 切换，点击图片缩放")}</span>{item.jobId > 0 && <a href="/tasks">{t("来源任务")} #{item.jobId}</a>}{item.tweetId && <a href={`/tweets?id=${encodeURIComponent(item.tweetId)}`}>{t("archive.title")} <ExternalLink size={12} /></a>}<code title={item.filePath}>{item.filePath}</code></div>
+              <div className="gallery-preview-details"><span className="tabular-nums">{showingInitialPage || pendingPreviewEdge || libraryQuery.isPlaceholderData ? t("加载中...") : `${((libraryQuery.data?.pagination.page ?? filter.page) - 1) * pageSize + previewIndex + 1} / ${totalEntries}`}</span><span className="text-fg-subtle">{isVideo ? t("按 ← / → 切换") : t("按 ← / → 切换，点击图片缩放")}</span>{item.jobId > 0 && <a href="/tasks">{t("来源任务")} #{item.jobId}</a>}{item.tweetId && <a href={`/tweets?id=${encodeURIComponent(item.tweetId)}`}>{t("archive.title")} <ExternalLink size={12} /></a>}<code title={item.filePath}>{item.filePath}</code></div>
 
               {/* 弹窗底部操作与详情栏 */}
               <div className="gallery-preview-bar flex flex-wrap items-center justify-between gap-3 border-t border-line bg-surface px-4 py-3 text-xs">

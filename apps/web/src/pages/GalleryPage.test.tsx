@@ -44,6 +44,7 @@ type PageMeta = {
   counts?: { all: number; images: number; videos: number; gifs: number };
   users?: { value: string; label: string }[];
   truncated?: boolean;
+  partial?: boolean;
 };
 
 function pagedResponse(items: DownloadRecord[], meta: PageMeta = {}) {
@@ -67,6 +68,7 @@ function pagedResponse(items: DownloadRecord[], meta: PageMeta = {}) {
       counts,
       users: meta.users ?? [],
       truncated: meta.truncated ?? false,
+      partial: meta.partial,
     }),
     { headers: { "Content-Type": "application/json" } },
   );
@@ -122,6 +124,29 @@ function renderControlled(initial?: Partial<GalleryRouteState>) {
 
 afterEach(() => {
   vi.unstubAllGlobals();
+});
+
+it("shows recorded media while the full library is still loading", async () => {
+  let finishLibrary!: (response: Response) => void;
+  const fullLibrary = new Promise<Response>(resolve => { finishLibrary = resolve; });
+  const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+    if (String(input).includes("/api/tags")) return Response.json([]);
+    if (requestParams(input).get("initial") === "1") {
+      return pagedResponse([records[0]], { partial: true, total: 0 });
+    }
+    return fullLibrary;
+  });
+  vi.stubGlobal("fetch", fetchMock);
+  renderGallery();
+
+  await screen.findByText("shared.jpg");
+  expect(screen.queryByText("other.jpg")).toBeNull();
+  expect((screen.getByRole("checkbox", { name: "选择本页" }) as HTMLInputElement).disabled).toBe(true);
+  expect(fetchMock.mock.calls.filter(([input]) => String(input).includes("/api/library/downloads?"))).toHaveLength(2);
+
+  finishLibrary(pagedResponse([records[0], records[2]], { total: 200 }));
+  await screen.findByText("other.jpg");
+  expect(screen.getByText("筛选结果 200 项")).toBeTruthy();
 });
 
 it("从账号卡片返回指定用户，直接按标签筛选并按发布时间显示媒体时间线", async () => {

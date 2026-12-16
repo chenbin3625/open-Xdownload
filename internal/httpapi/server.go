@@ -1488,6 +1488,7 @@ func (s *Server) listDownloads(w http.ResponseWriter, r *http.Request) {
 		Filter:    filter,
 		Sort:      order,
 		OmitUsers: omitUsers,
+		Initial:   q.Get("initial") == "1",
 	})
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err)

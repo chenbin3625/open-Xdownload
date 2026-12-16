@@ -374,7 +374,7 @@ export function TweetsPage({ realtimeConnected = true }: { realtimeConnected?: b
     queryKey: [...tweetsQueryKey, "months", monthsIdentity],
     queryFn: ({ signal }) => getTweetMonths(monthsParams, signal),
     // 按点赞等指标排序时导航不可用，不必统计。
-    enabled: sortValue === "desc" || sortValue === "asc",
+    enabled: !feed.isPending && (sortValue === "desc" || sortValue === "asc"),
     staleTime: 60_000,
     placeholderData: previous => previous,
   });
@@ -398,13 +398,14 @@ export function TweetsPage({ realtimeConnected = true }: { realtimeConnected?: b
     initialPageParam: 0,
     queryFn: ({ signal, pageParam }) => getTweetAuthors({ offset: pageParam, limit: 101, signal }),
     getNextPageParam: (page, _pages, offset) => page.length > 100 ? offset + 100 : undefined,
+    enabled: !feed.isPending,
     staleTime: 5 * 60_000,
   });
   const authors = useMemo(() => authorPages.data?.pages.flatMap(page => page.slice(0, 100)) ?? [], [authorPages.data]);
   const authorMatches = useQuery({
     queryKey: [...tweetAuthorsQueryKey, "search", { q: debouncedAuthor.trim().replace(/^@/, "") }],
     queryFn: ({ signal }) => getTweetAuthors({ q: debouncedAuthor.trim().replace(/^@/, ""), limit: 100, signal }),
-    enabled: debouncedAuthor.trim().length > 0,
+    enabled: !feed.isPending && debouncedAuthor.trim().length > 0,
     staleTime: 5 * 60_000,
     placeholderData: previous => previous,
   });

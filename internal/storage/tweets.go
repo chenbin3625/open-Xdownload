@@ -1505,7 +1505,12 @@ func (s *Store) ListTweets(ctx context.Context, f TweetFilter) (TweetPage, error
 	result := TweetPage{Items: []ArchivedTweet{}, Pagination: Pagination{Page: f.Page, PageSize: f.PageSize}}
 	searchCursor := f.CursorMode && strings.TrimSpace(f.Search) != ""
 	if !f.CursorMode || (after == nil && !searchCursor) {
-		if err := s.reader().GetContext(ctx, &result.Pagination.Total, `SELECT COUNT(*) FROM tweets t WHERE `+clause, args...); err != nil {
+		countQuery := `SELECT COUNT(*) FROM tweets t`
+		// 无筛选时让 SQLite 使用直接计数，避免 WHERE 1=1 触发逐行遍历。
+		if clause != "1=1" {
+			countQuery += ` WHERE ` + clause
+		}
+		if err := s.reader().GetContext(ctx, &result.Pagination.Total, countQuery, args...); err != nil {
 			return result, err
 		}
 		result.Pagination.TotalPages = max(1, (result.Pagination.Total+f.PageSize-1)/f.PageSize)

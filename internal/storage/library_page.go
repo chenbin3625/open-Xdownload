@@ -64,6 +64,7 @@ type LibraryPageOptions struct {
 	Filter    LibraryFilter
 	Sort      string
 	OmitUsers bool
+	Initial   bool // 允许默认首页在快照就绪前先返回近期归档记录
 }
 
 type orphanDiskFile struct {
@@ -85,6 +86,7 @@ type LibraryPage struct {
 	Counts     map[string]int      `json:"counts"`
 	Users      []LibraryUserOption `json:"users"`
 	Truncated  bool                `json:"truncated"`
+	Partial    bool                `json:"partial,omitempty"` // 完整计数与磁盘孤儿文件由常规分页请求返回
 }
 
 var (
@@ -195,6 +197,12 @@ func (s *Store) ListLibraryDownloadsPage(ctx context.Context, opts LibraryPageOp
 		order = "published_desc"
 	}
 	filter := normalizeLibraryFilter(opts.Filter)
+	if opts.Initial && page == 1 && order == "published_desc" && isLibraryFilterEmpty(filter) {
+		s.invalidateStaleLibraryDownloadsCache()
+		if s.peekLibrarySnapshot(s.libraryCacheGen.Load()) == nil && !s.hasLegacyDownloadCreatedAt(ctx) {
+			return s.listInitialLibraryDownloads(ctx, pageSize)
+		}
+	}
 	snap, err := s.librarySnapshot(ctx)
 	if err != nil {
 		return LibraryPage{}, err
@@ -427,6 +435,32 @@ func buildLibraryPageResponse(snap *librarySnapshot, items []DownloadRecord, pag
 		Users:     users,
 		Truncated: truncated,
 	}
+}
+
+func (s *Store) listInitialLibraryDownloads(ctx context.Context, pageSize int) (LibraryPage, error) {
+	// 沿归档时间索引读取少量近期记录，先显示媒体，再由完整快照提供全库的发布时间排序。
+	// 依次读出的每个非空路径只保留最新记录，去重查询使用 file_path 索引。
+	const query = `WITH recent AS MATERIALIZED (
+		SELECT d.id FROM downloads d INDEXED BY idx_downloads_created_at
+		WHERE d.file_path = '' OR NOT EXISTS (
+			SELECT 1 FROM downloads newer WHERE newer.file_path = d.file_path
+				AND (newer.created_at, newer.id) > (d.created_at, d.id)
+		)
+		ORDER BY d.created_at DESC, d.id DESC
+		LIMIT ?
+	)` + libraryDownloadsSQL + ` JOIN recent r ON r.id = d.id`
+	items := []DownloadRecord{}
+	if err := s.reader().SelectContext(ctx, &items, query, pageSize); err != nil {
+		return LibraryPage{}, err
+	}
+	if err := s.attributeLibraryUsers(ctx, items); err != nil {
+		return LibraryPage{}, err
+	}
+	sort.Slice(items, func(i, j int) bool { return libraryEntryLess(items[i], items[j], "published_desc") })
+	s.attachDownloadTags(ctx, items)
+	result := buildLibraryPageResponse(&librarySnapshot{}, items, 1, pageSize, 0, 0, false, true)
+	result.Partial = true
+	return result, nil
 }
 
 func (s *Store) listLibraryDownloadsPageSQL(ctx context.Context, snap *librarySnapshot, page, pageSize int, filter LibraryFilter, order string, omitUsers bool) (LibraryPage, error) {
