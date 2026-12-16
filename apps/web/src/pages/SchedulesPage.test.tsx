@@ -10,6 +10,7 @@ import { SchedulesPage } from "./SchedulesPage";
 vi.mock("../lib/api", async original => ({
   ...await original<typeof import("../lib/api")>(),
   updateArchiveSchedule: vi.fn(), runArchiveSchedule: vi.fn(), deleteArchiveSchedule: vi.fn(),
+  getArchiveScheduleRuns: vi.fn(), cleanupArchiveScheduleRuns: vi.fn(),
 }));
 
 const schedule: api.ArchiveSchedule = {
@@ -27,7 +28,18 @@ function renderSchedules(schedules = [schedule]) {
   </QueryClientProvider>);
 }
 
-beforeEach(() => vi.clearAllMocks());
+const emptyRunPage: api.ArchiveScheduleRunPage = {
+  items: [], page: 1, pageSize: 10, total: 0,
+  stats: {
+    runs: 0, successRuns: 0, failedRuns: 0, canceledRuns: 0,
+    jobs: 0, successJobs: 0, failedJobs: 0, canceledJobs: 0, tweets: 0, media: 0,
+  },
+};
+
+beforeEach(() => {
+  vi.clearAllMocks();
+  vi.mocked(api.getArchiveScheduleRuns).mockResolvedValue(emptyRunPage);
+});
 
 it("edits mixed targets without losing per-target options or rounding the interval", async () => {
   const user = userEvent.setup();
@@ -174,6 +186,56 @@ it("disables per-target remove buttons while saving an edited schedule", async (
   await user.click(screen.getByRole("button", { name: "保存计划" }));
   await waitFor(() => expect((screen.getByRole("button", { name: "移除目标 1" }) as HTMLButtonElement).disabled).toBe(true));
   await act(async () => finish(schedule));
+});
+
+it("shows run history with job details and cleans completed runs after confirmation", async () => {
+  const user = userEvent.setup();
+  const stats: api.ArchiveScheduleStats = {
+    runs: 2, successRuns: 1, failedRuns: 1, canceledRuns: 0,
+    jobs: 4, successJobs: 3, failedJobs: 1, canceledJobs: 0, tweets: 12, media: 4,
+  };
+  const withStats: api.ArchiveSchedule = {
+    ...schedule,
+    name: "History schedule",
+    stats,
+  };
+  const runPage: api.ArchiveScheduleRunPage = {
+    items: [{
+      id: 7, scheduleId: 1, scheduleName: "History schedule", trigger: "schedule", status: "success",
+      startedAt: "2026-12-16T01:00:00Z", finishedAt: "2026-12-16T01:02:00Z",
+      jobCount: 1, successJobs: 1, failedJobs: 0, canceledJobs: 0, runningJobs: 0,
+      tweets: 5, media: 2, message: "done", updatedAt: "2026-12-16T01:02:00Z",
+      jobs: [{
+        id: 1, runId: 7, scheduleId: 1, jobId: 11, position: 0,
+        kind: "user", input: "alice", title: "Job title", archiveMode: "both",
+        status: "completed", tweets: 5, media: 2, message: "done",
+        createdAt: "2026-12-16T01:00:00Z", updatedAt: "2026-12-16T01:02:00Z",
+      }],
+    }],
+    page: 1, pageSize: 10, total: 1, stats,
+  };
+  vi.mocked(api.getArchiveScheduleRuns).mockResolvedValue(runPage);
+  vi.mocked(api.cleanupArchiveScheduleRuns).mockResolvedValue({
+    ok: true, deletedRuns: 1, deletedJobs: 1, stats,
+  });
+  renderSchedules([withStats]);
+
+  await user.click(screen.getByRole("button", { name: "History schedule" }));
+  expect(await screen.findByText("执行记录")).toBeTruthy();
+  expect(await screen.findByText("推文 12")).toBeTruthy();
+  expect(screen.getByText("媒体 4")).toBeTruthy();
+  expect(await screen.findByRole("button", { name: /定时触发/ })).toBeTruthy();
+  expect(screen.queryByText("Job title")).toBeNull();
+
+  await user.click(screen.getByRole("button", { name: /定时触发/ }));
+  expect(await screen.findByText("Job title")).toBeTruthy();
+  expect(screen.getByRole("link", { name: "#11" }).getAttribute("href")).toBe("/tasks?q=11");
+
+  await user.click(screen.getByRole("button", { name: "清理已完成记录" }));
+  expect(await screen.findByText("确定清理该计划的已完成执行记录？将删除执行明细与日志，保留统计汇总；已归档的推文和媒体不受影响。")).toBeTruthy();
+  await user.click(screen.getByRole("button", { name: "清理" }));
+  await waitFor(() => expect(api.cleanupArchiveScheduleRuns).toHaveBeenCalledWith(1));
+  expect(await screen.findByText("已清理 1 次执行记录、1 条任务明细")).toBeTruthy();
 });
 
 it("does not coerce cleared interval to 0 and trims target inputs before submission", async () => {

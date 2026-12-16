@@ -454,6 +454,70 @@
   overflow-wrap: anywhere;
 }
 
+.schedule-runs-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  border-top: 1px solid var(--line);
+  padding-top: 12px;
+}
+
+.schedule-stats {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  color: var(--fg-muted);
+  font-size: 12px;
+  line-height: 20px;
+}
+
+.schedule-stats strong {
+  color: var(--fg);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.schedule-run-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.schedule-run-row {
+  border: 1px solid var(--line);
+  border-radius: var(--semi-border-radius-small);
+  padding: 8px 10px;
+}
+
+.schedule-run-head {
+  display: flex;
+  width: 100%;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.schedule-run-jobs {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 8px;
+  border-top: 1px dashed var(--line);
+  padding-top: 8px;
+}
+
+.schedule-run-job {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
 .create-job-modal .semi-modal-body {
   max-height: calc(100dvh - 230px);
   overflow-y: auto;

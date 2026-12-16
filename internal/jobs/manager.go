@@ -4335,6 +4335,10 @@ func (m *Manager) completeArchive(ctx context.Context, job storage.Job, stats ar
 	job.Progress = 1
 	job.Message = followingProgressPrefix(job) + completionMessage(job, stats, retried)
 	job.Error = archiveStatsIssueSummary(stats)
+	// 供 storage 在同一个终态事务里把精确采集量快照到调度执行记录。
+	job.CollectedTweets = stats.Tweets
+	job.CollectedMedia = stats.Downloaded
+	job.CollectedStatsKnown = true
 	m.save(ctx, job)
 	if job.Status == storage.JobCompletedWithErrors {
 		m.emitNotification(notify.Event{

@@ -195,6 +195,8 @@ func (s *Server) Routes() http.Handler {
 	r.Put("/api/archive-schedules/{id}", s.updateArchiveSchedule)
 	r.Delete("/api/archive-schedules/{id}", s.deleteArchiveSchedule)
 	r.Post("/api/archive-schedules/{id}/run", s.runArchiveSchedule)
+	read("/api/archive-schedules/{id}/runs", s.listArchiveScheduleRuns)
+	r.Post("/api/archive-schedules/{id}/runs/cleanup", s.cleanupArchiveScheduleRuns)
 	read("/api/jobs", s.listJobs)
 	read("/api/jobs/{id}", s.getJob)
 	read("/api/jobs/{id}/files", s.getJobFiles)

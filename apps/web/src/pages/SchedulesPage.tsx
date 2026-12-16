@@ -1,22 +1,30 @@
 import { t, useTranslation } from "../lib/i18n";
-import { Clock, Pencil, Play, Plus, Search, Trash2 } from "lucide-react";
-import { useMutation, useQueryClient } from "@tanstack/react-query";
-import React, { useMemo, useState } from "react";
+import { ChevronDown, ChevronRight, Clock, Pencil, Play, Plus, Search, Trash2 } from "lucide-react";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import React, { useEffect, useMemo, useState } from "react";
 import Button from "@douyinfe/semi-ui/lib/es/button";
 import Input from "@douyinfe/semi-ui/lib/es/input";
 import InputNumber from "@douyinfe/semi-ui/lib/es/inputNumber";
 import Select from "@douyinfe/semi-ui/lib/es/select";
 import Switch from "@douyinfe/semi-ui/lib/es/switch";
 import {
+  archiveScheduleQueryRoot,
+  cleanupArchiveScheduleRuns,
   deleteArchiveSchedule,
+  getArchiveScheduleRuns,
   runArchiveSchedule,
   updateArchiveSchedule,
   type ArchiveFilter,
   type ArchiveSchedule,
+  type ArchiveScheduleRun,
+  type ArchiveScheduleRunJob,
+  type ArchiveScheduleStats,
 } from "../lib/api";
 import {
+  AppPagination,
   formatDateTime,
   formatIntervalMinutes,
+  getErrorMessage,
   kindLabel,
   notifyError,
 } from "../components/common/CommonUI";
@@ -24,7 +32,7 @@ import { invalidateWorkbenchQueries } from "../lib/useDashboardEvents";
 import { Alert, Empty, ListSkeleton } from "../components/semi/feedback";
 import { Checkbox, Field } from "../components/semi/controls";
 import { Drawer, Modal, Popconfirm, Tooltip } from "../components/semi/overlays";
-import { Tag } from "../components/semi/data";
+import { Tag, type Tone } from "../components/semi/data";
 import { toast } from "../components/semi/toast";
 import { ArchiveFilterFields, cleanArchiveFilter } from "../components/common/ArchiveFilterFields";
 
@@ -90,6 +98,112 @@ function runStatusLabel(status: ArchiveSchedule["lastRunStatus"]) {
   return null;
 }
 
+const RUN_PAGE_SIZE = 10;
+
+const scheduleRunStatusMeta: Record<string, { label: string; tone: Tone }> = {
+  running: { label: "执行中", tone: "brand" },
+  success: { label: "成功", tone: "success" },
+  failed: { label: "失败", tone: "danger" },
+  canceled: { label: "已取消", tone: "default" },
+};
+
+const scheduleJobStatusMeta: Record<string, { label: string; tone: Tone }> = {
+  pending: { label: "排队中", tone: "default" },
+  resolving: { label: "解析中", tone: "brand" },
+  downloading: { label: "下载中", tone: "brand" },
+  completed: { label: "已完成", tone: "success" },
+  completed_with_errors: { label: "部分失败", tone: "warning" },
+  failed: { label: "失败", tone: "danger" },
+  canceled: { label: "已取消", tone: "default" },
+};
+
+function ScheduleStatsSummary({ stats }: { stats?: ArchiveScheduleStats }) {
+  useTranslation();
+  if (!stats) return null;
+  return (
+    <div className="schedule-stats" aria-label={t("历史统计")}>
+      <span>{t("累计执行")} <strong>{stats.runs}</strong></span>
+      <span>{t("成功")} <strong>{stats.successRuns}</strong></span>
+      <span>{t("失败")} <strong>{stats.failedRuns}</strong></span>
+      {stats.canceledRuns > 0 && <span>{t("已取消")} <strong>{stats.canceledRuns}</strong></span>}
+      <span>{t("推文 {{value0}}", { value0: stats.tweets })}</span>
+      <span>{t("媒体 {{value0}}", { value0: stats.media })}</span>
+    </div>
+  );
+}
+
+function ArchiveScheduleRunJobRow({ job }: { job: ArchiveScheduleRunJob }) {
+  useTranslation();
+  const meta = scheduleJobStatusMeta[job.status] ?? { label: job.status, tone: "default" as Tone };
+  const detail = job.error || job.message;
+  return (
+    <div className="schedule-run-job">
+      <div className="flex flex-wrap items-center gap-2 text-xs">
+        <a href={`/tasks?q=${job.jobId}`} className="text-brand-600 tabular-nums">#{job.jobId}</a>
+        <Tag size="sm">{kindLabel(job.kind)}</Tag>
+        <span className="min-w-0 flex-1 truncate font-medium text-fg" title={job.title || job.input}>
+          {job.title || job.input}
+        </span>
+        <Tag size="sm" tone={meta.tone}>{t(meta.label)}</Tag>
+        <span className="tabular-nums text-fg-muted">
+          {t("推文 {{value0}}", { value0: job.tweets })} · {t("媒体 {{value0}}", { value0: job.media })}
+        </span>
+      </div>
+      {detail && <p className={`break-all text-xs ${job.error ? "text-danger" : "text-fg-subtle"}`}>{detail}</p>}
+    </div>
+  );
+}
+
+function ArchiveScheduleRunRow({
+  run,
+  expanded,
+  onToggle,
+}: {
+  run: ArchiveScheduleRun;
+  expanded: boolean;
+  onToggle: () => void;
+}) {
+  useTranslation();
+  const meta = scheduleRunStatusMeta[run.status] ?? { label: run.status, tone: "default" as Tone };
+  const counts = [
+    `${t("任务数")} ${run.jobCount}`,
+    `${t("成功")} ${run.successJobs}`,
+  ];
+  if (run.failedJobs > 0) counts.push(`${t("失败")} ${run.failedJobs}`);
+  if (run.canceledJobs > 0) counts.push(`${t("已取消")} ${run.canceledJobs}`);
+  return (
+    <div className="schedule-run-row">
+      <button
+        type="button"
+        className="schedule-run-head"
+        aria-expanded={expanded}
+        onClick={onToggle}
+      >
+        <span className="flex items-center gap-1 text-xs text-fg-muted tabular-nums">
+          {expanded ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+          {formatDateTime(run.startedAt)}
+        </span>
+        <Tag size="sm" tone={run.trigger === "schedule" ? "info" : "default"}>
+          {run.trigger === "schedule" ? t("定时触发") : t("手动触发")}
+        </Tag>
+        <Tag size="sm" tone={meta.tone}>{t(meta.label)}</Tag>
+        <span className="text-xs text-fg-muted">{counts.join(" · ")}</span>
+        <span className="text-xs tabular-nums text-fg-muted">
+          {t("推文 {{value0}}", { value0: run.tweets })} · {t("媒体 {{value0}}", { value0: run.media })}
+        </span>
+      </button>
+      {run.error && <p className="break-all text-xs text-danger">{run.error}</p>}
+      {expanded && (
+        <div className="schedule-run-jobs">
+          {run.jobs.length === 0 ? (
+            <span className="text-xs text-fg-muted">{t("没有任务明细")}</span>
+          ) : run.jobs.map((job) => <ArchiveScheduleRunJobRow key={job.id} job={job} />)}
+        </div>
+      )}
+    </div>
+  );
+}
+
 export interface SchedulesPageProps {
   schedules: ArchiveSchedule[];
   loading?: boolean;
@@ -110,9 +224,45 @@ export function SchedulesPage({
   const [detailId, setDetailId] = useState<number | null>(null);
   const [editing, setEditing] = useState<EditingSchedule | null>(null);
   const [lastRun, setLastRun] = useState<number[] | null>(null);
+  const [runPage, setRunPage] = useState(1);
+  const [expandedRunId, setExpandedRunId] = useState<number | null>(null);
   const timeZone = useMemo(() => localTimeZone(), []);
   const detail = schedules.find((schedule) => schedule.id === detailId);
   const detailRunStatus = runStatusLabel(detail?.lastRunStatus);
+  const detailStats = detail?.stats;
+
+  useEffect(() => {
+    setRunPage(1);
+    setExpandedRunId(null);
+  }, [detailId]);
+
+  const runsQuery = useQuery({
+    queryKey: [...archiveScheduleQueryRoot, detailId, "runs", runPage],
+    queryFn: ({ signal }) =>
+      getArchiveScheduleRuns(detailId as number, { page: runPage, pageSize: RUN_PAGE_SIZE, signal }),
+    enabled: detailId !== null,
+    staleTime: 10_000,
+    refetchInterval: (query) =>
+      query.state.data?.items.some((run) => run.status === "running") ? 5_000 : false,
+  });
+  const cleanupRuns = useMutation({
+    mutationFn: (id: number) => cleanupArchiveScheduleRuns(id),
+    onSuccess: (result) => {
+      setRunPage(1);
+      setExpandedRunId(null);
+      void invalidateWorkbenchQueries(queryClient);
+      void queryClient.invalidateQueries({ queryKey: [...archiveScheduleQueryRoot, detailId, "runs"] });
+      toast.success({
+        message: result.deletedRuns > 0
+          ? t("已清理 {{value0}} 次执行记录、{{value1}} 条任务明细", {
+            value0: result.deletedRuns,
+            value1: result.deletedJobs,
+          })
+          : t("没有可清理的已完成记录"),
+      });
+    },
+    onError: notifyError(t("清理失败")),
+  });
   const editingInterval = editing ? parseIntervalMinutes(editing.intervalMinutes) : Number.NaN;
   const editingHasCron = Boolean(editing?.cronExpr?.trim());
   const editingIntervalValid = editingHasCron || isValidIntervalMinutes(editingInterval);
@@ -346,6 +496,13 @@ export function SchedulesPage({
                     : t("从未")}
                 </span>
                 {runStatus && <Tag tone={runStatus.tone}>{runStatus.label}</Tag>}
+                {schedule.stats && schedule.stats.runs > 0 && (
+                  <span className="text-xs text-fg-muted">
+                    {t("累计执行")} {schedule.stats.runs} ·{" "}
+                    {t("推文 {{value0}}", { value0: schedule.stats.tweets })} ·{" "}
+                    {t("媒体 {{value0}}", { value0: schedule.stats.media })}
+                  </span>
+                )}
                 {schedule.lastRunStatus === "failed" && schedule.lastRunMessage && <span className="text-xs text-danger break-words">{schedule.lastRunMessage}</span>}
               </div>
               <span className="text-sm tabular-nums">
@@ -452,6 +609,70 @@ export function SchedulesPage({
               <dd>{detail.timezone || timeZone}</dd>
               {detail.lastRunMessage && <><dt>{t("执行摘要")}</dt><dd className={detail.lastRunStatus === "failed" ? "text-danger" : undefined}>{detail.lastRunMessage}</dd></>}
             </dl>
+            <section className="schedule-runs-section">
+              <div className="flex items-center justify-between gap-2">
+                <h2 className="text-sm font-semibold text-fg">{t("历史统计")}</h2>
+                <Popconfirm
+                  title={t("清理已完成记录")}
+                  description={t("确定清理该计划的已完成执行记录？将删除执行明细与日志，保留统计汇总；已归档的推文和媒体不受影响。")}
+                  okText={t("清理")}
+                  cancelText={t("取消")}
+                  danger
+                  disabled={cleanupRuns.isPending}
+                  onConfirm={() => {
+                    if (!cleanupRuns.isPending) cleanupRuns.mutate(detail.id);
+                  }}
+                >
+                  <Button
+                    type="tertiary"
+                    size="small"
+                    icon={<Trash2 size={14} />}
+                    loading={cleanupRuns.isPending && cleanupRuns.variables === detail.id}
+                    disabled={cleanupRuns.isPending}
+                    aria-label={t("清理已完成记录")}
+                  >
+                    {t("清理已完成记录")}
+                  </Button>
+                </Popconfirm>
+              </div>
+              <ScheduleStatsSummary stats={runsQuery.data?.stats ?? detail.stats} />
+              <h3 className="mt-4 text-sm font-semibold text-fg">{t("执行记录")}</h3>
+              {runsQuery.isLoading ? (
+                <ListSkeleton rows={3} avatar={false} />
+              ) : runsQuery.isError ? (
+                <Alert
+                  type="error"
+                  message={t("执行记录加载失败")}
+                  description={getErrorMessage(runsQuery.error)}
+                  action={<Button type="tertiary" onClick={() => void runsQuery.refetch()}>{t("重试")}</Button>}
+                />
+              ) : !runsQuery.data?.items.length ? (
+                <Empty description={t("暂无执行记录")} />
+              ) : (
+                <div className="schedule-run-list">
+                  {runsQuery.data.items.map((run) => (
+                    <ArchiveScheduleRunRow
+                      key={run.id}
+                      run={run}
+                      expanded={expandedRunId === run.id}
+                      onToggle={() => setExpandedRunId((current) => (current === run.id ? null : run.id))}
+                    />
+                  ))}
+                </div>
+              )}
+              {runsQuery.data && runsQuery.data.total > RUN_PAGE_SIZE && (
+                <AppPagination
+                  current={runPage}
+                  pageSize={RUN_PAGE_SIZE}
+                  itemName={t("次执行")}
+                  total={runsQuery.data.total}
+                  onChange={(nextPage) => {
+                    setRunPage(nextPage);
+                    setExpandedRunId(null);
+                  }}
+                />
+              )}
+            </section>
             <h2 className="text-sm font-semibold text-fg">
               {t("目标清单")} ({detail.items.length})
             </h2>
