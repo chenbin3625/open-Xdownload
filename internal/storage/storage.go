@@ -331,7 +331,8 @@ func (s *Store) reader() *sqlx.DB {
 // v15: FTS5 tweets_fts, tweet metrics/star/conversation/alt_texts, downloads.starred,
 // archive filter rules, cron schedules, personal API tokens, webhooks, tags/collections, avatar cache.
 // v16: 媒体库去重（扫描/分组/哈希缓存表）。
-const schemaVersion = 16
+// v17: jobs.sqlite_busy_seconds（数据库锁冲突独立于账号限流累计退避）。
+const schemaVersion = 17
 
 // ErrSchemaTooNew 表示库由更新版本写入，当前二进制不认识。
 var ErrSchemaTooNew = errors.New("数据库结构版本高于当前程序")
@@ -936,6 +937,7 @@ func (s *Store) addMissingColumns() error {
 		{"app_config", "write_metadata_sidecar", `ALTER TABLE app_config ADD COLUMN write_metadata_sidecar BOOLEAN NOT NULL DEFAULT 0`},
 		{"app_config", "offline_thumbnails", `ALTER TABLE app_config ADD COLUMN offline_thumbnails BOOLEAN NOT NULL DEFAULT 0`},
 		{"jobs", "filter_json", `ALTER TABLE jobs ADD COLUMN filter_json TEXT NOT NULL DEFAULT ''`},
+		{"jobs", "sqlite_busy_seconds", `ALTER TABLE jobs ADD COLUMN sqlite_busy_seconds INTEGER NOT NULL DEFAULT 0`},
 		{"archive_schedules", "cron_expr", `ALTER TABLE archive_schedules ADD COLUMN cron_expr TEXT NOT NULL DEFAULT ''`},
 		{"archive_schedules", "timezone", `ALTER TABLE archive_schedules ADD COLUMN timezone TEXT NOT NULL DEFAULT ''`},
 		{"downloads", "starred", `ALTER TABLE downloads ADD COLUMN starred BOOLEAN NOT NULL DEFAULT 0`},
@@ -2731,20 +2733,22 @@ func (s *Store) RequeueInterruptedJobs(ctx context.Context) ([]Job, error) {
 // 刷新 enqueued_at，使刚让出的任务与新建任务公平排队；available_at 负责冷却。
 // 用户取消（canceled）或已终态的任务不会被复活，此时返回 (nil, nil)。
 func (s *Store) RequeueJobAt(ctx context.Context, id int64, availableAt time.Time, message string) (*Job, error) {
-	return s.requeueJobAt(ctx, id, availableAt, message, 0)
+	return s.requeueJobAt(ctx, id, availableAt, message, 0, 0)
 }
 
 // RequeueJobAtWithDefer 与 RequeueJobAt 相同，并把本次等待时长累加到 deferred_seconds。
 // 只用于限流重排：累计值达到调用方上限后，任务应明确失败而不是无限推迟。
 func (s *Store) RequeueJobAtWithDefer(ctx context.Context, id int64, availableAt time.Time, message string, deferFor time.Duration) (*Job, error) {
-	return s.requeueJobAt(ctx, id, availableAt, message, int64(deferFor/time.Second))
+	return s.requeueJobAt(ctx, id, availableAt, message, int64(deferFor/time.Second), 0)
 }
 
-func (s *Store) requeueJobAt(ctx context.Context, id int64, availableAt time.Time, message string, deferSeconds int64) (*Job, error) {
+// RequeueJobForSQLiteBusy 在重排时原子累计锁冲突退避，不消耗账号限流预算。
+func (s *Store) RequeueJobForSQLiteBusy(ctx context.Context, id int64, availableAt time.Time, message string, wait time.Duration) (*Job, error) {
+	return s.requeueJobAt(ctx, id, availableAt, message, 0, int64(wait/time.Second))
+}
+
+func (s *Store) requeueJobAt(ctx context.Context, id int64, availableAt time.Time, message string, deferSeconds, busySeconds int64) (*Job, error) {
 	now := time.Now().UTC()
-	if deferSeconds < 0 {
-		deferSeconds = 0
-	}
 	var availableAtArg any
 	var availableNS int64
 	if !availableAt.IsZero() {
@@ -2763,9 +2767,10 @@ UPDATE jobs SET
 	enqueued_at = ?,
 	enqueue_ns = ?,
 	deferred_seconds = deferred_seconds + ?,
+	sqlite_busy_seconds = sqlite_busy_seconds + ?,
 	updated_at = ?
 WHERE id = ? AND status IN (`+activeJobStatusesSQL+`)
-RETURNING *`, JobPending, message, availableAtArg, availableNS, now, now.UnixNano(), deferSeconds, now, id)
+RETURNING *`, JobPending, message, availableAtArg, availableNS, now, now.UnixNano(), max(0, deferSeconds), max(0, busySeconds), now, id)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -4794,7 +4799,7 @@ RETURNING *`, JobKindFailedRetry, JobPending, AutomaticFailedRetryInput, now, no
 	// 新建手动任务前面（P0 的核心问题）。
 	if err := tx.GetContext(ctx, &reset, `
 UPDATE jobs SET status = ?, progress = 0, message = ?, error = '', available_at = NULL,
-	available_ns = 0, deferred_seconds = 0, enqueued_at = ?, enqueue_ns = ?, source = ?, updated_at = ?
+	available_ns = 0, deferred_seconds = 0, sqlite_busy_seconds = 0, enqueued_at = ?, enqueue_ns = ?, source = ?, updated_at = ?
 WHERE id = ? AND status NOT IN (`+activeJobStatusesSQL+`)
 RETURNING *`, JobPending, "排队中", now, now.UnixNano(), JobSourceAutoRetry, now, current.ID); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {

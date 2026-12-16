@@ -81,6 +81,8 @@ type Job struct {
 	AvailableAt *time.Time `json:"availableAt,omitempty" db:"available_at"`
 	AvailableNS int64      `json:"-" db:"available_ns"`
 	Source      JobSource  `json:"source" db:"source"`
+	// SQLiteBusySeconds 只累计数据库锁冲突的退避时间，与账号限流分别计时。
+	SQLiteBusySeconds int64 `json:"-" db:"sqlite_busy_seconds"`
 	// DeferredSeconds 是任务因限流被重新排队所累计的推迟时长。超过上限后任务不再
 	// 无限等待，而是明确失败并写明原因。
 	DeferredSeconds int64       `json:"-" db:"deferred_seconds"`

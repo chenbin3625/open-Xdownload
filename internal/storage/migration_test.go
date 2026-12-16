@@ -879,6 +879,8 @@ func init() {
 			"media_dedup_groups(created_at,error,file_count,freed_bytes,hash,id,job_id,keep_path,kind,reclaimable_bytes,size,status);"+
 			"media_dedup_scans(candidates,duplicate_files,error,files,finished_at,freed_bytes,groups,job_id,phase,reclaimable_bytes,roots,started_at,status);"+
 			"media_file_hashes(checked_at,hash,mod_ns,path,size);", 1)
+	schemaColumnsForVersion[17] = strings.Replace(schemaColumnsForVersion[16],
+		"progress,source,status,title,updated_at)", "progress,source,sqlite_busy_seconds,status,title,updated_at)", 1)
 }
 
 func TestSchemaVersionMatchesTableColumns(t *testing.T) {
