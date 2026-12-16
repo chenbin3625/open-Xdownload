@@ -1,5 +1,5 @@
 /* =========================================================
-   设置页：清晰的分区与紧凑表单
+   设置页：分组卡片、清晰层级与紧凑表单
    ========================================================= */
 
 .settings-page,
@@ -12,65 +12,182 @@
   min-width: 0;
 }
 
+/* ---------------- 顶部保存栏 ---------------- */
+
 .settings-form > .page-heading {
   position: sticky;
   z-index: var(--z-sticky);
   top: 0;
   margin-bottom: 0;
-  padding-block: 10px 14px;
+  padding: 12px 0 14px;
   border-bottom: 1px solid var(--line);
   /* 粘性标题必须有实底，否则滚动时下方内容会透出。 */
   background: var(--canvas);
+  transition: border-color 0.15s ease;
+}
+
+/* 有未保存修改时，用底边色提示当前草稿状态。 */
+.settings-form > .page-heading.is-dirty {
+  border-bottom-color: var(--semi-color-warning);
+}
+
+.settings-form .page-title {
+  letter-spacing: -0.01em;
 }
 
 .settings-form .page-actions {
-  gap: 6px;
+  gap: 8px;
 }
+
+.settings-form .page-actions .semi-tag {
+  flex-shrink: 0;
+}
+
+/* ---------------- 分组导航 ---------------- */
 
 .settings-jump-nav {
   display: flex;
-  flex-wrap: wrap;
   align-items: center;
-  gap: 6px;
-  padding: 12px 0 4px;
+  gap: 4px;
+  margin-top: 16px;
+  padding: 4px;
+  border: 1px solid var(--line);
+  border-radius: var(--semi-border-radius-large);
+  background: var(--surface-muted);
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  scrollbar-width: thin;
 }
 
 .settings-jump-link {
   display: inline-flex;
+  flex: none;
   align-items: center;
   gap: 6px;
-  padding: 4px 10px;
-  border: 1px solid var(--line);
+  padding: 6px 12px;
+  border: 1px solid transparent;
   border-radius: var(--semi-border-radius-full);
-  background: var(--surface);
+  background: transparent;
   color: var(--fg-body);
   font-size: 12px;
   font-weight: 500;
   line-height: 18px;
+  white-space: nowrap;
   text-decoration: none;
   cursor: pointer;
-  transition: border-color 0.15s ease, background-color 0.15s ease, color 0.15s ease;
+  transition:
+    border-color 0.15s ease,
+    background-color 0.15s ease,
+    color 0.15s ease,
+    box-shadow 0.15s ease;
+}
+
+.settings-jump-link svg {
+  flex-shrink: 0;
+  color: var(--fg-muted);
+  transition: color 0.15s ease;
 }
 
 .settings-jump-link:hover {
-  border-color: var(--semi-color-primary);
+  border-color: var(--line);
+  background: var(--surface);
+  color: var(--fg);
+  box-shadow: 0 1px 2px var(--semi-color-shadow, rgba(0, 0, 0, 0.04));
+}
+
+.settings-jump-link:hover svg {
+  color: var(--semi-color-primary);
+}
+
+.settings-jump-link:active {
+  border-color: var(--semi-color-primary-light-active, var(--semi-color-primary));
   background: var(--semi-color-primary-light-default);
   color: var(--semi-color-primary);
 }
 
-.semi-settings-section {
-  padding: 20px 0;
-  scroll-margin-top: 72px;
+/* ---------------- 通用与账号安全快捷栏 ---------------- */
+
+.settings-general-bar {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.5fr);
+  align-items: center;
+  gap: 12px 28px;
+  margin-top: 16px;
+  padding: 16px 20px;
+  border: 1px solid var(--line);
+  border-radius: var(--semi-border-radius-large);
+  background: var(--surface);
+  box-shadow: 0 1px 2px var(--semi-color-shadow, rgba(0, 0, 0, 0.04));
 }
 
-.settings-page .semi-settings-section {
-  padding: 24px 0;
+.settings-general-bar > * {
+  min-width: 0;
+}
+
+.settings-general-bar .semi-settings-section,
+.settings-general-bar .settings-account-shortcut {
+  padding: 0;
+  border: 0;
+}
+
+.settings-general-bar .settings-account-shortcut {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px 16px;
+  padding-left: 28px;
+  border-left: 1px solid var(--line);
+  background: transparent;
+  box-shadow: none;
+}
+
+.settings-general-bar .settings-account-shortcut .settings-section-title {
+  margin: 0;
+  gap: 8px;
+  font-size: 14px;
+  line-height: 20px;
+}
+
+.settings-general-bar .settings-section-title > svg {
+  width: 14px;
+  height: 14px;
+  padding: 4px;
+  border-radius: 6px;
+}
+
+.settings-general-bar .settings-account-shortcut > div {
+  justify-content: flex-end;
+}
+
+/* ---------------- 设置分区卡片 ---------------- */
+
+.semi-settings-section {
+  padding: 20px 0;
+  scroll-margin-top: 84px;
+}
+
+.settings-flat > .semi-settings-section {
+  margin-top: 16px;
+  padding: 24px;
+  border: 1px solid var(--line);
+  border-radius: var(--semi-border-radius-large);
+  background: var(--surface);
+  box-shadow: 0 1px 2px var(--semi-color-shadow, rgba(0, 0, 0, 0.04));
+  scroll-margin-top: 84px;
+  transition: border-color 0.2s ease, box-shadow 0.2s ease;
+}
+
+/* 点击分组导航跳转后，用主色描边标出当前所在分区。 */
+.settings-flat > .semi-settings-section:target {
+  border-color: var(--semi-color-primary-light-active, var(--semi-color-primary));
+  box-shadow: 0 0 0 3px var(--semi-color-primary-light-default);
 }
 
 .settings-section-title {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 10px;
   margin: 0 0 16px;
   color: var(--fg);
   font-size: 16px;
@@ -78,12 +195,24 @@
   line-height: 24px;
 }
 
+/* 标题图标统一放进淡主色圆角底板，作为各分区的视觉锚点。 */
+.settings-section-title > svg {
+  box-sizing: content-box;
+  flex-shrink: 0;
+  width: 16px;
+  height: 16px;
+  padding: 5px;
+  border-radius: 8px;
+  background: var(--semi-color-primary-light-default);
+  color: var(--semi-color-primary);
+}
+
 .settings-section-heading {
   display: flex;
   align-items: center;
   justify-content: space-between;
   flex-wrap: wrap;
-  gap: 8px;
+  gap: 10px 12px;
 }
 
 .settings-section-heading .settings-section-title {
@@ -91,11 +220,213 @@
 }
 
 .settings-subsection-title {
-  margin: 0 0 8px;
+  margin: 0 0 10px;
   color: var(--fg);
   font-size: 14px;
   font-weight: 600;
   line-height: 20px;
+}
+
+.settings-section-description {
+  margin: 8px 0 16px;
+  max-width: 68em;
+  color: var(--fg-muted);
+  font-size: 13px;
+  line-height: 20px;
+}
+
+/* ---------------- 空状态 ---------------- */
+
+.settings-empty-state {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 28px 16px;
+  border: 1px dashed var(--line);
+  border-radius: var(--semi-border-radius-large);
+  background: var(--surface-muted);
+  color: var(--fg-muted);
+  font-size: 13px;
+  line-height: 20px;
+  text-align: center;
+}
+
+.settings-empty-state > svg {
+  width: 22px;
+  height: 22px;
+  color: var(--fg-subtle);
+}
+
+/* ---------------- 资源列表（代理 / 通知 / 令牌） ---------------- */
+
+.settings-list {
+  overflow: hidden;
+  border: 1px solid var(--line);
+  border-radius: var(--semi-border-radius-large);
+  background: var(--surface);
+}
+
+.settings-list-row {
+  padding: 14px 16px;
+  transition: background-color 0.15s ease;
+}
+
+.settings-list-row + .settings-list-row {
+  border-top: 1px solid var(--line);
+}
+
+.settings-list-row:hover,
+.settings-list-row:focus-within {
+  background: var(--surface-muted);
+}
+
+/* ---------------- 弹窗表单 ---------------- */
+
+.settings-modal-body {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.settings-modal-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 14px;
+}
+
+.settings-group-label {
+  margin: 0 0 8px;
+  color: var(--fg-muted);
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 16px;
+}
+
+.settings-field-hint {
+  margin: 6px 0 0;
+  color: var(--fg-muted);
+  font-size: 12px;
+  line-height: 16px;
+}
+
+.settings-field-error {
+  margin: 6px 0 0;
+  color: var(--semi-color-danger);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 16px;
+}
+
+.settings-form-error {
+  margin: 0;
+  padding: 8px 10px;
+  border: 1px solid var(--semi-color-danger-light-active, var(--semi-color-danger));
+  border-radius: var(--semi-border-radius-medium);
+  background: var(--semi-color-danger-light-default);
+  color: var(--semi-color-danger);
+  font-size: 13px;
+  line-height: 20px;
+  overflow-wrap: anywhere;
+}
+
+/* ---------------- 下载与归档开关 ---------------- */
+
+.settings-download-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 16px;
+  align-items: start;
+}
+
+.settings-filter-panel {
+  grid-column: 1 / -1;
+  min-width: 0;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--semi-border-radius-large);
+  background: var(--surface-muted);
+  transition: border-color 0.15s ease, background-color 0.15s ease;
+}
+
+.settings-filter-panel.is-open {
+  border-color: var(--semi-color-primary-light-active, var(--line-strong));
+  background: var(--surface);
+}
+
+.settings-filter-panel-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.settings-filter-panel-body {
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
+}
+
+.settings-toggle-list {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  margin: 0;
+}
+
+.settings-toggle-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 16px;
+  min-width: 0;
+  padding: 14px 16px;
+  border: 1px solid var(--line);
+  border-radius: var(--semi-border-radius-large);
+  background: var(--surface-muted);
+  transition: border-color 0.15s ease, background-color 0.15s ease;
+}
+
+.settings-toggle-row:hover {
+  border-color: var(--semi-color-primary-light-active, var(--line-strong));
+  background: var(--surface);
+}
+
+.settings-toggle-row > div:first-child {
+  min-width: 0;
+}
+
+.settings-toggle-row .semi-switch {
+  flex-shrink: 0;
+  margin-top: 1px;
+}
+
+.settings-toggle-title {
+  display: block;
+  color: var(--fg);
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 20px;
+}
+
+.settings-toggle-description {
+  margin: 4px 0 0;
+  color: var(--fg-muted);
+  font-size: 13px;
+  line-height: 20px;
+}
+
+.settings-download-grid .settings-toggle-list {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+  margin: 0;
+}
+
+.settings-download-grid .settings-toggle-row {
+  height: 100%;
 }
 
 /* ---------------- 存储设置 ---------------- */
@@ -103,7 +434,8 @@
 .storage-settings {
   display: grid;
   grid-template-columns: minmax(0, 1fr) minmax(0, 1.5fr);
-  gap: 16px 24px;
+  gap: 16px 20px;
+  align-items: start;
 }
 
 .storage-settings > .settings-section-heading,
@@ -112,6 +444,28 @@
 .storage-migration-row {
   grid-column: 1 / -1;
   min-width: 0;
+}
+
+.storage-location,
+.storage-default-rules {
+  min-width: 0;
+  padding: 16px;
+  border: 1px solid var(--line);
+  border-radius: var(--semi-border-radius-large);
+  background: var(--surface-muted);
+}
+
+.storage-panel-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  margin-bottom: 12px;
+}
+
+.storage-panel-header .settings-subsection-title {
+  margin-bottom: 0;
 }
 
 .storage-policy-options {
@@ -130,11 +484,6 @@
   grid-template-columns: minmax(100px, 0.6fr) minmax(0, 1fr);
 }
 
-.storage-location,
-.storage-default-rules {
-  min-width: 0;
-}
-
 .storage-location .semi-input-wrapper {
   flex: 1;
 }
@@ -146,6 +495,16 @@
   font-weight: 400;
 }
 
+.storage-media-rules {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.storage-media-rules > .settings-subsection-title {
+  margin-bottom: 0;
+}
+
 .storage-media-row {
   display: grid;
   grid-template-columns:
@@ -153,15 +512,22 @@
     minmax(0, 1.2fr) 144px;
   gap: 12px;
   align-items: start;
-  padding: 16px 0;
+  min-width: 0;
+  padding: 16px;
+  border: 1px solid var(--line);
+  border-radius: var(--semi-border-radius-large);
+  background: var(--surface);
+  transition: border-color 0.15s ease;
 }
 
-.storage-media-row + .storage-media-row {
-  border-top: 1px solid var(--line);
+.storage-media-row:hover {
+  border-color: var(--semi-color-primary-light-active, var(--line-strong));
 }
 
 .storage-media-name {
   padding-top: 6px;
+  color: var(--fg);
+  font-weight: 600;
   overflow-wrap: anywhere;
 }
 
@@ -171,6 +537,8 @@
   align-items: center;
   gap: 6px;
   flex-wrap: wrap;
+  color: var(--fg-muted);
+  font-size: 12px;
 }
 
 .storage-media-field .semi-form-field-label,
@@ -182,6 +550,8 @@
 }
 
 .storage-target-path {
+  color: var(--fg-muted);
+  font-size: 12px;
   overflow-wrap: anywhere;
 }
 
@@ -213,6 +583,9 @@
   align-items: center;
   gap: 6px;
   margin-top: 8px;
+  color: var(--fg-body);
+  font-size: 13px;
+  line-height: 20px;
 }
 
 .storage-folder-toggle .semi-switch {
@@ -234,6 +607,9 @@
   max-width: 100%;
   gap: 2px;
   padding: 2px 4px;
+  border: 1px solid var(--line);
+  border-radius: var(--semi-border-radius-small);
+  background: var(--surface-muted);
 }
 
 .storage-filename-parts {
@@ -248,42 +624,6 @@
   flex-basis: 100%;
 }
 
-/* 概览数字与任务统计卡同一套层级：标签 12/16 弱化，数值 20/28 加重。 */
-.account-overview {
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  margin: 0 0 20px;
-  padding: 4px 0;
-}
-
-.account-overview > div {
-  min-width: 0;
-  padding-inline: 16px;
-}
-
-.account-overview > div + div {
-  border-left: 1px solid var(--line);
-}
-
-.account-overview > div:first-child {
-  padding-left: 0;
-}
-
-.account-overview dt {
-  color: var(--fg-muted);
-  font-size: 12px;
-  line-height: 16px;
-}
-
-.account-overview dd {
-  margin: 4px 0 0;
-  color: var(--fg);
-  font-size: 20px;
-  font-weight: 600;
-  font-variant-numeric: tabular-nums;
-  line-height: 28px;
-}
-
 .storage-filename-part > span:first-child {
   flex: 1;
   min-width: 0;
@@ -296,6 +636,9 @@
 
 .storage-filename-limit {
   margin-top: 8px;
+  color: var(--fg-muted);
+  font-size: 12px;
+  line-height: 16px;
 }
 
 .storage-migration-row {
@@ -304,11 +647,18 @@
   justify-content: space-between;
   flex-wrap: wrap;
   gap: 12px;
-  padding-top: 12px;
+  padding: 14px 16px;
+  border: 1px solid var(--line);
+  border-radius: var(--semi-border-radius-large);
+  background: var(--surface-muted);
 }
 
 .storage-migration-row .settings-subsection-title {
   margin-bottom: 4px;
+}
+
+.storage-migration-row p {
+  margin: 0;
 }
 
 .storage-path-preview {
@@ -331,38 +681,63 @@
   padding: 4px;
 }
 
-/* ---------------- 开关列表 ---------------- */
-
-.settings-toggle-list {
-  margin-top: 8px;
-}
-
-.settings-toggle-row {
+/* 收起态只是「继承自默认策略」的说明：弱化颜色，用分隔点代替大间距，避免和可编辑项抢视线。 */
+.storage-inherited-summary {
+  grid-column: 3 / -2;
   display: flex;
-  justify-content: space-between;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 16px;
-  padding: 12px 0;
+  min-height: 32px;
+  gap: 4px 0;
+  color: var(--fg-muted);
+  font-size: 13px;
+  line-height: 20px;
+  overflow-wrap: anywhere;
 }
 
-.settings-toggle-row > div:first-child {
+.storage-inherited-summary > span + span::before {
+  content: "·";
+  margin: 0 8px;
+  color: var(--line-strong, var(--fg-muted));
+}
+
+/* ---------------- 账号概览统计 ---------------- */
+
+.account-overview {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+  margin: 0 0 16px;
+  padding: 0;
+}
+
+.account-overview > div {
   min-width: 0;
+  padding: 12px 16px;
+  border: 1px solid var(--line);
+  border-radius: var(--semi-border-radius-large);
+  background: var(--surface-muted);
 }
 
-.settings-toggle-row .semi-switch {
-  flex-shrink: 0;
+.account-overview dt {
+  color: var(--fg-muted);
+  font-size: 12px;
+  line-height: 16px;
 }
 
-.settings-toggle-row + .settings-toggle-row {
-  border-top: 1px solid var(--line);
+.account-overview dd {
+  margin: 4px 0 0;
+  color: var(--fg);
+  font-size: 20px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  line-height: 28px;
 }
 
 /* ---------------- X 账号池 ---------------- */
 
-.settings-section-description {
-  margin: 8px 0 16px;
-  color: var(--fg-muted);
-  line-height: 20px;
+.x-accounts-heading {
+  gap: 8px 12px;
 }
 
 .x-accounts-title {
@@ -378,6 +753,10 @@
 
 .x-accounts-table .semi-table {
   min-width: 100%;
+}
+
+.x-accounts-table .semi-table-tbody > .semi-table-row:hover > .semi-table-row-cell {
+  background: var(--surface-muted);
 }
 
 /* 多行单元格顶部对齐。选择器与 Semi 的单元格规则同链，否则优先级不够。 */
@@ -481,11 +860,15 @@
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 10px;
+  gap: 12px;
 }
 
 .x-accounts-empty p {
   margin: 0;
+  max-width: 30em;
+  color: var(--fg-muted);
+  font-size: 13px;
+  line-height: 20px;
 }
 
 .x-account-import {
@@ -499,7 +882,10 @@
   flex-direction: column;
   gap: 4px;
   margin: 0;
-  padding: 10px 12px;
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--semi-border-radius-medium);
+  background: var(--surface-muted);
   list-style: none;
 }
 
@@ -511,6 +897,7 @@
 }
 
 .x-account-import-formats code {
+  color: var(--fg-muted);
   overflow-wrap: anywhere;
 }
 
@@ -536,8 +923,19 @@
   overflow-wrap: anywhere;
 }
 
-.settings-form [hidden] {
-  display: none !important;
+/* ---------------- 账号安全 ---------------- */
+
+.settings-account-name {
+  min-width: 0;
+  max-width: 100%;
+  margin: 0;
+  padding: 2px 10px;
+  border-radius: var(--semi-border-radius-full);
+  background: var(--surface-muted);
+  color: var(--fg-muted);
+  font-size: 12px;
+  line-height: 20px;
+  overflow-wrap: anywhere;
 }
 
 .settings-account-shortcut {
@@ -558,32 +956,166 @@
   min-width: 0;
 }
 
-/* 收起态只是「继承自默认策略」的说明：弱化颜色，用分隔点代替大间距，避免和可编辑项抢视线。 */
-.storage-inherited-summary {
-  grid-column: 3 / -2;
+/* ---------------- API 与扩展 ---------------- */
+
+.settings-integration-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px 16px;
+  border: 1px solid var(--line);
+  border-radius: var(--semi-border-radius-large);
+  background: var(--surface-muted);
+  font-size: 12px;
+  line-height: 18px;
+}
+
+.settings-integration-head {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  min-height: 32px;
-  gap: 4px 0;
-  color: var(--fg-muted);
-  font-size: 13px;
+  justify-content: space-between;
+  gap: 8px 12px;
+}
+
+.settings-integration-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--fg);
+  font-size: 14px;
+  font-weight: 600;
   line-height: 20px;
-  overflow-wrap: anywhere;
 }
 
-.storage-inherited-summary > span + span::before {
-  content: "·";
-  margin: 0 8px;
-  color: var(--line-strong, var(--fg-muted));
+/* ---------------- 统计与维护 ---------------- */
+
+.settings-stat-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
 }
 
-/* ---- Flat (non-tabbed) layout ---- */
+.settings-stat-card {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 4px;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: var(--semi-border-radius-large);
+  background: var(--surface-muted);
+}
 
-.settings-flat .semi-settings-section {
-  padding: 24px 0;
+.settings-stat-label {
+  color: var(--fg-muted);
+  font-size: 12px;
+  line-height: 16px;
+}
+
+.settings-stat-value {
+  color: var(--fg);
+  font-size: 20px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  line-height: 28px;
+}
+
+.settings-stat-sub {
+  color: var(--fg-subtle);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  line-height: 16px;
+}
+
+.settings-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 14px 16px;
+  border: 1px solid var(--line);
+  border-radius: var(--semi-border-radius-large);
+  background: var(--surface-muted);
+  font-size: 12px;
+  line-height: 18px;
+}
+
+.settings-panel-title {
+  color: var(--fg);
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 20px;
+}
+
+.settings-kind-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.settings-kind-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+  padding: 8px 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--semi-border-radius-medium);
+  background: var(--surface-muted);
+  font-size: 12px;
+  line-height: 18px;
+}
+
+.settings-top-users {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.settings-scan-result {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 16px;
+  border: 1px solid var(--line);
+  border-radius: var(--semi-border-radius-large);
+  background: var(--surface-muted);
+  font-size: 12px;
+  line-height: 18px;
+}
+
+.settings-scan-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.settings-scan-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--semi-border-radius-medium);
+  background: var(--surface);
+}
+
+.settings-scan-card p {
+  margin: 0;
+  color: var(--fg-muted);
+}
+
+.settings-maintenance-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding-top: 16px;
   border-top: 1px solid var(--line);
 }
+
+/* ---------------- 杂项 ---------------- */
 
 .settings-flat .settings-section-title {
   margin-bottom: 16px;
@@ -593,77 +1125,18 @@
   margin-bottom: 0;
 }
 
-.settings-download-grid {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
-  gap: 20px;
-  align-items: start;
+.settings-form [hidden] {
+  display: none !important;
 }
 
-.settings-filter-panel {
-  grid-column: 1 / -1;
-  min-width: 0;
-}
+@media (min-width: 640px) {
+  .settings-modal-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
 
-.settings-download-grid .settings-toggle-list {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 0 28px;
-  margin: 0;
-}
-
-.settings-flat .settings-toggle-row {
-  min-width: 0;
-  height: 100%;
-  min-height: 68px;
-  align-items: flex-start;
-  padding: 12px 0;
-}
-
-.settings-flat .settings-toggle-row .semi-switch {
-  margin-top: 2px;
-}
-
-.settings-download-grid .settings-toggle-row:nth-child(-n + 2) {
-  padding-top: 0;
-  border-top: 0;
-}
-
-.settings-flat .storage-settings {
-  gap: 12px 20px;
-}
-
-.settings-general-bar {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(0, 1.5fr);
-  align-items: center;
-  gap: 12px 32px;
-  padding: 16px 0 20px;
-}
-
-.settings-general-bar > * {
-  min-width: 0;
-}
-
-.settings-general-bar .semi-settings-section,
-.settings-general-bar .settings-account-shortcut {
-  padding: 0;
-  border: 0;
-}
-
-.settings-general-bar .settings-account-shortcut .settings-section-title {
-  margin: 0;
-  font-size: 14px;
-  line-height: 20px;
-}
-
-.settings-general-bar .settings-account-shortcut > div {
-  justify-content: flex-end;
-}
-
-.settings-general-bar .settings-account-shortcut {
-  padding-left: 32px;
-  border-left: 1px solid var(--line);
+  .settings-modal-grid.cols-3 {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
 }
 
 @media (min-width: 1280px) {
@@ -685,7 +1158,7 @@
 
   .storage-media-row {
     grid-template-columns: repeat(3, minmax(0, 1fr));
-    padding: 12px 0;
+    padding: 14px;
   }
 
   .storage-media-name {
@@ -707,30 +1180,49 @@
 }
 
 @media (max-width: 767.98px) {
+  .settings-jump-nav {
+    flex-wrap: nowrap;
+    scrollbar-width: none;
+  }
+
+  .settings-jump-nav::-webkit-scrollbar {
+    display: none;
+  }
+
+  .settings-jump-link {
+    padding: 6px 10px;
+  }
+
   .settings-general-bar {
     grid-template-columns: minmax(0, 1fr);
-    gap: 16px;
+    gap: 14px;
+    padding: 14px 16px;
   }
 
   .settings-general-bar .settings-account-shortcut {
-    padding-block: 0;
+    padding: 14px 0 0;
     padding-left: 0;
+    border-top: 1px solid var(--line);
     border-left: 0;
   }
 
-  .settings-page .semi-settings-section {
-    padding-block: 20px;
+  .settings-flat > .semi-settings-section {
+    padding: 18px 16px;
+    scroll-margin-top: 76px;
+  }
+
+  .settings-scan-grid {
+    grid-template-columns: minmax(0, 1fr);
   }
 }
 
 @media (max-width: 639.98px) {
-  .settings-download-grid .settings-toggle-list {
-    grid-template-columns: minmax(0, 1fr);
+  .settings-form > .page-heading {
+    padding-block: 8px 10px;
   }
 
-  .settings-download-grid .settings-toggle-row:nth-child(2) {
-    padding-top: 12px;
-    border-top: 1px solid var(--line);
+  .settings-download-grid .settings-toggle-list {
+    grid-template-columns: minmax(0, 1fr);
   }
 
   .storage-policy-options,
@@ -741,6 +1233,7 @@
   .storage-media-row {
     grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 8px 12px;
+    padding: 14px;
   }
 
   .storage-media-name {
@@ -751,26 +1244,87 @@
     grid-column: 1 / -1;
   }
 
-  .settings-page .settings-form {
-    gap: 0;
-  }
-
   .account-overview {
     grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 12px 16px;
+    gap: 10px;
   }
 
   .account-overview > div {
-    padding-inline: 0;
+    padding: 10px 12px;
     overflow-wrap: anywhere;
   }
 
-  .account-overview > div + div {
-    border-left: 0;
+  .settings-stat-grid,
+  .settings-kind-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 
-  .account-overview > div:nth-child(even) {
-    padding-left: 16px;
-    border-left: 1px solid var(--line);
+  .settings-stat-card {
+    padding: 10px 12px;
   }
+}
+
+/* ---------------- 表单内联补充 ---------------- */
+
+.settings-inline-switches {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px 24px;
+  padding-top: 2px;
+}
+
+.settings-inline-switches.justify-between {
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.settings-inline-switch {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--fg-body);
+  font-size: 13px;
+  line-height: 20px;
+}
+
+.settings-inline-switch-label {
+  color: var(--fg-body);
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 20px;
+}
+
+.settings-modal-intro {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.settings-modal-intro-text {
+  min-width: 0;
+  color: var(--fg-muted);
+  font-size: 12px;
+  line-height: 18px;
+}
+
+.settings-integration-desc {
+  margin: 0;
+  color: var(--fg-muted);
+  font-size: 13px;
+  line-height: 20px;
+}
+
+.settings-integration-code {
+  color: var(--fg-subtle);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 11px;
+  line-height: 16px;
+  overflow-wrap: anywhere;
+}
+
+.settings-panel-title.settings-section-title {
+  margin: 0;
+  font-size: 14px;
 }

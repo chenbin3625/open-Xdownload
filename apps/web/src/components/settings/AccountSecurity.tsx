@@ -52,7 +52,7 @@ export function AccountSecurity({ compact = false }: { compact?: boolean }) {
     <section className={`semi-settings-section${compact ? " settings-account-shortcut" : ""}`}>
       <h2 className="settings-section-title"><KeyRound size={16} />{t("账号安全")}</h2>
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <p className="min-w-0 break-all text-sm text-fg-muted">{username}</p>
+        <p className="settings-account-name">{username}</p>
         <div className="flex flex-wrap gap-2">
           <Button type="tertiary" icon={<KeyRound className="size-4" />} disabled={logoutPending} onClick={() => { setError(""); setOpen(true); }}>{t("修改密码")}</Button>
           <Button type="tertiary" icon={<LogOut className="size-4" />} loading={logoutPending} disabled={logoutPending || pending} aria-busy={logoutPending} onClick={async () => {
@@ -68,7 +68,7 @@ export function AccountSecurity({ compact = false }: { compact?: boolean }) {
           }}>{t("退出登录")}</Button>
         </div>
       </div>
-      {logoutError && <p role="alert" className="text-sm text-danger-strong">{logoutError}</p>}
+      {logoutError && <p role="alert" className="settings-form-error">{logoutError}</p>}
       <Modal open={open} onClose={close} title={t("修改密码")} description={t("修改成功后需重新登录。")} footer={<>
         <Button type="tertiary" onClick={close} disabled={pending}>{t("取消")}</Button>
         <Button htmlType="submit" form={formId} theme="solid" icon={<KeyRound className="size-4" />} loading={pending} disabled={pending} aria-busy={pending}>{t("修改密码")}</Button>
@@ -84,7 +84,7 @@ export function AccountSecurity({ compact = false }: { compact?: boolean }) {
           <Field label={t("确认新密码")}>
             <Input type="password" autoComplete="new-password" value={confirmation} onChange={(e) => setConfirmation(e.target.value)} minLength={8} required disabled={pending} />
           </Field>
-          {error && <p role="alert" className="break-words text-sm text-danger-strong sm:col-span-2">{error}</p>}
+          {error && <p role="alert" className="settings-form-error sm:col-span-2">{error}</p>}
         </form>
       </Modal>
     </section>

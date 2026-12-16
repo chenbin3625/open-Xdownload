@@ -781,7 +781,7 @@ export function XAccountsSettings() {
           </>
         }
       >
-        <div className="x-account-import">
+        <div className="x-account-import settings-modal-body">
           <p className="text-sm text-fg-body">
             {t("需要登录 x.com 后从浏览器复制 Cookie。支持以下 4 种格式：")}
           </p>
@@ -864,7 +864,7 @@ export function XAccountsSettings() {
           </>
         }
       >
-        <div className="grid gap-4">
+        <div className="settings-modal-body">
           <Field label={t("User-Agent（留空使用全局默认）")}>
             <Input
               value={editUserAgent}

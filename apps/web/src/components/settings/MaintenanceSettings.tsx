@@ -169,31 +169,31 @@ export function MaintenanceSettings() {
 
       {stats && (
         <div className="space-y-4">
-          <div className="grid grid-cols-2 gap-3 sm:grid-cols-4 text-xs">
-            <div className="rounded-card border border-line bg-surface-muted/40 p-3 space-y-1">
-              <div className="text-fg-muted">{t("归档推文")}</div>
-              <div className="text-lg font-semibold text-fg tabular-nums">{stats.totalTweets.toLocaleString()}</div>
+          <div className="settings-stat-grid">
+            <div className="settings-stat-card">
+              <div className="settings-stat-label">{t("归档推文")}</div>
+              <div className="settings-stat-value">{stats.totalTweets.toLocaleString()}</div>
             </div>
-            <div className="rounded-card border border-line bg-surface-muted/40 p-3 space-y-1">
-              <div className="text-fg-muted">{t("媒体文件")}</div>
-              <div className="text-lg font-semibold text-fg tabular-nums">{stats.totalDownloads.toLocaleString()}</div>
-              <div className="text-fg-subtle tabular-nums">{formatBytes(stats.totalBytes)}</div>
+            <div className="settings-stat-card">
+              <div className="settings-stat-label">{t("媒体文件")}</div>
+              <div className="settings-stat-value">{stats.totalDownloads.toLocaleString()}</div>
+              <div className="settings-stat-sub">{formatBytes(stats.totalBytes)}</div>
             </div>
-            <div className="rounded-card border border-line bg-surface-muted/40 p-3 space-y-1">
-              <div className="text-fg-muted">{t("数据库大小")}</div>
-              <div className="text-lg font-semibold text-fg tabular-nums">{formatBytes(stats.databaseBytes)}</div>
+            <div className="settings-stat-card">
+              <div className="settings-stat-label">{t("数据库大小")}</div>
+              <div className="settings-stat-value">{formatBytes(stats.databaseBytes)}</div>
             </div>
-            <div className="rounded-card border border-line bg-surface-muted/40 p-3 space-y-1">
-              <div className="text-fg-muted">{t("重复文件组")}</div>
-              <div className="text-lg font-semibold text-fg tabular-nums">{stats.duplicateGroups}</div>
-              <div className="text-fg-subtle tabular-nums">{t("可省")} {formatBytes(stats.duplicateBytes)}</div>
+            <div className="settings-stat-card">
+              <div className="settings-stat-label">{t("重复文件组")}</div>
+              <div className="settings-stat-value">{stats.duplicateGroups}</div>
+              <div className="settings-stat-sub">{t("可省")} {formatBytes(stats.duplicateBytes)}</div>
             </div>
           </div>
 
           {stats.diskAvailable && stats.diskTotalBytes > 0 && (
-            <div className="rounded-card border border-line p-3 space-y-1.5 text-xs">
+            <div className="settings-panel">
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="font-semibold text-fg">{t("下载盘空间")} ({stats.downloadDir})</span>
+                <span className="settings-panel-title">{t("下载盘空间")} ({stats.downloadDir})</span>
                 <span className="text-fg-muted tabular-nums">
                   {t("可用")} {formatBytes(stats.diskFreeBytes)} / {formatBytes(stats.diskTotalBytes)} ({diskUsedPct}%)
                 </span>
@@ -203,12 +203,12 @@ export function MaintenanceSettings() {
           )}
 
           {stats.byKind && (
-            <div className="grid grid-cols-2 gap-2 sm:grid-cols-4 text-xs">
+            <div className="settings-kind-grid">
               {(["images", "videos", "gifs", "other"] as const).map((key) => {
                 const item = stats.byKind[key] ?? { count: 0, bytes: 0 };
                 const label = key === "images" ? t("图片") : key === "videos" ? t("视频") : key === "gifs" ? "GIF" : t("其他");
                 return (
-                  <div key={key} className="rounded-card border border-line px-3 py-2 flex items-center justify-between">
+                  <div key={key} className="settings-kind-item">
                     <span className="text-fg-muted">{label}</span>
                     <span className="font-mono text-fg tabular-nums">{item.count} · {formatBytes(item.bytes)}</span>
                   </div>
@@ -218,9 +218,9 @@ export function MaintenanceSettings() {
           )}
 
           {stats.topUsers && stats.topUsers.length > 0 && (
-            <div className="rounded-card border border-line p-3 space-y-2 text-xs">
-              <div className="font-semibold text-fg">{t("空间占用 Top 账号")}</div>
-              <div className="space-y-1.5">
+            <div className="settings-panel">
+              <div className="settings-panel-title">{t("空间占用 Top 账号")}</div>
+              <div className="settings-top-users">
                 {stats.topUsers.slice(0, 5).map((u) => (
                   <div key={u.screenName} className="flex items-center justify-between gap-2">
                     <span className="truncate text-fg">@{u.screenName} {u.displayName ? `(${u.displayName})` : ""}</span>
@@ -236,15 +236,15 @@ export function MaintenanceSettings() {
       )}
 
       {scanResult && (
-        <div className="rounded-card border border-line bg-surface-muted/40 p-3.5 space-y-3 text-xs">
+        <div className="settings-scan-result">
           <div className="flex flex-wrap items-center gap-2 font-semibold text-fg">
             <Sparkles size={15} className="text-brand-500" />
             <span>{t("扫描结果")}</span>
           </div>
-          <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
-            <div className="rounded border border-line bg-surface p-2.5 space-y-2">
+          <div className="settings-scan-grid">
+            <div className="settings-scan-card">
               <div className="font-semibold text-fg">{t("断链记录")}: {scanResult.brokenCount}</div>
-              <p className="text-fg-subtle">{t("数据库有索引但磁盘文件已缺失")}</p>
+              <p>{t("数据库有索引但磁盘文件已缺失")}</p>
               <Button
                 size="small"
                 type="tertiary"
@@ -254,9 +254,9 @@ export function MaintenanceSettings() {
                 {t("清理断链记录")}
               </Button>
             </div>
-            <div className="rounded border border-line bg-surface p-2.5 space-y-2">
+            <div className="settings-scan-card">
               <div className="font-semibold text-fg">{t("孤儿文件")}: {scanResult.orphanCount}</div>
-              <p className="text-fg-subtle">{t("磁盘存在但未登记入库的媒体文件")}</p>
+              <p>{t("磁盘存在但未登记入库的媒体文件")}</p>
               <div className="flex flex-wrap gap-1.5">
                 <Button
                   size="small"
@@ -283,11 +283,11 @@ export function MaintenanceSettings() {
                 </Popconfirm>
               </div>
             </div>
-            <div className="rounded border border-line bg-surface p-2.5 space-y-2">
+            <div className="settings-scan-card">
               <div className="font-semibold text-fg">
                 {t("重复文件组")}: {scanResult.duplicateCount} ({formatBytes(scanResult.reclaimableBytes)})
               </div>
-              <p className="text-fg-subtle">{t("相同 SHA-256 哈希文件可用硬链接合并节省空间")}</p>
+              <p>{t("相同 SHA-256 哈希文件可用硬链接合并节省空间")}</p>
               <Popconfirm
                 title={t("硬链接去重")}
                 description={t("将重复文件内容合并为同一 inode 硬链接，保留所有文件路径不受影响。")}
@@ -308,7 +308,7 @@ export function MaintenanceSettings() {
       )}
 
       {/* 备份与配置迁移 */}
-      <div className="flex flex-wrap items-center gap-2 pt-1">
+      <div className="settings-maintenance-actions">
         <a
           href="/api/maintenance/backup"
           download
