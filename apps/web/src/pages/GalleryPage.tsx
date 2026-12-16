@@ -611,7 +611,7 @@ export function GalleryPage({ filter: controlledFilter, onFilterChange }: Galler
     filter.kind === "all" &&
     filter.user === "all" &&
     debouncedSearch === "" &&
-    filter.sort === "date_desc" &&
+    filter.sort === "published_desc" &&
     filter.from === "" &&
     filter.to === "" &&
     debouncedMinBytes === "" &&
@@ -1053,6 +1053,8 @@ export function GalleryPage({ filter: controlledFilter, onFilterChange }: Galler
             onChange={value => updateFilter({ sort: value as GallerySort, page: 1 })}
             className="toolbar-select gallery-sort"
             optionList={[
+              { value: "published_desc", label: t("最新发布优先") },
+              { value: "published_asc", label: t("最早发布优先") },
               { value: "date_desc", label: t("最新归档优先") },
               { value: "date_asc", label: t("最早归档优先") },
               { value: "size_desc", label: t("体积从大到小") },

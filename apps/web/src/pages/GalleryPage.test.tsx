@@ -172,7 +172,7 @@ it("把搜索词交给服务端分页接口，而不是本地过滤", async () =
 
   await waitFor(() => {
     const searched = fetchMock.mock.calls.some(
-      ([input]) => requestParams(input).get("search") === "retweet",
+      ([input]) => requestParams(input).get("search") === "retweet" && requestParams(input).get("sort") === "published_desc",
     );
     expect(searched).toBe(true);
   });

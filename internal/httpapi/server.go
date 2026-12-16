@@ -1386,7 +1386,7 @@ func (s *Server) listDownloads(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	order := q.Get("sort")
 	switch order {
-	case "", "date_desc", "date_asc", "size_desc", "size_asc":
+	case "", "published_desc", "published_asc", "date_desc", "date_asc", "size_desc", "size_asc":
 	default:
 		writeError(w, http.StatusBadRequest, storage.ErrValidation("无效的排序方式"))
 		return

@@ -187,7 +187,7 @@ func (s *Store) ListLibraryDownloadsPage(ctx context.Context, opts LibraryPageOp
 	}
 	order := opts.Sort
 	if order == "" {
-		order = "date_desc"
+		order = "published_desc"
 	}
 	filter := normalizeLibraryFilter(opts.Filter)
 	snap, err := s.librarySnapshot(ctx)
@@ -514,7 +514,7 @@ func (s *Store) listLibraryDownloadsPageSQL(ctx context.Context, snap *librarySn
 			if err := rows.Scan(
 				&item.ID, &item.JobID, &item.TweetID, &item.MediaURL, &item.PreviewURL,
 				&item.FilePath, &item.Bytes, &item.CreatedAt, &item.MediaKey,
-				&item.ContentHash, &item.Starred, &item.UserScreenName, &item.UserName,
+				&item.ContentHash, &item.Starred, &item.UserScreenName, &item.UserName, &item.PublishedAt,
 			); err != nil {
 				return 0, nil, 0, err
 			}
@@ -706,6 +706,10 @@ func buildLibraryEntriesWhereSQL(filter LibraryFilter, legacyTS bool) (string, [
 func libraryEntriesOrderBySQL(order string, legacyTS bool) string {
 	if !legacyTS {
 		switch order {
+		case "published_asc":
+			return `CASE WHEN t_published_at LIKE '0001-%' THEN created_at ELSE t_published_at END ASC, tweet_id ASC, created_at ASC, id DESC, file_path ASC`
+		case "published_desc":
+			return `CASE WHEN t_published_at LIKE '0001-%' THEN created_at ELSE t_published_at END DESC, tweet_id DESC, created_at DESC, id DESC, file_path ASC`
 		case "date_asc":
 			return `created_at ASC, id DESC, file_path ASC`
 		case "size_asc":
@@ -717,7 +721,12 @@ func libraryEntriesOrderBySQL(order string, legacyTS bool) string {
 		}
 	}
 	const normCreated = `COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ', created_at), created_at)`
+	const normPublished = `COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ', t_published_at), t_published_at)`
 	switch order {
+	case "published_asc":
+		return `CASE WHEN t_published_at LIKE '0001-%' THEN ` + normCreated + ` ELSE ` + normPublished + ` END ASC, tweet_id ASC, ` + normCreated + ` ASC, id DESC, file_path ASC`
+	case "published_desc":
+		return `CASE WHEN t_published_at LIKE '0001-%' THEN ` + normCreated + ` ELSE ` + normPublished + ` END DESC, tweet_id DESC, ` + normCreated + ` DESC, id DESC, file_path ASC`
 	case "date_asc":
 		return normCreated + ` ASC, created_at ASC, id DESC, file_path ASC`
 	case "size_asc":
@@ -810,7 +819,7 @@ func containsString(items []string, want string) bool {
 
 const libraryEntriesSelectColsSQL = `
 SELECT id, job_id, tweet_id, media_url, preview_url, file_path, bytes, created_at, media_key, content_hash, starred,
-	user_screen_name, user_name
+	user_screen_name, user_name, t_published_at AS published_at
 FROM ranked
 WHERE rn = 1`
 
@@ -824,6 +833,7 @@ WITH filtered AS (
 	SELECT d.id, d.job_id, d.tweet_id, d.media_url, d.preview_url, d.file_path, d.bytes,
 		d.created_at, d.media_key, d.content_hash, d.starred,
 		COALESCE(t.screen_name, '') AS user_screen_name, COALESCE(t.author_name, '') AS user_name,
+		COALESCE(t.published_at, '0001-01-01T00:00:00.000000000Z') AS t_published_at,
 		CASE WHEN d.file_path = '' THEN 'record:' || d.id ELSE d.file_path END AS entry_key
 	FROM downloads d
 	LEFT JOIN tweets t ON t.id = d.tweet_id
@@ -981,8 +991,29 @@ func libraryEntryLess(a, b DownloadRecord, order string) bool {
 		}
 		return a.Bytes > b.Bytes
 	}
+	if order == "published_asc" || order == "published_desc" {
+		at, bt := a.PublishedAt, b.PublishedAt
+		if at.IsZero() {
+			at = a.CreatedAt
+		}
+		if bt.IsZero() {
+			bt = b.CreatedAt
+		}
+		if !at.Equal(bt) {
+			if order == "published_asc" {
+				return at.Before(bt)
+			}
+			return at.After(bt)
+		}
+		if a.TweetID != b.TweetID {
+			if order == "published_asc" {
+				return a.TweetID < b.TweetID
+			}
+			return a.TweetID > b.TweetID
+		}
+	}
 	if !a.CreatedAt.Equal(b.CreatedAt) {
-		if order == "date_asc" {
+		if order == "date_asc" || order == "published_asc" {
 			return a.CreatedAt.Before(b.CreatedAt)
 		}
 		return a.CreatedAt.After(b.CreatedAt)
@@ -1139,9 +1170,10 @@ ORDER BY ue.id`); err != nil {
 	// 单次顺序扫描 downloads LEFT JOIN tweets（命中 idx_tweets_id_author 覆盖索引），
 	// 在 Go 侧完成按 file_path 去重与排序，免去 SQLite 两次 TEMP B-TREE 与逐行 strftime。
 	rows, err := s.db.QueryContext(ctx, `
-SELECT d.id, d.job_id, d.tweet_id, d.media_url, d.preview_url, d.file_path, d.bytes,
+	SELECT d.id, d.job_id, d.tweet_id, d.media_url, d.preview_url, d.file_path, d.bytes,
 	d.created_at, d.media_key, d.content_hash, d.starred,
-	COALESCE(t.screen_name, '') AS user_screen_name, COALESCE(t.author_name, '') AS user_name
+	COALESCE(t.screen_name, '') AS user_screen_name, COALESCE(t.author_name, '') AS user_name,
+	COALESCE(t.published_at, '0001-01-01T00:00:00.000000000Z') AS t_published_at
 FROM downloads d
 LEFT JOIN tweets t ON t.id = d.tweet_id`)
 	if err != nil {
@@ -1152,6 +1184,7 @@ LEFT JOIN tweets t ON t.id = d.tweet_id`)
 		filePath       string
 		bytes          int64
 		createdAt      time.Time
+		publishedAt    time.Time
 		userScreenName string
 		userName       string
 	}
@@ -1173,7 +1206,7 @@ LEFT JOIN tweets t ON t.id = d.tweet_id`)
 		if err := rows.Scan(
 			&item.ID, &item.JobID, &item.TweetID, &item.MediaURL, &item.PreviewURL,
 			&item.FilePath, &item.Bytes, &item.CreatedAt, &item.MediaKey,
-			&item.ContentHash, &item.Starred, &item.UserScreenName, &item.UserName,
+			&item.ContentHash, &item.Starred, &item.UserScreenName, &item.UserName, &item.PublishedAt,
 		); err != nil {
 			rows.Close()
 			return nil, err
@@ -1198,6 +1231,7 @@ LEFT JOIN tweets t ON t.id = d.tweet_id`)
 						filePath:       deduped[i].FilePath,
 						bytes:          deduped[i].Bytes,
 						createdAt:      deduped[i].CreatedAt,
+						publishedAt:    deduped[i].PublishedAt,
 						userScreenName: deduped[i].UserScreenName,
 						userName:       deduped[i].UserName,
 					}
@@ -1209,6 +1243,7 @@ LEFT JOIN tweets t ON t.id = d.tweet_id`)
 					filePath:       item.FilePath,
 					bytes:          item.Bytes,
 					createdAt:      item.CreatedAt,
+					publishedAt:    item.PublishedAt,
 					userScreenName: item.UserScreenName,
 					userName:       item.UserName,
 				})
@@ -1222,6 +1257,7 @@ LEFT JOIN tweets t ON t.id = d.tweet_id`)
 				filePath:       item.FilePath,
 				bytes:          item.Bytes,
 				createdAt:      item.CreatedAt,
+				publishedAt:    item.PublishedAt,
 				userScreenName: item.UserScreenName,
 				userName:       item.UserName,
 			}
@@ -1289,7 +1325,7 @@ LEFT JOIN tweets t ON t.id = d.tweet_id`)
 			item := &deduped[i]
 			item.UserScreenName, item.UserName = processMeta(item.FilePath, item.Bytes, item.CreatedAt, item.UserScreenName, item.UserName)
 		}
-		sort.Slice(deduped, func(i, j int) bool { return libraryEntryLess(deduped[i], deduped[j], "date_desc") })
+		sort.Slice(deduped, func(i, j int) bool { return libraryEntryLess(deduped[i], deduped[j], "published_desc") })
 		snap.entries = deduped
 	} else {
 		for i := range compact {

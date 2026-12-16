@@ -217,6 +217,54 @@ func TestListLibraryDownloadsPagePaginationAndFilters(t *testing.T) {
 	}
 }
 
+func TestLibraryPublishedOrderMatchesTweetTimeline(t *testing.T) {
+	ctx := context.Background()
+	store, jobID := newCursorTestStore(t)
+	base := time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)
+	for id, hours := range map[string]int{"101": 1, "102": 3, "103": 3, "104": 2} {
+		archiveCursorTweet(t, store, jobID, id, base.Add(time.Duration(hours)*time.Hour), 0, 0, 0)
+	}
+	for i, id := range []string{"103", "104", "102", "101"} {
+		at := base.Add(time.Duration(i+1) * time.Minute)
+		if _, err := store.db.Exec(`INSERT INTO downloads(job_id, tweet_id, media_url, file_path, bytes, created_at)
+			VALUES (?, ?, ?, ?, ?, ?)`, jobID, id, "https://pbs.twimg.com/"+id+".jpg", "body-"+id+".jpg", i+1, formatSortableTime(at)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, forceSQL := range []bool{false, true} {
+		if forceSQL {
+			old := librarySnapshotMaxEntries
+			librarySnapshotMaxEntries = 2
+			t.Cleanup(func() { librarySnapshotMaxEntries = old })
+		}
+		store.invalidateLibraryDownloadsCache()
+		for _, tc := range []struct {
+			sort string
+			want []string
+		}{
+			{"published_desc", []string{"body-103.jpg", "body-102.jpg", "body-104.jpg", "body-101.jpg"}},
+			{"published_asc", []string{"body-101.jpg", "body-104.jpg", "body-102.jpg", "body-103.jpg"}},
+		} {
+			var got []string
+			for page := 1; ; page++ {
+				result, err := store.ListLibraryDownloadsPage(ctx, LibraryPageOptions{Page: page, PageSize: 2, Sort: tc.sort})
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, item := range result.Items {
+					got = append(got, filepath.Base(item.FilePath))
+				}
+				if page >= result.Pagination.TotalPages {
+					break
+				}
+			}
+			if strings.Join(got, ",") != strings.Join(tc.want, ",") {
+				t.Fatalf("%s = %v, want %v", tc.sort, got, tc.want)
+			}
+		}
+	}
+}
+
 // TestListLibraryDownloadsPageEmpty 验证空库返回非 nil 的空数组/空 facet（前端契约）。
 func TestListLibraryDownloadsPageEmpty(t *testing.T) {
 	store, err := Open(filepath.Join(t.TempDir(), "test.db"))
