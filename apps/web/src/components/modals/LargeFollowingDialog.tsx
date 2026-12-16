@@ -48,6 +48,17 @@ export function defaultScheduleBatchSize(count: number) {
   return clamp(Math.ceil(count / DEFAULT_SCHEDULE_ROUNDS), 1, MAX_BATCH_SIZE);
 }
 
+/**
+ * 按关注数建议的归档时间范围（天）：关注越多，每人保留的时间线越短，
+ * 让首轮请求量大致维持在同一量级。取值总在 RANGE_DAY_OPTIONS 中。
+ */
+export function suggestedRangeDays(count: number) {
+  if (count >= 1500) return 30;
+  if (count >= 800) return 90;
+  if (count >= 400) return 180;
+  return 365;
+}
+
 /** 今天（UTC）往前 days 天的日期，与后端 sinceDate 的 UTC 口径一致。 */
 export function sinceDateDaysAgo(days: number, now = Date.now()) {
   return new Date(now - days * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
@@ -78,7 +89,8 @@ export function LargeFollowingDialog({
   const [days, setDays] = useState<number | null>(() => defaultSplitDays(maxCount));
   const [perRun, setPerRun] = useState<number | null>(() => defaultScheduleBatchSize(maxCount));
   const [rangeEnabled, setRangeEnabled] = useState(!existingSinceDate);
-  const [rangeDays, setRangeDays] = useState("90");
+  const suggestedRange = suggestedRangeDays(maxCount);
+  const [rangeDays, setRangeDays] = useState(() => String(suggestedRange));
 
   // 每次打开都按当前目标重新给出默认值。
   useEffect(() => {
@@ -87,8 +99,8 @@ export function LargeFollowingDialog({
     setDays(defaultSplitDays(maxCount));
     setPerRun(defaultScheduleBatchSize(maxCount));
     setRangeEnabled(!existingSinceDate);
-    setRangeDays("90");
-  }, [open, maxCount, existingSinceDate]);
+    setRangeDays(String(suggestedRange));
+  }, [open, maxCount, existingSinceDate, suggestedRange]);
 
   const daysValid = days !== null && Number.isInteger(days) && days >= 1 && days <= 60;
   const perRunValid = perRun !== null && Number.isInteger(perRun) && perRun >= 1 && perRun <= MAX_BATCH_SIZE;
@@ -177,11 +189,18 @@ export function LargeFollowingDialog({
                   ariaLabel={t("归档时间范围")}
                   value={rangeDays}
                   onChange={setRangeDays}
-                  options={RANGE_DAY_OPTIONS.map(value => ({ value: String(value), label: t("最近 {{value0}} 天", { value0: value }) }))}
+                  options={RANGE_DAY_OPTIONS.map(value => ({
+                    value: String(value),
+                    label: value === suggestedRange
+                      ? t("最近 {{value0}} 天（建议）", { value0: value })
+                      : t("最近 {{value0}} 天", { value0: value }),
+                  }))}
                 />
               </div>
               <p className="text-xs text-fg-muted">
                 {t("每个用户的时间线翻到 {{value0}} 之前就停止，更早的内容不会下载。", { value0: sinceDateDaysAgo(Number(rangeDays)) })}
+                {" "}
+                {t("按关注 {{value0}} 人估算，建议只归档最近 {{value1}} 天。", { value0: maxCount, value1: suggestedRange })}
               </p>
             </div>
           )}

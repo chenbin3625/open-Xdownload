@@ -2160,10 +2160,13 @@ func (m *Manager) persistCheckpointTasks(ctx context.Context, jobID int64, tasks
 // yieldJob 在安全边界把任务放回队列并立即允许再次领取。刷新 enqueued_at 让其他
 // 排队任务先获得执行槽；与本任务自身的检查点配合，恢复时不会重做已提交的用户。
 func (m *Manager) yieldJob(ctx context.Context, job storage.Job, message string) {
+	// 本段已有进展时清零限流/锁冲突的累计推迟：上限只约束“连续没有进展”的等待，
+	// 否则大关注列表跨多个切片累积的旧推迟会在下一次限流时把任务判死。
+	resetDefer := m.hasProgress(job.ID)
 	var updated *storage.Job
 	var err error
 	for attempt := 0; attempt < 3; attempt++ {
-		updated, err = m.store.RequeueJobAt(ctx, job.ID, time.Now().UTC(), message)
+		updated, err = m.requeueSegment(ctx, job.ID, time.Now().UTC(), message, resetDefer)
 		if err == nil {
 			break
 		}
@@ -2176,10 +2179,11 @@ func (m *Manager) yieldJob(ctx context.Context, job storage.Job, message string)
 		if storage.IsSQLiteBusyError(err) {
 			m.mu.Lock()
 			m.pendingRequeue = &pendingJobRequeue{
-				job:     job,
-				retryAt: time.Now().UTC(),
-				message: message,
-				segment: true,
+				job:        job,
+				retryAt:    time.Now().UTC(),
+				message:    message,
+				segment:    true,
+				resetDefer: resetDefer,
 			}
 			m.mu.Unlock()
 			log.Printf("defer yield requeue for job %d: %v", job.ID, err)
@@ -2196,6 +2200,14 @@ func (m *Manager) yieldJob(ctx context.Context, job storage.Job, message string)
 		m.addJobMetrics(job.ID, jobMetrics{Segments: 1})
 		m.publishJob(ctx, "job.updated", *updated)
 	}
+}
+
+// requeueSegment 把分段让出的任务放回队列；resetDefer 为 true 时同时清零累计推迟。
+func (m *Manager) requeueSegment(ctx context.Context, id int64, availableAt time.Time, message string, resetDefer bool) (*storage.Job, error) {
+	if resetDefer {
+		return m.store.RequeueJobAfterProgress(ctx, id, availableAt, message)
+	}
+	return m.store.RequeueJobAt(ctx, id, availableAt, message)
 }
 
 type archiveProgress struct {
@@ -4403,7 +4415,7 @@ func (m *Manager) requeueOrDefer(ctx context.Context, req pendingJobRequeue) err
 	case req.rateLimited:
 		updated, err = m.store.RequeueJobAtWithDefer(ctx, req.job.ID, req.retryAt, req.message, req.deferBy, req.resetDefer)
 	case req.segment:
-		updated, err = m.store.RequeueJobAt(ctx, req.job.ID, req.retryAt, req.message)
+		updated, err = m.requeueSegment(ctx, req.job.ID, req.retryAt, req.message, req.resetDefer)
 	default:
 		updated, err = m.store.RequeueJobForSQLiteBusy(ctx, req.job.ID, req.retryAt, req.message, req.deferBy, req.resetDefer)
 	}
