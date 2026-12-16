@@ -528,7 +528,7 @@ func (s *Store) archiveTweet(ctx context.Context, jobID int64, tweet parser.Twee
 	}
 	defer tx.Rollback()
 	summary := &archivedTweetSummary{}
-	if err := archiveTweetTx(ctx, tx, jobID, tweet, bodyStatus, mediaStatus, mediaStatus, tweet.Media, map[string]struct{}{}, false, false, summary); err != nil {
+	if err := archiveTweetTx(ctx, tx, jobID, tweet, bodyStatus, mediaStatus, mediaStatus, tweet.Media, map[string]struct{}{}, false, false, "", summary); err != nil {
 		return err
 	}
 	if err := tx.Commit(); err != nil {
@@ -543,10 +543,18 @@ func (s *Store) archiveTweet(ctx context.Context, jobID int64, tweet parser.Twee
 	return nil
 }
 
+func marshalArchivedTweet(tweet parser.TweetData) (string, error) {
+	if tweet.Media == nil {
+		tweet.Media = []parser.Media{}
+	}
+	data, err := json.Marshal(tweet)
+	return string(data), err
+}
+
 // isRelated 表示 tweet 只是另一条推文的转推原文/引用/回复父推文；notRoot 表示 tweet
 // 虽由任务直接抓取，但作者不是任务目标（例如长串归档里他人的回复）。两者都会写入
 // is_root=0，使作者不进入推文页左侧的用户列表。
-func archiveTweetTx(ctx context.Context, tx *sqlx.Tx, jobID int64, tweet parser.TweetData, bodyStatus, mediaStatus, rootMediaStatus string, requestedMedia []parser.Media, ancestors map[string]struct{}, isRelated, notRoot bool, summary *archivedTweetSummary) error {
+func archiveTweetTx(ctx context.Context, tx *sqlx.Tx, jobID int64, tweet parser.TweetData, bodyStatus, mediaStatus, rootMediaStatus string, requestedMedia []parser.Media, ancestors map[string]struct{}, isRelated, notRoot bool, payload string, summary *archivedTweetSummary) error {
 	if tweet.ID == "" {
 		return ErrValidation("推文缺少 ID")
 	}
@@ -556,9 +564,6 @@ func archiveTweetTx(ctx context.Context, tx *sqlx.Tx, jobID int64, tweet parser.
 	ancestors[tweet.ID] = struct{}{}
 	defer delete(ancestors, tweet.ID)
 
-	if tweet.Media == nil {
-		tweet.Media = []parser.Media{}
-	}
 	for _, related := range tweet.Related {
 		relatedStatus := "not_requested"
 		if rootMediaStatus != "not_requested" {
@@ -575,18 +580,10 @@ func archiveTweetTx(ctx context.Context, tx *sqlx.Tx, jobID int64, tweet parser.
 				}
 			}
 		}
-		if err := archiveTweetTx(ctx, tx, jobID, related, bodyStatus, relatedStatus, rootMediaStatus, requestedMedia, ancestors, true, false, summary); err != nil {
+		if err := archiveTweetTx(ctx, tx, jobID, related, bodyStatus, relatedStatus, rootMediaStatus, requestedMedia, ancestors, true, false, "", summary); err != nil {
 			return err
 		}
 	}
-	payload, err := json.Marshal(tweet)
-	if err != nil {
-		return err
-	}
-	isRoot := !isRelated && !notRoot
-	now := time.Now().UTC()
-	publishedAt := formatSortableTime(tweet.CreatedAt)
-	updatedAt := formatSortableTime(now)
 
 	preserveExisting := false
 	if isRelated {
@@ -598,6 +595,17 @@ func archiveTweetTx(ctx context.Context, tx *sqlx.Tx, jobID int64, tweet parser.
 	}
 
 	if !preserveExisting {
+		if payload == "" {
+			var err error
+			payload, err = marshalArchivedTweet(tweet)
+			if err != nil {
+				return err
+			}
+		}
+		isRoot := !isRelated && !notRoot
+		now := time.Now().UTC()
+		publishedAt := formatSortableTime(tweet.CreatedAt)
+		updatedAt := formatSortableTime(now)
 		var likeCount, retweetCount, replyCount, bookmarkCount, viewCount int64
 		if tweet.Metrics != nil {
 			likeCount = tweet.Metrics.Likes
@@ -610,7 +618,9 @@ func archiveTweetTx(ctx context.Context, tx *sqlx.Tx, jobID int64, tweet parser.
 		convID := strings.TrimSpace(tweet.ConversationID)
 		var rowID int64
 		var storedAltTexts string
-		err = tx.QueryRowxContext(ctx, `INSERT INTO tweets(id,author_id,screen_name,author_name,body,published_at,payload,archived_at,updated_at,like_count,retweet_count,reply_count,bookmark_count,view_count,conversation_id,alt_texts,is_root)
+		var refreshFTS bool
+		// 比较实际索引行，以落盘后的字段补齐缺失或过期的 FTS 条目。
+		err := tx.QueryRowxContext(ctx, `INSERT INTO tweets(id,author_id,screen_name,author_name,body,published_at,payload,archived_at,updated_at,like_count,retweet_count,reply_count,bookmark_count,view_count,conversation_id,alt_texts,is_root)
 VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET author_id=excluded.author_id,screen_name=excluded.screen_name,
 author_name=excluded.author_name,body=excluded.body,published_at=excluded.published_at,payload=excluded.payload,updated_at=excluded.updated_at,
 like_count=CASE WHEN excluded.like_count>0 THEN excluded.like_count ELSE tweets.like_count END,
@@ -621,9 +631,12 @@ view_count=CASE WHEN excluded.view_count>0 THEN excluded.view_count ELSE tweets.
 conversation_id=CASE WHEN excluded.conversation_id<>'' THEN excluded.conversation_id ELSE tweets.conversation_id END,
 alt_texts=CASE WHEN excluded.alt_texts<>'' THEN excluded.alt_texts ELSE tweets.alt_texts END,
 is_root=CASE WHEN excluded.is_root THEN 1 ELSE tweets.is_root END
-RETURNING rowid, alt_texts`,
-			tweet.ID, tweet.Author.ID, tweet.Author.ScreenName, tweet.Author.Name, tweet.Text, publishedAt, string(payload), now, updatedAt,
-			likeCount, retweetCount, replyCount, bookmarkCount, viewCount, convID, altTexts, isRoot).Scan(&rowID, &storedAltTexts)
+RETURNING rowid, alt_texts, NOT EXISTS (
+	SELECT 1 FROM tweets_fts f WHERE f.rowid=tweets.rowid AND f.tweet_id=tweets.id
+	AND f.screen_name=tweets.screen_name AND f.author_name=tweets.author_name AND f.body=tweets.body AND f.alt_texts=tweets.alt_texts
+)`,
+			tweet.ID, tweet.Author.ID, tweet.Author.ScreenName, tweet.Author.Name, tweet.Text, publishedAt, payload, now, updatedAt,
+			likeCount, retweetCount, replyCount, bookmarkCount, viewCount, convID, altTexts, isRoot).Scan(&rowID, &storedAltTexts, &refreshFTS)
 		if err != nil {
 			return err
 		}
@@ -636,28 +649,27 @@ RETURNING rowid, alt_texts`,
 				root:       isRoot,
 			})
 		}
-		if _, err = tx.ExecContext(ctx, `DELETE FROM tweets_fts WHERE rowid=?`, rowID); err != nil {
-			return err
-		}
-		if _, err = tx.ExecContext(ctx, `INSERT INTO tweets_fts(rowid,tweet_id,screen_name,author_name,body,alt_texts) VALUES(?,?,?,?,?,?)`,
-			rowID, tweet.ID, tweet.Author.ScreenName, tweet.Author.Name, tweet.Text, storedAltTexts); err != nil {
-			return err
+		if refreshFTS {
+			if _, err := tx.ExecContext(ctx, `INSERT OR REPLACE INTO tweets_fts(rowid,tweet_id,screen_name,author_name,body,alt_texts) VALUES(?,?,?,?,?,?)`,
+				rowID, tweet.ID, tweet.Author.ScreenName, tweet.Author.Name, tweet.Text, storedAltTexts); err != nil {
+				return err
+			}
 		}
 	}
-	if _, err = tx.ExecContext(ctx, `INSERT INTO tweet_jobs(tweet_id,job_id,body_status,media_status) VALUES(?,?,?,?)
+	if _, err := tx.ExecContext(ctx, `INSERT INTO tweet_jobs(tweet_id,job_id,body_status,media_status) VALUES(?,?,?,?)
 ON CONFLICT(tweet_id,job_id) DO UPDATE SET
 	body_status = CASE WHEN tweet_jobs.body_status = 'not_requested' THEN excluded.body_status ELSE tweet_jobs.body_status END,
 	media_status = CASE WHEN tweet_jobs.media_status = 'not_requested' THEN excluded.media_status ELSE tweet_jobs.media_status END`, tweet.ID, jobID, bodyStatus, mediaStatus); err != nil {
 		return err
 	}
 	if !preserveExisting {
-		if _, err = tx.ExecContext(ctx, `DELETE FROM tweet_relations WHERE tweet_id=?`, tweet.ID); err != nil {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM tweet_relations WHERE tweet_id=?`, tweet.ID); err != nil {
 			return err
 		}
 	}
 	for kind, related := range map[string]string{"reply": tweet.ReplyToID, "quote": tweet.QuotedTweetID, "retweet": tweet.RetweetedTweetID} {
 		if related != "" {
-			if _, err = tx.ExecContext(ctx, `INSERT OR IGNORE INTO tweet_relations VALUES(?,?,?)`, tweet.ID, kind, related); err != nil {
+			if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO tweet_relations VALUES(?,?,?)`, tweet.ID, kind, related); err != nil {
 				return err
 			}
 		}
@@ -727,29 +739,43 @@ func (s *Store) PrepareArchiveTweetsBatch(ctx context.Context, jobID int64, item
 	if len(items) == 0 {
 		return nil
 	}
+	// 在占用写连接前准备 JSON 和媒体键。两处写入复用同一份顶层推文 JSON。
+	type preparedTweet struct {
+		payload   string
+		mediaKeys []string
+	}
+	prepared := make([]preparedTweet, len(items))
+	for i, item := range items {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		payload, err := marshalArchivedTweet(item.Tweet)
+		if err != nil {
+			return err
+		}
+		keys := make([]string, len(item.Tweet.Media))
+		for j, media := range item.Tweet.Media {
+			keys[j] = downloader.MediaIdentity(parser.MediaDownloadURL(media))
+		}
+		prepared[i] = preparedTweet{payload: payload, mediaKeys: keys}
+	}
 	tx, err := s.db.BeginTxx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
 	summary := &archivedTweetSummary{}
-	for _, item := range items {
-		if len(item.Tweet.Media) > 0 {
-			data, err := json.Marshal(item.Tweet)
-			if err != nil {
+	for i, item := range items {
+		payload := prepared[i].payload
+		for position, key := range prepared[i].mediaKeys {
+			if key == "" {
+				continue
+			}
+			if _, err := tx.ExecContext(ctx, `INSERT INTO media_context VALUES(?,?,?,?) ON CONFLICT(media_key) DO UPDATE SET tweet_id=excluded.tweet_id,payload=excluded.payload,position=excluded.position`, key, item.Tweet.ID, payload, position); err != nil {
 				return err
 			}
-			for i, media := range item.Tweet.Media {
-				key := downloader.MediaIdentity(parser.MediaDownloadURL(media))
-				if key == "" {
-					continue
-				}
-				if _, err := tx.ExecContext(ctx, `INSERT INTO media_context VALUES(?,?,?,?) ON CONFLICT(media_key) DO UPDATE SET tweet_id=excluded.tweet_id,payload=excluded.payload,position=excluded.position`, key, item.Tweet.ID, string(data), i); err != nil {
-					return err
-				}
-			}
 		}
-		if err := archiveTweetTx(ctx, tx, jobID, item.Tweet, item.BodyStatus, item.MediaStatus, item.MediaStatus, item.Tweet.Media, map[string]struct{}{}, false, item.NotRoot, summary); err != nil {
+		if err := archiveTweetTx(ctx, tx, jobID, item.Tweet, item.BodyStatus, item.MediaStatus, item.MediaStatus, item.Tweet.Media, map[string]struct{}{}, false, item.NotRoot, payload, summary); err != nil {
 			return err
 		}
 	}

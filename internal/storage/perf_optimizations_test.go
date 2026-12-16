@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/chenbin3625/open-Xdownload/internal/config"
+	"github.com/chenbin3625/open-Xdownload/internal/downloader"
 	"github.com/chenbin3625/open-Xdownload/internal/parser"
 )
 
@@ -29,7 +30,7 @@ func TestTweetsFTSTrigramRowIDAlignmentSearchAndMigration(t *testing.T) {
 	t0 := time.Date(2026, 11, 1, 10, 0, 0, 0, time.UTC)
 	tweets := []parser.TweetData{
 		{
-			ID: "tw-1", Text: "Golang #golang concurrency patterns", CreatedAt: t0,
+			ID: "tw-1", Text: "Golang #golang introductory concurrency patterns", CreatedAt: t0,
 			Author: parser.Author{ID: "u1", Name: "Alice", ScreenName: "alice"},
 			Media:  []parser.Media{{ID: "m1", Type: parser.MediaPhoto, URL: "https://pbs.twimg.com/1.jpg", AltText: "Goroutine scheduler diagram"}},
 		},
@@ -48,10 +49,40 @@ func TestTweetsFTSTrigramRowIDAlignmentSearchAndMigration(t *testing.T) {
 		}
 	}
 
+	// 更新指标且没有新 alt text 时，FTS 内容表不应收到插入。
+	if _, err := store.db.Exec(`CREATE TRIGGER reject_fts_rewrite BEFORE INSERT ON tweets_fts_content
+WHEN NEW.c0 = 'tw-1' BEGIN SELECT RAISE(ABORT, 'unexpected FTS rewrite'); END`); err != nil {
+		t.Fatal(err)
+	}
+	metricsOnly := tweets[0]
+	metricsOnly.Media = nil
+	metricsOnly.Metrics = &parser.TweetMetrics{Likes: 42}
+	if err := store.ArchiveTweet(ctx, job.ID, metricsOnly, "completed"); err != nil {
+		t.Fatalf("archive metrics update: %v", err)
+	}
+	var likes int64
+	if err := store.db.Get(&likes, `SELECT like_count FROM tweets WHERE id = 'tw-1'`); err != nil || likes != 42 {
+		t.Fatalf("stored likes = %d, want 42, err = %v", likes, err)
+	}
+	if _, err := store.db.Exec(`DROP TRIGGER reject_fts_rewrite`); err != nil {
+		t.Fatal(err)
+	}
+
 	// Upsert tw-1 (empty alt_texts in update should preserve existing alt_texts in both tweets and tweets_fts).
-	updated := tweets[0]
+	updated := metricsOnly
 	updated.Text = "Golang #golang updated concurrency patterns"
-	updated.Media = nil
+	if err := store.ArchiveTweet(ctx, job.ID, updated, "completed"); err != nil {
+		t.Fatal(err)
+	}
+	oldPage, err := store.ListTweets(ctx, TweetFilter{Search: "introductory"})
+	if err != nil || len(oldPage.Items) != 0 {
+		t.Fatalf("replaced body still searchable: %+v err=%v", oldPage.Items, err)
+	}
+
+	// 推文内容不变时，重新归档也应补齐缺失的 FTS 行。
+	if _, err := store.db.Exec(`DELETE FROM tweets_fts WHERE rowid = (SELECT rowid FROM tweets WHERE id = 'tw-1')`); err != nil {
+		t.Fatal(err)
+	}
 	if err := store.ArchiveTweet(ctx, job.ID, updated, "completed"); err != nil {
 		t.Fatal(err)
 	}
@@ -74,6 +105,7 @@ func TestTweetsFTSTrigramRowIDAlignmentSearchAndMigration(t *testing.T) {
 	}{
 		{"GOROUTINE", "tw-1"},
 		{"#golang", "tw-1"},
+		{"updated", "tw-1"},
 		{"concurrency patterns", "tw-1"},
 		{"并发模式", "tw-2"},
 		{"正文", "tw-2"},
@@ -162,6 +194,65 @@ func TestTweetsFTSTrigramRowIDAlignmentSearchAndMigration(t *testing.T) {
 	rePage, err := reopened.ListTweets(ctx, TweetFilter{Search: "并发模式"})
 	if err != nil || len(rePage.Items) != 1 || rePage.Items[0].ID != "tw-2" {
 		t.Fatalf("post-migration CJK trigram search failed: %+v err=%v", rePage.Items, err)
+	}
+}
+
+func TestPrepareArchiveTweetsBatchMediaContextAndRollback(t *testing.T) {
+	ctx := context.Background()
+	store, err := Open(filepath.Join(t.TempDir(), "archive-batch.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	job, err := store.CreateArchiveJob(ctx, JobDraft{Kind: JobKindUser, Input: "alice", ArchiveMode: ArchiveBoth})
+	if err != nil {
+		t.Fatal(err)
+	}
+	photo := parser.Media{Type: parser.MediaPhoto, URL: "https://pbs.twimg.com/media/photo.jpg", AltText: "Water lily"}
+	item := ArchiveTweetBatchItem{
+		Tweet: parser.TweetData{
+			ID: "root", Text: "parent body", Author: parser.Author{ID: "alice", ScreenName: "alice"},
+			Media:         []parser.Media{{ID: "no-video", Type: parser.MediaVideo, URL: photo.URL}, photo},
+			QuotedTweetID: "child",
+			Related:       []parser.TweetData{{ID: "child", Text: "child body", Related: []parser.TweetData{{ID: "root"}}}},
+		},
+		BodyStatus: "archived", MediaStatus: "pending",
+	}
+	for _, tc := range []struct {
+		name  string
+		tweet parser.TweetData
+	}{
+		{"marshal error", parser.TweetData{ID: "invalid-time", CreatedAt: time.Date(10000, 1, 1, 0, 0, 0, 0, time.UTC)}},
+		{"related validation error", parser.TweetData{ID: "invalid-related", Related: []parser.TweetData{{ID: "sibling"}, {}}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bad := ArchiveTweetBatchItem{Tweet: tc.tweet, BodyStatus: "archived", MediaStatus: "pending"}
+			if err := store.PrepareArchiveTweetsBatch(ctx, job.ID, []ArchiveTweetBatchItem{item, bad}); err == nil {
+				t.Fatal("archive succeeded for invalid batch")
+			}
+			for _, table := range []string{"media_context", "tweets", "tweets_fts", "tweet_jobs", "tweet_relations", "archive_media", "tweet_media"} {
+				var count int
+				if err := store.db.Get(&count, `SELECT COUNT(*) FROM `+table); err != nil || count != 0 {
+					t.Fatalf("%s rows after failure = %d, want 0, err = %v", table, count, err)
+				}
+			}
+		})
+	}
+	if err := store.PrepareArchiveTweetsBatch(ctx, job.ID, []ArchiveTweetBatchItem{item}); err != nil {
+		t.Fatal(err)
+	}
+	key := downloader.MediaIdentity(photo.URL)
+	var samePayload bool
+	if err := store.db.Get(&samePayload, `SELECT t.payload = c.payload FROM tweets t JOIN media_context c ON c.tweet_id = t.id WHERE c.media_key = ?`, key); err != nil || !samePayload {
+		t.Fatalf("archive and media context payload match = %v, err = %v", samePayload, err)
+	}
+	tweet, media, position, err := store.AssetContext(ctx, key)
+	if err != nil || tweet.ID != item.Tweet.ID || position != 1 || media.URL != photo.URL || media.ID != photo.ID {
+		t.Fatalf("unexpected asset context: tweet=%s media=%+v position=%d err=%v", tweet.ID, media, position, err)
+	}
+	var childMediaType string
+	if err := store.db.Get(&childMediaType, `SELECT json_type(payload, '$.media') FROM tweets WHERE id = 'child'`); err != nil || childMediaType != "array" {
+		t.Fatalf("archived child's media JSON type = %q, want array, err = %v", childMediaType, err)
 	}
 }
 
