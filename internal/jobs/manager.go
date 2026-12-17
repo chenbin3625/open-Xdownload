@@ -4312,7 +4312,7 @@ func (m *Manager) refreshUserLinks(ctx context.Context, target filestore.Store, 
 		if link.Name != "" && link.Name != name {
 			_ = removeLinkPlaceholder(target.Join(listDir, link.Name))
 		}
-		if err := syncLink(target.Join(listDir, name), targetDir); err != nil {
+		if err := syncLink(target.Join(listDir, name), targetDir, target.Root()); err != nil {
 			return err
 		}
 	}
@@ -4367,7 +4367,7 @@ func (m *Manager) ensureUserKindLinks(ctx context.Context, target filestore.Stor
 		if filepath.Clean(targetDir) == filepath.Clean(primaryDir) {
 			continue
 		}
-		if err := syncLink(target.Join(listDir, plan.name+"."+string(plan.kind)), targetDir); err != nil {
+		if err := syncLink(target.Join(listDir, plan.name+"."+string(plan.kind)), targetDir, target.Root()); err != nil {
 			return err
 		}
 	}
@@ -4380,7 +4380,7 @@ func (m *Manager) ensureUserLinkWithStore(ctx context.Context, target filestore.
 		return err
 	}
 	linkPath := target.Join(listEntity.ParentDir, listEntity.Name, name)
-	return syncLink(linkPath, targetDir)
+	return syncLink(linkPath, targetDir, target.Root())
 }
 
 // syncUserMediaCount 把用户在 X 上报告的媒体数写入实体。MediaCount 为 0 时通常意味着
@@ -5147,16 +5147,29 @@ func sanitizePathSegment(name string) string {
 	return name
 }
 
-func syncLink(linkPath string, target string) error {
+func syncLink(linkPath string, target string, root string) error {
 	targetAbs, err := filepath.Abs(target)
 	if err != nil {
 		return err
 	}
-	// 与媒体目录的 0700/0600 加固一致：列表目录与 sidecar 会暴露私密列表名和成员。
-	if err := os.MkdirAll(filepath.Dir(linkPath), 0o700); err != nil {
+	linkDir, err := filepath.Abs(filepath.Dir(linkPath))
+	if err != nil {
 		return err
 	}
-	if current, err := os.Readlink(linkPath); err == nil && current == targetAbs {
+	linkTarget := targetAbs
+	// 同一归档根目录内用相对链接，让 Docker 卷在容器和 NAS 上都能打开。
+	fromRoot, fromErr := filepath.Rel(root, linkDir)
+	toRoot, toErr := filepath.Rel(root, targetAbs)
+	if fromErr == nil && toErr == nil && filepath.IsLocal(fromRoot) && filepath.IsLocal(toRoot) {
+		if relative, relErr := filepath.Rel(linkDir, targetAbs); relErr == nil {
+			linkTarget = relative
+		}
+	}
+	// 与媒体目录的 0700/0600 加固一致：列表目录与 sidecar 会暴露私密列表名和成员。
+	if err := os.MkdirAll(linkDir, 0o700); err != nil {
+		return err
+	}
+	if current, err := os.Readlink(linkPath); err == nil && current == linkTarget {
 		if sidecarErr := os.Remove(linkPath + ".link"); sidecarErr != nil && !os.IsNotExist(sidecarErr) {
 			return sidecarErr
 		}
@@ -5165,10 +5178,10 @@ func syncLink(linkPath string, target string) error {
 	if err := removeLinkPlaceholder(linkPath); err != nil {
 		return err
 	}
-	linkErr := os.Symlink(targetAbs, linkPath)
+	linkErr := os.Symlink(linkTarget, linkPath)
 	if os.IsExist(linkErr) {
 		current, err := os.Readlink(linkPath)
-		if err != nil || current != targetAbs {
+		if err != nil || current != linkTarget {
 			return linkErr
 		}
 		linkErr = nil

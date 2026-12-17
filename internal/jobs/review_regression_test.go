@@ -97,8 +97,12 @@ func TestLongUserDisplayNamesKeepDistinctDirectoriesAndLinks(t *testing.T) {
 			t.Fatal(err)
 		}
 		link := filepath.Join(list.ParentDir, list.Name, entity.Name)
-		if target, err := os.Readlink(link); err != nil || target != dir {
-			t.Fatalf("user link = %q, %v, want %q", target, err, dir)
+		wantTarget, err := filepath.Rel(filepath.Dir(link), dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if target, err := os.Readlink(link); err != nil || target != wantTarget {
+			t.Fatalf("user link = %q, %v, want %q", target, err, wantTarget)
 		}
 	}
 }

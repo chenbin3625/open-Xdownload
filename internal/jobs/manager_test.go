@@ -1457,12 +1457,16 @@ func TestRefreshUserLinksSkipsLegacyFollowingLinks(t *testing.T) {
 		t.Fatalf("following link was created unexpectedly: %v", err)
 	}
 	listLink := filepath.Join(root, "lists", "news(1)", name)
+	wantTarget, err := filepath.Rel(filepath.Dir(listLink), userDir)
+	if err != nil {
+		t.Fatal(err)
+	}
 	target, err := os.Readlink(listLink)
 	if err != nil {
 		t.Fatalf("read list link: %v", err)
 	}
-	if target != userDir {
-		t.Fatalf("list link target = %q, want %q", target, userDir)
+	if target != wantTarget {
+		t.Fatalf("list link target = %q, want %q", target, wantTarget)
 	}
 }
 
@@ -1477,7 +1481,7 @@ func TestSyncLinkDoesNotRemoveRealDirectory(t *testing.T) {
 		t.Fatalf("seed target directory: %v", err)
 	}
 
-	if err := syncLink(linkPath, target); err == nil {
+	if err := syncLink(linkPath, target, root); err == nil {
 		t.Fatal("syncLink succeeded for existing real directory, want error")
 	}
 	if info, err := os.Lstat(linkPath); err != nil || !info.IsDir() {
@@ -3022,7 +3026,7 @@ func TestSyncLinkUsesPrivatePermissions(t *testing.T) {
 		t.Fatal(err)
 	}
 	listDir := filepath.Join(root, "lists", "private list(1)")
-	if err := syncLink(filepath.Join(listDir, "Alice(alice)"), target); err != nil {
+	if err := syncLink(filepath.Join(listDir, "Alice(alice)"), target, root); err != nil {
 		t.Fatalf("sync link: %v", err)
 	}
 	info, err := os.Stat(listDir)

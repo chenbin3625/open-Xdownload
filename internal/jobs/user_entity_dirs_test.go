@@ -112,7 +112,7 @@ func TestEnsureUserKindLinksAddsVideoLink(t *testing.T) {
 	if err != nil {
 		t.Fatalf("video link missing: %v", err)
 	}
-	want := filepath.Join(root, "video", "alice")
+	want := filepath.Join("..", "..", "video", "alice")
 	if filepath.Clean(got) != want {
 		t.Fatalf("video link target = %q, want %q", got, want)
 	}
@@ -120,8 +120,13 @@ func TestEnsureUserKindLinksAddsVideoLink(t *testing.T) {
 	if err != nil {
 		t.Fatalf("primary link missing: %v", err)
 	}
-	if filepath.Clean(primary) != filepath.Join(root, "image", "alice") {
+	if filepath.Clean(primary) != filepath.Join("..", "..", "image", "alice") {
 		t.Fatalf("primary link target = %q", primary)
+	}
+	for _, link := range []string{linkPath, filepath.Join(listEntity.ParentDir, listEntity.Name, entity.Name)} {
+		if info, err := os.Stat(link); err != nil || !info.IsDir() {
+			t.Fatalf("link %q does not resolve to a directory: %v", link, err)
+		}
 	}
 }
 
