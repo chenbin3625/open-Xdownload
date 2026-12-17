@@ -229,7 +229,17 @@ func (m *Manager) Refresh(ctx context.Context) error {
 //     media 用途时返回空字符串（直连）；
 //     全部不可用时返回 *NoAvailableProxyError。
 func (m *Manager) Select(purpose Purpose) (string, error) {
+	return m.SelectExcluding(purpose, nil)
+}
+
+// SelectExcluding 与 Select 选路规则相同，但跳过 exclude 中列出的代理 URL。
+// 媒体下载遭遇超时等非封禁类异常后，调用方用上次失败的代理集合排除旧代理，
+// 主动切换到其他可用代理；exclude 为 nil 时与 Select 完全等价。
+func (m *Manager) SelectExcluding(purpose Purpose, exclude map[string]struct{}) (string, error) {
 	if env := config.ProxyURLFromEnv(); env != "" {
+		if _, skipped := exclude[strings.TrimSpace(env)]; skipped {
+			return "", &NoAvailableProxyError{Purpose: PurposeMedia}
+		}
 		return env, nil
 	}
 	now := m.now()
@@ -256,6 +266,9 @@ func (m *Manager) Select(purpose Purpose) (string, error) {
 			continue
 		}
 		hasPurpose = true
+		if _, skipped := exclude[strings.TrimSpace(p.URL)]; skipped {
+			continue
+		}
 		if !p.Enabled {
 			continue
 		}

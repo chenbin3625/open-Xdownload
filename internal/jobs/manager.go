@@ -1986,17 +1986,88 @@ func (m *Manager) selectMediaProxy(cfg config.AppConfig, original bool) (string,
 	return cfg.ProxyURL, nil
 }
 
+// mediaProxyExcluder 是代理池对"排除已失败代理后重新选路"的可选能力。
+// *proxy.Manager 已实现；未实现的测试替身回退到 Select + 调用方去重。
+type mediaProxyExcluder interface {
+	SelectExcluding(purpose proxy.Purpose, exclude map[string]struct{}) (string, error)
+}
+
+// selectMediaProxyExcluding 为正式媒体下载选路，并尽量跳过 exclude 中已失败的代理 URL。
+func (m *Manager) selectMediaProxyExcluding(cfg config.AppConfig, exclude map[string]struct{}) (string, error) {
+	if m.proxyPool == nil {
+		return cfg.ProxyURL, nil
+	}
+	if selector, ok := m.proxyPool.(mediaProxyExcluder); ok {
+		return selector.SelectExcluding(proxy.PurposeMediaDownload, exclude)
+	}
+	return m.proxyPool.Select(proxy.PurposeMediaDownload)
+}
+
 // isSingleProxyUnavailableError 报告错误是否表示本次选中的单个代理刚变得不可用
 // （流量超限或刚被停用），此时应尝试向代理池切换其他可用代理。
 func isSingleProxyUnavailableError(err error) bool {
 	return errors.Is(err, httpx.ErrProxyQuotaExceeded) || errors.Is(err, httpx.ErrProxyDisabled)
 }
 
+// shouldSwitchMediaProxy 报告媒体下载失败后是否应改用其他可用代理重试。
+// 除代理超限/停用外，超时、网络抖动、CDN 5xx/408/425/429 等非封禁类异常也切换代理；
+// 403 封禁（交由 X API 刷新媒体地址）、404/410/DMCA 等永久失效，以及内容类型/大小/
+// 本地磁盘等确定性错误不切换，避免无意义地耗尽代理池。
+func shouldSwitchMediaProxy(err error) bool {
+	if err == nil {
+		return false
+	}
+	if isSingleProxyUnavailableError(err) {
+		return true
+	}
+	if errors.Is(err, context.Canceled) ||
+		errors.Is(err, downloader.ErrUnknownMediaType) ||
+		errors.Is(err, httpx.ErrBodyTooLarge) ||
+		httpx.IsBlockedTargetError(err) ||
+		isPermanentlyUnavailableMediaError(err) ||
+		isDiskFatalError(err) {
+		return false
+	}
+	var statusErr *downloader.HTTPStatusError
+	if errors.As(err, &statusErr) {
+		if statusErr.StatusCode == http.StatusForbidden {
+			return false
+		}
+		return isRetryableMediaStatus(statusErr.StatusCode)
+	}
+	var pathErr *os.PathError
+	if errors.As(err, &pathErr) {
+		return false
+	}
+	var linkErr *os.LinkError
+	if errors.As(err, &linkErr) {
+		return false
+	}
+	// 下载器主动拒绝的 URL/重定向策略与无法解析的 URL 不是代理故障。
+	message := err.Error()
+	if strings.Contains(message, "拒绝") || strings.Contains(message, "重定向超过") || strings.Contains(message, "媒体 URL 无效") {
+		return false
+	}
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) && urlErr.Op == "parse" {
+		return false
+	}
+	return true
+}
+
+// isRetryableMediaStatus 与下载器内部对媒体 CDN 瞬时状态码的判定保持一致。
+func isRetryableMediaStatus(code int) bool {
+	return code == http.StatusRequestTimeout ||
+		code == http.StatusTooEarly ||
+		code == http.StatusTooManyRequests ||
+		(code >= 500 && code <= 599)
+}
+
 // downloadMediaFromCDN keeps the original URL as the archive key and only uses the
 // refreshed URL for a single additional CDN download through the existing proxy pool.
 func (m *Manager) downloadMediaFromCDN(ctx context.Context, cfg config.AppConfig, mediaURL, tweetID string, tweetHint *parser.TweetData, options downloader.Options, download func(string, downloader.Options) (downloader.Result, error)) (downloader.Result, error) {
 	attempt := func(requestURL string, options downloader.Options) (downloader.Result, error) {
-		return m.runWithMediaProxyFailover(cfg, func(proxyURL string) (downloader.Result, error) {
+		return m.runWithMediaProxyFailoverContext(ctx, cfg, func(proxyURL string) (downloader.Result, error) {
 			options.ProxyURL = proxyURL
 			return download(requestURL, options)
 		})
@@ -2064,15 +2135,25 @@ func (m *Manager) refreshForbiddenMediaURL(ctx context.Context, cfg config.AppCo
 	return ""
 }
 
-// runWithMediaProxyFailover 为单次媒体下载选择代理；若选中的代理在并发请求期间刚触达上限或被停用，
-// 自动向代理池重新选路切换其他未失败的代理重试，直到成功或代理池无其他可用代理。
+// runWithMediaProxyFailover 为单次媒体下载选择代理；若选中的代理在并发请求期间刚触达上限、
+// 被停用，或下载遭遇超时等非封禁类异常，自动向代理池重新选路切换其他未失败的代理重试，
+// 直到成功或代理池无其他可用代理。
 func (m *Manager) runWithMediaProxyFailover(cfg config.AppConfig, fn func(proxyURL string) (downloader.Result, error)) (downloader.Result, error) {
+	return m.runWithMediaProxyFailoverContext(context.Background(), cfg, fn)
+}
+
+func (m *Manager) runWithMediaProxyFailoverContext(ctx context.Context, cfg config.AppConfig, fn func(proxyURL string) (downloader.Result, error)) (downloader.Result, error) {
 	const maxProxyAttempts = 8
 	var tried map[string]struct{}
 	var lastErr error
 	for attempt := 0; attempt < maxProxyAttempts; attempt++ {
-		proxyURL, err := m.selectMediaProxy(cfg, true)
+		proxyURL, err := m.selectMediaProxyExcluding(cfg, tried)
 		if err != nil {
+			// 排除已失败代理后池中没有其他可用代理：返回最后一次下载错误，
+			// 避免把单次下载失败升级为中止整个任务的"没有可用代理"致命错误。
+			if lastErr != nil && errors.Is(err, proxy.ErrNoAvailableProxy) {
+				return downloader.Result{}, lastErr
+			}
 			return downloader.Result{}, err
 		}
 		if tried != nil {
@@ -2085,7 +2166,8 @@ func (m *Manager) runWithMediaProxyFailover(cfg config.AppConfig, fn func(proxyU
 			return result, nil
 		}
 		lastErr = err
-		if m.proxyPool == nil || proxyURL == "" || !isSingleProxyUnavailableError(err) || attempt+1 >= maxProxyAttempts {
+		if m.proxyPool == nil || proxyURL == "" || ctx.Err() != nil ||
+			attempt+1 >= maxProxyAttempts || !shouldSwitchMediaProxy(err) {
 			return downloader.Result{}, err
 		}
 		if tried == nil {
