@@ -1360,8 +1360,11 @@ export const setDownloadTags = (id: number, tagIds: number[]) =>
   api<{ tags: TagRecord[] }>(`/api/library/downloads/${id}/tags`, { method: "PUT", body: JSON.stringify({ tagIds }) });
 export const deleteDownload = (id: number, deleteFiles = false) =>
   api<DeleteResult>(`/api/library/downloads/${id}${deleteFiles ? "?deleteFiles=1" : ""}`, { method: "DELETE" });
-export const batchDeleteDownloads = (ids: number[], deleteFiles = false) =>
-  api<DeleteResult>("/api/library/downloads/batch-delete", { method: "POST", body: JSON.stringify({ ids, deleteFiles }) });
+export const batchDeleteDownloads = (ids: number[], deleteFiles = false, library?: { orphanPaths: string[] }) =>
+  api<DeleteResult>("/api/library/downloads/batch-delete", {
+    method: "POST",
+    body: JSON.stringify({ ids, deleteFiles, ...(library && { byPath: true, orphanPaths: library.orphanPaths }) }),
+  });
 
 export async function exportMediaZip(payload: {
   ids?: number[];

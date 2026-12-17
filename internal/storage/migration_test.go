@@ -915,6 +915,7 @@ func init() {
 		"x_account_stats(account_id,day,queue,requests)", "x_account_stats(account_id,attempts,day,queue,rate_limited,requests)",
 		"x_accounts(active,auth_token,created_at,ct0,error_msg", "x_accounts(active,auth_token,created_at,ct0,daily_429_limit,daily_user_tweets_limit,error_msg",
 	).Replace(schemaColumnsForVersion[24])
+	schemaColumnsForVersion[26] = strings.Replace(schemaColumnsForVersion[25], ";list_entities(", ";library_hidden_files(file_path);list_entities(", 1)
 }
 
 func TestMigrationFromV16PreservesJobAndCheckpoint(t *testing.T) {

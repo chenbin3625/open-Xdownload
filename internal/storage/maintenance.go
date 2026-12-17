@@ -589,6 +589,10 @@ func isTrackedSidecar(path string, tracked map[string]bool) bool {
 // 直接引用，或某个本地资产解析到该路径；视频海报看其媒体文件是否仍被引用。
 // 扫描与删除之间可能有新下载或迁移写入，删除只能依据这一刻的引用关系。
 func (s *Store) pathStillReferenced(ctx context.Context, documents map[int64]config.StorageDocument, path string) (bool, error) {
+	return pathStillReferencedWith(ctx, s.db, documents, path)
+}
+
+func pathStillReferencedWith(ctx context.Context, q sqlxContextGetter, documents map[int64]config.StorageDocument, path string) (bool, error) {
 	clean := filepath.Clean(path)
 	if strings.HasPrefix(filepath.Base(clean), ".preview-") {
 		return true, nil
@@ -599,13 +603,13 @@ func (s *Store) pathStillReferenced(ctx context.Context, documents map[int64]con
 	}
 	for _, candidate := range candidates {
 		var n int
-		if err := s.db.GetContext(ctx, &n, `SELECT COUNT(*) FROM downloads WHERE file_path = ?`, candidate); err != nil {
+		if err := q.GetContext(ctx, &n, `SELECT COUNT(*) FROM downloads WHERE file_path = ?`, candidate); err != nil {
 			return false, err
 		}
 		if n > 0 {
 			return true, nil
 		}
-		referenced, err := assetPathReferencedWith(ctx, s.db, documents, candidate, false)
+		referenced, err := assetPathReferencedWith(ctx, q, documents, candidate, false)
 		if err != nil || referenced {
 			return referenced, err
 		}

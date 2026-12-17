@@ -564,6 +564,35 @@ it("卡片可下载归档原文件，包括视频和未登记文件", async () =
   ]);
 });
 
+it.each([false, true])("批量删除提交未登记媒体并刷新列表（同时删除磁盘文件=%s）", async (deleteFiles) => {
+  const orphan = { ...records[2], id: 0, filePath: "/downloads/legacy.jpg" };
+  let items = deleteFiles ? [records[0], orphan] : [orphan];
+  const fetchMock = vi.fn(async (input: RequestInfo | URL, _init?: RequestInit) => {
+    if (String(input) === "/api/library/downloads/batch-delete") {
+      items = [];
+      return Response.json({ deletedRecords: deleteFiles ? 1 : 0, deletedFiles: deleteFiles ? 2 : 0, skippedFiles: 0 });
+    }
+    if (String(input).includes("/api/tags")) return Response.json([]);
+    return pagedResponse(items);
+  });
+  vi.stubGlobal("fetch", fetchMock);
+  renderGallery();
+
+  await screen.findByText("legacy.jpg");
+  const user = userEvent.setup();
+  await user.click(screen.getByRole("checkbox", { name: "选择本页" }));
+  await user.click(screen.getByRole("button", { name: "批量删除" }));
+  const dialog = within(screen.getByRole("dialog", { name: "删除媒体" }));
+  if (deleteFiles) await user.click(dialog.getByRole("checkbox", { name: /同时删除本地磁盘/ }));
+  await user.click(dialog.getByRole("button", { name: "确认删除" }));
+
+  expect(fetchMock).toHaveBeenCalledWith("/api/library/downloads/batch-delete", expect.objectContaining({
+    method: "POST",
+    body: JSON.stringify({ ids: deleteFiles ? [1] : [], deleteFiles, byPath: true, orphanPaths: [orphan.filePath] }),
+  }));
+  await waitFor(() => expect(screen.queryByText("legacy.jpg")).toBeNull());
+});
+
 it("预览切换图片和视频时同步下载链接与文件名", async () => {
   vi.stubGlobal("fetch", vi.fn(async () => pagedResponse([records[0], mediaRecords[0]])));
   renderGallery();
