@@ -1,6 +1,5 @@
 import { t, useTranslation } from "../lib/i18n";
 import {
-  Activity,
   AlertCircle,
   AlertTriangle,
   Check,
@@ -21,7 +20,6 @@ import {
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Button from "@douyinfe/semi-ui/lib/es/button";
-import Card from "@douyinfe/semi-ui/lib/es/card";
 import Checkbox from "@douyinfe/semi-ui/lib/es/checkbox";
 import Input from "@douyinfe/semi-ui/lib/es/input";
 import Progress from "@douyinfe/semi-ui/lib/es/progress";
@@ -195,7 +193,6 @@ function readPinFailedRetryPreference(): boolean {
 
 export const TaskCenterPage = React.memo(function TaskCenterPage({
   jobs,
-  stats,
   failedTweetCount,
   pagination,
   tableLoading = false,
@@ -691,14 +688,6 @@ export const TaskCenterPage = React.memo(function TaskCenterPage({
   }, []);
   const jobRowKey = useCallback((job: Job) => job.id, []);
 
-  const displayStats = {
-    active: stats ? stats.active : bucketCounts.active,
-    completed: stats ? stats.completed : bucketCounts.completed,
-    failed: stats ? stats.failed : bucketCounts.failed,
-    withErrors: stats ? stats.withErrors : bucketCounts.withErrors,
-    total: stats ? stats.total : pagination.total,
-  };
-
   // 把 mutation 的瞬时状态收敛成标量，列定义不必随 useMutation 返回的新对象每次重建。
   const retryPendingId = retry.isPending ? retry.variables : undefined;
   const handleRetryJob = useCallback((id: number) => retry.mutate(id), [retry.mutate]);
@@ -846,94 +835,6 @@ export const TaskCenterPage = React.memo(function TaskCenterPage({
           >
             {t("新建任务")}</Button>
         </div>
-      </div>
-
-      <div className="task-stats">
-        <Button
-          theme="borderless"
-          type="tertiary"
-          className="task-stat-button"
-          aria-pressed={statusFilter === "active"}
-          onClick={() => changeStatusFilter(statusFilter === "active" ? "all" : "active")}
-        >
-          <Card className={cn("task-stat task-stat-active", statusFilter === "active" && "task-stat-selected")}>
-            <div className="task-stat-label">
-              <span>{t("下载中任务")}</span>
-              <span className="task-stat-icon bg-brand-50">
-                <Activity size={15} className={displayStats.active > 0 ? "text-brand-700" : "text-fg-subtle"} />
-              </span>
-            </div>
-            <div className="task-stat-value">{displayStats.active}</div>
-          </Card>
-        </Button>
-        <Button
-          theme="borderless"
-          type="tertiary"
-          className="task-stat-button"
-          aria-pressed={statusFilter === "completed"}
-          onClick={() => changeStatusFilter(statusFilter === "completed" ? "all" : "completed")}
-        >
-          <Card className={cn("task-stat task-stat-completed", statusFilter === "completed" && "task-stat-selected")}>
-            <div className="task-stat-label">
-              <span>{t("已完成")}</span>
-              <span className="task-stat-icon bg-success-soft">
-                <CheckCircle2 size={15} className="text-success" />
-              </span>
-            </div>
-            <div className="task-stat-value">{displayStats.completed}</div>
-          </Card>
-        </Button>
-        <Button
-          theme="borderless"
-          type="tertiary"
-          className="task-stat-button"
-          aria-pressed={statusFilter === "with_errors"}
-          onClick={() => changeStatusFilter(statusFilter === "with_errors" ? "all" : "with_errors")}
-        >
-          <Card className={cn("task-stat", statusFilter === "with_errors" && "task-stat-selected")}>
-            <div className="task-stat-label">
-              <span>{t("部分失败")}</span>
-              <span className="task-stat-icon bg-warning-soft">
-                <AlertTriangle size={15} className="text-warning" />
-              </span>
-            </div>
-            <div className="task-stat-value">{displayStats.withErrors}</div>
-          </Card>
-        </Button>
-        <Button
-          theme="borderless"
-          type="tertiary"
-          className="task-stat-button"
-          aria-pressed={statusFilter === "failed"}
-          onClick={() => changeStatusFilter(statusFilter === "failed" ? "all" : "failed")}
-        >
-          <Card className={cn("task-stat task-stat-failed", statusFilter === "failed" && "task-stat-selected")}>
-            <div className="task-stat-label">
-              <span>{t("失败")}</span>
-              <span className="task-stat-icon bg-danger-soft">
-                <AlertCircle size={15} className="text-danger" />
-              </span>
-            </div>
-            <div className="task-stat-value">{displayStats.failed}</div>
-          </Card>
-        </Button>
-        <Button
-          theme="borderless"
-          type="tertiary"
-          className="task-stat-button"
-          aria-pressed={statusFilter === "all"}
-          onClick={() => changeStatusFilter("all")}
-        >
-          <Card className={cn("task-stat", statusFilter === "all" && "task-stat-selected")}>
-            <div className="task-stat-label">
-              <span>{t("任务总数")}</span>
-              <span className="task-stat-icon bg-surface-muted">
-                <FolderCheck size={15} className="text-fg-muted" />
-              </span>
-            </div>
-            <div className="task-stat-value">{displayStats.total}</div>
-          </Card>
-        </Button>
       </div>
 
       {/* 过滤筛选工具栏 */}
