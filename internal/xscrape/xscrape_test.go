@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -100,6 +101,41 @@ func newHarness(t *testing.T, handler func(*testHarness, http.ResponseWriter, *h
 }
 
 func (h *testHarness) source() *source { return &source{engine: h.engine} }
+
+func TestDailyBudgetCountsRetriesAndHTTP429WithTruncatedBody(t *testing.T) {
+	var attempts atomic.Int64
+	h := newHarness(t, func(_ *testHarness, w http.ResponseWriter, r *http.Request) {
+		if attempts.Add(1) == 1 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.Header().Set("Content-Length", "1024")
+		w.Header().Set("Retry-After", "7200")
+		w.Header().Set("X-Rate-Limit-Reset", strconv.FormatInt(time.Date(2026, 11, 14, 23, 35, 0, 0, time.UTC).Unix(), 10))
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = io.WriteString(w, "{")
+	})
+	h.clock.Advance(11*time.Hour + 30*time.Minute)
+	account := h.account("daily-token", "ct0", "")
+	userTweets, http429 := int64(2), int64(1)
+	if _, err := h.store.UpdateXAccountDailyLimits(t.Context(), &userTweets, &http429); err != nil {
+		t.Fatal(err)
+	}
+	ctx := xapi.WithYieldToScheduler(t.Context())
+	_, err := h.source().GraphQL(ctx, xapi.UserTweetsPath(), url.Values{})
+	var limited *xapi.RateLimitedError
+	if !errors.As(err, &limited) || !limited.DailyBudget || !limited.PoolExhausted || !limited.RetryAt.Equal(h.clock.Now().Add(2*time.Hour)) {
+		t.Fatalf("got %v, want daily budget retry after later upstream deadline", err)
+	}
+	_, err = h.source().doPinned(ctx, account, http.MethodGet, xapi.UserTweetsPath(), nil, nil)
+	if !xapi.IsDailyBudgetRateLimit(err) || attempts.Load() != 2 {
+		t.Fatalf("pinned request: attempts=%d, err=%v", attempts.Load(), err)
+	}
+	stats, err := h.store.ListXAccountStats(ctx, "2026-11-14")
+	if err != nil || len(stats) != 1 || stats[0].Attempts != 2 || stats[0].RateLimited != 1 || stats[0].Requests != 0 {
+		t.Fatalf("unexpected stats: %+v, %v", stats, err)
+	}
+}
 
 func (h *testHarness) account(authToken, ct0 string, extra string) storage.XAccount {
 	h.t.Helper()

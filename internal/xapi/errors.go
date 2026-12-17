@@ -43,6 +43,8 @@ type RateLimitedError struct {
 	// Pacing 标记本次等待只是配额内的主动匀速（X-Rate-Limit 头推导出的发送间隔），
 	// 不是真实限流。任务可以重新入队，但不能把等待计入限流推迟上限。
 	Pacing bool
+	// DailyBudget 标记本地 UTC 日预算耗尽。等待下一预算周期不计入上游限流退避上限。
+	DailyBudget bool
 }
 
 func (e *RateLimitedError) Error() string {
@@ -52,6 +54,9 @@ func (e *RateLimitedError) Error() string {
 	if e.RetryAt.IsZero() {
 		return ErrAllClientsRateLimited.Error()
 	}
+	if e.DailyBudget {
+		return fmt.Sprintf("X 账号每日请求预算已耗尽（最早 %s 恢复）", e.RetryAt.UTC().Format(time.RFC3339))
+	}
 	return fmt.Sprintf("%s（最早 %s 恢复）", ErrAllClientsRateLimited.Error(), e.RetryAt.Format(time.RFC3339))
 }
 
@@ -60,7 +65,7 @@ func (e *RateLimitedError) Unwrap() error { return e.Cause }
 // Is 保持原有分类：调用方仍可用 errors.Is(err, ErrAllClientsRateLimited) 判断
 // “全部账号限流”，从而中止逐个用户的批量归档。
 func (e *RateLimitedError) Is(target error) bool {
-	return target == ErrAllClientsRateLimited && (e.PoolExhausted || e.Cause == nil || errors.Is(e.Cause, ErrAllClientsRateLimited))
+	return target == ErrAllClientsRateLimited && (e.PoolExhausted || (e.Cause == nil && !e.DailyBudget) || errors.Is(e.Cause, ErrAllClientsRateLimited))
 }
 
 // IsAllClientsRateLimited 报告 err 是否属于"账号池全部限流"。
@@ -73,6 +78,11 @@ func IsAllClientsRateLimited(err error) bool {
 func IsPacingRateLimit(err error) bool {
 	var limited *RateLimitedError
 	return errors.As(err, &limited) && limited.Pacing
+}
+
+func IsDailyBudgetRateLimit(err error) bool {
+	var limited *RateLimitedError
+	return errors.As(err, &limited) && limited.DailyBudget
 }
 
 // RateLimitRetryAt 返回限流错误的最早恢复时间；不是限流错误时返回 false。

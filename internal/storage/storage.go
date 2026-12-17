@@ -366,7 +366,8 @@ func (s *Store) reader() *sqlx.DB {
 // 与独立保留的累计统计（archive_schedule_stats）。
 // v23: 非活动任务的关键词检索索引（jobs_fts）。
 // v24: jobs.history_cleared 将任务历史与下载及归档引用的生命周期分开。
-const schemaVersion = 24
+// v25: X 账号每日请求预算及 HTTP 429 计数。
+const schemaVersion = 25
 
 // ErrSchemaTooNew 表示库由更新版本写入，当前二进制不认识。
 var ErrSchemaTooNew = errors.New("数据库结构版本高于当前程序")
@@ -858,6 +859,9 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
 		return err
 	}
 	if err := s.migrateXAccounts(); err != nil {
+		return err
+	}
+	if err := s.runMigrationOnce("x_account_daily_limits", migrateXAccountDailyLimits); err != nil {
 		return err
 	}
 	if err := s.runMigrationOnce("normalize_x_account_last_used", s.normalizeXAccountLastUsed); err != nil {

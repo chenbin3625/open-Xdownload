@@ -103,9 +103,9 @@ func TestLegacyXAccountsKeepsActivePrimaryFirst(t *testing.T) {
 	}
 	got := legacyXAccounts(stored)
 	want := []xclient.Account{
-		{AuthToken: "a3", CSRFToken: "c3", ExtraCookies: map[string]string{"lang": "en"}, UserAgent: "ua-3", Proxy: "http://127.0.0.1:1080", Primary: true},
-		{AuthToken: "a1", CSRFToken: "c1"},
-		{AuthToken: "a4", CSRFToken: "c4"},
+		{ID: 3, AuthToken: "a3", CSRFToken: "c3", ExtraCookies: map[string]string{"lang": "en"}, UserAgent: "ua-3", Proxy: "http://127.0.0.1:1080", Primary: true},
+		{ID: 1, AuthToken: "a1", CSRFToken: "c1"},
+		{ID: 4, AuthToken: "a4", CSRFToken: "c4"},
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("legacyXAccounts = %+v\nwant %+v", got, want)

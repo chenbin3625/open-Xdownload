@@ -910,6 +910,11 @@ func init() {
 	schemaColumnsForVersion[23] = strings.Replace(schemaColumnsForVersion[22], ";list_entities(",
 		";jobs_fts(search_text);jobs_fts_config(k,v);jobs_fts_data(block,id);jobs_fts_docsize(id,origin,sz);jobs_fts_idx(pgno,segid,term);list_entities(", 1)
 	schemaColumnsForVersion[24] = strings.Replace(schemaColumnsForVersion[23], "filter_json,id,input,kind,", "filter_json,history_cleared,id,input,kind,", 1)
+	schemaColumnsForVersion[25] = strings.NewReplacer(
+		"x_account_locks(", "x_account_daily_limits(http_429,id,user_tweets);x_account_locks(",
+		"x_account_stats(account_id,day,queue,requests)", "x_account_stats(account_id,attempts,day,queue,rate_limited,requests)",
+		"x_accounts(active,auth_token,created_at,ct0,error_msg", "x_accounts(active,auth_token,created_at,ct0,daily_429_limit,daily_user_tweets_limit,error_msg",
+	).Replace(schemaColumnsForVersion[24])
 }
 
 func TestMigrationFromV16PreservesJobAndCheckpoint(t *testing.T) {

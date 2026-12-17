@@ -210,7 +210,7 @@ func (m *Manager) newLegacyXSource(ctx context.Context, cfg config.AppConfig) (x
 			return nil, err
 		}
 	}
-	return xclient.NewSourceFromAccounts(cfg, legacyXAccounts(stored), xclient.Options{})
+	return xclient.NewSourceFromAccounts(cfg, legacyXAccounts(stored), xclient.Options{AccountStore: m.store})
 }
 
 // legacyXAccounts 把账号表的行转换成 legacy 账号池的输入：只保留 active 账号，active 的
@@ -228,6 +228,7 @@ func legacyXAccounts(stored []storage.XAccount) []xclient.Account {
 			extra = nil
 		}
 		converted := xclient.Account{
+			ID:           account.ID,
 			AuthToken:    account.AuthToken,
 			CSRFToken:    account.CSRFToken,
 			ExtraCookies: extra,
@@ -1088,7 +1089,8 @@ func (m *Manager) failRetryJob(ctx context.Context, job storage.Job, err error) 
 	// “自动重试失败”暂停窗口（那会让已经可恢复的任务多等一轮）。
 	if retryAt, ok := xapi.RateLimitRetryAt(err); ok {
 		pacing := xapi.IsPacingRateLimit(err)
-		if (pacing || !m.rateLimitDeferExceeded(job, retryAt)) && m.requeueForRateLimit(ctx, job, retryAt, pacing) {
+		daily := xapi.IsDailyBudgetRateLimit(err)
+		if (pacing || daily || !m.rateLimitDeferExceeded(job, retryAt)) && m.requeueForRateLimit(ctx, job, retryAt, pacing, daily) {
 			return
 		}
 	}
@@ -4420,8 +4422,9 @@ func (m *Manager) fail(ctx context.Context, job storage.Job, mediaURL string, er
 	// 限额恢复后同一任务会从已提交的进度/检查点继续。
 	if retryAt, ok := xapi.RateLimitRetryAt(err); ok {
 		pacing := xapi.IsPacingRateLimit(err)
-		if pacing || !m.rateLimitDeferExceeded(job, retryAt) {
-			if m.requeueForRateLimit(ctx, job, retryAt, pacing) {
+		daily := xapi.IsDailyBudgetRateLimit(err)
+		if pacing || daily || !m.rateLimitDeferExceeded(job, retryAt) {
+			if m.requeueForRateLimit(ctx, job, retryAt, pacing, daily) {
 				if !pacing {
 					m.emitNotification(notify.Event{
 						Type:     "account.rate_limited",
@@ -4592,15 +4595,17 @@ func (m *Manager) hasProgress(jobID int64) bool {
 }
 
 // requeueForRateLimit 把限流任务置为 pending 并推迟到 retryAt。返回 true 表示已经
-// 处理（包括任务在此期间被用户取消/进入终态，无需再写失败态）。pacing 表示这只是
-// 配额内的匀速等待：不计入 deferred_seconds，否则正常分页会耗尽限流推迟上限。
-func (m *Manager) requeueForRateLimit(ctx context.Context, job storage.Job, retryAt time.Time, pacing bool) bool {
+// 处理（包括任务在此期间被用户取消/进入终态，无需再写失败态）。配额内匀速和
+// 等待日预算恢复均不累计上游限流退避时间。
+func (m *Manager) requeueForRateLimit(ctx context.Context, job storage.Job, retryAt time.Time, pacing, daily bool) bool {
 	wait := time.Until(retryAt)
 	if wait < time.Second {
 		wait = time.Second
 	}
 	req := pendingJobRequeue{job: job, retryAt: time.Now().Add(wait), rateLimited: true, resetDefer: m.hasProgress(job.ID)}
-	if pacing {
+	if daily {
+		req.message = fmt.Sprintf("X 账号每日请求预算已耗尽，约 %s 后继续", wait.Round(time.Second))
+	} else if pacing {
 		req.message = fmt.Sprintf("接口配额匀速等待，约 %s 后继续", wait.Round(time.Second))
 	} else {
 		deferred := time.Duration(job.DeferredSeconds) * time.Second

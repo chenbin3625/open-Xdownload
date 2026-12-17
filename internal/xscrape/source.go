@@ -78,10 +78,10 @@ func (s *source) doPinned(ctx context.Context, account storage.XAccount, method,
 		return nil, xapi.ErrClientDisabled
 	}
 	queue := queueForPath(path)
-	if locked, until, err := s.engine.accountLockUntil(ctx, current.ID, queue); err != nil {
+	if block, err := s.engine.store.XAccountRequestBlock(ctx, current.ID, queue, s.engine.now()); err != nil {
 		return nil, err
-	} else if locked {
-		return nil, &xapi.RateLimitedError{Path: queue, RetryAt: until, PoolExhausted: true}
+	} else if !block.Until.IsZero() {
+		return nil, &xapi.RateLimitedError{Path: queue, RetryAt: block.Until, PoolExhausted: true, DailyBudget: block.Daily}
 	}
 	_, release, waited, err := s.engine.slots.acquire(ctx, current.ID)
 	if err != nil {
@@ -96,13 +96,6 @@ func (s *source) doPinned(ctx context.Context, account storage.XAccount, method,
 		if !current.Active {
 			release()
 			return nil, xapi.ErrClientDisabled
-		}
-		if locked, until, err := s.engine.accountLockUntil(ctx, current.ID, queue); err != nil {
-			release()
-			return nil, err
-		} else if locked {
-			release()
-			return nil, &xapi.RateLimitedError{Path: queue, RetryAt: until, PoolExhausted: true}
 		}
 	}
 	return s.executeAccountRequest(ctx, current, release, queue, method, path, query, form, true)

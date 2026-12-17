@@ -173,6 +173,19 @@ func UserTweetsPath() string {
 	return GraphQLPath(queryID, "UserTweets")
 }
 
+// RequestQueue 返回跨 query ID 稳定的 GraphQL operation 或 REST 请求路径。
+func RequestQueue(path string) string {
+	if graphql, ok := strings.CutPrefix(path, "/i/api/graphql/"); ok {
+		if queryID, operation, ok := strings.Cut(graphql, "/"); ok && queryID != "" && operation != "" && !strings.Contains(operation, "/") {
+			return operation
+		}
+	}
+	if trimmed := strings.TrimPrefix(path, "/"); trimmed != "" {
+		return trimmed
+	}
+	return path
+}
+
 // BookmarksValues 构造书签时间线分页的查询参数。
 func BookmarksValues(cursor string) url.Values {
 	vars := map[string]any{

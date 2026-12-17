@@ -12,6 +12,7 @@ import (
 
 	"github.com/chenbin3625/open-Xdownload/internal/config"
 	"github.com/chenbin3625/open-Xdownload/internal/httpx"
+	"github.com/chenbin3625/open-Xdownload/internal/storage"
 	"github.com/chenbin3625/open-Xdownload/internal/xapi"
 )
 
@@ -104,6 +105,7 @@ func withProxyDialTimeout(base func(ctx context.Context, network, addr string) (
 
 // Account 是构建 legacy 账号池用的一条账号，由调用方从 x_accounts 读取并转换。
 type Account struct {
+	ID        int64
 	AuthToken string
 	CSRFToken string
 	// ExtraCookies 是 auth_token/ct0 以外的 Cookie，请求时按名字排序附加在它们之后。
@@ -118,6 +120,8 @@ type Account struct {
 
 // Options 调整 legacy 账号池的请求行为。零值即生产配置；字段只用于把请求指向测试服务。
 type Options struct {
+	// AccountStore 保存生产账号的每日预算和上游 429 冷却。
+	AccountStore *storage.Store
 	// BaseURL 是 X 站点根地址（GraphQL、REST、登录自检），默认 https://x.com。
 	BaseURL string
 	// Transport 非空时所有请求都使用它，并忽略全局与账号级代理。只用于测试。
@@ -175,7 +179,7 @@ func newPool(cfg config.AppConfig, accounts []Account, opts Options) (*Pool, err
 	if len(clients) == 0 {
 		return nil, nil
 	}
-	return &Pool{clients: clients, hasPrimary: hasPrimary}, nil
+	return &Pool{clients: clients, hasPrimary: hasPrimary, accountStore: opts.AccountStore}, nil
 }
 
 // newAccountClient 构建一个账号的客户端。proxyURL 是已解析好的代理（账号代理优先，
@@ -198,6 +202,8 @@ func newAccountClient(account Account, proxyURL string, opts Options) (*Client, 
 		csrfToken:        account.CSRFToken,
 		accountUserAgent: strings.TrimSpace(account.UserAgent),
 		extraCookies:     sortedExtraCookies(account.ExtraCookies),
+		accountID:        account.ID,
+		accountStore:     opts.AccountStore,
 	}
 	if client.baseURL == "" {
 		client.baseURL = host

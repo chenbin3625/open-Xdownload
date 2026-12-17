@@ -34,6 +34,10 @@ type XAccount struct {
 	VerifiedAt sql.NullTime `db:"verified_at"`
 	CreatedAt  time.Time    `db:"created_at"`
 	UpdatedAt  time.Time    `db:"updated_at"`
+
+	// -1 继承全局默认，0 不限。
+	DailyUserTweetsLimit int64 `db:"daily_user_tweets_limit"`
+	Daily429Limit        int64 `db:"daily_429_limit"`
 }
 
 // XAccountLock 是某个账号在某个 queue 上的限流/冷却锁。
@@ -46,10 +50,12 @@ type XAccountLock struct {
 
 // XAccountStat 是账号按 UTC 天、按 queue 聚合的请求计数。
 type XAccountStat struct {
-	AccountID int64  `db:"account_id"`
-	Queue     string `db:"queue"`
-	Day       string `db:"day"`
-	Requests  int64  `db:"requests"`
+	AccountID   int64  `db:"account_id"`
+	Queue       string `db:"queue"`
+	Day         string `db:"day"`
+	Requests    int64  `db:"requests"`
+	Attempts    int64  `db:"attempts"`
+	RateLimited int64  `db:"rate_limited"`
 }
 
 // XAccountPatch 是 UpdateXAccount 的部分更新载荷；nil 表示不修改。
@@ -69,6 +75,9 @@ type XAccountPatch struct {
 	AuthToken    *string
 	CSRFToken    *string
 	ExtraCookies *string
+
+	DailyUserTweetsLimit *int64
+	Daily429Limit        *int64
 }
 
 const (
@@ -432,6 +441,20 @@ func (s *Store) UpdateXAccount(ctx context.Context, id int64, patch XAccountPatc
 	if patch.UserAgent != nil {
 		sets = append(sets, "user_agent = ?")
 		args = append(args, *patch.UserAgent)
+	}
+	if patch.DailyUserTweetsLimit != nil {
+		if !validXAccountLimit(*patch.DailyUserTweetsLimit, -1) {
+			return XAccount{}, ErrValidation("UserTweets 每日上限无效")
+		}
+		sets = append(sets, "daily_user_tweets_limit = ?")
+		args = append(args, *patch.DailyUserTweetsLimit)
+	}
+	if patch.Daily429Limit != nil {
+		if !validXAccountLimit(*patch.Daily429Limit, -1) {
+			return XAccount{}, ErrValidation("HTTP 429 每日上限无效")
+		}
+		sets = append(sets, "daily_429_limit = ?")
+		args = append(args, *patch.Daily429Limit)
 	}
 	proxyCreated := false
 	if patch.ProxyID != nil {
@@ -818,16 +841,17 @@ WHERE a.active = 1
 
 // LockXAccount 写入/延长锁。同一 (account_id, queue) 已有锁时保留更晚的 until。
 func (s *Store) LockXAccount(ctx context.Context, id int64, queue string, until time.Time, reason string) error {
-	_, err := s.db.ExecContext(ctx, `
+	_, err := s.db.ExecContext(ctx, lockXAccountSQL, id, queue, formatSortableTime(until), reason)
+	return err
+}
+
+const lockXAccountSQL = `
 INSERT INTO x_account_locks (account_id, queue, until, reason)
 VALUES (?, ?, ?, ?)
 ON CONFLICT(account_id, queue) DO UPDATE SET
 	until = excluded.until,
 	reason = excluded.reason
-WHERE excluded.until > x_account_locks.until`,
-		id, queue, formatSortableTime(until), reason)
-	return err
-}
+WHERE excluded.until > x_account_locks.until`
 
 // UnlockXAccount 解除指定 queue 的锁；queue == "" 时解除全部锁。
 func (s *Store) UnlockXAccount(ctx context.Context, id int64, queue string) error {
@@ -1098,7 +1122,7 @@ ORDER BY until ASC, account_id ASC, queue ASC`, formatSortableTime(now))
 func (s *Store) ListXAccountStats(ctx context.Context, day string) ([]XAccountStat, error) {
 	stats := []XAccountStat{}
 	err := s.reader().SelectContext(ctx, &stats, `
-SELECT account_id, queue, day, requests FROM x_account_stats
+SELECT account_id, queue, day, requests, attempts, rate_limited FROM x_account_stats
 WHERE day = ?
 ORDER BY account_id ASC, queue ASC`, day)
 	return stats, err

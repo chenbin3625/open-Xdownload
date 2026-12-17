@@ -529,6 +529,13 @@ export interface XAccountLock {
 export interface XAccountQueueRequests {
   queue: string;
   requests: number;
+  attempts: number;
+  http429: number;
+}
+
+export interface XAccountDailyLimits {
+  userTweets: number;
+  http429: number;
 }
 
 /** GET /api/x-accounts 返回的账号视图；authToken / proxy 已由后端打码。 */
@@ -552,11 +559,16 @@ export interface XAccountView {
   locks: XAccountLock[];
   requestsToday: number;
   requestsByQueue: XAccountQueueRequests[];
+  dailyUserTweetsLimit: number;
+  daily429Limit: number;
+  userTweetsAttemptsToday: number;
+  http429Today: number;
 }
 
 export interface XAccountsResponse {
   scraper: XScraperImplementation;
   accounts: XAccountView[];
+  dailyLimits: XAccountDailyLimits;
 }
 
 export interface XAccountCreateRequest {
@@ -590,6 +602,9 @@ export interface XAccountPatch {
   proxy?: string;
   /** 替换 Cookie；env 账号会被后端拒绝。 */
   cookie?: string;
+  /** -1 继承全局默认，0 不限。 */
+  dailyUserTweetsLimit?: number;
+  daily429Limit?: number;
 }
 
 export interface XAccountCheckResult {
@@ -1251,6 +1266,12 @@ export const checkAuth = (config: AppConfig) =>
 // X 账号池。导入/检测可能逐个访问 X，使用与配置写入相同的长超时。
 export const getXAccounts = (signal?: AbortSignal) =>
   api<XAccountsResponse>("/api/x-accounts", { signal });
+
+export const updateXAccountDailyLimits = (patch: Partial<XAccountDailyLimits>) =>
+  api<XAccountDailyLimits>("/api/x-accounts/daily-limits", {
+    method: "PATCH",
+    body: JSON.stringify(patch),
+  });
 
 export const createXAccount = (request: XAccountCreateRequest) =>
   api<XAccountView>("/api/x-accounts", {

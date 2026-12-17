@@ -24,8 +24,10 @@ import {
   proxiesQueryRoot,
   unlockXAccount,
   updateXAccount,
+  updateXAccountDailyLimits,
   xAccountsQueryRoot,
   type XAccountImportResult,
+  type XAccountDailyLimits,
   type XAccountLock,
   type XAccountPatch,
   type XAccountView,
@@ -178,6 +180,47 @@ function removePendingId(setter: React.Dispatch<React.SetStateAction<Set<number>
   });
 }
 
+type DailyLimitDraft = Record<keyof XAccountDailyLimits, string>;
+
+function validDailyLimit(value: string, allowInherit: boolean) {
+  return (allowInherit && value === "") || (/^\d+$/.test(value) && Number(value) <= 2147483647);
+}
+
+function DailyLimitFields({ value, inherit, disabled, onChange }: {
+  value: DailyLimitDraft;
+  inherit?: XAccountDailyLimits;
+  disabled: boolean;
+  onChange: (value: DailyLimitDraft) => void;
+}) {
+  const { t } = useTranslation();
+  const fields = [
+    { key: "userTweets", label: t("UserTweets 每日请求上限") },
+    { key: "http429", label: t("HTTP 429 每日上限") },
+  ] as const;
+  return (
+    <>
+      <div className="grid gap-3 sm:grid-cols-2">
+        {fields.map(({ key, label }) => (
+          <Field key={key} label={label}>
+            <Input
+              aria-label={label}
+              inputMode="numeric"
+              value={value[key]}
+              placeholder={inherit ? String(inherit[key]) : undefined}
+              disabled={disabled}
+              aria-invalid={!validDailyLimit(value[key], !!inherit)}
+              onChange={(event) => onChange({ ...value, [key]: event.target.value })}
+            />
+          </Field>
+        ))}
+      </div>
+      <p className="text-xs text-fg-muted">
+        {inherit ? t("留空继承全局默认，填 0 表示不限。") : t("按 UTC 午夜重置，填 0 表示不限。429 达到上限后，该账号暂停所有业务 API 请求。")}
+      </p>
+    </>
+  );
+}
+
 export function XAccountsSettings() {
   const { t, i18n } = useTranslation();
   const queryClient = useQueryClient();
@@ -188,6 +231,8 @@ export function XAccountsSettings() {
   const [editUserAgent, setEditUserAgent] = useState("");
   const [editProxyId, setEditProxyId] = useState<number | null>(null);
   const [editCookie, setEditCookie] = useState("");
+  const [globalLimitsEdit, setGlobalLimitsEdit] = useState<{ original: XAccountDailyLimits; draft: DailyLimitDraft } | null>(null);
+  const [accountLimitsEdit, setAccountLimitsEdit] = useState<DailyLimitDraft>({ userTweets: "", http429: "" });
   const [checkingIds, setCheckingIds] = useState<Set<number>>(() => new Set());
   const [updatingIds, setUpdatingIds] = useState<Set<number>>(() => new Set());
   const [togglingIds, setTogglingIds] = useState<Set<number>>(() => new Set());
@@ -203,6 +248,7 @@ export function XAccountsSettings() {
   const query = useQuery({
     queryKey: xAccountsQueryRoot,
     queryFn: ({ signal }) => getXAccounts(signal),
+    refetchInterval: 30_000,
   });
   const proxiesQuery = useQuery({
     queryKey: proxiesQueryRoot,
@@ -211,11 +257,22 @@ export function XAccountsSettings() {
   });
   const accounts = query.data?.accounts ?? [];
   const scraping = query.data?.scraper;
+  const dailyLimits = query.data?.dailyLimits;
   const proxies = proxiesQuery.data?.proxies ?? [];
   const apiProxies = useMemo(() => proxies.filter((proxy) => proxy.api), [proxies]);
   const proxyById = useMemo(() => new Map(proxies.map((proxy) => [proxy.id, proxy])), [proxies]);
 
   const refresh = () => queryClient.invalidateQueries({ queryKey: xAccountsQueryRoot });
+
+  const updateDailyLimits = useMutation({
+    mutationFn: updateXAccountDailyLimits,
+    onSuccess: (limits) => {
+      queryClient.setQueryData<typeof query.data>(xAccountsQueryRoot, (current) => current && { ...current, dailyLimits: limits });
+      setGlobalLimitsEdit(null);
+      void refresh();
+    },
+    onError: notifyError(t("保存每日预算失败")),
+  });
 
   const importMutation = useMutation({
     mutationFn: importXAccounts,
@@ -366,6 +423,10 @@ export function XAccountsSettings() {
     setEditUserAgent(account.userAgent);
     setEditProxyId(account.proxyId ?? 0);
     setEditCookie("");
+    setAccountLimitsEdit({
+      userTweets: account.dailyUserTweetsLimit >= 0 ? String(account.dailyUserTweetsLimit) : "",
+      http429: account.daily429Limit >= 0 ? String(account.daily429Limit) : "",
+    });
   }, [checkAllPending]);
 
   const handleCheckOne = useCallback((id: number) => checkOne.mutate(id), [checkOne.mutate]);
@@ -383,7 +444,9 @@ export function XAccountsSettings() {
           {account.requestsByQueue.map((item) => (
             <li key={item.queue}>
               <span className="font-mono text-xs">{queueLabel(item.queue)}</span>
-              <span className="tabular-nums">{item.requests}</span>
+              <span className="tabular-nums">{t("{{value0}} 次尝试 · {{value1}} 次成功 · {{value2}} 次 429", {
+                value0: item.attempts, value1: item.requests, value2: item.http429,
+              })}</span>
             </li>
           ))}
         </ul>
@@ -417,6 +480,12 @@ export function XAccountsSettings() {
     }
     if (editing.source !== "env" && editCookie.trim()) {
       patch.cookie = editCookie.trim();
+    }
+    if (dailyLimits) {
+      const nextUserTweetsLimit = accountLimitsEdit.userTweets === "" ? -1 : Number(accountLimitsEdit.userTweets);
+      const next429Limit = accountLimitsEdit.http429 === "" ? -1 : Number(accountLimitsEdit.http429);
+      if (nextUserTweetsLimit !== editing.dailyUserTweetsLimit) patch.dailyUserTweetsLimit = nextUserTweetsLimit;
+      if (next429Limit !== editing.daily429Limit) patch.daily429Limit = next429Limit;
     }
     if (Object.keys(patch).length === 0) {
       closeEdit();
@@ -541,7 +610,27 @@ export function XAccountsSettings() {
       title: t("今日请求数"),
       width: 112,
       align: "right",
-      render: (account) => <span className="tabular-nums">{account.requestsToday}</span>,
+      render: (account) => {
+        const userTweetsLimit = account.dailyUserTweetsLimit >= 0 ? account.dailyUserTweetsLimit : dailyLimits?.userTweets;
+        const http429Limit = account.daily429Limit >= 0 ? account.daily429Limit : dailyLimits?.http429;
+        return (
+          <div className="tabular-nums">
+            <span>{account.requestsToday}</span>
+            {dailyLimits && (
+              <div className="whitespace-nowrap text-xs text-fg-muted">
+                <p className={cn(userTweetsLimit && account.userTweetsAttemptsToday >= userTweetsLimit && "text-amber-700 dark:text-amber-300")}
+                  title={userTweetsLimit && account.userTweetsAttemptsToday >= userTweetsLimit ? t("每日预算已用尽") : undefined}>
+                  UserTweets {account.userTweetsAttemptsToday}{userTweetsLimit ? ` / ${userTweetsLimit}` : ""}
+                </p>
+                <p className={cn(http429Limit && account.http429Today >= http429Limit && "text-amber-700 dark:text-amber-300")}
+                  title={http429Limit && account.http429Today >= http429Limit ? t("每日预算已用尽") : undefined}>
+                  HTTP 429 {account.http429Today}{http429Limit ? ` / ${http429Limit}` : ""}
+                </p>
+              </div>
+            )}
+          </div>
+        );
+      },
     },
     {
       key: "lastUsed",
@@ -658,6 +747,7 @@ export function XAccountsSettings() {
   ], [
     checkAllPending,
     checkingIds,
+    dailyLimits,
     deletingIds,
     editPending,
     editingId,
@@ -690,6 +780,14 @@ export function XAccountsSettings() {
         </Tooltip>
       </div>
       <div className="flex flex-wrap items-center gap-2">
+        {dailyLimits && (
+          <Button type="tertiary" onClick={() => setGlobalLimitsEdit({
+            original: dailyLimits,
+            draft: { userTweets: String(dailyLimits.userTweets), http429: String(dailyLimits.http429) },
+          })}>
+            {t("默认每日预算")}
+          </Button>
+        )}
         <Button
           type="tertiary"
           icon={<RefreshCw className={cn("size-4", checkAll.isPending && "animate-spin")} />}
@@ -755,6 +853,40 @@ export function XAccountsSettings() {
           expandedRowRender={renderExpandedAccount}
         />
       )}
+
+      <Modal
+        open={globalLimitsEdit !== null}
+        onClose={() => { if (!updateDailyLimits.isPending) setGlobalLimitsEdit(null); }}
+        title={t("默认每日预算")}
+        footer={
+          <Button
+            theme="solid"
+            loading={updateDailyLimits.isPending}
+            disabled={!globalLimitsEdit || !validDailyLimit(globalLimitsEdit.draft.userTweets, false) || !validDailyLimit(globalLimitsEdit.draft.http429, false)}
+            onClick={() => {
+              if (!globalLimitsEdit) return;
+              const { draft, original } = globalLimitsEdit;
+              const patch: Partial<XAccountDailyLimits> = {};
+              if (Number(draft.userTweets) !== original.userTweets) patch.userTweets = Number(draft.userTweets);
+              if (Number(draft.http429) !== original.http429) patch.http429 = Number(draft.http429);
+              if (Object.keys(patch).length > 0) updateDailyLimits.mutate(patch);
+              else setGlobalLimitsEdit(null);
+            }}
+          >
+            {t("保存")}
+          </Button>
+        }
+      >
+        {globalLimitsEdit && (
+          <div className="settings-modal-body">
+            <DailyLimitFields
+              value={globalLimitsEdit.draft}
+              disabled={updateDailyLimits.isPending}
+              onChange={(draft) => setGlobalLimitsEdit({ ...globalLimitsEdit, draft })}
+            />
+          </div>
+        )}
+      </Modal>
 
       <Modal
         open={importOpen}
@@ -856,7 +988,8 @@ export function XAccountsSettings() {
             <Button
               theme="solid"
               loading={editMutation.isPending}
-              disabled={editMutation.isPending || checkAll.isPending}
+              disabled={editMutation.isPending || checkAll.isPending ||
+                !validDailyLimit(accountLimitsEdit.userTweets, true) || !validDailyLimit(accountLimitsEdit.http429, true)}
               onClick={submitEdit}
             >
               {t("保存")}
@@ -885,6 +1018,9 @@ export function XAccountsSettings() {
               {t("仅列出用途包含 API 获取的代理。")}
             </p>
           </Field>
+          {dailyLimits && (
+            <DailyLimitFields value={accountLimitsEdit} inherit={dailyLimits} disabled={editMutation.isPending} onChange={setAccountLimitsEdit} />
+          )}
           {editing?.source === "env" ? (
             <Alert
               type="info"
