@@ -144,11 +144,12 @@ type Store struct {
 	// orphanCache 把下载目录的孤儿磁盘扫描与数据库写入解耦：仅在全量失效（删除、
 	// 配置变更、维护清理）或超过 orphanFilesCacheTTL 时重扫磁盘，避免后台持续下载或
 	// 重新打开浏览器时反复同步遍历数百 GB 的下载目录。
-	orphanCacheMu    sync.RWMutex
-	orphanCacheRoot  string
-	orphanCacheFiles []orphanDiskFile
-	orphanCacheAt    time.Time
-	orphanCacheOK    bool
+	orphanCacheMu     sync.RWMutex
+	orphanCacheMinGen uint64
+	orphanCacheRoot   string
+	orphanCacheFiles  []orphanDiskFile
+	orphanCacheAt     time.Time
+	orphanCacheOK     bool
 }
 
 const libraryDownloadsCacheTTL = 5 * time.Minute
@@ -365,7 +366,8 @@ func (s *Store) reader() *sqlx.DB {
 // v22: 定时归档计划执行记录（archive_schedule_runs / archive_schedule_run_jobs）
 // 与独立保留的累计统计（archive_schedule_stats）。
 // v23: 非活动任务的关键词检索索引（jobs_fts）。
-const schemaVersion = 23
+// v24: library_hidden_files（从媒体库移除并保留在磁盘上的媒体路径）。
+const schemaVersion = 24
 
 // ErrSchemaTooNew 表示库由更新版本写入，当前二进制不认识。
 var ErrSchemaTooNew = errors.New("数据库结构版本高于当前程序")
@@ -3657,7 +3659,10 @@ ORDER BY COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ', d.created_at), d.created_at) DE
 	if err := s.reader().SelectContext(ctx, &recordedPaths, `SELECT file_path FROM downloads WHERE file_path >= ? AND file_path < ?`, prefix, upper); err != nil {
 		return nil, false, err
 	}
-	known := make(map[string]struct{}, len(recordedPaths))
+	known, err := s.hiddenLibraryPaths(ctx, root)
+	if err != nil {
+		return nil, false, err
+	}
 	for _, recordedPath := range recordedPaths {
 		if path, err := filepath.Abs(recordedPath); err == nil {
 			known[filepath.Clean(path)] = struct{}{}
@@ -3915,8 +3920,9 @@ func (s *Store) clearLibraryCachesOnly() {
 }
 
 func (s *Store) invalidateLibraryDownloadsCache() {
-	s.clearLibraryCachesOnly()
 	s.orphanCacheMu.Lock()
+	s.clearLibraryCachesOnly()
+	s.orphanCacheMinGen = s.libraryCacheGen.Load()
 	s.orphanCacheRoot = ""
 	s.orphanCacheFiles = nil
 	s.orphanCacheAt = time.Time{}

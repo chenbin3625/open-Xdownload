@@ -41,7 +41,6 @@ import {
   batchDeleteDownloads,
   collectionsQueryRoot,
   configQueryRoot,
-  deleteDownload,
   exportMediaZip,
   formatBytes,
   getCollections,
@@ -469,7 +468,7 @@ export function GalleryPage({ filter: controlledFilter, onFilterChange }: Galler
   const offlineThumbnails = configQuery.data ?? (configQuery.isLoading || configQuery.isError);
   const [organizeOpen, setOrganizeOpen] = useState(false);
   const [organizeLoaded, setOrganizeLoaded] = useState(false);
-  const [deletingIds, setDeletingIds] = useState<number[] | null>(null);
+  const [deletingItems, setDeletingItems] = useState<DownloadRecord[] | null>(null);
   const [deleteLocalFiles, setDeleteLocalFiles] = useState(false);
   const [organizingDownload, setOrganizingDownload] = useState<DownloadRecord | null>(null);
   const [batchCollectionOpen, setBatchCollectionOpen] = useState(false);
@@ -774,20 +773,27 @@ export function GalleryPage({ filter: controlledFilter, onFilterChange }: Galler
   });
 
   const deleteMutation = useMutation({
-    mutationFn: async ({ ids, removeFiles }: { ids: number[]; removeFiles: boolean }) =>
-      ids.length === 1 ? deleteDownload(ids[0], removeFiles) : batchDeleteDownloads(ids, removeFiles),
+    mutationFn: ({ items, removeFiles }: { items: DownloadRecord[]; removeFiles: boolean }) => {
+      const ids = items.filter(item => item.id > 0).map(item => item.id);
+      const orphanPaths = items.filter(item => item.id === 0).map(item => item.filePath);
+      return batchDeleteDownloads(ids, removeFiles, { orphanPaths });
+    },
     onSuccess: (res) => {
-      setDeletingIds(null);
+      setDeletingItems(null);
       setDeleteLocalFiles(false);
       setSelected(new Set());
       setPreviewId(null);
       setCachedUserOptions([]);
       void queryClient.invalidateQueries({ queryKey: libraryDownloadsQueryRoot });
       void queryClient.invalidateQueries({ queryKey: libraryUsersQueryRoot });
-      toast.success({
-        message: t("已删除 {{value0}} 条媒体记录", { value0: res.deletedRecords }),
-        description: res.deletedFiles > 0 ? t("同时移除了 {{value0}} 个本地文件", { value0: res.deletedFiles }) : undefined,
-      });
+      const description = res.deletedFiles > 0
+        ? t("已删除 {{value0}} 个本地文件", { value0: res.deletedFiles })
+        : undefined;
+      if (res.skippedFiles > 0) {
+        toast.warning({ message: t("有 {{value0}} 个本地文件未删除", { value0: res.skippedFiles }), description });
+      } else {
+        toast.success({ message: t("已从媒体库移除所选媒体"), description });
+      }
     },
     onError: notifyError(t("删除失败")),
   });
@@ -852,7 +858,7 @@ export function GalleryPage({ filter: controlledFilter, onFilterChange }: Galler
   const handleRequestDeleteDownload = useCallback((item: DownloadRecord) => {
     if (item.id <= 0) return;
     setDeleteLocalFiles(false);
-    setDeletingIds([item.id]);
+    setDeletingItems([item]);
   }, []);
 
   const downloadTimersRef = useRef<number[]>([]);
@@ -1249,7 +1255,11 @@ export function GalleryPage({ filter: controlledFilter, onFilterChange }: Galler
       <div className={`gallery-result-bar${selectedEntries.length > 0 ? " gallery-result-bar-active" : ""}`}>
         <Checkbox checked={Boolean(visibleEntries.length) && selectedEntries.length === visibleEntries.length} indeterminate={selectedEntries.length > 0 && selectedEntries.length < visibleEntries.length} disabled={selectionDisabled || !visibleEntries.length} onChange={event => setSelected(event.target.checked ? new Set(visibleEntries.map(({ item }) => entryKey(item))) : new Set())}>{t("选择本页")}</Checkbox>
         <span className="gallery-result-count text-xs text-fg-muted" aria-live="polite">{rangeError ? `${t("筛选结果")} —` : showingInitialPage ? t("加载中...") : libraryQuery.isPlaceholderData && libraryQuery.isFetching ? t("正在应用筛选...") : `${t("筛选结果")} ${totalEntries} ${t("项")}`}</span>
-        {selectedEntries.length > 0 && <div className="gallery-batch-actions"><span className="gallery-selected-label text-xs">{t("已选")} <span className="gallery-selected-count">{selectedEntries.length}</span></span><Button size="small" type="tertiary" icon={<Copy size={14} />} disabled={selectionDisabled} onClick={() => void copyToClipboard(selectedEntries.map(({ item }) => item.filePath).join("\n"), t("所选文件路径"))}>{t("复制路径")}</Button><Button size="small" type="tertiary" icon={<Download size={14} />} disabled={selectionDisabled} onClick={downloadSelected}>{t("批量下载")}</Button><Button size="small" type="tertiary" icon={<Archive size={14} />} disabled={selectionDisabled || zipExportMutation.isPending} loading={zipExportMutation.isPending} onClick={() => zipExportMutation.mutate()}>{t("打包 ZIP")}</Button><Button size="small" type="tertiary" icon={<FolderPlus size={14} />} disabled={selectionDisabled} onClick={() => { setOrganizeLoaded(true); setSelectedCollectionId(""); setBatchCollectionOpen(true); }}>{t("加入合集")}</Button><Button size="small" type="tertiary" icon={<ExternalLink size={14} />} disabled={selectionDisabled} onClick={exportSelected}>{t("导出清单")}</Button><Button size="small" type="danger" icon={<Trash2 size={14} />} disabled={selectionDisabled} onClick={() => { const ids = selectedEntries.map(({ item }) => item.id).filter((id) => id > 0); if (ids.length > 0) { setDeleteLocalFiles(false); setDeletingIds(ids); } }}>{t("批量删除")}</Button><Button size="small" theme="borderless" type="tertiary" icon={<X size={14} />} aria-label={t("取消选择")} onClick={() => setSelected(new Set())} /></div>}
+        {selectedEntries.length > 0 && <div className="gallery-batch-actions"><span className="gallery-selected-label text-xs">{t("已选")} <span className="gallery-selected-count">{selectedEntries.length}</span></span><Button size="small" type="tertiary" icon={<Copy size={14} />} disabled={selectionDisabled} onClick={() => void copyToClipboard(selectedEntries.map(({ item }) => item.filePath).join("\n"), t("所选文件路径"))}>{t("复制路径")}</Button><Button size="small" type="tertiary" icon={<Download size={14} />} disabled={selectionDisabled} onClick={downloadSelected}>{t("批量下载")}</Button><Button size="small" type="tertiary" icon={<Archive size={14} />} disabled={selectionDisabled || zipExportMutation.isPending} loading={zipExportMutation.isPending} onClick={() => zipExportMutation.mutate()}>{t("打包 ZIP")}</Button><Button size="small" type="tertiary" icon={<FolderPlus size={14} />} disabled={selectionDisabled} onClick={() => { setOrganizeLoaded(true); setSelectedCollectionId(""); setBatchCollectionOpen(true); }}>{t("加入合集")}</Button><Button size="small" type="tertiary" icon={<ExternalLink size={14} />} disabled={selectionDisabled} onClick={exportSelected}>{t("导出清单")}</Button>
+          <Button size="small" type="danger" icon={<Trash2 size={14} />} disabled={selectionDisabled} onClick={() => {
+            setDeleteLocalFiles(false);
+            setDeletingItems(selectedEntries.map(({ item }) => item));
+          }}>{t("批量删除")}</Button><Button size="small" theme="borderless" type="tertiary" icon={<X size={14} />} aria-label={t("取消选择")} onClick={() => setSelected(new Set())} /></div>}
       </div>
       {rangeError && <Alert type="warning" message={rangeError} />}
       {libraryQuery.isError && libraryQuery.data && <Alert type="error" message={getErrorMessage(libraryQuery.error)} />}
@@ -1632,17 +1642,17 @@ export function GalleryPage({ filter: controlledFilter, onFilterChange }: Galler
       </MediaModal>
       {/* 删除媒体确认弹窗 */}
       <Modal
-        open={Boolean(deletingIds && deletingIds.length > 0)}
-        onClose={() => setDeletingIds(null)}
+        open={Boolean(deletingItems?.length)}
+        onClose={() => setDeletingItems(null)}
         title={t("删除媒体")}
         footer={
           <div className="flex justify-end gap-2">
-            <Button type="tertiary" onClick={() => setDeletingIds(null)}>{t("取消")}</Button>
+            <Button type="tertiary" onClick={() => setDeletingItems(null)}>{t("取消")}</Button>
             <Button
               theme="solid"
               type="danger"
               loading={deleteMutation.isPending}
-              onClick={() => deletingIds && deleteMutation.mutate({ ids: deletingIds, removeFiles: deleteLocalFiles })}
+              onClick={() => deletingItems && deleteMutation.mutate({ items: deletingItems, removeFiles: deleteLocalFiles })}
             >
               {t("确认删除")}
             </Button>
@@ -1650,7 +1660,7 @@ export function GalleryPage({ filter: controlledFilter, onFilterChange }: Galler
         }
       >
         <div className="gallery-dialog-body space-y-3 text-sm">
-          <p className="gallery-dialog-lead">{t("确定删除选中的 {{value0}} 条媒体记录？", { value0: deletingIds?.length ?? 0 })}</p>
+          <p className="gallery-dialog-lead">{t("确定从媒体库移除选中的 {{value0}} 项媒体？", { value0: deletingItems?.length ?? 0 })}</p>
           <div className="gallery-dialog-option">
             <ControlCheckbox
               checked={deleteLocalFiles}

@@ -41,18 +41,30 @@ func (s *Server) deleteDownload(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) batchDeleteDownloads(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		IDs         []int64 `json:"ids"`
-		DeleteFiles bool    `json:"deleteFiles"`
+		IDs         []int64  `json:"ids"`
+		DeleteFiles bool     `json:"deleteFiles"`
+		ByPath      bool     `json:"byPath"`
+		OrphanPaths []string `json:"orphanPaths"`
 	}
 	if err := decodeJSON(w, r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, err)
 		return
 	}
-	if len(req.IDs) == 0 || len(req.IDs) > 500 {
+	if count := len(req.IDs) + len(req.OrphanPaths); count == 0 || count > 500 {
 		writeError(w, http.StatusBadRequest, storage.ErrValidation("一次可删除 1-500 条媒体记录"))
 		return
 	}
-	res, err := s.store.DeleteDownloads(r.Context(), req.IDs, req.DeleteFiles)
+	if len(req.OrphanPaths) > 0 && !req.ByPath {
+		writeError(w, http.StatusBadRequest, storage.ErrValidation("未登记媒体只能按路径删除"))
+		return
+	}
+	var res storage.DeleteResult
+	var err error
+	if req.ByPath {
+		res, err = s.store.DeleteLibraryItems(r.Context(), req.IDs, req.OrphanPaths, req.DeleteFiles)
+	} else {
+		res, err = s.store.DeleteDownloads(r.Context(), req.IDs, req.DeleteFiles)
+	}
 	if err != nil {
 		writeStorageError(w, err)
 		return

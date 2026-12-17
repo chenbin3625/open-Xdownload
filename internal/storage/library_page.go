@@ -1638,13 +1638,20 @@ ORDER BY ue.id`); err != nil {
 	}
 
 	if root != "" {
+		hiddenPaths, err := s.hiddenLibraryPaths(ctx, root)
+		if err != nil {
+			return nil, err
+		}
 		if !orphansCached {
-			orphanFiles, err = s.scanOrphanDiskFiles(ctx, root, known, pathVariants)
+			orphanFiles, err = s.scanOrphanDiskFiles(ctx, root, known, pathVariants, gen)
 			if err != nil {
 				return nil, err
 			}
 		}
 		for _, f := range orphanFiles {
+			if _, hidden := hiddenPaths[f.filePath]; hidden {
+				continue
+			}
 			if _, recorded := known[f.filePath]; recorded {
 				continue
 			}
@@ -1783,7 +1790,7 @@ func compactPublishedOrder(entries []compactLibraryEntry, previous, changed []in
 	return append(order, changed...)
 }
 
-func (s *Store) scanOrphanDiskFiles(ctx context.Context, root string, known map[string]struct{}, pathVariants map[string][]string) ([]orphanDiskFile, error) {
+func (s *Store) scanOrphanDiskFiles(ctx context.Context, root string, known map[string]struct{}, pathVariants map[string][]string, gen uint64) ([]orphanDiskFile, error) {
 	files := []orphanDiskFile{}
 	walkErr := filepath.WalkDir(root, func(path string, entry os.DirEntry, walkErr error) error {
 		if ctxErr := ctx.Err(); ctxErr != nil {
@@ -1821,10 +1828,13 @@ func (s *Store) scanOrphanDiskFiles(ctx context.Context, root string, known map[
 	_ = walkErr // 根目录不存在/不可读沿用旧行为：忽略，返回已收集结果。
 
 	s.orphanCacheMu.Lock()
-	s.orphanCacheRoot = root
-	s.orphanCacheFiles = files
-	s.orphanCacheAt = time.Now()
-	s.orphanCacheOK = true
+	// 拒绝全量失效前发起的扫描，普通下载写入仍可复用磁盘扫描结果。
+	if gen >= s.orphanCacheMinGen {
+		s.orphanCacheRoot = root
+		s.orphanCacheFiles = files
+		s.orphanCacheAt = time.Now()
+		s.orphanCacheOK = true
+	}
 	s.orphanCacheMu.Unlock()
 	return files, nil
 }

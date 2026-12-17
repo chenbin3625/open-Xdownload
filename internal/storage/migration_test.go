@@ -909,6 +909,7 @@ func init() {
 	// v23 新增任务检索 FTS5 虚拟表及其影子表。
 	schemaColumnsForVersion[23] = strings.Replace(schemaColumnsForVersion[22], ";list_entities(",
 		";jobs_fts(search_text);jobs_fts_config(k,v);jobs_fts_data(block,id);jobs_fts_docsize(id,origin,sz);jobs_fts_idx(pgno,segid,term);list_entities(", 1)
+	schemaColumnsForVersion[24] = strings.Replace(schemaColumnsForVersion[23], ";list_entities(", ";library_hidden_files(file_path);list_entities(", 1)
 }
 
 func TestMigrationFromV16PreservesJobAndCheckpoint(t *testing.T) {

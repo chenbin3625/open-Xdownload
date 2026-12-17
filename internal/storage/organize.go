@@ -76,6 +76,9 @@ CREATE TABLE IF NOT EXISTS collection_items (
   PRIMARY KEY(collection_id, item_type, item_id)
 );
 CREATE INDEX IF NOT EXISTS idx_collection_items_lookup ON collection_items(item_type, item_id);
+CREATE TABLE IF NOT EXISTS library_hidden_files (
+  file_path TEXT PRIMARY KEY
+);
 `)
 	return err
 }
@@ -433,8 +436,8 @@ func (s *Store) DeleteDownloads(ctx context.Context, ids []int64, deleteFiles bo
 	if err := tx.Commit(); err != nil {
 		return result, err
 	}
-	s.invalidateLibraryDownloadsCache()
 	s.removeDeletedDownloadFiles(ctx, safeToRemove, &result)
+	s.invalidateLibraryDownloadsCache()
 	return result, nil
 }
 
@@ -638,8 +641,8 @@ func (s *Store) DeleteTweets(ctx context.Context, tweetIDs []string, deleteFiles
 	}
 	s.invalidateTweetAuthorsCache()
 	s.invalidateTweetSummaryCache()
-	s.invalidateLibraryDownloadsCache()
 	s.removeDeletedDownloadFiles(ctx, safeToRemove, &result)
+	s.invalidateLibraryDownloadsCache()
 	return result, nil
 }
 
@@ -680,8 +683,10 @@ func removeFileWithinRoots(target string, roots []string) bool {
 		if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
 			continue
 		}
-		if err := os.Remove(absTarget); err == nil {
-			return true
+		dir, err := os.OpenRoot(absRoot)
+		if err == nil {
+			defer dir.Close()
+			return dir.Remove(rel) == nil
 		}
 		return false
 	}
