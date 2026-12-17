@@ -6,6 +6,22 @@
   min-width: 0;
 }
 
+/* 搜索与状态筛选保持同一行 */
+.schedules-page .toolbar-filters {
+  flex: 1 1 auto;
+  flex-wrap: nowrap;
+}
+
+.schedules-page .toolbar-search {
+  flex: 1 1 280px;
+  min-width: 0;
+}
+
+.schedules-page .toolbar-select {
+  flex: 0 0 168px;
+  width: 168px;
+}
+
 .schedule-detail-content {
   display: flex;
   min-width: 0;
