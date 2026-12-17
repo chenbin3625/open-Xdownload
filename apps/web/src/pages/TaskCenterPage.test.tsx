@@ -271,7 +271,7 @@ describe("TaskCenterPage", () => {
     vi.mocked(api.retryJob).mockReset();
   });
 
-  it("直接展示进度和错误摘要，详情仍按需加载", async () => {
+  it("状态列只展示标签，进度和错误摘要悬停展示且详情仍按需加载", async () => {
     const user = userEvent.setup();
     renderWithClient(
       <TaskCenterPage
@@ -286,11 +286,18 @@ describe("TaskCenterPage", () => {
     );
 
     expect(screen.queryByText("用户不存在或已被封禁 (404 Not Found)")).toBeNull();
-    await user.hover(screen.getByLabelText("失败"));
+    expect(screen.queryByText("下载完成")).toBeNull();
+    expect(screen.queryByText("正在下载媒体")).toBeNull();
+    expect(screen.queryByRole("progressbar")).toBeNull();
+
+    await user.hover(screen.getByLabelText("失败 · 10%"));
     expect(await screen.findByText("用户不存在或已被封禁 (404 Not Found)")).toBeTruthy();
-    expect(screen.getByText("下载完成")).toBeTruthy();
-    expect(screen.getByRole("progressbar").getAttribute("aria-valuenow")).toBe("40");
-    expect(screen.getByText("正在下载媒体")).toBeTruthy();
+
+    await user.hover(screen.getByLabelText("已完成 · 100%"));
+    expect(await screen.findByText("下载完成")).toBeTruthy();
+
+    await user.hover(screen.getByLabelText("下载中 · 40%"));
+    expect(await screen.findByText("正在下载媒体")).toBeTruthy();
     expect(api.getJobFiles).not.toHaveBeenCalled();
   });
 
@@ -688,7 +695,7 @@ describe("TaskCenterPage", () => {
     );
 
     expect(screen.queryByText("X 客户端暂时全部限流，请稍后重试 (31项)")).toBeNull();
-    await user.hover(screen.getByLabelText("部分失败"));
+    await user.hover(screen.getByLabelText("部分失败 · 100%"));
     const tooltipText = await screen.findByText("X 客户端暂时全部限流，请稍后重试 (31项)");
     expect(tooltipText.parentElement?.textContent).toContain(mockAggregatedJob.message);
 

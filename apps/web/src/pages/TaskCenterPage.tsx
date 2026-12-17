@@ -729,8 +729,8 @@ export const TaskCenterPage = React.memo(function TaskCenterPage({
     {
       key: "status",
       title: t("当前状态"),
-      width: 260,
-      render: (record) => <JobProgress job={record} />,
+      width: 120,
+      render: (record) => <JobProgress job={record} compact />,
     },
     {
       key: "updatedAt",
@@ -1307,7 +1307,7 @@ const JobUpdatedCell = React.memo(function JobUpdatedCell({ updatedAt }: { updat
   );
 });
 
-const JobProgress = React.memo(function JobProgress({ job }: { job: Job }) {
+const JobProgress = React.memo(function JobProgress({ job, compact = false }: { job: Job; compact?: boolean }) {
   useTranslation();
   const percent = clampPercent(job.progress);
   const meta = getJobStatusPresentation(job.status);
@@ -1327,6 +1327,13 @@ const JobProgress = React.memo(function JobProgress({ job }: { job: Job }) {
       {tooltip !== displayMsg && <div className="mt-2 whitespace-pre-wrap">{tooltip}</div>}
     </div>
   );
+  if (compact) {
+    return (
+      <Tooltip content={tooltipContent}>
+        <span className="task-progress-tag-trigger" tabIndex={0} aria-label={ariaLabel}>{tag}</span>
+      </Tooltip>
+    );
+  }
   const content = (
     <div className="task-progress" aria-label={ariaLabel}>
       <div className="task-progress-head">
