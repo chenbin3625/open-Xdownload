@@ -467,6 +467,8 @@ export function GalleryPage({ filter: controlledFilter, onFilterChange }: Galler
   const [usersPage, setUsersPage] = useState(1);
   const [usersSearch, setUsersSearch] = useState("");
   const debouncedUsersSearch = useDebouncedValue(usersSearch, GALLERY_SEARCH_DEBOUNCE_MS);
+  const [userNavSearch, setUserNavSearch] = useState("");
+  const debouncedUserNavSearch = useDebouncedValue(userNavSearch, GALLERY_SEARCH_DEBOUNCE_MS);
   const [cachedUserOptions, setCachedUserOptions] = useState<{ value: string; label: string }[]>([]);
   const filter = controlledFilter ?? localFilter;
   const configQuery = useQuery<AppConfig, Error, boolean>({
@@ -619,6 +621,20 @@ export function GalleryPage({ filter: controlledFilter, onFilterChange }: Galler
     enabled: viewMode === "users",
     staleTime: 30_000,
   });
+  const normalizedUserNavSearch = userNavSearch.trim().replace(/^@/, "");
+  const normalizedDebouncedUserNavSearch = debouncedUserNavSearch.trim().replace(/^@/, "");
+  const userNavQuery = useQuery({
+    queryKey: [...libraryUsersQueryRoot, "nav", { search: normalizedDebouncedUserNavSearch }],
+    queryFn: ({ signal }) =>
+      getLibraryUsers({
+        page: 1,
+        pageSize: 100,
+        search: normalizedDebouncedUserNavSearch,
+        signal,
+      }),
+    enabled: normalizedDebouncedUserNavSearch.length > 0,
+    staleTime: 30_000,
+  });
 
   const isDefaultUnfilteredFirstPage =
     filter.page === 1 &&
@@ -733,6 +749,38 @@ export function GalleryPage({ filter: controlledFilter, onFilterChange }: Galler
   const userOptions = (libraryQuery.data?.users?.length ?? 0) > 0 ? libraryQuery.data!.users : cachedUserOptions;
   const [userLimit, setUserLimit] = useState(100);
   const userNavOptions = userOptions.filter((option) => option.value && option.value !== "all");
+  const localUserNavMatches = useMemo(() => {
+    if (!normalizedUserNavSearch) return userNavOptions;
+    const needle = normalizedUserNavSearch.toLowerCase();
+    return userNavOptions.filter(
+      (option) =>
+        option.value.toLowerCase().includes(needle) ||
+        option.label.toLowerCase().includes(needle),
+    );
+  }, [normalizedUserNavSearch, userNavOptions]);
+  const serverUserNavOptions = useMemo<{ value: string; label: string }[]>(
+    () =>
+      (userNavQuery.data?.items ?? []).map((item) => ({
+        value: item.screenName,
+        label: item.displayName ? `${item.displayName} (@${item.screenName})` : `@${item.screenName}`,
+      })),
+    [userNavQuery.data],
+  );
+  const userNavDisplayOptions =
+    normalizedUserNavSearch
+      ? normalizedUserNavSearch === normalizedDebouncedUserNavSearch && userNavQuery.data
+        ? serverUserNavOptions
+        : localUserNavMatches
+      : userNavOptions;
+  const userNavSearchPending =
+    userNavSearch !== debouncedUserNavSearch ||
+    (normalizedUserNavSearch.length > 0 && userNavQuery.isFetching);
+  const userNavCount =
+    normalizedUserNavSearch &&
+    normalizedUserNavSearch === normalizedDebouncedUserNavSearch &&
+    userNavQuery.data
+      ? userNavQuery.data.pagination?.total ?? userNavDisplayOptions.length
+      : userNavDisplayOptions.length;
   const totalEntries = libraryQuery.data?.pagination.total ?? 0;
   const totalPages = Math.max(
     1,
@@ -1070,9 +1118,23 @@ export function GalleryPage({ filter: controlledFilter, onFilterChange }: Galler
         <aside className="gallery-user-nav" aria-label={t("媒体库用户导航")}>
           <div className="gallery-user-nav-heading">
             <span className="gallery-user-nav-title text-sm font-semibold text-fg">{t("按用户浏览")}</span>
-            <span className="gallery-user-nav-count text-xs text-fg-muted">{userNavOptions.length}</span>
+            <span className="gallery-user-nav-count text-xs text-fg-muted">{userNavCount}</span>
           </div>
-          <div className="gallery-user-nav-scroll">
+          <div className="gallery-user-nav-search">
+            <Input
+              size="small"
+              prefix={<Search size={14} />}
+              aria-label={t("搜索用户...")}
+              placeholder={t("搜索用户...")}
+              value={userNavSearch}
+              onChange={setUserNavSearch}
+              showClear
+            />
+          </div>
+          <div
+            className={`gallery-user-nav-scroll${userNavSearchPending ? " opacity-60 transition-opacity" : ""}`}
+            aria-busy={userNavSearchPending}
+          >
             <Button
               type={filter.user === "all" ? "primary" : "tertiary"}
               theme={filter.user === "all" ? "light" : "borderless"}
@@ -1082,7 +1144,7 @@ export function GalleryPage({ filter: controlledFilter, onFilterChange }: Galler
               {t("全部用户")}
             </Button>
             <div className="gallery-user-nav-list">
-              {userNavOptions.slice(0, userLimit).map((option) => {
+              {(normalizedUserNavSearch ? userNavDisplayOptions : userNavDisplayOptions.slice(0, userLimit)).map((option) => {
                 const screenName = option.value;
                 const label = option.label.replace(/\s*\(@[^)]*\)$/, "");
                 const active = filter.user.toLowerCase() === screenName.toLowerCase();
@@ -1099,10 +1161,23 @@ export function GalleryPage({ filter: controlledFilter, onFilterChange }: Galler
                   </Button>
                 );
               })}
+              {normalizedUserNavSearch && !userNavSearchPending && userNavQuery.isError && userNavDisplayOptions.length === 0 && (
+                <div className="gallery-user-nav-empty">{t("加载账号列表失败")}</div>
+              )}
+              {normalizedUserNavSearch && !userNavSearchPending && !userNavQuery.isError && userNavDisplayOptions.length === 0 && (
+                <div className="gallery-user-nav-empty">{t("没有匹配的用户")}</div>
+              )}
             </div>
           </div>
-          {userNavOptions.length > userLimit && <Button type="tertiary" theme="borderless" className="gallery-user-nav-more" onClick={() => setUserLimit(limit => limit + 100)}>{t("更多用户")}</Button>}
-          <Button type="tertiary" className="gallery-user-nav-more gallery-user-nav-accounts" onClick={() => setViewMode("users")}>
+          {!normalizedUserNavSearch && userNavOptions.length > userLimit && <Button type="tertiary" theme="borderless" className="gallery-user-nav-more" onClick={() => setUserLimit(limit => limit + 100)}>{t("更多用户")}</Button>}
+          <Button
+            type="tertiary"
+            className="gallery-user-nav-more gallery-user-nav-accounts"
+            onClick={() => {
+              if (normalizedUserNavSearch) setUsersSearch(normalizedUserNavSearch);
+              setViewMode("users");
+            }}
+          >
             {t("查看账号卡片")}
           </Button>
         </aside>

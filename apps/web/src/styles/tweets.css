@@ -23,22 +23,21 @@ body {
 }
 
 .tweet-author-nav {
+  --tweet-author-nav-top: 16px;
   order: 0;
   position: sticky;
-  top: 16px;
+  top: var(--tweet-author-nav-top);
   display: flex;
   min-width: 0;
-  max-height: min(70dvh, 44rem);
+  height: calc(100dvh - 68px - var(--tweet-author-nav-top) - 16px);
   flex-direction: column;
   gap: 4px;
   padding: 12px 10px;
-  overflow: auto;
+  overflow: hidden;
   border: 1px solid var(--line);
   border-radius: var(--semi-border-radius-large, 12px);
   background: var(--surface);
   box-shadow: var(--tweet-panel-shadow);
-  scrollbar-width: thin;
-  scrollbar-color: var(--line-strong) transparent;
 }
 
 .tweet-author-nav-heading {
@@ -65,11 +64,48 @@ body {
   line-height: 18px;
 }
 
+.tweet-author-nav-search {
+  min-width: 0;
+  flex: none;
+  padding: 2px 0 4px;
+}
+
+.tweet-author-nav-search .semi-input-wrapper {
+  width: 100%;
+}
+
+.tweet-author-nav-controls {
+  display: flex;
+  min-width: 0;
+  min-height: 0;
+  flex: 1;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.tweet-author-nav-controls > .semi-button {
+  flex: none;
+}
+
 .tweet-author-nav-list {
   display: flex;
   min-width: 0;
+  min-height: 0;
+  flex: 1;
   flex-direction: column;
   gap: 2px;
+  overflow-y: auto;
+  padding-right: 2px;
+  scrollbar-width: thin;
+  scrollbar-color: var(--line-strong) transparent;
+}
+
+.tweet-author-nav-empty {
+  padding: 18px 8px;
+  color: var(--fg-muted);
+  font-size: 12px;
+  line-height: 18px;
+  text-align: center;
 }
 
 .tweet-timeline-col {
@@ -235,8 +271,12 @@ body {
   .tweet-author-nav {
     order: 0;
     position: static;
-    max-height: none;
-    flex-direction: row;
+    display: grid;
+    height: auto;
+    grid-template-columns: auto minmax(0, 1fr);
+    grid-template-areas:
+      "heading search"
+      "controls controls";
     align-items: center;
     gap: 8px;
     padding: 8px 10px;
@@ -244,6 +284,7 @@ body {
   }
 
   .tweet-author-nav-heading {
+    grid-area: heading;
     flex: none;
     margin-bottom: 0;
     padding: 0 8px 0 2px;
@@ -255,13 +296,33 @@ body {
     margin-left: 2px;
   }
 
+  .tweet-author-nav-search {
+    grid-area: search;
+    padding: 0;
+  }
+
+  .tweet-author-nav-controls {
+    grid-area: controls;
+    flex-direction: row;
+    align-items: center;
+    gap: 6px;
+  }
+
   .tweet-author-nav-list {
+    flex: 1 1 auto;
     flex-direction: row;
     gap: 4px;
     overflow-x: auto;
     overflow-y: hidden;
     padding: 2px;
+    padding-right: 2px;
     scrollbar-width: none;
+  }
+
+  .tweet-author-nav-empty {
+    min-width: max-content;
+    padding: 6px 8px;
+    text-align: left;
   }
 
   .tweet-author-nav-list::-webkit-scrollbar {
@@ -1507,7 +1568,7 @@ button.tweet-media-count:focus-visible {
   }
 
   .tweet-author-nav {
-    top: 20px;
+    --tweet-author-nav-top: 20px;
     gap: 6px;
     padding: 14px 12px;
   }
@@ -1607,7 +1668,7 @@ button.tweet-media-count:focus-visible {
   }
 
   .tweet-author-nav {
-    top: 24px;
+    --tweet-author-nav-top: 24px;
     gap: 8px;
     padding: 16px 14px;
   }

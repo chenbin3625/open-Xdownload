@@ -39,20 +39,19 @@ body {
 }
 
 .gallery-user-nav {
+  --gallery-user-nav-top: 16px;
   position: sticky;
-  top: 16px;
+  top: var(--gallery-user-nav-top);
   display: flex;
   min-width: 0;
-  max-height: min(70dvh, 44rem);
+  height: calc(100dvh - 68px - var(--gallery-user-nav-top) - 16px);
   flex-direction: column;
   gap: 8px;
   padding: 14px 12px 12px;
-  overflow: auto;
+  overflow: hidden;
   border: 1px solid var(--line);
   border-radius: var(--gallery-card-radius);
   background: var(--surface);
-  scrollbar-width: thin;
-  scrollbar-color: var(--line) transparent;
 }
 
 .gallery-user-nav-heading {
@@ -83,11 +82,34 @@ body {
   line-height: 1;
 }
 
+.gallery-user-nav-search {
+  min-width: 0;
+  flex: none;
+}
+
+.gallery-user-nav-search .semi-input-wrapper {
+  width: 100%;
+}
+
 .gallery-user-nav-scroll {
   display: flex;
   min-width: 0;
+  min-height: 0;
+  flex: 1;
   flex-direction: column;
   gap: 2px;
+  overflow-y: auto;
+  padding-right: 2px;
+  scrollbar-width: thin;
+  scrollbar-color: var(--line) transparent;
+}
+
+.gallery-user-nav-empty {
+  padding: 18px 8px;
+  color: var(--fg-muted);
+  font-size: 12px;
+  line-height: 18px;
+  text-align: center;
 }
 
 .gallery-user-nav-list {
@@ -1009,7 +1031,7 @@ body .gallery-card-cover .gallery-video-poster.semi-button .semi-button-content 
 
   .gallery-user-nav {
     position: static;
-    max-height: none;
+    height: auto;
     gap: 8px;
     padding: 10px 12px;
     overflow: visible;
@@ -1021,11 +1043,14 @@ body .gallery-card-cover .gallery-video-poster.semi-button .semi-button-content 
   }
 
   .gallery-user-nav-scroll {
+    flex: none;
     flex-direction: row;
     align-items: center;
     gap: 6px;
     overflow-x: auto;
+    overflow-y: hidden;
     padding-bottom: 2px;
+    padding-right: 0;
     scrollbar-width: none;
   }
 
@@ -1037,6 +1062,12 @@ body .gallery-card-cover .gallery-video-poster.semi-button .semi-button-content 
     flex: none;
     flex-direction: row;
     gap: 6px;
+  }
+
+  .gallery-user-nav-empty {
+    min-width: max-content;
+    padding: 6px 8px;
+    text-align: left;
   }
 
   .gallery-toolbar .toolbar-status {
@@ -1173,7 +1204,7 @@ body .gallery-card-cover .gallery-video-poster.semi-button .semi-button-content 
   }
 
   .gallery-user-nav {
-    top: 20px;
+    --gallery-user-nav-top: 20px;
     gap: 10px;
     padding: 16px 14px 14px;
   }
@@ -1248,7 +1279,7 @@ body .gallery-card-cover .gallery-video-poster.semi-button .semi-button-content 
   }
 
   .gallery-user-nav {
-    top: 24px;
+    --gallery-user-nav-top: 24px;
     gap: 12px;
     padding: 18px 16px 16px;
   }

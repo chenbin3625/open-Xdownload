@@ -227,6 +227,8 @@ export function TweetsPage({ realtimeConnected = true }: { realtimeConnected?: b
   const { i18n } = useTranslation(); const client = useQueryClient();
   const [filters, setFilters] = useState(readFilters);
   const [search, setSearch] = useState(filters.get("search") ?? "");
+  const [authorNavSearch, setAuthorNavSearch] = useState("");
+  const debouncedAuthorNavSearch = useDebouncedValue(authorNavSearch, 300);
   const [detailId, setDetailId] = useState<string | null>(null);
   const [detailSnapshot, setDetailSnapshot] = useState<ArchivedTweet | null>(null);
   const [threadId, setThreadId] = useState<string | null>(null);
@@ -406,6 +408,31 @@ export function TweetsPage({ realtimeConnected = true }: { realtimeConnected?: b
     staleTime: 5 * 60_000,
     placeholderData: previous => previous,
   });
+  const normalizedAuthorNavSearch = authorNavSearch.trim().replace(/^@/, "");
+  const normalizedDebouncedAuthorNavSearch = debouncedAuthorNavSearch.trim().replace(/^@/, "");
+  const authorNavMatches = useQuery({
+    queryKey: [...tweetAuthorsQueryKey, "nav-search", { q: normalizedDebouncedAuthorNavSearch }],
+    queryFn: ({ signal }) => getTweetAuthors({ q: normalizedDebouncedAuthorNavSearch, limit: 100, signal }),
+    enabled: !feed.isPending && normalizedDebouncedAuthorNavSearch.length > 0,
+    staleTime: 5 * 60_000,
+  });
+  const localAuthorNavMatches = useMemo(() => {
+    if (!normalizedAuthorNavSearch) return authors;
+    const needle = normalizedAuthorNavSearch.toLowerCase();
+    return authors.filter(
+      option =>
+        option.value.toLowerCase().includes(needle) ||
+        option.label.toLowerCase().includes(needle),
+    );
+  }, [authors, normalizedAuthorNavSearch]);
+  const visibleAuthors = normalizedAuthorNavSearch
+    ? normalizedAuthorNavSearch === normalizedDebouncedAuthorNavSearch
+      ? authorNavMatches.data ?? localAuthorNavMatches
+      : localAuthorNavMatches
+    : authors;
+  const authorNavSearchPending =
+    authorNavSearch !== debouncedAuthorNavSearch ||
+    (normalizedAuthorNavSearch.length > 0 && authorNavMatches.isFetching);
   const threadQuery = useQuery({
     queryKey: ["tweet-thread", threadId],
     queryFn: ({ signal }) => getTweetThread(threadId!, signal),
@@ -977,34 +1004,60 @@ export function TweetsPage({ realtimeConnected = true }: { realtimeConnected?: b
       <aside className="tweet-author-nav" aria-label={t("推文库用户导航")}>
         <div className="tweet-author-nav-heading">
           <span>{t("按用户浏览")}</span>
-          <span className="text-xs text-fg-muted">{authors.length}{authorPages.hasNextPage ? "+" : ""}</span>
+          <span className="text-xs text-fg-muted">
+            {visibleAuthors.length}
+            {!normalizedAuthorNavSearch && authorPages.hasNextPage ? "+" : ""}
+          </span>
         </div>
-        <Button
-          type={!activeAuthorFilter ? "primary" : "tertiary"}
-          theme={!activeAuthorFilter ? "light" : "borderless"}
-          className="tweet-author-nav-item"
-          onClick={() => change({ author: "" })}
-        >
-          {t("全部用户")}
-        </Button>
-        <div className="tweet-author-nav-list">
-          {authors.map((option) => {
-            const selected = activeAuthorFilter.toLowerCase() === option.value.toLowerCase();
-            return (
-              <Button
-                key={option.value}
-                type={selected ? "primary" : "tertiary"}
-                theme={selected ? "light" : "borderless"}
-                className="tweet-author-nav-item"
-                onClick={() => handleFilterAuthor(option.value)}
-                title={option.label}
-              >
-                <span className="truncate">{option.label || `@${option.value}`}</span>
-              </Button>
-            );
-          })}
+        <div className="tweet-author-nav-search">
+          <Input
+            size="small"
+            prefix={<Search size={14} />}
+            aria-label={t("搜索用户...")}
+            placeholder={t("搜索用户...")}
+            value={authorNavSearch}
+            onChange={setAuthorNavSearch}
+            showClear
+          />
         </div>
-        {authorPages.hasNextPage && <Button loading={authorPages.isFetchingNextPage} onClick={() => void authorPages.fetchNextPage()}>{t("更多用户")}</Button>}
+        <div className="tweet-author-nav-controls">
+          <Button
+            type={!activeAuthorFilter ? "primary" : "tertiary"}
+            theme={!activeAuthorFilter ? "light" : "borderless"}
+            className="tweet-author-nav-item"
+            onClick={() => change({ author: "" })}
+          >
+            {t("全部用户")}
+          </Button>
+          <div
+            className={`tweet-author-nav-list${authorNavSearchPending ? " opacity-60 transition-opacity" : ""}`}
+            aria-busy={authorNavSearchPending}
+          >
+            {visibleAuthors.map((option) => {
+              const selected = activeAuthorFilter.toLowerCase() === option.value.toLowerCase();
+              return (
+                <Button
+                  key={option.value}
+                  type={selected ? "primary" : "tertiary"}
+                  theme={selected ? "light" : "borderless"}
+                  className="tweet-author-nav-item"
+                  onClick={() => handleFilterAuthor(option.value)}
+                  title={option.label}
+                >
+                  <span className="truncate">{option.label || `@${option.value}`}</span>
+                </Button>
+              );
+            })}
+            {normalizedAuthorNavSearch && !authorNavSearchPending && visibleAuthors.length === 0 && (
+              <div className="tweet-author-nav-empty">{t("没有匹配的用户")}</div>
+            )}
+          </div>
+          {!normalizedAuthorNavSearch && authorPages.hasNextPage && (
+            <Button loading={authorPages.isFetchingNextPage} onClick={() => void authorPages.fetchNextPage()}>
+              {t("更多用户")}
+            </Button>
+          )}
+        </div>
       </aside>
       {/* 右侧粘性筛选与搜索栏（移动端折叠至时间线上方） */}
       <aside className="tweet-sidebar-col" aria-label={t("筛选条件")}>
