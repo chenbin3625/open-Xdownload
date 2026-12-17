@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -12,8 +13,54 @@ import (
 
 	"github.com/chenbin3625/open-Xdownload/internal/config"
 	"github.com/chenbin3625/open-Xdownload/internal/parser"
+	"github.com/chenbin3625/open-Xdownload/internal/storage"
 	"github.com/chenbin3625/open-Xdownload/internal/xapi"
 )
+
+func TestLegacyDailyBudgetSwitchesAccountsAfter429(t *testing.T) {
+	ctx := xapi.WithYieldToScheduler(t.Context())
+	store, err := storage.Open(filepath.Join(t.TempDir(), "accounts.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	limit := int64(1)
+	if _, err := store.UpdateXAccountDailyLimits(ctx, &limit, &limit); err != nil {
+		t.Fatal(err)
+	}
+	var accounts []Account
+	for _, token := range []string{"limited-token", "ok-token"} {
+		account, err := store.CreateXAccount(ctx, storage.XAccount{AuthToken: token, CSRFToken: "ct0"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		accounts = append(accounts, Account{ID: account.ID, AuthToken: token, CSRFToken: "ct0"})
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.Header.Get("Cookie"), "limited-token") {
+			w.Header().Set("Content-Length", "1024")
+			w.WriteHeader(http.StatusTooManyRequests)
+			return
+		}
+		_, _ = w.Write([]byte(`{"data":{}}`))
+	}))
+	t.Cleanup(server.Close)
+	pool, err := newPool(config.AppConfig{}, accounts, Options{AccountStore: store, BaseURL: server.URL, Transport: server.Client().Transport, DisablePacing: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := xapi.UserTweetsPath()
+	if _, _, err := pool.graphQLWithClient(ctx, path, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := pool.graphQLWithClient(ctx, path, nil); !xapi.IsDailyBudgetRateLimit(err) || !xapi.IsAllClientsRateLimited(err) {
+		t.Fatalf("after both accounts reach the budget: %v", err)
+	}
+	stats, err := store.ListXAccountStats(ctx, time.Now().UTC().Format("2006-01-02"))
+	if err != nil || len(stats) != 2 || stats[0].RateLimited != 1 || stats[0].Attempts != 1 || stats[1].Requests != 1 || stats[1].Attempts != 1 {
+		t.Fatalf("unexpected stats: %+v, %v", stats, err)
+	}
+}
 
 // recordedRequest 记录假 X 服务收到的一次请求。
 type recordedRequest struct {

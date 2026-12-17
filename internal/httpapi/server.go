@@ -179,6 +179,7 @@ func (s *Server) Routes() http.Handler {
 	r.Delete("/api/proxies/{id}", s.deleteProxy)
 	// 账号池：Cookie 的唯一录入入口（/api/config 的旧 Cookie 字段已拒绝写入）。
 	read("/api/x-accounts", s.listXAccounts)
+	r.Patch("/api/x-accounts/daily-limits", s.updateXAccountDailyLimits)
 	r.Post("/api/x-accounts", s.createXAccount)
 	r.Post("/api/x-accounts/import", s.importXAccounts)
 	r.Post("/api/x-accounts/check-all", s.checkAllXAccounts)

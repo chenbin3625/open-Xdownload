@@ -65,6 +65,11 @@ type xAccountView struct {
 	Locks           []xAccountLockView      `json:"locks"`
 	RequestsToday   int64                   `json:"requestsToday"`
 	RequestsByQueue []xAccountQueueRequests `json:"requestsByQueue"`
+
+	DailyUserTweetsLimit    int64 `json:"dailyUserTweetsLimit"`
+	Daily429Limit           int64 `json:"daily429Limit"`
+	UserTweetsAttemptsToday int64 `json:"userTweetsAttemptsToday"`
+	HTTP429Today            int64 `json:"http429Today"`
 }
 
 type xAccountLockView struct {
@@ -76,11 +81,14 @@ type xAccountLockView struct {
 type xAccountQueueRequests struct {
 	Queue    string `json:"queue"`
 	Requests int64  `json:"requests"`
+	Attempts int64  `json:"attempts"`
+	HTTP429  int64  `json:"http429"`
 }
 
 type xAccountsResponse struct {
-	Scraper  string         `json:"scraper"`
-	Accounts []xAccountView `json:"accounts"`
+	Scraper     string                      `json:"scraper"`
+	Accounts    []xAccountView              `json:"accounts"`
+	DailyLimits storage.XAccountDailyLimits `json:"dailyLimits"`
 }
 
 type xAccountCreateRequest struct {
@@ -113,6 +121,9 @@ type xAccountPatchRequest struct {
 	Proxy     *string `json:"proxy"`
 	ProxyID   *int64  `json:"proxyId"`
 	Cookie    *string `json:"cookie"`
+
+	DailyUserTweetsLimit *int64 `json:"dailyUserTweetsLimit"`
+	Daily429Limit        *int64 `json:"daily429Limit"`
 }
 
 type xAccountCheckResponse struct {
@@ -145,7 +156,29 @@ func (s *Server) listXAccounts(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, xAccountsResponse{Scraper: jobs.ScraperMode(), Accounts: views})
+	limits, err := s.store.GetXAccountDailyLimits(r.Context())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, xAccountsResponse{Scraper: jobs.ScraperMode(), Accounts: views, DailyLimits: limits})
+}
+
+func (s *Server) updateXAccountDailyLimits(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		UserTweets *int64 `json:"userTweets"`
+		HTTP429    *int64 `json:"http429"`
+	}
+	if err := decodeJSON(w, r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	limits, err := s.store.UpdateXAccountDailyLimits(r.Context(), req.UserTweets, req.HTTP429)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, limits)
 }
 
 func (s *Server) createXAccount(w http.ResponseWriter, r *http.Request) {
@@ -267,7 +300,10 @@ func (s *Server) updateXAccount(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, storage.ErrValidation("不能直接取消主账号，请把另一个账号设为主账号"))
 		return
 	}
-	patch := storage.XAccountPatch{Active: req.Active, IsPrimary: req.IsPrimary}
+	patch := storage.XAccountPatch{
+		Active: req.Active, IsPrimary: req.IsPrimary,
+		DailyUserTweetsLimit: req.DailyUserTweetsLimit, Daily429Limit: req.Daily429Limit,
+	}
 	if req.UserAgent != nil {
 		userAgent, err := normalizeXAccountUserAgent(*req.UserAgent)
 		if err != nil {
@@ -665,6 +701,8 @@ func (s *Server) xAccountViews(ctx context.Context, accounts []storage.XAccount)
 		statsByAccount[stat.AccountID] = append(statsByAccount[stat.AccountID], xAccountQueueRequests{
 			Queue:    stat.Queue,
 			Requests: stat.Requests,
+			Attempts: stat.Attempts,
+			HTTP429:  stat.RateLimited,
 		})
 	}
 	for _, account := range accounts {
@@ -699,9 +737,16 @@ func newXAccountView(account storage.XAccount, locks []xAccountLockView, stats [
 		CreatedAt:       formatXAccountTime(account.CreatedAt),
 		Locks:           locks,
 		RequestsByQueue: stats,
+
+		DailyUserTweetsLimit: account.DailyUserTweetsLimit,
+		Daily429Limit:        account.Daily429Limit,
 	}
 	for _, item := range stats {
 		view.RequestsToday += item.Requests
+		view.HTTP429Today += item.HTTP429
+		if item.Queue == "UserTweets" {
+			view.UserTweetsAttemptsToday = item.Attempts
+		}
 	}
 	return view
 }

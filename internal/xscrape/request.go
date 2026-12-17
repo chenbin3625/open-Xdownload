@@ -72,8 +72,8 @@ func (s *source) graphQLWithAccount(ctx context.Context, path string, values url
 				// 仅当所有未被调用方排除的健康活跃账号确实都在限流中（不含 500/401 等非限流
 				// 失败但仍活跃的账号；死代理冷却账号仅在存在至少一个真实限流账号时不阻塞池限流上报）
 				// 时，才上报 PoolExhausted=true。
-				if until, ok := s.engine.allHealthyAccountsRateLimited(ctx, queue, excluded, failed, dialLocked); ok {
-					return nil, lastAccount, &xapi.RateLimitedError{Path: queue, RetryAt: until, Cause: lastErr, PoolExhausted: true}
+				if block, ok := s.engine.allHealthyAccountsRateLimited(ctx, queue, excluded, failed, dialLocked); ok {
+					return nil, lastAccount, &xapi.RateLimitedError{Path: queue, RetryAt: block.Until, Cause: lastErr, PoolExhausted: true, DailyBudget: block.Daily}
 				}
 				return nil, lastAccount, lastErr
 			}
@@ -198,45 +198,37 @@ func mergeExclusions(base, failed, dialLocked map[int64]bool, rateLimited map[in
 // 且当前全部处于有效限流锁状态时，返回最早解锁时间和 true。
 // 遇到坏代理冷却（dialLocked）的账号如果池里还有其他被限流的健康账号，则视为已锁账号不阻断池限流判断；
 // 若所有账号都是坏代理冷却而没有真实限流账号，返回 false 以直接上抛代理错误。
-func (e *Engine) allHealthyAccountsRateLimited(ctx context.Context, queue string, excluded, failed, dialLocked map[int64]bool) (time.Time, bool) {
+func (e *Engine) allHealthyAccountsRateLimited(ctx context.Context, queue string, excluded, failed, dialLocked map[int64]bool) (storage.XAccountRequestBlock, bool) {
 	accounts, err := e.store.ListXAccounts(ctx)
 	if err != nil {
-		return time.Time{}, false
+		return storage.XAccountRequestBlock{}, false
 	}
-	locks, err := e.store.ListXAccountLocks(ctx, e.now())
+	blocks, err := e.store.XAccountRequestBlocks(ctx, queue, e.now())
 	if err != nil {
-		return time.Time{}, false
+		return storage.XAccountRequestBlock{}, false
 	}
-	lockUntil := make(map[int64]time.Time, len(locks))
-	for _, lock := range locks {
-		if lock.Queue == queue || lock.Queue == "*" {
-			if lock.Until.After(lockUntil[lock.AccountID]) {
-				lockUntil[lock.AccountID] = lock.Until
-			}
-		}
-	}
-	var earliest time.Time
+	var earliest storage.XAccountRequestBlock
 	rateLimitedHealthy := 0
 	for _, acc := range accounts {
 		if !acc.Active || excluded[acc.ID] {
 			continue
 		}
 		if failed[acc.ID] {
-			return time.Time{}, false
+			return storage.XAccountRequestBlock{}, false
 		}
-		until, locked := lockUntil[acc.ID]
+		block, locked := blocks[acc.ID]
 		if !locked {
-			return time.Time{}, false
+			return storage.XAccountRequestBlock{}, false
 		}
 		if !dialLocked[acc.ID] {
 			rateLimitedHealthy++
 		}
-		if earliest.IsZero() || until.Before(earliest) {
-			earliest = until
+		if earliest.Until.IsZero() || block.Until.Before(earliest.Until) || (block.Until.Equal(earliest.Until) && block.Daily) {
+			earliest = block
 		}
 	}
 	if rateLimitedHealthy == 0 {
-		return time.Time{}, false
+		return storage.XAccountRequestBlock{}, false
 	}
 	return earliest, true
 }
@@ -259,7 +251,23 @@ func (e *Engine) nextAccount(ctx context.Context, queue string, excluded map[int
 		if err := ctx.Err(); err != nil {
 			return storage.XAccount{}, nil, err
 		}
-		account, release, ok, err := e.reserveAccount(ctx, queue, excludeIDs, excluded)
+		now := e.now()
+		blocks, err := e.store.XAccountRequestBlocks(ctx, queue, now)
+		if err != nil {
+			return storage.XAccount{}, nil, err
+		}
+		pickExclusions := append([]int64(nil), excludeIDs...)
+		var earliest storage.XAccountRequestBlock
+		for id, block := range blocks {
+			if excluded[id] {
+				continue
+			}
+			pickExclusions = append(pickExclusions, id)
+			if earliest.Until.IsZero() || block.Until.Before(earliest.Until) || (block.Until.Equal(earliest.Until) && block.Daily) {
+				earliest = block
+			}
+		}
+		account, release, ok, err := e.reserveAccount(ctx, queue, pickExclusions, excluded)
 		if err != nil {
 			return storage.XAccount{}, nil, err
 		}
@@ -282,17 +290,22 @@ func (e *Engine) nextAccount(ctx context.Context, queue string, excluded map[int
 				}
 				return storage.XAccount{}, nil, err
 			}
+			if !current.Active {
+				release()
+				excluded[account.ID] = true
+				excludeIDs = appendUnique(excludeIDs, account.ID)
+				continue
+			}
 			locked, err := e.accountLocked(ctx, account.ID, queue)
 			if err != nil {
 				release()
+				if errors.Is(err, storage.ErrXAccountUnavailable) {
+					continue
+				}
 				return storage.XAccount{}, nil, err
 			}
-			if !current.Active || locked {
+			if locked {
 				release()
-				if !current.Active {
-					excluded[account.ID] = true
-					excludeIDs = appendUnique(excludeIDs, account.ID)
-				}
 				continue
 			}
 			return current, release, nil
@@ -319,12 +332,9 @@ func (e *Engine) nextAccount(ctx context.Context, queue string, excluded map[int
 		if available == 0 {
 			return storage.XAccount{}, nil, errors.New("没有可用于本次请求的 X Cookie")
 		}
-		until, found, err := e.store.EarliestXAccountUnlock(ctx, queue, excludeIDs, e.now())
-		if err != nil {
-			return storage.XAccount{}, nil, err
-		}
-		if !found {
-			// PickXAccount 与 EarliestXAccountUnlock 之间锁可能刚好过期，重选一次。
+		until := earliest.Until
+		if until.IsZero() {
+			// 读取限制与选号之间可能刚加锁，重新读取限制后再选。
 			if toctouRetries < maxTOCTOURetries {
 				toctouRetries++
 				continue
@@ -336,8 +346,8 @@ func (e *Engine) nextAccount(ctx context.Context, queue string, excluded map[int
 		if wait <= 0 {
 			wait = 200 * time.Millisecond
 		}
-		if xapi.YieldsToScheduler(ctx) {
-			return storage.XAccount{}, nil, &xapi.RateLimitedError{Path: queue, RetryAt: until, PoolExhausted: true}
+		if earliest.Daily || xapi.YieldsToScheduler(ctx) {
+			return storage.XAccount{}, nil, &xapi.RateLimitedError{Path: queue, RetryAt: until, PoolExhausted: true, DailyBudget: earliest.Daily}
 		}
 		if wait > maxPoolSelectStep {
 			wait = maxPoolSelectStep
@@ -401,27 +411,9 @@ func (e *Engine) pickAccountWithPrimaryReserve(ctx context.Context, queue string
 	return e.store.PickXAccount(ctx, queue, excludeIDs, now, opts)
 }
 
-func (e *Engine) accountLockUntil(ctx context.Context, id int64, queue string) (bool, time.Time, error) {
-	locks, err := e.store.ListXAccountLocks(ctx, e.now())
-	if err != nil {
-		return false, time.Time{}, err
-	}
-	var latest time.Time
-	locked := false
-	for _, lock := range locks {
-		if lock.AccountID == id && (lock.Queue == queue || lock.Queue == "*") {
-			locked = true
-			if lock.Until.After(latest) {
-				latest = lock.Until
-			}
-		}
-	}
-	return locked, latest, nil
-}
-
 func (e *Engine) accountLocked(ctx context.Context, id int64, queue string) (bool, error) {
-	locked, _, err := e.accountLockUntil(ctx, id, queue)
-	return locked, err
+	block, err := e.store.XAccountRequestBlock(ctx, id, queue, e.now())
+	return !block.Until.IsZero(), err
 }
 
 func (e *Engine) activeAccountCount(ctx context.Context) (int, error) {
@@ -481,7 +473,26 @@ func (s *source) executeAccountRequest(ctx context.Context, account storage.XAcc
 		// xtid 生成器优先绑定全局代理；未配置全局代理时复用已选中的账号代理并保持粘性，
 		// 避免多账号不同代理时每次请求重建生成器。
 		e.applyTransactionID(ctx, request, e.generatorFor(metaProxy), method, rewritten)
-		reply := doRequest(client, request)
+		block, err := e.store.ReserveXAccountRequest(ctx, account.ID, account.AuthToken, queue, e.now())
+		if errors.Is(err, storage.ErrXAccountUnavailable) {
+			return nil, xapi.ErrClientDisabled
+		}
+		if err != nil {
+			return nil, err
+		}
+		if !block.Until.IsZero() {
+			return nil, &xapi.RateLimitedError{Path: queue, RetryAt: block.Until, PoolExhausted: pinned, DailyBudget: block.Daily}
+		}
+		raw, err := client.Do(request)
+		reply := &response{err: err}
+		if err == nil {
+			if raw.StatusCode == http.StatusTooManyRequests {
+				reply.status, reply.header = raw.StatusCode, raw.Header
+				_ = raw.Body.Close()
+				return nil, e.rateLimited(ctx, account.ID, queue, proxy, reply, pinned)
+			}
+			reply = readResponse(raw, maxResponseBytes)
+		}
 
 		if reply.err != nil {
 			if isProxyUnavailableError(reply.err) {
@@ -551,9 +562,6 @@ func (s *source) executeAccountRequest(ctx context.Context, account storage.XAcc
 			e.recordRateLimit(ctx, account.ID, queue, reply.header)
 			_ = e.store.IncrementXAccountStat(ctx, account.ID, queue, e.now())
 			return reply.payload, nil
-
-		case reply.status == http.StatusTooManyRequests:
-			return nil, e.rateLimited(ctx, account.ID, queue, proxy, reply, pinned)
 
 		case reply.status == http.StatusUnauthorized:
 			e.confirmUnauthorized(ctx, account, proxy, extra)
@@ -664,7 +672,18 @@ func (e *Engine) rateLimited(ctx context.Context, accountID int64, queue, proxy 
 	now := e.now()
 	reset := rateLimitReset(reply.header, now)
 	e.rateLimits.markExhausted(accountID, queue, reply.header, reset, now)
-	_ = e.store.LockXAccount(ctx, accountID, queue, reset, "rate limit")
+	feedbackCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	var recordErr error
+	if reply.status == http.StatusTooManyRequests {
+		recordErr = e.store.RecordXAccount429(feedbackCtx, accountID, queue, now, reset)
+	} else {
+		recordErr = e.store.LockXAccount(feedbackCtx, accountID, queue, reset, "rate limit")
+	}
+	block, blockErr := e.store.XAccountRequestBlock(feedbackCtx, accountID, queue, now)
+	if block.Until.After(reset) {
+		reset = block.Until
+	}
 	// 仅在固定账号请求或同代理下已无其他未锁定可用账号时才对该代理出口降速，
 	// 避免多账号池中单个账号用满个人窗口就拖慢同代理上其余健康账号 15 分钟。
 	if poolExhausted || !e.hasOtherUnlockedAccountOnProxy(ctx, accountID, queue, proxy, now) {
@@ -673,8 +692,9 @@ func (e *Engine) rateLimited(ctx context.Context, accountID int64, queue, proxy 
 	return &xapi.RateLimitedError{
 		Path:          queue,
 		RetryAt:       reset,
-		Cause:         &xapi.HTTPError{StatusCode: reply.status, Payload: xapi.LimitedErrorPayload(reply.payload)},
+		Cause:         errors.Join(&xapi.HTTPError{StatusCode: reply.status, Payload: xapi.LimitedErrorPayload(reply.payload)}, recordErr, blockErr),
 		PoolExhausted: poolExhausted,
+		DailyBudget:   block.Daily,
 	}
 }
 
@@ -683,19 +703,13 @@ func (e *Engine) hasOtherUnlockedAccountOnProxy(ctx context.Context, excludeID i
 	if err != nil {
 		return false
 	}
-	locks, err := e.store.ListXAccountLocks(ctx, now)
+	blocks, err := e.store.XAccountRequestBlocks(ctx, queue, now)
 	if err != nil {
 		return false
 	}
-	locked := make(map[int64]bool, len(locks))
-	for _, lock := range locks {
-		if lock.Queue == queue || lock.Queue == "*" {
-			locked[lock.AccountID] = true
-		}
-	}
 	targetScope := xRequestScope(proxy)
 	for _, acc := range accounts {
-		if !acc.Active || acc.ID == excludeID || locked[acc.ID] {
+		if !acc.Active || acc.ID == excludeID || !blocks[acc.ID].Until.IsZero() {
 			continue
 		}
 		if xRequestScope(e.proxyFor(acc.Proxy)) == targetScope {
@@ -785,13 +799,7 @@ func fatalAccountMessage(code int) string {
 }
 
 func queueForPath(path string) string {
-	if _, operation, ok := splitGraphQLPath(path); ok {
-		return operation
-	}
-	if trimmed := strings.TrimPrefix(path, "/"); trimmed != "" {
-		return trimmed
-	}
-	return path
+	return xapi.RequestQueue(path)
 }
 
 func requestRetryDelay(attempt int) time.Duration {

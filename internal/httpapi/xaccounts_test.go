@@ -102,6 +102,54 @@ func itoa(id int64) string {
 	return strconv.FormatInt(id, 10)
 }
 
+func TestXAccountDailyLimitsAPI(t *testing.T) {
+	s, httpServer := newXAccountsTestServer(t)
+	ctx := t.Context()
+	const path = "/api/x-accounts"
+	defaults := mustXAccount[xAccountsResponse](t, xAccountsRequest(t, httpServer, http.MethodGet, path, nil)).DailyLimits
+	if defaults.UserTweets != 1000 || defaults.HTTP429 != 10 {
+		t.Fatalf("unexpected defaults: %+v", defaults)
+	}
+	limits := mustXAccount[storage.XAccountDailyLimits](t, xAccountsRequest(t, httpServer, http.MethodPatch, path+"/daily-limits", map[string]int{"http429": 3}))
+	if limits.UserTweets != defaults.UserTweets || limits.HTTP429 != 3 {
+		t.Fatalf("unexpected partial update: %+v", limits)
+	}
+	if resp := xAccountsRequest(t, httpServer, http.MethodPatch, path+"/daily-limits", map[string]int{"userTweets": -1}); resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("negative default returned %d", resp.StatusCode)
+	}
+	creds := []storage.EnvXAccount{{AuthToken: "env-token", CSRFToken: "env-ct0", Primary: true}}
+	if err := s.store.SyncEnvXAccounts(ctx, creds); err != nil {
+		t.Fatal(err)
+	}
+	account := mustXAccount[xAccountsResponse](t, xAccountsRequest(t, httpServer, http.MethodGet, path, nil)).Accounts[0]
+	if account.DailyUserTweetsLimit != -1 || account.Daily429Limit != -1 {
+		t.Fatalf("env account should inherit defaults: %+v", account)
+	}
+	accountPath := path + "/" + itoa(account.ID)
+	patchAccount := func(patch map[string]int) xAccountView {
+		return mustXAccount[xAccountView](t, xAccountsRequest(t, httpServer, http.MethodPatch, accountPath, patch))
+	}
+	account = patchAccount(map[string]int{"dailyUserTweetsLimit": 12, "daily429Limit": 0})
+	if err := s.store.SyncEnvXAccounts(ctx, creds); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	if _, err := s.store.ReserveXAccountRequest(ctx, account.ID, "env-token", "UserTweets", now); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.store.RecordXAccount429(ctx, account.ID, "UserTweets", now, now.Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	account = mustXAccount[xAccountsResponse](t, xAccountsRequest(t, httpServer, http.MethodGet, path, nil)).Accounts[0]
+	if account.DailyUserTweetsLimit != 12 || account.Daily429Limit != 0 || account.UserTweetsAttemptsToday != 1 || account.HTTP429Today != 1 {
+		t.Fatalf("unexpected account limits or usage: %+v", account)
+	}
+	account = patchAccount(map[string]int{"dailyUserTweetsLimit": -1})
+	if account.DailyUserTweetsLimit != -1 || account.Daily429Limit != 0 {
+		t.Fatalf("unexpected account after restoring inheritance: %+v", account)
+	}
+}
+
 func TestXAccountsCreateMasksSecrets(t *testing.T) {
 	_, httpServer := newXAccountsTestServer(t)
 	response := xAccountsRequest(t, httpServer, http.MethodPost, "/api/x-accounts", map[string]any{

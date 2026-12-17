@@ -12,6 +12,7 @@ import {
   importXAccounts,
   unlockXAccount,
   updateXAccount,
+  updateXAccountDailyLimits,
   type ProxyView,
   type XAccountCheckAllResult,
   type XAccountView,
@@ -27,6 +28,7 @@ vi.mock("../../lib/api", async (importOriginal) => ({
   checkXAccount: vi.fn(),
   checkAllXAccounts: vi.fn(),
   updateXAccount: vi.fn(),
+  updateXAccountDailyLimits: vi.fn(),
   deleteXAccount: vi.fn(),
   unlockXAccount: vi.fn(),
 }));
@@ -51,6 +53,10 @@ function makeAccount(overrides: Partial<XAccountView> = {}): XAccountView {
     locks: [],
     requestsToday: 0,
     requestsByQueue: [],
+    dailyUserTweetsLimit: -1,
+    daily429Limit: -1,
+    userTweetsAttemptsToday: 0,
+    http429Today: 0,
     ...overrides,
   };
 }
@@ -84,10 +90,13 @@ function renderAccounts() {
   );
 }
 
+const dailyLimits = { userTweets: 1000, http429: 10 };
+
 beforeEach(() => {
   vi.clearAllMocks();
   vi.mocked(getXAccounts).mockResolvedValue({
     scraper: "legacy",
+    dailyLimits,
     accounts: [makeAccount()],
   });
   vi.mocked(getProxies).mockResolvedValue({ proxies: [], envOverridden: false });
@@ -96,6 +105,7 @@ beforeEach(() => {
 it("renders the scraper badge and account rows", async () => {
   vi.mocked(getXAccounts).mockResolvedValue({
     scraper: "xscrape",
+    dailyLimits,
     accounts: [
       makeAccount({ requestsToday: 12 }),
       makeAccount({
@@ -122,8 +132,33 @@ it("renders the scraper badge and account rows", async () => {
   expect(screen.getByText("12")).toBeTruthy();
 });
 
+it("saves the default daily budget and clears an account override", async () => {
+  vi.mocked(getXAccounts).mockResolvedValue({
+    scraper: "xscrape",
+    dailyLimits,
+    accounts: [makeAccount({ daily429Limit: 3, http429Today: 3 })],
+  });
+  vi.mocked(updateXAccountDailyLimits).mockResolvedValue({ ...dailyLimits, userTweets: 500 });
+  vi.mocked(updateXAccount).mockResolvedValue(makeAccount());
+  const user = userEvent.setup();
+  renderAccounts();
+
+  expect(await screen.findByText("HTTP 429 3 / 3")).toHaveProperty("title", "每日预算已用尽");
+  await user.click(screen.getByRole("button", { name: "默认每日预算" }));
+  const tweetsLimit = screen.getByRole("textbox", { name: "UserTweets 每日请求上限" });
+  await user.clear(tweetsLimit);
+  await user.type(tweetsLimit, "500");
+  await user.click(screen.getByRole("button", { name: "保存" }));
+  await waitFor(() => expect(updateXAccountDailyLimits).toHaveBeenCalledWith({ userTweets: 500 }, expect.anything()));
+
+  await user.click(screen.getByRole("button", { name: "编辑 @alice" }));
+  await user.clear(screen.getByRole("textbox", { name: "HTTP 429 每日上限" }));
+  await user.click(screen.getByRole("button", { name: "保存" }));
+  await waitFor(() => expect(updateXAccount).toHaveBeenCalledWith(1, { daily429Limit: -1 }));
+});
+
 it("shows an empty state that opens the import dialog", async () => {
-  vi.mocked(getXAccounts).mockResolvedValue({ scraper: "legacy", accounts: [] });
+  vi.mocked(getXAccounts).mockResolvedValue({ scraper: "legacy", accounts: [], dailyLimits });
   const user = userEvent.setup();
   renderAccounts();
 
@@ -168,6 +203,7 @@ it("shows created count and import issues after importing and preserves textarea
 it("disables deletion and cookie replacement for env accounts", async () => {
   vi.mocked(getXAccounts).mockResolvedValue({
     scraper: "legacy",
+    dailyLimits,
     accounts: [makeAccount({ source: "env" })],
   });
   const user = userEvent.setup();
@@ -220,6 +256,7 @@ it("shows active locks with remaining time and hides expired ones", async () => 
   vi.mocked(unlockXAccount).mockResolvedValue(makeAccount());
   vi.mocked(getXAccounts).mockResolvedValue({
     scraper: "legacy",
+    dailyLimits,
     accounts: [
       makeAccount({
         locks: [
@@ -294,6 +331,7 @@ it("shows the bound proxy name and sends proxyId 0 when switching back to global
   });
   vi.mocked(getXAccounts).mockResolvedValue({
     scraper: "legacy",
+    dailyLimits,
     accounts: [makeAccount({ proxyId: 1, proxy: "http://***@127.0.0.1:7890" })],
   });
   vi.mocked(updateXAccount).mockResolvedValue(makeAccount({ proxyId: 0 }));
@@ -318,6 +356,7 @@ it("keeps an unknown bound proxy option and omits proxyId when replacing only th
   });
   vi.mocked(getXAccounts).mockResolvedValue({
     scraper: "legacy",
+    dailyLimits,
     accounts: [makeAccount({ proxyId: 7, proxy: maskedProxy })],
   });
   vi.mocked(updateXAccount).mockResolvedValue(makeAccount({ proxyId: 7, proxy: maskedProxy }));
@@ -387,6 +426,7 @@ it("clears importText after import and editCookie after edit modal closes, and t
   let resolveRow2!: (v: XAccountView) => void;
   vi.mocked(getXAccounts).mockResolvedValue({
     scraper: "legacy",
+    dailyLimits,
     accounts: [makeAccount({ id: 1, screenName: "alice" }), makeAccount({ id: 2, screenName: "bob", isPrimary: false })],
   });
   vi.mocked(updateXAccount)

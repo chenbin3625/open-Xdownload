@@ -283,6 +283,7 @@ func guestHTTPError(reply *response) error {
 func rateLimitReset(header http.Header, now time.Time) time.Time {
 	now = now.UTC()
 	maxReset := now.Add(maxRateLimitWait)
+	var resetAt time.Time
 	if header != nil {
 		if raw := strings.TrimSpace(header.Get("X-Rate-Limit-Reset")); raw != "" {
 			if unix, err := strconv.ParseInt(raw, 10, 64); err == nil && unix > 0 {
@@ -291,14 +292,14 @@ func rateLimitReset(header http.Header, now time.Time) time.Time {
 						return maxReset
 					}
 					if reset := time.UnixMilli(unix).UTC(); reset.After(now) {
-						return reset
+						resetAt = reset
 					}
 				} else {
 					if unix >= maxReset.Unix() {
 						return maxReset
 					}
 					if reset := time.Unix(unix, 0).UTC(); reset.After(now) {
-						return reset
+						resetAt = reset
 					}
 				}
 			} else if errors.Is(err, strconv.ErrRange) && !strings.HasPrefix(raw, "-") {
@@ -311,13 +312,15 @@ func rateLimitReset(header http.Header, now time.Time) time.Time {
 				if seconds > maxSeconds {
 					seconds = maxSeconds
 				}
-				return now.Add(time.Duration(seconds) * time.Second)
+				if retryAt := now.Add(time.Duration(seconds) * time.Second); retryAt.After(resetAt) {
+					return retryAt
+				}
 			} else if errors.Is(err, strconv.ErrRange) && !strings.HasPrefix(raw, "-") {
 				return maxReset
 			}
 			if at, err := http.ParseTime(raw); err == nil {
 				at = at.UTC()
-				if at.After(now) {
+				if at.After(now) && at.After(resetAt) {
 					if at.After(maxReset) {
 						return maxReset
 					}
@@ -325,6 +328,9 @@ func rateLimitReset(header http.Header, now time.Time) time.Time {
 				}
 			}
 		}
+	}
+	if !resetAt.IsZero() {
+		return resetAt
 	}
 	return now.Add(rateLimitFallback)
 }

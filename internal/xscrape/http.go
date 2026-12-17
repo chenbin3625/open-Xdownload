@@ -134,6 +134,10 @@ func doRequestLimited(client *http.Client, request *http.Request, maxBytes int64
 	if err != nil {
 		return &response{err: err}
 	}
+	return readResponse(reply, maxBytes)
+}
+
+func readResponse(reply *http.Response, maxBytes int64) *response {
 	defer reply.Body.Close()
 	if maxBytes <= 0 {
 		maxBytes = maxResponseBytes

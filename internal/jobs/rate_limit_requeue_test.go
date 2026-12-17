@@ -102,6 +102,33 @@ func TestPacingRateLimitRequeueDoesNotAccumulateDefer(t *testing.T) {
 	}
 }
 
+func TestDailyBudgetRequeuesBeyondUpstreamDeferCap(t *testing.T) {
+	store, err := storage.Open(filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	ctx := t.Context()
+	job, err := store.CreateJob(ctx, storage.JobKindUser, "alice", "alice")
+	if err != nil {
+		t.Fatal(err)
+	}
+	claimed, err := store.ClaimPendingJobs(ctx, 1)
+	if err != nil || len(claimed) != 1 {
+		t.Fatalf("claim: %+v %v", claimed, err)
+	}
+	manager := NewManager(store, parser.NewService(), NewEventBus())
+	retryAt := time.Now().Add(maxRateLimitDefer + time.Hour)
+	manager.fail(ctx, claimed[0], "", &xclient.RateLimitedError{Path: "UserTweets", RetryAt: retryAt, DailyBudget: true, PoolExhausted: true})
+	updated, err := store.GetJob(ctx, job.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if updated.Status != storage.JobPending || updated.AvailableAt == nil || updated.AvailableAt.Before(retryAt.Add(-time.Second)) || updated.DeferredSeconds != 0 {
+		t.Fatalf("unexpected job after daily budget requeue: %+v", updated)
+	}
+}
+
 // TestPlainAllClientsRateLimitedUsesConservativeCooldown 保证没有结构化恢复时间的
 // 旧错误也会退避，而不是立即被再次领取形成忙循环。
 func TestPlainAllClientsRateLimitedUsesConservativeCooldown(t *testing.T) {
