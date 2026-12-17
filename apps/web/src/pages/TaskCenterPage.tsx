@@ -41,6 +41,7 @@ import {
   type DownloadRecord,
   type FailedMedia,
   type Job,
+  type PendingMedia,
 } from "../lib/api";
 import {
   PaginatedList,
@@ -1582,13 +1583,16 @@ function ExpandedJobDetails({
   retryingJobId?: number;
 }) {
   useTranslation();
+  const filesActive = !isJobTerminal(job.status);
   const filesQuery = useQuery({
     queryKey: [...jobFilesQueryRoot, job.id],
     queryFn: ({ signal }) => getJobFiles(job.id, signal),
-    staleTime: 60_000,
+    staleTime: filesActive ? 0 : 60_000,
+    refetchInterval: filesActive ? 3_000 : false,
   });
 
   const downloads = filesQuery.data?.downloads ?? [];
+  const pending = filesQuery.data?.pending ?? [];
   const failed = filesQuery.data?.failed ?? [];
   const hasAccountTarget = job.kind === "user" || job.kind === "following" ||
     (job.kind === "likes" && job.input.trim() !== "" && job.input.trim().toLowerCase() !== "self");
@@ -1615,6 +1619,65 @@ function ExpandedJobDetails({
       setActiveTab("files");
     }
   }, [downloads.length, failed.length, hasJobError, tracksRuns]);
+
+  const renderPendingList = () => (
+    <PaginatedList<PendingMedia>
+      items={pending}
+      bordered={false}
+      listClassName="task-detail-list task-detail-pending-list"
+      pageSize={6}
+      itemName={t("个待下载文件")}
+      emptyDescription={t("暂无待下载文件记录")}
+      renderItem={(item) => {
+        const urlName = item.mediaUrl.split(/[\\/]/).pop()?.split(/[?#]/)[0] || "";
+        const fileName = item.fileName || urlName || item.tweetId;
+        const knownExt = fileName.includes(".") ? fileName.split(".").pop()?.toUpperCase() : "";
+        const ext = knownExt && knownExt.length <= 5
+          ? knownExt
+          : item.type === "video" ? "VIDEO" : item.type === "gif" ? "GIF" : "IMG";
+        return (
+          <div className="task-detail-item flex items-center justify-between gap-3 text-xs">
+            <div className="flex min-w-0 flex-1 items-start gap-2.5">
+              <span className="task-file-badge">
+                {ext}
+              </span>
+              <div className="min-w-0 flex-1 space-y-0.5">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="min-w-0 truncate font-semibold text-fg" title={fileName}>
+                    {fileName}
+                  </span>
+                  <Tag tone="brand" size="sm">
+                    {filesActive ? t("下载中") : t("待下载")}
+                  </Tag>
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5 font-mono text-xs text-fg-muted">
+                  {item.screenName && <span className="text-fg-subtle">@{item.screenName}</span>}
+                  {item.tweetId && <span className="text-fg-subtle/70">#{item.tweetId}</span>}
+                  <span
+                    className="max-w-full truncate sm:max-w-md md:max-w-lg lg:max-w-xl text-fg-subtle/70"
+                    title={item.mediaUrl}
+                  >
+                    {item.mediaUrl}
+                  </span>
+                </div>
+              </div>
+            </div>
+            <div className="flex shrink-0 items-center gap-1">
+              <Tooltip title={t("复制媒体地址")}>
+                <Button
+                  theme="borderless"
+                  type="tertiary"
+                  icon={<Copy className="size-4" />}
+                  onClick={() => void copyToClipboard(item.mediaUrl, t("媒体地址"))}
+                  aria-label={t("复制媒体地址")}
+                />
+              </Tooltip>
+            </div>
+          </div>
+        );
+      }}
+    />
+  );
 
   const renderDownloadsList = () => (
     <PaginatedList<DownloadRecord>
@@ -1740,12 +1803,35 @@ function ExpandedJobDetails({
       description={getErrorMessage(filesQuery.error)}
       action={<Button type="tertiary" onClick={() => void filesQuery.refetch()}>{t("重试")}</Button>}
     />
-  ) : downloads.length === 0 ? (
+  ) : pending.length === 0 && downloads.length === 0 ? (
     hasJobError ? <Empty description={t("任务未生成已下载文件记录")} />
-      : job.status === "pending" || job.status === "resolving" || job.status === "downloading"
+      : filesActive
         ? <div className="task-detail-executing">{t("任务正在执行中，等待媒体拉取入库...")}</div>
         : <Empty description={t("暂无已归档的文件记录")} />
-  ) : renderDownloadsList();
+  ) : (
+    <div className="task-detail-files space-y-4">
+      {pending.length > 0 && (
+        <section aria-label={t("待下载文件")}>
+          <h4 className="task-detail-section-title mb-2 text-xs font-semibold text-fg">
+            {filesActive
+              ? t("正在下载的文件 ({{value0}})", { value0: pending.length })
+              : t("待下载的文件 ({{value0}})", { value0: pending.length })}
+          </h4>
+          {renderPendingList()}
+        </section>
+      )}
+      {downloads.length > 0 && (
+        <section aria-label={t("已下载文件")}>
+          {pending.length > 0 && (
+            <h4 className="task-detail-section-title mb-2 text-xs font-semibold text-fg">
+              {t("已下载文件 ({{value0}})", { value0: downloads.length })}
+            </h4>
+          )}
+          {renderDownloadsList()}
+        </section>
+      )}
+    </div>
+  );
 
   const renderErrorsContent = () => (
     <div className="task-errors-content space-y-3">
@@ -1775,6 +1861,11 @@ function ExpandedJobDetails({
                   <Tag tone="success">
                     {filesQuery.data?.truncated ? t("已加载 ") : t("成功 ")}{downloads.length}
                   </Tag>
+                  {pending.length > 0 && (
+                    <Tag tone="brand">
+                      {filesActive ? t("下载中 ") : t("待下载 ")}{pending.length}
+                    </Tag>
+                  )}
                   {failed.length > 0 && (
                     <Tag tone="danger">
                       {t("失败 ")}{failed.length}
@@ -1813,7 +1904,7 @@ function ExpandedJobDetails({
         items={[
           ...(tracksRuns ? [{ key: "users", label: t("目标用户"), children: <ArchiveRunsPanel job={job} /> }] : []),
           { key: "overview", label: t("概览"), children: <div className="task-overview space-y-3"><p className="task-overview-message">{job.message || t("暂无状态说明")}</p>{hasJobError ? <JobErrorAlert job={job} /> : <Empty description={t("任务未报告错误")} />}</div> },
-          { key: "files", label: <span className="flex items-center gap-1.5"><span>{t("文件列表")}</span><Tag tone="success" size="sm" className="tabular-nums">{downloads.length}</Tag></span>, children: renderFilesContent() },
+          { key: "files", label: <span className="flex items-center gap-1.5"><span>{t("文件列表")}</span>{pending.length > 0 && <Tag tone="brand" size="sm" className="tabular-nums">{pending.length}</Tag>}<Tag tone="success" size="sm" className="tabular-nums">{downloads.length}</Tag></span>, children: renderFilesContent() },
           { key: "errors", label: <span className="flex items-center gap-1.5"><span className={failed.length || hasJobError ? "text-danger" : ""}>{t("错误与日志")}</span>{(failed.length > 0 || hasJobError) && <Tag tone="danger" size="sm" className="tabular-nums">{failed.length || 1}</Tag>}</span>, children: renderErrorsContent() },
         ]}
       />

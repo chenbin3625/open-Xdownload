@@ -1306,5 +1306,16 @@
   "使用全局默认代理": "Use global default proxy",
   "当前绑定代理": "Currently bound proxy",
   "当前绑定代理 (#{{value0}})": "Currently bound proxy (#{{value0}})",
-  "仅列出用途包含 API 获取的代理。": "Only proxies with the API requests purpose are listed."
+  "仅列出用途包含 API 获取的代理。": "Only proxies with the API requests purpose are listed.",
+  "待下载": "Pending",
+  "待下载 ": "Pending ",
+  "待下载文件": "Pending files",
+  "待下载的文件 ({{value0}})": "Pending files ({{value0}})",
+  "待下载 {{value0}}": "Pending {{value0}}",
+  "下载中 ": "Downloading ",
+  "下载中 {{value0}}": "Downloading {{value0}}",
+  "正在下载的文件 ({{value0}})": "Downloading files ({{value0}})",
+  "个待下载文件": "pending files",
+  "暂无待下载文件记录": "No pending files",
+  "已下载文件 ({{value0}})": "Downloaded files ({{value0}})"
 }

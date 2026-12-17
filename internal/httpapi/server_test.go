@@ -20,6 +20,7 @@ import (
 
 	"github.com/chenbin3625/open-Xdownload/internal/config"
 	"github.com/chenbin3625/open-Xdownload/internal/jobs"
+	"github.com/chenbin3625/open-Xdownload/internal/parser"
 	"github.com/chenbin3625/open-Xdownload/internal/storage"
 )
 
@@ -669,6 +670,53 @@ func TestGetJobFilesReturnsDownloadsAndFailedMedia(t *testing.T) {
 	handler.ServeHTTP(missingResponse, missing)
 	if missingResponse.Code != http.StatusNotFound {
 		t.Fatalf("missing job files status = %d, want 404", missingResponse.Code)
+	}
+}
+
+func TestGetJobFilesReturnsPendingMediaWithFileName(t *testing.T) {
+	db, err := storage.Open(filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer db.Close()
+	ctx := context.Background()
+	job, err := db.CreateJob(ctx, storage.JobKindUser, "alice", "用户 alice")
+	if err != nil {
+		t.Fatalf("create job: %v", err)
+	}
+	tweet := parser.TweetData{
+		ID:        "t-1",
+		Text:      "hello world",
+		Author:    parser.Author{ID: "u-1", ScreenName: "alice"},
+		CreatedAt: time.Now().UTC(),
+		Media: []parser.Media{
+			{ID: "m-1", Type: parser.MediaPhoto, URL: "https://pbs.twimg.com/media/photo.jpg"},
+		},
+	}
+	if err := db.ArchiveTweet(ctx, job.ID, tweet, "pending"); err != nil {
+		t.Fatalf("archive tweet: %v", err)
+	}
+
+	handler := authenticatedRoutes(t, NewServer(db, nil, nil, nil))
+	request := newLoopbackRequest(http.MethodGet, "/api/jobs/"+strconv.FormatInt(job.ID, 10)+"/files", nil)
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	if response.Code != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", response.Code, response.Body.String())
+	}
+	var files jobFilesResponse
+	if err := json.NewDecoder(response.Body).Decode(&files); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if len(files.Pending) != 1 {
+		t.Fatalf("pending = %+v", files.Pending)
+	}
+	item := files.Pending[0]
+	if item.TweetID != "t-1" || item.ScreenName != "alice" || item.MediaURL != "https://pbs.twimg.com/media/photo.jpg" {
+		t.Fatalf("pending item = %+v", item)
+	}
+	if item.FileName != "hello world.jpg" {
+		t.Fatalf("file name = %q, want hello world.jpg", item.FileName)
 	}
 }
 
