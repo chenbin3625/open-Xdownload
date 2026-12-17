@@ -710,6 +710,9 @@ export interface ArchiveUserRun {
   existing: number;
   failed: number;
   error?: string;
+  phase?: string;
+  tweetStage?: string;
+  mediaStage?: string;
   startedAt: string;
   finishedAt?: string;
   first?: ArchiveUserFirst;

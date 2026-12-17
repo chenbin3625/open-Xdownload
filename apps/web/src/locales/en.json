@@ -1306,5 +1306,14 @@
   "使用全局默认代理": "Use global default proxy",
   "当前绑定代理": "Currently bound proxy",
   "当前绑定代理 (#{{value0}})": "Currently bound proxy (#{{value0}})",
-  "仅列出用途包含 API 获取的代理。": "Only proxies with the API requests purpose are listed."
+  "仅列出用途包含 API 获取的代理。": "Only proxies with the API requests purpose are listed.",
+  "推文阶段": "Tweets",
+  "媒体阶段": "Media",
+  "推文获取中": "Fetching tweets",
+  "推文获取完成，等待媒体采集": "Tweets fetched, waiting for media",
+  "推文结束，媒体采集中": "Tweets done, downloading media",
+  "待处理": "Pending",
+  "部分完成": "Partial",
+  "未请求": "Not requested",
+  "{{value0}}：{{value1}}": "{{value0}}: {{value1}}"
 }

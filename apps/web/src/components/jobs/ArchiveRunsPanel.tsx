@@ -34,6 +34,32 @@ const statusMeta: Record<ArchiveRunStatus, { label: string; tone: Tone }> = {
   suspended: { label: "已封禁", tone: "danger" },
 };
 
+const phaseMeta: Record<string, { label: string; tone: Tone }> = {
+  queued: { label: "排队中", tone: "default" },
+  fetching_tweets: { label: "推文获取中", tone: "brand" },
+  tweets_done: { label: "推文获取完成，等待媒体采集", tone: "info" },
+  downloading_media: { label: "推文结束，媒体采集中", tone: "brand" },
+  completed: { label: "已完成", tone: "success" },
+};
+
+const stageMeta: Record<string, { label: string; tone: Tone }> = {
+  pending: { label: "待处理", tone: "default" },
+  queued: { label: "排队中", tone: "info" },
+  running: { label: "进行中", tone: "brand" },
+  completed: { label: "已完成", tone: "success" },
+  partial: { label: "部分完成", tone: "warning" },
+  failed: { label: "失败", tone: "danger" },
+  skipped: { label: "已跳过", tone: "neutral" },
+  not_requested: { label: "未请求", tone: "default" },
+};
+
+function StageTag({ name, stage }: { name: string; stage?: string }) {
+  useTranslation();
+  if (!stage) return null;
+  const meta = stageMeta[stage];
+  return <Tag tone={meta?.tone ?? "default"} size="sm">{t("{{value0}}：{{value1}}", { value0: name, value1: t(meta?.label ?? stage) })}</Tag>;
+}
+
 function collected(run: Pick<ArchiveUserRun, "tweets" | "media" | "existing">) {
   return run.tweets + run.media + run.existing;
 }
@@ -105,6 +131,9 @@ function ArchiveRunRow({ run, jobId }: { run: ArchiveUserRun; jobId: number }) {
           <FirstArchiveTag run={run} />
         </div>
         <div className="archive-run-actions">
+          {run.phase && run.phase !== "completed" && <Tag tone={phaseMeta[run.phase]?.tone ?? "default"} size="sm">{t(phaseMeta[run.phase]?.label ?? run.phase)}</Tag>}
+          <StageTag name={t("推文阶段")} stage={run.tweetStage} />
+          <StageTag name={t("媒体阶段")} stage={run.mediaStage} />
           <Tag tone={run.incremental ? "info" : "default"} size="sm">{runModeLabel(run)}</Tag>
           <Tag tone={meta?.tone ?? "default"} size="sm">{t(meta?.label ?? run.status)}</Tag>
           <Button

@@ -1097,4 +1097,48 @@ describe("TaskCenterPage 目标用户采集记录", () => {
     expect(dialog.queryByText("目标用户")).toBeNull();
     expect(api.getJobArchiveRuns).not.toHaveBeenCalled();
   });
+
+  it("目标用户面板展示推文/媒体子任务阶段与执行细节", async () => {
+    const user = userEvent.setup();
+    vi.mocked(api.getJobArchiveRuns).mockResolvedValue({
+      items: [
+        {
+          jobId: 31, userId: "1", screenName: "alice", name: "Alice", pipeline: "tweets",
+          incremental: false, prior: false, status: "running",
+          tweets: 12, media: 0, existing: 0, failed: 0,
+          phase: "downloading_media", tweetStage: "completed", mediaStage: "running",
+          startedAt: "2026-12-17T08:00:00Z",
+        },
+        {
+          jobId: 31, userId: "2", screenName: "bob", name: "Bob", pipeline: "tweets",
+          incremental: false, prior: false, status: "completed",
+          tweets: 5, media: 3, existing: 0, failed: 0,
+          phase: "completed", tweetStage: "completed", mediaStage: "completed",
+          startedAt: "2026-12-17T08:00:00Z", finishedAt: "2026-12-17T08:01:00Z",
+        },
+      ],
+      page: 1,
+      pageSize: 20,
+      total: 2,
+      summary: { users: 2, completed: 1, running: 1, failed: 0, skipped: 0, incremental: 0, firstDone: 1, firstZero: 0, tweets: 17, media: 3, existing: 0 },
+    });
+    const job: Job = { ...mockJobs[0], id: 31, kind: "following", input: "owner", title: "关注 owner", status: "downloading", archiveMode: "both" };
+    renderWithClient(
+      <TaskCenterPage
+        jobs={[job]}
+        failedTweetCount={0}
+        pagination={{ page: 1, pageSize: 20, total: 1, totalPages: 1 }}
+        onPageChange={vi.fn()}
+        onPageSizeChange={vi.fn()}
+        onOpenCreateModal={vi.fn()}
+        onOpenFailedDrawer={vi.fn()}
+      />,
+    );
+    await user.click(screen.getAllByRole("button", { name: "查看任务详情" })[0]);
+    const dialog = within(await screen.findByRole("dialog"));
+    expect(await dialog.findByText("推文结束，媒体采集中")).toBeTruthy();
+    expect(dialog.getAllByText("推文阶段：已完成").length).toBe(2);
+    expect(dialog.getByText("媒体阶段：进行中")).toBeTruthy();
+    expect(dialog.getByText("媒体阶段：已完成")).toBeTruthy();
+  });
 });

@@ -327,6 +327,26 @@ func (m *Manager) SelectMedia() (string, error) {
 	return m.Select(PurposeMedia)
 }
 
+// AvailableMediaProxyCount 返回当前可用的媒体代理数量（启用、勾选 media 且未达流量上限）。
+// 环境变量代理按单个可用出口计；没有配置可用媒体代理时返回 0，调用方按默认 1 个并发处理。
+func (m *Manager) AvailableMediaProxyCount() int {
+	if config.ProxyURLFromEnv() != "" {
+		return 1
+	}
+	now := m.now()
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	count := 0
+	for i := range m.proxies {
+		p := m.proxies[i]
+		if !p.Media || !p.Enabled || m.overLimitLocked(p, now) {
+			continue
+		}
+		count++
+	}
+	return count
+}
+
 // Usage 返回代理当前周期的已用流量（已落库 + 待落库 + 尚未取走的实时增量）。
 func (m *Manager) Usage(p storage.Proxy) int64 {
 	now := m.now()

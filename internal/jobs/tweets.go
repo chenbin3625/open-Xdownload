@@ -48,8 +48,15 @@ func (m *Manager) archiveFullTimeline(ctx, saveCtx context.Context, job storage.
 	if err != nil {
 		return stats, err
 	}
-	if job.ArchiveMode == storage.ArchiveBoth && cp.Replay != nil && cp.Replay.UserID == user.ID {
-		return m.replayArchivedTweetMedia(ctx, saveCtx, job, cfg, user, entity, dir, progress, shouldYield, cp, stats, nil)
+	if job.ArchiveMode == storage.ArchiveBoth {
+		if replay := cp.replayFor(user.ID); replay != nil {
+			if progress.mediaBatchSink != nil {
+				// 拆分执行：推文子任务不再内联下载媒体，由媒体子任务按持久化状态续跑重放。
+				return stats, nil
+			}
+			cp.Replay = replay
+			return m.replayArchivedTweetMedia(ctx, saveCtx, job, cfg, user, entity, dir, progress, shouldYield, cp, stats, nil)
+		}
 	}
 	state, err := m.store.GetTweetSync(saveCtx, user.ID)
 	if err != nil {
@@ -99,7 +106,13 @@ func (m *Manager) archiveFullTimeline(ctx, saveCtx context.Context, job storage.
 				return err
 			}
 		}
-		part, err := m.archiveTweetsWithSeen(ctx, saveCtx, job, cfg, user, entity, dir, tweets, progress.downloading, "")
+		var part archiveStats
+		var err error
+		if progress.mediaBatchSink != nil {
+			part, err = m.archiveTweetsWithSeenProgress(ctx, saveCtx, job, cfg, user, entity, dir, tweets, progress.downloading, progress, "")
+		} else {
+			part, err = m.archiveTweetsWithSeen(ctx, saveCtx, job, cfg, user, entity, dir, tweets, progress.downloading, "")
+		}
 		if err != nil {
 			return err
 		}
@@ -170,7 +183,17 @@ func (m *Manager) archiveFullTimeline(ctx, saveCtx context.Context, job storage.
 		stats.IncrementalUsers = 1
 	}
 	if job.ArchiveMode == storage.ArchiveBoth {
-		cp.Replay = &tweetMediaReplay{UserID: user.ID, ArchivedBefore: time.Now().UTC()}
+		state := &tweetMediaReplay{UserID: user.ID, ArchivedBefore: time.Now().UTC()}
+		if progress.mediaBatchSink != nil {
+			// 拆分执行：只登记待重放的本地媒体状态，具体下载由媒体队列处理。
+			if err := m.updateArchiveCheckpointProgress(saveCtx, job.ID, func(target *archiveCheckpoint) {
+				target.setReplay(user.ID, state)
+			}); err != nil {
+				return stats, err
+			}
+			return stats, nil
+		}
+		cp.Replay = state
 		payload, err := json.Marshal(cp.progress())
 		if err != nil {
 			return stats, err

@@ -370,7 +370,8 @@ func (s *Store) reader() *sqlx.DB {
 // v25: X 账号每日请求预算及 HTTP 429 计数。
 // v26: library_hidden_files（从媒体库移除并保留在磁盘上的媒体路径）。
 // v27: dashboard_counters.with_errors（部分失败任务计数与真正失败分开）。
-const schemaVersion = 27
+// v28: archive_user_runs.phase/tweet_stage/media_stage（目标推文/媒体子任务执行细节）。
+const schemaVersion = 28
 
 // ErrSchemaTooNew 表示库由更新版本写入，当前二进制不认识。
 var ErrSchemaTooNew = errors.New("数据库结构版本高于当前程序")
