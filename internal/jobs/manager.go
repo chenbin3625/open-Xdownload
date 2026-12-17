@@ -80,7 +80,10 @@ type Manager struct {
 	// 缓存命中时每次进度写入不必重新序列化整张表。
 	checkpointTasksMu    sync.Mutex
 	checkpointTasksCache checkpointTasksSnapshot
-	notifier             *notify.Dispatcher
+	// checkpointWriteMu 串行化检查点读改写；拆分执行时推文/媒体子任务会并发更新
+	// 各自的 replay 状态与全局进度。
+	checkpointWriteMu sync.Mutex
+	notifier          *notify.Dispatcher
 	// proxyPool 是代理池（internal/proxy.Manager）；nil 时回退到 cfg.ProxyURL（测试/未注入）。
 	proxyPool ProxyPool
 }
@@ -2259,19 +2262,53 @@ type archiveCheckpoint struct {
 	Stats   archiveStats            `json:"stats"`
 	Members *memberCheckpoint       `json:"members,omitempty"`
 	Replay  *tweetMediaReplay       `json:"replay,omitempty"`
+	// Replays 是按用户保留的重放状态；拆分执行允许不同目标的媒体子任务并发更新。
+	// 旧字段 Replay 保留为最近一个状态的兼容镜像。
+	Replays map[string]*tweetMediaReplay `json:"replays,omitempty"`
 }
 
 // archiveCheckpointProgress 是每个用户边界写入的进度部分（完整检查点状态的全部
 // 可变字段，不含任务表）。
 type archiveCheckpointProgress struct {
-	Next    int               `json:"next"`
-	Stats   archiveStats      `json:"stats"`
-	Members *memberCheckpoint `json:"members,omitempty"`
-	Replay  *tweetMediaReplay `json:"replay,omitempty"`
+	Next    int                          `json:"next"`
+	Stats   archiveStats                 `json:"stats"`
+	Members *memberCheckpoint            `json:"members,omitempty"`
+	Replay  *tweetMediaReplay            `json:"replay,omitempty"`
+	Replays map[string]*tweetMediaReplay `json:"replays,omitempty"`
 }
 
 func (cp archiveCheckpoint) progress() archiveCheckpointProgress {
-	return archiveCheckpointProgress{Next: cp.Next, Stats: cp.Stats, Members: cp.Members, Replay: cp.Replay}
+	return archiveCheckpointProgress{Next: cp.Next, Stats: cp.Stats, Members: cp.Members, Replay: cp.Replay, Replays: cp.Replays}
+}
+
+// replayFor 返回指定用户的媒体重放状态，兼容旧检查点只写 Replay 的格式。
+func (cp archiveCheckpoint) replayFor(userID string) *tweetMediaReplay {
+	if state := cp.Replays[userID]; state != nil {
+		return state
+	}
+	if cp.Replay != nil && cp.Replay.UserID == userID {
+		return cp.Replay
+	}
+	return nil
+}
+
+// setReplay 记录或清除指定用户的重放状态，同时维护 Replay 兼容镜像。
+func (cp *archiveCheckpoint) setReplay(userID string, state *tweetMediaReplay) {
+	if userID == "" {
+		return
+	}
+	if state == nil {
+		delete(cp.Replays, userID)
+		if cp.Replay != nil && cp.Replay.UserID == userID {
+			cp.Replay = nil
+		}
+		return
+	}
+	if cp.Replays == nil {
+		cp.Replays = make(map[string]*tweetMediaReplay)
+	}
+	cp.Replays[userID] = state
+	cp.Replay = state
 }
 
 func checkpointTasks(tasks []archiveUserTask) []archiveCheckpointTask {
@@ -2374,6 +2411,8 @@ func (m *Manager) saveArchiveCheckpoint(ctx context.Context, jobID int64, tasks 
 	if next > len(tasks) {
 		next = len(tasks)
 	}
+	m.checkpointWriteMu.Lock()
+	defer m.checkpointWriteMu.Unlock()
 	cp, _, err := m.loadArchiveCheckpointProgress(ctx, jobID)
 	if err != nil {
 		return err
@@ -2381,12 +2420,42 @@ func (m *Manager) saveArchiveCheckpoint(ctx context.Context, jobID int64, tasks 
 	cp.Next, cp.Stats = next, stats
 	cp.Members = nil
 	cp.Tasks = nil
-	if cp.Replay != nil && (next == len(tasks) || cp.Replay.UserID != tasks[next].user.ID) {
+	completed := make(map[string]bool, next)
+	for i := 0; i < next && i < len(tasks); i++ {
+		completed[tasks[i].user.ID] = true
+	}
+	for userID := range cp.Replays {
+		if completed[userID] {
+			delete(cp.Replays, userID)
+		}
+	}
+	if cp.Replay != nil && completed[cp.Replay.UserID] {
+		cp.Replay = nil
+	}
+	if cp.Replay != nil && next < len(tasks) && cp.Replay.UserID != tasks[next].user.ID {
 		cp.Replay = nil
 	}
 	if err := m.persistCheckpointTasks(ctx, jobID, tasks); err != nil {
 		return err
 	}
+	payload, err := json.Marshal(cp.progress())
+	if err != nil {
+		return err
+	}
+	return m.store.SaveJobCheckpoint(ctx, jobID, payload)
+}
+
+// updateArchiveCheckpointProgress 在写锁内读改写检查点进度部分，供拆分执行中
+// 多个媒体子任务串行更新各自的 replay 状态。
+func (m *Manager) updateArchiveCheckpointProgress(ctx context.Context, jobID int64, mutate func(*archiveCheckpoint)) error {
+	m.checkpointWriteMu.Lock()
+	defer m.checkpointWriteMu.Unlock()
+	cp, _, err := m.loadArchiveCheckpointProgress(ctx, jobID)
+	if err != nil {
+		return err
+	}
+	mutate(&cp)
+	cp.Tasks = nil
 	payload, err := json.Marshal(cp.progress())
 	if err != nil {
 		return err
@@ -2480,6 +2549,9 @@ func (m *Manager) yieldJobAfter(ctx context.Context, job storage.Job, message st
 type archiveProgress struct {
 	downloading func(string)
 	archived    func(archiveStats)
+	// mediaBatchSink 非空时，推文阶段只落库推文与媒体清单并把批次交给回调推迟下载，
+	// 由媒体子任务队列统一执行媒体下载。
+	mediaBatchSink func(*preparedTweetMediaBatch) error
 }
 
 func (m *Manager) archiveUsers(ctx context.Context, saveCtx context.Context, job storage.Job, cfg config.AppConfig, pool xapi.Source, users []xapi.User, listEntity *storage.ListEntity, start float64, end float64) (archiveStats, error) {
@@ -2793,6 +2865,9 @@ func (m *Manager) archiveUsers(ctx context.Context, saveCtx context.Context, job
 		return m.saveArchiveCheckpoint(saveCtx, job.ID, tasks, idx, stats)
 	}
 
+	if job.ArchiveMode == storage.ArchiveBoth && len(tasks) > 0 && completed < len(tasks) {
+		return m.archiveUsersBoth(ctx, saveCtx, job, cfg, pool, tasks, listEntity, completed, stats, start, end)
+	}
 	sliceStart := time.Now()
 	sliceStartIndex := completed
 	for index := completed; index < len(tasks); index++ {
@@ -3423,6 +3498,31 @@ func (m *Manager) archiveTweetsWithSeen(ctx context.Context, saveCtx context.Con
 	return stats, m.advanceUserCursor(saveCtx, entity.ID, cursor)
 }
 
+// archiveTweetsWithSeenProgress 是 archiveTweetsWithSeen 的拆分版本：progress 带有
+// mediaBatchSink 时只准备并落库推文批次，把媒体下载推迟到媒体子任务队列。
+func (m *Manager) archiveTweetsWithSeenProgress(ctx context.Context, saveCtx context.Context, job storage.Job, cfg config.AppConfig, user xapi.User, entity storage.UserEntity, dir string, tweets []parser.TweetData, updateDownloading func(message string), progress *archiveProgress, seenLastID string) (archiveStats, error) {
+	if progress == nil || progress.mediaBatchSink == nil {
+		return m.archiveTweetsWithSeen(ctx, saveCtx, job, cfg, user, entity, dir, tweets, updateDownloading, seenLastID)
+	}
+	prepared, stats, err := m.prepareTweetMediaBatch(ctx, saveCtx, job, cfg, user, entity, dir, tweets, updateDownloading)
+	if err != nil {
+		return stats, err
+	}
+	if prepared != nil {
+		if err := progress.mediaBatchSink(prepared); err != nil {
+			return stats, err
+		}
+	}
+	if job.ArchiveMode.IncludesTweets() || len(tweets) == 0 {
+		return stats, nil
+	}
+	cursor := newestTweetID(tweets)
+	if newerTweetID(seenLastID, cursor) {
+		cursor = seenLastID
+	}
+	return stats, m.advanceUserCursor(saveCtx, entity.ID, cursor)
+}
+
 // pageMediaDownloadConcurrency 限制单页时间线内媒体 CDN 并发下载数。
 // 仅并发 twimg CDN 文件拉取，不改变单任务串行调度与结果按原顺序提交语义。
 var pageMediaDownloadConcurrency = 4
@@ -3430,336 +3530,13 @@ var pageMediaDownloadConcurrency = 4
 // archiveTweetsBatch 处理一批时间线推文的正文/媒体，但不推进增量游标。媒体时间线
 // 按页调用它：每页的失败已写入失败队列后再保存分页游标，整轮结束后才统一前移游标。
 func (m *Manager) archiveTweetsBatch(ctx context.Context, saveCtx context.Context, job storage.Job, cfg config.AppConfig, user xapi.User, entity storage.UserEntity, dir string, tweets []parser.TweetData, updateDownloading func(message string)) (archiveStats, error) {
-	stats := archiveStats{Tweets: len(tweets)}
-	if len(tweets) == 0 {
-		return stats, nil
-	}
-	frozenDoc, err := m.store.FreezeJobStorage(saveCtx, job.ID)
-	if err != nil {
+	prepared, stats, err := m.prepareTweetMediaBatch(ctx, saveCtx, job, cfg, user, entity, dir, tweets, updateDownloading)
+	if err != nil || prepared == nil {
 		return stats, err
 	}
-
-	type mediaDownloadWork struct {
-		tweetIdx     int
-		mediaIdx     int
-		media        parser.Media
-		mediaURL     string
-		filenameHint string
-	}
-	type mediaDownloadOutcome struct {
-		result mediaDownloadResult
-		err    error
-	}
-
-	filter := effectiveFilter(cfg, job)
-	if filter != nil && !filter.IsEmpty() {
-		filtered := make([]parser.TweetData, 0, len(tweets))
-		for _, tweet := range tweets {
-			if kept, ok := filterTweetByRules(tweet, filter); ok {
-				filtered = append(filtered, kept)
-			}
-		}
-		tweets = filtered
-		stats.Tweets = len(tweets)
-		if len(tweets) == 0 {
-			return stats, nil
-		}
-	}
-	type avatarTarget struct {
-		userID, screenName, avatarURL string
-	}
-	var avatarTargets []avatarTarget
-	cachedAvatars := map[string]bool{}
-	for _, tweet := range tweets {
-		if tweet.Author.AvatarURL != "" && tweet.Author.ScreenName != "" {
-			key := strings.ToLower(tweet.Author.ScreenName)
-			if !cachedAvatars[key] {
-				cachedAvatars[key] = true
-				avatarTargets = append(avatarTargets, avatarTarget{
-					userID:     tweet.Author.ID,
-					screenName: tweet.Author.ScreenName,
-					avatarURL:  tweet.Author.AvatarURL,
-				})
-			}
-		}
-	}
-	var avatarWG sync.WaitGroup
-	avatarCtx, cancelAvatars := context.WithTimeout(ctx, 5*time.Second)
-	defer func() {
-		cancelAvatars()
-		avatarWG.Wait()
-	}()
-	if len(avatarTargets) > 0 && ctx.Err() == nil {
-		workers := min(4, len(avatarTargets))
-		sem := make(chan struct{}, workers)
-		for _, target := range avatarTargets {
-			avatarWG.Add(1)
-			go func(t avatarTarget) {
-				defer avatarWG.Done()
-				select {
-				case sem <- struct{}{}:
-				case <-avatarCtx.Done():
-					return
-				}
-				defer func() { <-sem }()
-				m.cacheAuthorAvatar(avatarCtx, cfg, t.userID, t.screenName, t.avatarURL)
-			}(target)
-		}
-	}
-
-	if ctx.Err() != nil {
-		return stats, context.Canceled
-	}
-	batchItems := make([]storage.ArchiveTweetBatchItem, 0, len(tweets))
-	var works []mediaDownloadWork
-	workIndexByPos := make([][]int, len(tweets))
-	for tweetIdx, tweet := range tweets {
-		// 长串归档可能包含他人的回复：它们照常归档，但作者不是任务目标。
-		notRoot := job.Kind == storage.JobKindThread && user.ID != "" && tweet.Author.ID != user.ID
-		if job.ArchiveMode.IncludesTweets() {
-			status := "pending"
-			if job.ArchiveMode == storage.ArchiveTweets || len(tweet.Media) == 0 {
-				status = "not_requested"
-			}
-			batchItems = append(batchItems, storage.ArchiveTweetBatchItem{
-				Tweet:       tweet,
-				BodyStatus:  "archived",
-				MediaStatus: status,
-				NotRoot:     notRoot,
-			})
-			if job.ArchiveMode == storage.ArchiveTweets {
-				continue
-			}
-		} else {
-			status := "pending"
-			if len(tweet.Media) == 0 {
-				status = "not_requested"
-			}
-			batchItems = append(batchItems, storage.ArchiveTweetBatchItem{
-				Tweet:       tweet,
-				BodyStatus:  "not_requested",
-				MediaStatus: status,
-				NotRoot:     notRoot,
-			})
-		}
-		if len(tweet.Media) == 0 {
-			continue
-		}
-		workIndexByPos[tweetIdx] = make([]int, len(tweet.Media))
-		for mediaIndex, media := range tweet.Media {
-			mediaURL := bestMediaURL(media)
-			if mediaURL == "" {
-				workIndexByPos[tweetIdx][mediaIndex] = -1
-				continue
-			}
-			workIndexByPos[tweetIdx][mediaIndex] = len(works)
-			works = append(works, mediaDownloadWork{
-				tweetIdx:     tweetIdx,
-				mediaIdx:     mediaIndex,
-				media:        media,
-				mediaURL:     mediaURL,
-				filenameHint: tweetFilename(cfg, tweet, mediaIndex),
-			})
-		}
-	}
-	if err := m.store.PrepareArchiveTweetsBatch(saveCtx, job.ID, batchItems); err != nil {
-		stats.Tweets = 0
-		return stats, err
-	}
-
-	outcomes := make([]mediaDownloadOutcome, len(works))
-	var batchFatalErr error
-	if len(works) > 0 {
-		if updateDownloading != nil {
-			updateDownloading(fmt.Sprintf("下载 @%s 的媒体", fallbackUserName(user)))
-		}
-		workers := pageMediaDownloadConcurrency
-		if workers < 1 {
-			workers = 1
-		}
-		if len(works) == 1 || workers == 1 {
-			for i, work := range works {
-				if ctx.Err() != nil {
-					outcomes[i].err = context.Canceled
-					break
-				}
-				tweet := tweets[work.tweetIdx]
-				res, dlErr := m.downloadMediaWithContext(ctx, saveCtx, job, cfg, mediaDownloadOptions{document: &frozenDoc, tweet: &tweet}, work.mediaURL, tweet.ID, dir, work.filenameHint, work.media.Type == parser.MediaPhoto, tweet.CreatedAt, work.media.PreviewURL)
-				outcomes[i] = mediaDownloadOutcome{result: res, err: dlErr}
-				if dlErr != nil {
-					var databaseError interface{ Code() int }
-					if isCancellation(ctx, dlErr) || errors.As(dlErr, &databaseError) || isFatalMediaError(dlErr) {
-						batchFatalErr = dlErr
-						break
-					}
-				}
-			}
-		} else {
-			batchCtx, cancelBatch := context.WithCancel(ctx)
-			defer cancelBatch()
-			var fatalMu sync.Mutex
-			setFatal := func(err error) {
-				fatalMu.Lock()
-				if batchFatalErr == nil {
-					batchFatalErr = err
-				}
-				fatalMu.Unlock()
-				cancelBatch()
-			}
-			workCh := make(chan int, len(works))
-			for i := range works {
-				workCh <- i
-			}
-			close(workCh)
-			var wg sync.WaitGroup
-			for w := 0; w < min(workers, len(works)); w++ {
-				wg.Add(1)
-				go func() {
-					defer wg.Done()
-					for i := range workCh {
-						if batchCtx.Err() != nil {
-							outcomes[i].err = batchCtx.Err()
-							continue
-						}
-						work := works[i]
-						tweet := tweets[work.tweetIdx]
-						res, dlErr := m.downloadMediaWithContext(batchCtx, saveCtx, job, cfg, mediaDownloadOptions{document: &frozenDoc, tweet: &tweet}, work.mediaURL, tweet.ID, dir, work.filenameHint, work.media.Type == parser.MediaPhoto, tweet.CreatedAt, work.media.PreviewURL)
-						outcomes[i] = mediaDownloadOutcome{result: res, err: dlErr}
-						if dlErr != nil {
-							var databaseError interface{ Code() int }
-							if isCancellation(ctx, dlErr) || errors.As(dlErr, &databaseError) || isFatalMediaError(dlErr) {
-								setFatal(dlErr)
-							}
-						}
-					}
-				}()
-			}
-			wg.Wait()
-		}
-	}
-
-	pendingResults := make([]storage.TweetMediaResultItem, 0, len(tweets))
-	flushResults := func() error {
-		if len(pendingResults) == 0 {
-			return nil
-		}
-		err := m.store.FinalizeTweetMediaResultsBatch(saveCtx, job.ID, pendingResults)
-		pendingResults = pendingResults[:0]
-		return err
-	}
-	for tweetIdx, tweet := range tweets {
-		if job.ArchiveMode == storage.ArchiveTweets {
-			continue
-		}
-		if ctx.Err() != nil {
-			_ = flushResults()
-			return stats, context.Canceled
-		}
-		succeeded := 0
-		tweetErrors := []string{}
-		for mediaIndex, media := range tweet.Media {
-			workIdx := workIndexByPos[tweetIdx][mediaIndex]
-			if workIdx < 0 {
-				// 结构上不可解析（例如只有缩略图、没有 mp4 变体的视频）：重试同一 payload
-				// 永远不会成功，因此只记失败与 Issue，不写失败队列（否则条目会按 24h
-				// 退避被反复重试而永不清理），也不阻塞增量游标（否则该用户会永久全量
-				// 重扫）。是否重新解析取决于 xclient 未来能否给出可下载地址。
-				stats.Failed++
-				tweetErrors = append(tweetErrors, "媒体未解析到下载地址")
-				stats.addIssue(fmt.Sprintf("推文 %s 的媒体 %d 未解析到下载地址", tweet.ID, mediaIndex+1))
-				continue
-			}
-			out := outcomes[workIdx]
-			if out.err != nil {
-				var databaseError interface{ Code() int }
-				if isCancellation(ctx, out.err) || errors.As(out.err, &databaseError) {
-					_ = flushResults()
-					return stats, out.err
-				}
-				// 代理不可用：继续下载只会持续失败，直接中止并给出明确文案。
-				if isProxyFatalError(out.err) {
-					_ = flushResults()
-					return stats, fmt.Errorf("媒体下载代理不可用，中止归档: %w", out.err)
-				}
-				// 磁盘/文件系统致命错误：继续下载只会持续失败并刷满失败记录。
-				if isDiskFatalError(out.err) {
-					_ = flushResults()
-					return stats, fmt.Errorf("磁盘写入失败，中止归档: %w", out.err)
-				}
-				// 同页其他并发下载触发了致命错误并取消了本页子上下文：立即返回该致命错误，
-				// 不把被连带取消的正常媒体记入失败队列。
-				if errors.Is(out.err, context.Canceled) && batchFatalErr != nil {
-					_ = flushResults()
-					if isProxyFatalError(batchFatalErr) {
-						return stats, fmt.Errorf("媒体下载代理不可用，中止归档: %w", batchFatalErr)
-					}
-					if isDiskFatalError(batchFatalErr) {
-						return stats, fmt.Errorf("磁盘写入失败，中止归档: %w", batchFatalErr)
-					}
-					return stats, batchFatalErr
-				}
-				if errors.Is(out.err, httpx.ErrBodyTooLarge) {
-					stats.SkippedOversized++
-					tweetErrors = append(tweetErrors, "媒体文件过大，已跳过")
-					continue
-				}
-				stats.Failed++
-				tweetErrors = append(tweetErrors, out.err.Error())
-				stats.addIssue(fmt.Sprintf("推文 %s 下载媒体 %d 失败: %v", tweet.ID, mediaIndex+1, out.err))
-				if _, recordErr := m.store.CreateFailedMedia(saveCtx, storage.FailedMedia{JobID: job.ID, MediaURL: works[workIdx].mediaURL, Error: out.err.Error()}); recordErr != nil {
-					_ = flushResults()
-					return stats, recordErr
-				}
-				if shouldRetryMediaError(out.err) || isPermanentlyUnavailableMediaError(out.err) {
-					if rememberErr := m.rememberFailedTweet(saveCtx, job, entity, tweet, out.err); rememberErr != nil {
-						_ = flushResults()
-						return stats, rememberErr
-					}
-				}
-				continue
-			}
-			if out.result.unavailable {
-				if isPersistentMediaSkipReason(out.result.skipReason) {
-					tweetErrors = append(tweetErrors, "媒体持续失败，已跳过")
-					stats.SkippedPersistent++
-				} else {
-					tweetErrors = append(tweetErrors, "媒体永久不可用")
-					stats.SkippedUnavailable++
-				}
-			} else {
-				succeeded++
-				if out.result.skipped {
-					stats.SkippedMedia++
-				} else {
-					stats.Downloaded++
-				}
-			}
-			if err := m.store.LinkRelatedTweetMedia(saveCtx, job.ID, tweet, media); err != nil {
-				_ = flushResults()
-				return stats, err
-			}
-		}
-		status := "completed"
-		if len(tweetErrors) > 0 {
-			status = "failed"
-			if succeeded > 0 {
-				status = "partial"
-			}
-		}
-		if len(tweet.Media) == 0 {
-			status = "not_requested"
-		}
-		pendingResults = append(pendingResults, storage.TweetMediaResultItem{
-			Tweet:       tweet,
-			Status:      status,
-			Message:     strings.Join(tweetErrors, "; "),
-			ClearFailed: status == "completed",
-		})
-	}
-	if err := flushResults(); err != nil {
-		return stats, err
-	}
-	return stats, nil
+	part, err := m.downloadPreparedTweetMediaBatch(ctx, saveCtx, prepared, pageMediaDownloadConcurrency, updateDownloading)
+	stats.merge(part)
+	return stats, err
 }
 
 // advanceUserCursor 只前进不回退：并发/重扫场景下（例如同一用户被两个任务先后处理，

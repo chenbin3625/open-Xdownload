@@ -460,3 +460,37 @@ func TestSelectExcludingSkipsFailedProxies(t *testing.T) {
 		t.Fatalf("selection excluding p1 = (%q, %v), must not pick excluded proxy", url, err)
 	}
 }
+
+func TestAvailableMediaProxyCount(t *testing.T) {
+	t.Setenv("OPEN_XDOWNLOAD_PROXY_URL", "")
+	store := openProxyStore(t)
+	ctx := context.Background()
+	m := NewManager(store)
+	now := time.Date(2026, 12, 16, 8, 0, 0, 0, time.UTC)
+	m.now = func() time.Time { return now }
+	if got := m.AvailableMediaProxyCount(); got != 0 {
+		t.Fatalf("no proxies count = %d, want 0", got)
+	}
+	createTestProxy(t, store, storage.Proxy{Name: "api-only", URL: "http://127.0.0.1:17901", API: true})
+	mediaA := createTestProxy(t, store, storage.Proxy{Name: "media-a", URL: "http://127.0.0.1:17902", Media: true})
+	mediaB := createTestProxy(t, store, storage.Proxy{Name: "media-b", URL: "http://127.0.0.1:17903", Media: true})
+	disabled := createTestProxy(t, store, storage.Proxy{Name: "disabled", URL: "http://127.0.0.1:17904", Media: true})
+	disabled.Enabled = false
+	if _, err := store.UpdateProxy(ctx, disabled.ID, storage.ProxyPatch{Enabled: &disabled.Enabled}); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := m.AvailableMediaProxyCount(); got != 2 {
+		t.Fatalf("available count = %d, want 2", got)
+	}
+	markProxyOverLimit(t, store, mediaA, 100, now)
+	if err := m.Refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := m.AvailableMediaProxyCount(); got != 1 {
+		t.Fatalf("count after quota = %d, want 1", got)
+	}
+	_ = mediaB
+}

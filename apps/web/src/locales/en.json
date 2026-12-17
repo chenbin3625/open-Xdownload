@@ -1317,5 +1317,14 @@
   "正在下载的文件 ({{value0}})": "Downloading files ({{value0}})",
   "个待下载文件": "pending files",
   "暂无待下载文件记录": "No pending files",
-  "已下载文件 ({{value0}})": "Downloaded files ({{value0}})"
+  "已下载文件 ({{value0}})": "Downloaded files ({{value0}})",
+  "推文阶段": "Tweets",
+  "媒体阶段": "Media",
+  "推文获取中": "Fetching tweets",
+  "推文获取完成，等待媒体采集": "Tweets fetched, waiting for media",
+  "推文结束，媒体采集中": "Tweets done, downloading media",
+  "待处理": "Pending",
+  "部分完成": "Partial",
+  "未请求": "Not requested",
+  "{{value0}}：{{value1}}": "{{value0}}: {{value1}}"
 }

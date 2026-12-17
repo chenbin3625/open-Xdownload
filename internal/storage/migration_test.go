@@ -917,6 +917,9 @@ func init() {
 	).Replace(schemaColumnsForVersion[24])
 	schemaColumnsForVersion[26] = strings.Replace(schemaColumnsForVersion[25], ";list_entities(", ";library_hidden_files(file_path);list_entities(", 1)
 	schemaColumnsForVersion[27] = strings.Replace(schemaColumnsForVersion[26], "dashboard_counters(active,completed,failed,failed_tweet_count,id,total)", "dashboard_counters(active,completed,failed,failed_tweet_count,id,total,with_errors)", 1)
+	schemaColumnsForVersion[28] = strings.Replace(schemaColumnsForVersion[27],
+		"archive_user_runs(error,existing,failed,finished_at,id,incremental,job_id,media,name,pipeline,prior,screen_name,started_at,status,tweets,user_id)",
+		"archive_user_runs(error,existing,failed,finished_at,id,incremental,job_id,media,media_stage,name,phase,pipeline,prior,screen_name,started_at,status,tweet_stage,tweets,user_id)", 1)
 }
 
 func TestMigrationFromV16PreservesJobAndCheckpoint(t *testing.T) {

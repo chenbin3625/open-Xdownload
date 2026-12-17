@@ -11,6 +11,25 @@ import (
 // ArchiveRunStatus 是单个目标用户在一次归档任务里的结果。
 type ArchiveRunStatus string
 
+// 目标子任务阶段（推文获取 / 媒体获取）的取值。任务面板据此展示
+// “推文获取完成，媒体采集中”等执行细节。
+const (
+	ArchivePhaseQueued           = "queued"
+	ArchivePhaseFetchingTweets   = "fetching_tweets"
+	ArchivePhaseTweetsDone       = "tweets_done"
+	ArchivePhaseDownloadingMedia = "downloading_media"
+	ArchivePhaseCompleted        = "completed"
+
+	ArchiveStageNotRequested = "not_requested"
+	ArchiveStagePending      = "pending"
+	ArchiveStageQueued       = "queued"
+	ArchiveStageRunning      = "running"
+	ArchiveStageCompleted    = "completed"
+	ArchiveStagePartial      = "partial"
+	ArchiveStageFailed       = "failed"
+	ArchiveStageSkipped      = "skipped"
+)
+
 const (
 	// ArchiveRunRunning 表示该用户已开始但尚未结束（分段让出、限流重排或任务中断）。
 	ArchiveRunRunning   ArchiveRunStatus = "running"
@@ -45,6 +64,10 @@ type ArchiveRunUpdate struct {
 	Existing int
 	Failed   int
 	Error    string
+	// Phase/TweetStage/MediaStage 非空时更新对应阶段字段；空值保留原值（兼容旧调用）。
+	Phase      string
+	TweetStage string
+	MediaStage string
 }
 
 // ArchiveUserFirst 是某个用户首次全量归档完成时的采集量。它不随任务删除，
@@ -72,6 +95,9 @@ type ArchiveUserRun struct {
 	Existing    int               `json:"existing" db:"existing"`
 	Failed      int               `json:"failed" db:"failed"`
 	Error       string            `json:"error,omitempty" db:"error"`
+	Phase       string            `json:"phase,omitempty" db:"phase"`
+	TweetStage  string            `json:"tweetStage,omitempty" db:"tweet_stage"`
+	MediaStage  string            `json:"mediaStage,omitempty" db:"media_stage"`
 	StartedAt   time.Time         `json:"startedAt" db:"started_at"`
 	FinishedAt  *time.Time        `json:"finishedAt,omitempty" db:"finished_at"`
 	First       *ArchiveUserFirst `json:"first,omitempty" db:"-"`
@@ -149,6 +175,9 @@ CREATE TABLE IF NOT EXISTS archive_user_runs (
 	existing INTEGER NOT NULL DEFAULT 0,
 	failed INTEGER NOT NULL DEFAULT 0,
 	error TEXT NOT NULL DEFAULT '',
+	phase TEXT NOT NULL DEFAULT '',
+	tweet_stage TEXT NOT NULL DEFAULT '',
+	media_stage TEXT NOT NULL DEFAULT '',
 	started_at DATETIME NOT NULL,
 	finished_at DATETIME,
 	UNIQUE(job_id, user_id)
@@ -165,7 +194,29 @@ CREATE TABLE IF NOT EXISTS archive_user_firsts (
 	PRIMARY KEY(user_id, pipeline)
 );
 `)
-	return err
+	if err != nil {
+		return err
+	}
+	// 兼容 v27 及更早的库：archive_user_runs 已存在时补齐目标子任务阶段列。
+	for _, column := range []struct {
+		name      string
+		statement string
+	}{
+		{"phase", `ALTER TABLE archive_user_runs ADD COLUMN phase TEXT NOT NULL DEFAULT ''`},
+		{"tweet_stage", `ALTER TABLE archive_user_runs ADD COLUMN tweet_stage TEXT NOT NULL DEFAULT ''`},
+		{"media_stage", `ALTER TABLE archive_user_runs ADD COLUMN media_stage TEXT NOT NULL DEFAULT ''`},
+	} {
+		var exists int
+		if err := s.db.Get(&exists, `SELECT COUNT(*) FROM pragma_table_info('archive_user_runs') WHERE name = ?`, column.name); err != nil {
+			return err
+		}
+		if exists == 0 {
+			if _, err := s.db.Exec(column.statement); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 func archiveRunFinal(status ArchiveRunStatus) bool {
@@ -203,8 +254,8 @@ func (s *Store) RecordArchiveRun(ctx context.Context, update ArchiveRunUpdate) e
 		Existing int  `db:"existing"`
 	}
 	if err := tx.GetContext(ctx, &totals, `
-INSERT INTO archive_user_runs (job_id, user_id, screen_name, name, pipeline, incremental, prior, status, tweets, media, existing, failed, error, started_at, finished_at)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+INSERT INTO archive_user_runs (job_id, user_id, screen_name, name, pipeline, incremental, prior, status, tweets, media, existing, failed, error, phase, tweet_stage, media_stage, started_at, finished_at)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(job_id, user_id) DO UPDATE SET
 	screen_name = CASE WHEN excluded.screen_name <> '' THEN excluded.screen_name ELSE archive_user_runs.screen_name END,
 	name = CASE WHEN excluded.name <> '' THEN excluded.name ELSE archive_user_runs.name END,
@@ -216,10 +267,13 @@ ON CONFLICT(job_id, user_id) DO UPDATE SET
 	existing = archive_user_runs.existing + excluded.existing,
 	failed = archive_user_runs.failed + excluded.failed,
 	error = CASE WHEN excluded.error <> '' THEN excluded.error ELSE archive_user_runs.error END,
+	phase = CASE WHEN excluded.phase <> '' THEN excluded.phase ELSE archive_user_runs.phase END,
+	tweet_stage = CASE WHEN excluded.tweet_stage <> '' THEN excluded.tweet_stage ELSE archive_user_runs.tweet_stage END,
+	media_stage = CASE WHEN excluded.media_stage <> '' THEN excluded.media_stage ELSE archive_user_runs.media_stage END,
 	finished_at = excluded.finished_at
 RETURNING prior, tweets, media, existing`,
 		update.JobID, update.UserID, update.ScreenName, update.Name, update.Pipeline, update.Incremental, update.Prior, update.Status,
-		update.Tweets, update.Media, update.Existing, update.Failed, update.Error, now, finishedAt); err != nil {
+		update.Tweets, update.Media, update.Existing, update.Failed, update.Error, update.Phase, update.TweetStage, update.MediaStage, now, finishedAt); err != nil {
 		return err
 	}
 	if archiveRunFinal(update.Status) {
@@ -252,7 +306,7 @@ WHERE user_id = ? AND pipeline = ? AND id NOT IN (
 
 const archiveRunSelect = `
 SELECT r.job_id, r.user_id, r.screen_name, r.name, r.pipeline, r.incremental, r.prior, r.status, r.tweets, r.media, r.existing,
-	r.failed, r.error, r.started_at, r.finished_at, j.kind AS job_kind, j.source AS job_source,
+	r.failed, r.error, r.phase, r.tweet_stage, r.media_stage, r.started_at, r.finished_at, j.kind AS job_kind, j.source AS job_source,
 	f.job_id AS first_job_id, f.tweets AS first_tweets, f.media AS first_media, f.existing AS first_existing,
 	f.completed_at AS first_completed_at
 FROM archive_user_runs r
