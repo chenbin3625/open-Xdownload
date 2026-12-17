@@ -4,8 +4,8 @@ import Button from "@douyinfe/semi-ui/lib/es/button";
 import Checkbox from "@douyinfe/semi-ui/lib/es/checkbox";
 import Input from "@douyinfe/semi-ui/lib/es/input";
 import Select from "@douyinfe/semi-ui/lib/es/select";
-import { Download, Search } from "lucide-react";
-import { downloadArchivedMedia, getArchivedMediaPage, type ArchivedMediaEntry } from "../../lib/api";
+import { Download, Search, X } from "lucide-react";
+import { downloadArchivedMedia, downloadArchivedMediaByFilter, getArchivedMediaPage, type ArchivedMediaEntry, type ArchivedMediaFilter } from "../../lib/api";
 import { t, useTranslation } from "../../lib/i18n";
 import { getErrorMessage, notifyError } from "../common/CommonUI";
 import { Alert } from "../semi/feedback";
@@ -29,27 +29,47 @@ export function ArchivedMediaTable({ author = "", search: initialSearch = "", tw
   const [search, setSearch] = useState(initialSearch);
   const [page, setPage] = useState(1);
   const [selected, setSelected] = useState<Set<string>>(() => new Set());
+  const [selectAllMatching, setSelectAllMatching] = useState(false);
   const status = controlledStatus ?? localStatus;
   const query = useQuery({
     queryKey: ["archived-media", page, status, search, author, tweetId, jobId],
     queryFn: ({ signal }) => getArchivedMediaPage({ page, pageSize: 50, status, search, author, tweetId, jobId }, signal),
     refetchInterval: query => query.state.data?.hasActiveDownloads ? 5000 : 60000,
   });
+  const clearSelection = () => {
+    setSelected(new Set());
+    setSelectAllMatching(false);
+  };
   const download = useMutation({
-    mutationFn: (items: Array<{ tweetId: string; mediaId: string }>) => downloadArchivedMedia(items),
+    mutationFn: (input: { items: Array<{ tweetId: string; mediaId: string }> } | { filter: ArchivedMediaFilter }) =>
+      "items" in input ? downloadArchivedMedia(input.items) : downloadArchivedMediaByFilter(input.filter),
     onSuccess: result => {
-      setSelected(new Set());
+      clearSelection();
       void client.invalidateQueries({ queryKey: ["archived-media"] });
-      toast.success({ message: t("已加入 {{value0}} 个媒体下载任务", { value0: result.jobs.length }) });
+      if (result.jobs.length === 0 && !(result.remaining ?? 0)) {
+        toast.info({ message: t("所选媒体已在下载队列中") });
+      } else if ((result.remaining ?? 0) > 0) {
+        toast.warning({ message: t("已加入 {{value0}} 个媒体下载任务，剩余 {{value1}} 个未下载媒体待队列空闲后继续", { value0: result.jobs.length, value1: result.remaining }) });
+      } else {
+        toast.success({ message: t("已加入 {{value0}} 个媒体下载任务", { value0: result.jobs.length }) });
+      }
     },
     onError: notifyError(t("媒体下载失败")),
   });
   const items = query.data?.items ?? [];
   const canDownload = (item: ArchivedMediaEntry) => item.status === "missing" && Boolean(item.sourceUrl.trim());
   const keyOf = (item: Pick<ArchivedMediaEntry, "tweetId" | "mediaId">) => item.tweetId + "\\x00" + item.mediaId;
+  const selectableItems = items.filter(canDownload);
+  const selectedItems = selectableItems.filter(item => selected.has(keyOf(item)));
+  const totalMissing = query.data?.counts.missing ?? 0;
+  const selectedCount = selectAllMatching ? totalMissing : selectedItems.length;
+  const allPageSelected = selectableItems.length > 0 && (selectAllMatching || selectedItems.length === selectableItems.length);
+  const somePageSelected = !allPageSelected && selectedItems.length > 0;
+  const selectionMode = selectAllMatching || selectedItems.length > 0;
+  const canSelectAllMatching = status !== "downloaded" && !selectAllMatching && totalMissing > selectedItems.length;
   const setFilterStatus = (next: "" | "missing" | "downloaded") => {
     setPage(1);
-    setSelected(new Set());
+    clearSelection();
     setLocalStatus(next);
     onStatusChange?.(next);
   };
@@ -61,7 +81,22 @@ export function ArchivedMediaTable({ author = "", search: initialSearch = "", tw
       return next;
     });
   };
-  const selectedItems = items.filter(item => selected.has(keyOf(item)) && canDownload(item)).map(item => ({ tweetId: item.tweetId, mediaId: item.mediaId }));
+  const handleDownload = () => {
+    if (selectAllMatching) {
+      const numericJobID = Number(jobId);
+      download.mutate({
+        filter: {
+          search: search.trim() || undefined,
+          author: author.trim() || undefined,
+          tweetId: tweetId.trim() || undefined,
+          jobId: jobId.trim() && Number.isFinite(numericJobID) && numericJobID > 0 ? numericJobID : undefined,
+        },
+      });
+      return;
+    }
+    if (selectedItems.length === 0) return;
+    download.mutate({ items: selectedItems.map(({ tweetId: id, mediaId }) => ({ tweetId: id, mediaId })) });
+  };
   const columns: TableColumn<ArchivedMediaEntry>[] = [
     {
       key: "select",
@@ -69,8 +104,8 @@ export function ArchivedMediaTable({ author = "", search: initialSearch = "", tw
       width: 44,
       render: item => (
         <Checkbox
-          checked={canDownload(item) && selected.has(keyOf(item))}
-          disabled={!canDownload(item)}
+          checked={canDownload(item) && (selectAllMatching || selected.has(keyOf(item)))}
+          disabled={!canDownload(item) || selectAllMatching}
           onChange={() => toggle(item)}
           aria-label={t("选择媒体 {{value0}}", { value0: item.mediaId })}
         />
@@ -98,12 +133,55 @@ export function ArchivedMediaTable({ author = "", search: initialSearch = "", tw
     <section className="space-y-3" aria-label={t("媒体完整性")}>
       <div className="page-toolbar gallery-toolbar">
         <div className="toolbar-filters">
-          <Input prefix={<Search size={16} />} value={search} placeholder={t("搜索推文 ID、作者或媒体地址")} onChange={value => { setSearch(String(value)); setPage(1); }} />
+          <Input prefix={<Search size={16} />} value={search} placeholder={t("搜索推文 ID、作者或媒体地址")} onChange={value => { setSearch(String(value)); setPage(1); clearSelection(); }} />
           <Select value={status} onChange={value => setFilterStatus(String(value) as "" | "missing" | "downloaded")} optionList={[{ value: "", label: t("全部媒体") }, { value: "missing", label: t("未下载") }, { value: "downloaded", label: t("已下载") }]} />
         </div>
-        <div className="flex items-center gap-2 text-xs text-fg-muted">
-          <span>{t("媒体 {{value0}} · 已下载 {{value1}} · 未下载 {{value2}}", { value0: query.data?.counts.total ?? 0, value1: query.data?.counts.downloaded ?? 0, value2: query.data?.counts.missing ?? 0 })}</span>
-          <Button size="small" type="primary" icon={<Download size={14} />} disabled={selectedItems.length === 0 || download.isPending} loading={download.isPending} onClick={() => download.mutate(selectedItems)}>{t("下载选中媒体")}</Button>
+        <span className="text-xs text-fg-muted tabular-nums">{t("媒体 {{value0}} · 已下载 {{value1}} · 未下载 {{value2}}", { value0: query.data?.counts.total ?? 0, value1: query.data?.counts.downloaded ?? 0, value2: query.data?.counts.missing ?? 0 })}</span>
+      </div>
+      <div className={`gallery-result-bar${selectionMode ? " gallery-result-bar-active" : ""}`}>
+        <Checkbox
+          checked={allPageSelected}
+          indeterminate={somePageSelected}
+          disabled={!selectableItems.length || download.isPending}
+          onChange={event => {
+            if (event.target.checked) {
+              setSelectAllMatching(false);
+              setSelected(new Set(selectableItems.map(keyOf)));
+            } else {
+              clearSelection();
+            }
+          }}
+        >
+          {t("选择本页")}
+        </Checkbox>
+        {selectionMode && (
+          <span className="gallery-selected-label text-xs">
+            {selectAllMatching
+              ? t("已全选当前筛选的全部 {{count}} 个未下载媒体", { count: totalMissing })
+              : t("已选 {{count}} 个未下载媒体", { count: selectedItems.length })}
+          </span>
+        )}
+        <div className="gallery-batch-actions">
+          {canSelectAllMatching && (
+            <Button
+              size="small"
+              theme="borderless"
+              type="primary"
+              disabled={download.isPending}
+              onClick={() => {
+                setSelected(new Set());
+                setSelectAllMatching(true);
+              }}
+            >
+              {t("全选当前筛选的全部 {{count}} 个未下载媒体", { count: totalMissing })}
+            </Button>
+          )}
+          {selectionMode && (
+            <>
+              <Button size="small" type="primary" icon={<Download size={14} />} disabled={selectedCount === 0 || download.isPending} loading={download.isPending} onClick={handleDownload}>{t("下载选中媒体")}</Button>
+              <Button size="small" theme="borderless" type="tertiary" icon={<X size={14} />} aria-label={t("取消选择")} onClick={clearSelection} />
+            </>
+          )}
         </div>
       </div>
       {query.isError && <Alert type="error" message={getErrorMessage(query.error)} />}
@@ -115,7 +193,7 @@ export function ArchivedMediaTable({ author = "", search: initialSearch = "", tw
         className="rounded-card border border-line bg-surface"
         emptyText={query.isLoading ? t("加载中...") : t("没有匹配的媒体")}
       />
-      {(query.data?.pagination.totalPages ?? 1) > 1 && <Pagination page={page} pageSize={query.data?.pagination.pageSize ?? 50} total={query.data?.pagination.total ?? 0} onPageChange={setPage} />}
+      {(query.data?.pagination.totalPages ?? 1) > 1 && <Pagination page={page} pageSize={query.data?.pagination.pageSize ?? 50} total={query.data?.pagination.total ?? 0} onPageChange={nextPage => { setPage(nextPage); clearSelection(); }} />}
     </section>
   );
 }

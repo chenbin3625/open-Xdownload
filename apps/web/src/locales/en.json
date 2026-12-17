@@ -1326,5 +1326,12 @@
   "待处理": "Pending",
   "部分完成": "Partial",
   "未请求": "Not requested",
-  "{{value0}}：{{value1}}": "{{value0}}: {{value1}}"
+  "{{value0}}：{{value1}}": "{{value0}}: {{value1}}",
+  "下载选中媒体": "Download selected",
+  "已选 {{count}} 个未下载媒体": "{{count}} missing media selected",
+  "已全选当前筛选的全部 {{count}} 个未下载媒体": "All {{count}} missing media in this filter selected",
+  "全选当前筛选的全部 {{count}} 个未下载媒体": "Select all {{count}} missing media in this filter",
+  "已加入 {{value0}} 个媒体下载任务": "Queued {{value0}} media download jobs",
+  "已加入 {{value0}} 个媒体下载任务，剩余 {{value1}} 个未下载媒体待队列空闲后继续": "Queued {{value0}} media download jobs; {{value1}} missing media remain and can be queued when the task queue has room",
+  "所选媒体已在下载队列中": "Selected media are already in the download queue"
 }

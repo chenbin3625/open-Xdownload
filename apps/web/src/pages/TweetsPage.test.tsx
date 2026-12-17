@@ -6,11 +6,11 @@ import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { renderWithProviders, screen } from "../test/render";
 import { batchDeleteTweets, batchDeleteTweetsByFilter, deleteTweet, getTweetAuthors, getTweetMonths, getTweetProgress, getTweets, getTweetThread, retryTweetMedia, setTweetStar, tweetsQueryKey, type ArchivedTweet } from "../lib/archive";
-import { api, downloadArchivedMedia, getArchivedMediaPage, type Job } from "../lib/api";
+import { api, downloadArchivedMedia, downloadArchivedMediaByFilter, getArchivedMediaPage, type Job } from "../lib/api";
 import { TweetsPage } from "./TweetsPage";
 
 vi.mock("../lib/archive", async original => ({ ...await original<typeof import("../lib/archive")>(), batchDeleteTweets: vi.fn(), batchDeleteTweetsByFilter: vi.fn(), deleteTweet: vi.fn(), getTweetAuthors: vi.fn(), getTweetMonths: vi.fn(), getTweets: vi.fn(), getTweetProgress: vi.fn(), getTweetThread: vi.fn(), retryTweetMedia: vi.fn(), setTweetStar: vi.fn() }));
-vi.mock("../lib/api", async original => ({ ...await original<typeof import("../lib/api")>(), api: vi.fn(), getArchivedMediaPage: vi.fn(), downloadArchivedMedia: vi.fn() }));
+vi.mock("../lib/api", async original => ({ ...await original<typeof import("../lib/api")>(), api: vi.fn(), getArchivedMediaPage: vi.fn(), downloadArchivedMedia: vi.fn(), downloadArchivedMediaByFilter: vi.fn() }));
 
 const tweet: ArchivedTweet = {
   id: "123", url: "https://x.com/alice/status/123", text: "Long archived body ".repeat(90),
@@ -74,6 +74,7 @@ beforeEach(() => {
   vi.mocked(api).mockResolvedValue(job);
   vi.mocked(getArchivedMediaPage).mockResolvedValue({ items: [], counts: { total: 0, downloaded: 0, missing: 0 }, pagination: { page: 1, pageSize: 50, total: 0, totalPages: 1 } });
   vi.mocked(downloadArchivedMedia).mockResolvedValue({ jobs: [job] });
+  vi.mocked(downloadArchivedMediaByFilter).mockResolvedValue({ jobs: [job], total: 1, remaining: 0 });
 });
 
 it("loads the first tweets before requesting months and authors", async () => {
@@ -146,6 +147,26 @@ it("shows media completeness on the tweet page and queues a selected missing med
   await user.click(screen.getByRole("button", { name: "下载选中媒体" }));
   await waitFor(() => expect(downloadArchivedMedia).toHaveBeenCalledWith([{ tweetId: "123", mediaId: "missing-photo" }]));
   expect(vi.mocked(getArchivedMediaPage).mock.calls.at(-1)?.[0]).toEqual(expect.objectContaining({ tweetId: "123", jobId: "9", author: "alice" }));
+});
+
+it("selects every missing media matching the current completeness filter", async () => {
+  const user = userEvent.setup();
+  const media = { tweetId: "123", screenName: "alice", mediaId: "missing-photo", position: 0, type: "photo", sourceUrl: "https://pbs.twimg.com/media/missing.jpg", status: "missing" as const };
+  vi.mocked(getArchivedMediaPage).mockResolvedValue({
+    items: [media],
+    counts: { total: 3, downloaded: 1, missing: 2 },
+    pagination: { page: 1, pageSize: 50, total: 1, totalPages: 1 },
+  });
+  window.history.replaceState(null, "", "/tweets?id=123&jobId=9&author=alice");
+  renderArchive();
+  await screen.findByText("Quoted text available offline");
+  await user.click(screen.getByRole("button", { name: "媒体状态表格" }));
+  await screen.findByRole("checkbox", { name: "选择媒体 missing-photo" });
+  await user.click(screen.getByRole("button", { name: "全选当前筛选的全部 2 个未下载媒体" }));
+  await user.click(screen.getByRole("button", { name: "下载选中媒体" }));
+  await waitFor(() => expect(downloadArchivedMediaByFilter).toHaveBeenCalledWith(expect.objectContaining({
+    author: "alice", tweetId: "123", jobId: 9,
+  })));
 });
 
 it("defaults to all authors with newest first and supports reversing the timeline", async () => {

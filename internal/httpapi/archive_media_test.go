@@ -145,3 +145,55 @@ func TestArchivedMediaDownloadRejectsInvalidBatchAndRepairsMissingFiles(t *testi
 		}
 	}
 }
+
+func TestArchivedMediaDownloadByFilterQueuesAllMissingMedia(t *testing.T) {
+	store, err := storage.Open(filepath.Join(t.TempDir(), "media-filter-api.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	ctx := t.Context()
+	source, err := store.CreateArchiveJob(ctx, storage.JobDraft{Kind: storage.JobKindTweetLink, ArchiveMode: storage.ArchiveTweets})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tweet := range []parser.TweetData{
+		{ID: "81", Author: parser.Author{ScreenName: "alice"}, Media: []parser.Media{
+			{ID: "a1", Type: parser.MediaPhoto, URL: "https://pbs.twimg.com/media/a1.jpg"},
+			{ID: "a2", Type: parser.MediaPhoto, URL: "https://pbs.twimg.com/media/a2.jpg"},
+		}},
+		{ID: "82", Author: parser.Author{ScreenName: "bob"}, Media: []parser.Media{
+			{ID: "b1", Type: parser.MediaPhoto, URL: "https://pbs.twimg.com/media/b1.jpg"},
+		}},
+	} {
+		if err := store.ArchiveTweet(ctx, source.ID, tweet, "not_requested"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	handler := authenticatedRoutes(t, NewServer(store, nil, nil, nil))
+	response := doRequest(t, handler, http.MethodPost, "/api/archive/media/download",
+		`{"filter":{"author":"alice"}}`, map[string]string{"Content-Type": "application/json"})
+	if response.Code != http.StatusCreated {
+		t.Fatalf("filter queue status = %d, body = %s", response.Code, response.Body.String())
+	}
+	var queued storage.ArchivedMediaBatchResult
+	if err := json.Unmarshal(response.Body.Bytes(), &queued); err != nil {
+		t.Fatal(err)
+	}
+	if queued.Total != 2 || queued.Remaining != 0 || len(queued.Jobs) != 2 {
+		t.Fatalf("filter queue = %+v", queued)
+	}
+	for _, job := range queued.Jobs {
+		stored, err := store.GetJob(ctx, job.ID)
+		if err != nil || stored.Source != storage.JobSourceMediaLibrary || !stored.HistoryCleared || stored.TargetStatus != "81" {
+			t.Fatalf("filter queue job = %+v, stored = %+v, err=%v", job, stored, err)
+		}
+	}
+
+	response = doRequest(t, handler, http.MethodPost, "/api/archive/media/download",
+		`{"items":[{"tweetId":"81","mediaId":"a1"}],"filter":{"author":"alice"}}`,
+		map[string]string{"Content-Type": "application/json"})
+	if response.Code != http.StatusBadRequest {
+		t.Fatalf("mixed batch status = %d, body = %s", response.Code, response.Body.String())
+	}
+}

@@ -27,10 +27,31 @@ func (s *Server) listArchivedMedia(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) downloadArchivedMedia(w http.ResponseWriter, r *http.Request) {
 	var request struct {
-		Items []storage.ArchivedMediaSelection `json:"items"`
+		Items  []storage.ArchivedMediaSelection `json:"items"`
+		Filter *storage.ArchivedMediaFilter     `json:"filter"`
 	}
 	if err := decodeJSON(w, r, &request); err != nil {
 		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	if request.Filter != nil {
+		if len(request.Items) > 0 {
+			writeError(w, http.StatusBadRequest, storage.ErrValidation("不能同时提交媒体列表和筛选条件"))
+			return
+		}
+		if request.Filter.JobID < 0 {
+			writeError(w, http.StatusBadRequest, storage.ErrValidation("任务 ID 无效"))
+			return
+		}
+		result, err := s.store.EnqueueArchivedMediaDownloadsByFilter(r.Context(), *request.Filter)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err)
+			return
+		}
+		if len(result.Jobs) > 0 && s.manager != nil {
+			s.manager.Notify()
+		}
+		writeJSON(w, http.StatusCreated, result)
 		return
 	}
 	created, err := s.store.EnqueueArchivedMediaDownloads(r.Context(), request.Items)

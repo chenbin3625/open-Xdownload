@@ -780,6 +780,17 @@ export interface ArchivedMediaPage {
   pagination: DashboardPagination;
   hasActiveDownloads?: boolean;
 }
+export interface ArchivedMediaFilter {
+  search?: string;
+  author?: string;
+  tweetId?: string;
+  jobId?: number;
+}
+export interface ArchivedMediaDownloadResult {
+  jobs: Job[];
+  total?: number;
+  remaining?: number;
+}
 export const getArchivedMediaPage = (options: { page: number; pageSize: number; status?: string; search?: string; author?: string; tweetId?: string; jobId?: string }, signal?: AbortSignal) => {
   const params = new URLSearchParams({ page: String(options.page), pageSize: String(options.pageSize) });
   for (const key of ["status", "search", "author", "tweetId", "jobId"] as const) {
@@ -788,7 +799,9 @@ export const getArchivedMediaPage = (options: { page: number; pageSize: number; 
   return api<ArchivedMediaPage>(`/api/archive/media?${params}`, { signal, timeoutMs: LONG_TIMEOUT_MS });
 };
 export const downloadArchivedMedia = (items: Array<{ tweetId: string; mediaId: string }>) =>
-  api<{ jobs: Job[] }>("/api/archive/media/download", { method: "POST", body: JSON.stringify({ items }), timeoutMs: LONG_TIMEOUT_MS });
+  api<ArchivedMediaDownloadResult>("/api/archive/media/download", { method: "POST", body: JSON.stringify({ items }), timeoutMs: LONG_TIMEOUT_MS });
+export const downloadArchivedMediaByFilter = (filter: ArchivedMediaFilter) =>
+  api<ArchivedMediaDownloadResult>("/api/archive/media/download", { method: "POST", body: JSON.stringify({ filter }), timeoutMs: LONG_TIMEOUT_MS });
 
 export type DedupStrategy = "referenced" | "oldest" | "newest" | "shortest" | "manual";
 export type DedupGroupStatus = "pending" | "planned" | "resolved" | "skipped" | "failed";
