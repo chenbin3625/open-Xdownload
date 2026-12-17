@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -234,5 +235,127 @@ func TestRunWithMediaProxyFailoverSwitchesOnQuotaExceeded(t *testing.T) {
 	}
 	if len(seen) != 2 {
 		t.Fatalf("expected each proxy tried once, seen = %v", seen)
+	}
+}
+
+type testTimeoutError struct{}
+
+func (testTimeoutError) Error() string   { return "i/o timeout" }
+func (testTimeoutError) Timeout() bool   { return true }
+func (testTimeoutError) Temporary() bool { return true }
+
+func newProxyRotationTestManager(t *testing.T, urls ...string) *Manager {
+	t.Helper()
+	ctx := context.Background()
+	store, err := storage.Open(filepath.Join(t.TempDir(), "proxy-rotation.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	for _, rawURL := range urls {
+		if _, err := store.CreateProxy(ctx, storage.Proxy{URL: rawURL, Enabled: true, Media: true}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pool := proxy.NewManager(store)
+	if err := pool.Refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+	manager := NewManager(store, parser.NewService(), NewEventBus())
+	manager.SetProxyPool(pool)
+	return manager
+}
+
+func TestRunWithMediaProxyFailoverSwitchesOnNonBanErrors(t *testing.T) {
+	t.Setenv("OPEN_XDOWNLOAD_PROXY_URL", "")
+	proxyA := "http://127.0.0.1:19101"
+	proxyB := "http://127.0.0.1:19102"
+	for _, tc := range []struct {
+		name    string
+		failure error
+	}{
+		{name: "timeout", failure: &url.Error{Op: "Get", URL: "https://video.twimg.com/v.mp4", Err: testTimeoutError{}}},
+		{name: "context deadline", failure: context.DeadlineExceeded},
+		{name: "cdn 503", failure: &downloader.HTTPStatusError{StatusCode: http.StatusServiceUnavailable}},
+		{name: "cdn 429", failure: &downloader.HTTPStatusError{StatusCode: http.StatusTooManyRequests}},
+		{name: "connection reset", failure: &url.Error{Op: "Get", URL: "https://video.twimg.com/v.mp4", Err: errors.New("read tcp: connection reset by peer")}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := newProxyRotationTestManager(t, proxyA, proxyB)
+			var seen []string
+			result, err := m.runWithMediaProxyFailover(config.AppConfig{}, func(proxyURL string) (downloader.Result, error) {
+				seen = append(seen, proxyURL)
+				if len(seen) == 1 {
+					return downloader.Result{}, tc.failure
+				}
+				return downloader.Result{Path: "/tmp/ok.jpg", Bytes: 42}, nil
+			})
+			if err != nil {
+				t.Fatalf("expected failover to succeed, got err=%v", err)
+			}
+			if result.Path != "/tmp/ok.jpg" || result.Bytes != 42 {
+				t.Fatalf("unexpected result = %+v", result)
+			}
+			if len(seen) != 2 {
+				t.Fatalf("seen proxies = %v, want two attempts", seen)
+			}
+			if seen[0] != proxyA || seen[1] != proxyB {
+				t.Fatalf("seen proxies = %v, want [%s %s]", seen, proxyA, proxyB)
+			}
+		})
+	}
+}
+
+func TestRunWithMediaProxyFailoverKeepsBanAndPermanentErrors(t *testing.T) {
+	t.Setenv("OPEN_XDOWNLOAD_PROXY_URL", "")
+	proxyA := "http://127.0.0.1:19201"
+	proxyB := "http://127.0.0.1:19202"
+	for _, tc := range []struct {
+		name    string
+		failure error
+	}{
+		{name: "forbidden ban", failure: &downloader.HTTPStatusError{StatusCode: http.StatusForbidden, Payload: "expired"}},
+		{name: "dmca", failure: &downloader.HTTPStatusError{StatusCode: http.StatusForbidden, Payload: "DMCA"}},
+		{name: "not found", failure: &downloader.HTTPStatusError{StatusCode: http.StatusNotFound}},
+		{name: "unknown media type", failure: downloader.ErrUnknownMediaType},
+		{name: "body too large", failure: httpx.ErrBodyTooLarge},
+		{name: "policy rejection", failure: errors.New("拒绝非 twimg.com 媒体 URL: example.com")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := newProxyRotationTestManager(t, proxyA, proxyB)
+			var seen []string
+			_, err := m.runWithMediaProxyFailover(config.AppConfig{}, func(proxyURL string) (downloader.Result, error) {
+				seen = append(seen, proxyURL)
+				return downloader.Result{}, tc.failure
+			})
+			if !errors.Is(err, tc.failure) {
+				t.Fatalf("err = %v, want %v", err, tc.failure)
+			}
+			if len(seen) != 1 || seen[0] != proxyA {
+				t.Fatalf("seen proxies = %v, want only first proxy %s", seen, proxyA)
+			}
+		})
+	}
+}
+
+func TestRunWithMediaProxyFailoverTriesEachProxyOnceOnTimeout(t *testing.T) {
+	t.Setenv("OPEN_XDOWNLOAD_PROXY_URL", "")
+	proxyA := "http://127.0.0.1:19301"
+	proxyB := "http://127.0.0.1:19302"
+	m := newProxyRotationTestManager(t, proxyA, proxyB)
+	timeoutErr := &url.Error{Op: "Get", URL: "https://video.twimg.com/v.mp4", Err: testTimeoutError{}}
+	var seen []string
+	_, err := m.runWithMediaProxyFailover(config.AppConfig{}, func(proxyURL string) (downloader.Result, error) {
+		seen = append(seen, proxyURL)
+		return downloader.Result{}, timeoutErr
+	})
+	if !errors.Is(err, timeoutErr) {
+		t.Fatalf("err = %v, want original timeout error", err)
+	}
+	if isProxyFatalError(err) {
+		t.Fatalf("repeated timeout must not be reported as fatal proxy error: %v", err)
+	}
+	if len(seen) != 2 || seen[0] == seen[1] {
+		t.Fatalf("seen proxies = %v, want each proxy tried once", seen)
 	}
 }

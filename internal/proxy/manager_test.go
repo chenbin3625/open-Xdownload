@@ -417,3 +417,46 @@ func TestGateMeteringFlushAndPeriodRollover(t *testing.T) {
 		t.Fatalf("unregistered proxy gate err = %v", err)
 	}
 }
+
+func TestSelectExcludingSkipsFailedProxies(t *testing.T) {
+	t.Setenv("OPEN_XDOWNLOAD_PROXY_URL", "")
+	store := openProxyStore(t)
+	ctx := context.Background()
+	m := NewManager(store)
+	now := time.Date(2026, 12, 16, 8, 0, 0, 0, time.UTC)
+	m.now = func() time.Time { return now }
+
+	p1 := createTestProxy(t, store, storage.Proxy{Name: "节点1", URL: "http://127.0.0.1:18101", Media: true})
+	p2 := createTestProxy(t, store, storage.Proxy{Name: "节点2", URL: "http://127.0.0.1:18102", Media: true})
+	p3 := createTestProxy(t, store, storage.Proxy{Name: "节点3", URL: "http://127.0.0.1:18103", Media: true})
+	if err := m.Refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	first, err := m.Select(PurposeMediaDownload)
+	if err != nil || first != p1.URL {
+		t.Fatalf("first selection = (%q, %v), want %q", first, err, p1.URL)
+	}
+	tried := map[string]struct{}{first: {}}
+	second, err := m.SelectExcluding(PurposeMediaDownload, tried)
+	if err != nil || second == first || second != p2.URL {
+		t.Fatalf("second selection = (%q, %v), want %q (not failed %q)", second, err, p2.URL, first)
+	}
+	tried[second] = struct{}{}
+	third, err := m.SelectExcluding(PurposeMediaDownload, tried)
+	if err != nil || third != p3.URL {
+		t.Fatalf("third selection = (%q, %v), want %q", third, err, p3.URL)
+	}
+
+	// 排除全部可用代理后返回无可用代理，而不是回退到已失败的代理。
+	tried[third] = struct{}{}
+	if url, err := m.SelectExcluding(PurposeMediaDownload, tried); url != "" || !errors.Is(err, ErrNoAvailableProxy) {
+		t.Fatalf("all excluded = (%q, %v), want ErrNoAvailableProxy", url, err)
+	}
+
+	// 未排除时原有轮询负载均衡行为保持不变。
+	tried = map[string]struct{}{p1.URL: {}}
+	if url, err := m.SelectExcluding(PurposeMediaDownload, tried); err != nil || url == p1.URL {
+		t.Fatalf("selection excluding p1 = (%q, %v), must not pick excluded proxy", url, err)
+	}
+}
