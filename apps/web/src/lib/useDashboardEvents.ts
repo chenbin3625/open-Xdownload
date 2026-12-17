@@ -12,7 +12,7 @@ import {
   jobsQueryRoot,
 } from "./api";
 import { isDashboardMeta } from "./bootstrap";
-import { tweetAuthorsQueryKey, tweetsQueryKey } from "./archive";
+import { archivedUsersQueryRoot, tweetAuthorsQueryKey, tweetsQueryKey } from "./archive";
 import {
   dashboardStatsWithJobStatusChange,
   isJobTerminal,
@@ -531,6 +531,15 @@ export function applyDashboardEvent(
   }
   if (event.type === "failed_tweet.deleted" || event.type === "failed_tweets.cleared") {
     void queryClient.invalidateQueries({ queryKey: failedTweetQueryRoot });
+    return applyEventMeta() ? "handled" : "refresh-meta";
+  }
+  if (event.type === "archive.user_cleaned") {
+    void queryClient.invalidateQueries({ queryKey: failedTweetQueryRoot });
+    void queryClient.invalidateQueries({ queryKey: libraryDownloadsQueryRoot });
+    void queryClient.invalidateQueries({ queryKey: libraryUsersQueryRoot });
+    void queryClient.invalidateQueries({ queryKey: tweetsQueryKey });
+    void queryClient.invalidateQueries({ queryKey: tweetAuthorsQueryKey });
+    void queryClient.invalidateQueries({ queryKey: archivedUsersQueryRoot });
     return applyEventMeta() ? "handled" : "refresh-meta";
   }
   if (event.type === "jobs.created" && isDashboardJobList(event.payload)) {

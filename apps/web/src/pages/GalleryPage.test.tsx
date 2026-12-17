@@ -1049,3 +1049,77 @@ it("buffers gallery search input locally and updates thumbnails reactively when 
     expect(onFilterChange).toHaveBeenCalledWith({ search: "abc", page: 1 }, { replace: true });
   });
 });
+
+const cleanupPreviewFixture = {
+  userId: "42", screenName: "alice", displayName: "Alice", tweetCount: 1, downloadCount: 1,
+  downloadRecords: 1, orphanFileCount: 0, localFileCount: 1, sharedFileCount: 0,
+  remoteAssetCount: 0, estimatedBytes: 100, failedTweetCount: 0, hasSyncState: true,
+  activeJobs: [], matchedSchedules: [],
+};
+const cleanupResultFixture = {
+  userId: "42", screenName: "alice", deletedTweets: 1, deletedDownloads: 1, deletedLocalFiles: 1,
+  deletedOrphanFiles: 0, deletedRemoteAssets: 0, skippedFiles: 0, failedRemoteAssets: 0,
+  reclaimedBytes: 100, deletedFailedTweets: 0, removedEmptyDirs: 0, resetSync: true,
+};
+
+it("opens user cleanup from an account card with its userId", async () => {
+  const user = userEvent.setup();
+  const previewRequests: URL[] = [];
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+    const url = new URL(String(input), "http://localhost");
+    if (url.pathname === "/api/tags") return Response.json([]);
+    if (url.pathname === "/api/library/users") {
+      return Response.json({
+        items: [{
+          userId: "42", screenName: "alice", displayName: "Alice", mediaCount: 1,
+          totalBytes: 100, latestAt: records[0].createdAt,
+        }],
+        pagination: { page: 1, pageSize: 48, total: 1, totalPages: 1 },
+      });
+    }
+    if (url.pathname === "/api/archive/users/cleanup-preview") {
+      previewRequests.push(url);
+      return Response.json(cleanupPreviewFixture);
+    }
+    return pagedResponse([records[0]], { users: [{ value: "alice", label: "Alice (@alice)" }] });
+  }));
+  const { onFilterChange } = renderControlled();
+  await screen.findByText("shared.jpg");
+
+  await user.click(screen.getByRole("radio", { name: "按账号" }));
+  await screen.findByText("@alice");
+  await user.click(screen.getByRole("button", { name: "清理该用户" }));
+  const dialog = within(await screen.findByRole("dialog"));
+  expect(await dialog.findByText("Alice")).toBeTruthy();
+  expect(previewRequests[0].searchParams.get("user")).toBe("alice");
+  expect(previewRequests[0].searchParams.get("userId")).toBe("42");
+  expect(onFilterChange).not.toHaveBeenCalled();
+});
+
+it("cleans up the filtered user from the media result bar and resets the user filter", async () => {
+  const user = userEvent.setup();
+  const cleanupBodies: unknown[] = [];
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = new URL(String(input), "http://localhost");
+    if (url.pathname === "/api/tags") return Response.json([]);
+    if (url.pathname === "/api/archive/users/cleanup-preview") {
+      return Response.json(cleanupPreviewFixture);
+    }
+    if (url.pathname === "/api/archive/users/cleanup") {
+      cleanupBodies.push(JSON.parse(String(init?.body)));
+      return Response.json(cleanupResultFixture);
+    }
+    return pagedResponse([records[0]], { users: [{ value: "alice", label: "Alice (@alice)" }] });
+  }));
+  const { onFilterChange } = renderControlled({ user: "alice" });
+  await screen.findByText("shared.jpg");
+
+  await user.click(screen.getByRole("button", { name: "清理 @alice" }));
+  const dialog = within(await screen.findByRole("dialog"));
+  expect(await dialog.findByText("Alice")).toBeTruthy();
+  await user.click(dialog.getByRole("button", { name: "确认清理" }));
+
+  await waitFor(() => expect(cleanupBodies).toHaveLength(1));
+  expect(cleanupBodies[0]).toMatchObject({ user: "alice", deleteFiles: true, resetSync: true });
+  await waitFor(() => expect(onFilterChange).toHaveBeenLastCalledWith({ user: "all", page: 1 }, undefined));
+});

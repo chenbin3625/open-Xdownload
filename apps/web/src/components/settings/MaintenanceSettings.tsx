@@ -7,6 +7,7 @@ import {
   Link2,
   RefreshCw,
   ScanSearch,
+  Search,
   Sparkles,
   Trash2,
   Upload,
@@ -30,7 +31,12 @@ import {
   type MaintenanceScanResult,
 } from "../../lib/api";
 import { t, useTranslation } from "../../lib/i18n";
-import { notifyError } from "../common/CommonUI";
+import { archivedUsersQueryRoot, getArchivedUsers } from "../../lib/archive";
+import { useDebouncedValue } from "../../lib/useDebouncedValue";
+import { getErrorMessage, notifyError } from "../common/CommonUI";
+import { UserCleanupModal, type UserCleanupTarget } from "../modals/UserCleanupModal";
+import { Input } from "../semi/controls";
+import { Alert, Empty, ListSkeleton } from "../semi/feedback";
 import { Popconfirm } from "../semi/overlays";
 import { toast } from "../semi/toast";
 import { SettingsSection, SettingsStat, downloadUrl } from "./SettingsSection";
@@ -41,6 +47,10 @@ export function MaintenanceSettings() {
   const sectionRef = useRef<HTMLElement>(null);
   const [scanResult, setScanResult] = useState<MaintenanceScanResult | null>(null);
   const [statsEnabled, setStatsEnabled] = useState(() => typeof IntersectionObserver === "undefined");
+  const [userSearch, setUserSearch] = useState("");
+  const [cleanupTarget, setCleanupTarget] = useState<UserCleanupTarget | null>(null);
+  const debouncedUserSearch = useDebouncedValue(userSearch, 300);
+  const trimmedUserSearch = debouncedUserSearch.trim();
 
   useEffect(() => {
     if (statsEnabled) return;
@@ -69,6 +79,21 @@ export function MaintenanceSettings() {
     retry: false,
     staleTime: 60_000,
   });
+
+  const archivedUsersQuery = useQuery({
+    queryKey: [...archivedUsersQueryRoot, { q: trimmedUserSearch, page: 1, pageSize: 20, sort: "bytes_desc" }],
+    queryFn: ({ signal }) => getArchivedUsers({
+      q: trimmedUserSearch || undefined,
+      page: 1,
+      pageSize: 20,
+      sort: "bytes_desc",
+      signal,
+    }),
+    enabled: statsEnabled,
+    retry: false,
+    staleTime: 30_000,
+  });
+  const archivedUsers = Array.isArray(archivedUsersQuery.data?.items) ? archivedUsersQuery.data.items : [];
 
   const scanMutation = useMutation({
     mutationFn: scanMaintenance,
@@ -138,6 +163,7 @@ export function MaintenanceSettings() {
       : 0;
 
   return (
+    <>
     <SettingsSection
       id="settings-maintenance"
       sectionRef={sectionRef}
@@ -216,11 +242,24 @@ export function MaintenanceSettings() {
                 split
                 dataSource={stats.topUsers.slice(0, 5)}
                 renderItem={(u) => (
-                  <List.Item key={u.screenName}>
+                  <List.Item key={u.userId || u.screenName}>
                     <div className="flex w-full items-center justify-between gap-3 text-sm">
                       <span className="truncate text-fg">@{u.screenName} {u.displayName ? `(${u.displayName})` : ""}</span>
-                      <span className="shrink-0 font-mono text-xs text-fg-muted tabular-nums">
-                        {u.mediaCount} · {formatBytes(u.totalBytes)}
+                      <span className="flex shrink-0 items-center gap-2">
+                        <span className="font-mono text-xs text-fg-muted tabular-nums">
+                          {u.mediaCount} · {formatBytes(u.totalBytes)}
+                        </span>
+                        <Button
+                          size="small"
+                          type="tertiary"
+                          onClick={() => setCleanupTarget({
+                            screenName: u.screenName,
+                            displayName: u.displayName,
+                            userId: u.userId,
+                          })}
+                        >
+                          {t("清理")}
+                        </Button>
                       </span>
                     </div>
                   </List.Item>
@@ -230,6 +269,74 @@ export function MaintenanceSettings() {
           )}
         </div>
       )}
+
+      <Card header={<h3 className="m-0 text-sm font-semibold leading-5 text-fg">{t("按用户清理")}</h3>}>
+        <div className="space-y-3">
+          <p className="m-0 text-xs leading-4 text-fg-muted">{t("搜索归档用户并清理其全部推文、媒体文件与同步状态。")}</p>
+          <Input
+            prefix={<Search size={14} />}
+            aria-label={t("搜索用户名、昵称或 ID...")}
+            placeholder={t("搜索用户名、昵称或 ID...")}
+            value={userSearch}
+            onChange={(event) => setUserSearch(event.target.value)}
+            allowClear
+            onClear={() => setUserSearch("")}
+          />
+          {archivedUsersQuery.isLoading ? (
+            <ListSkeleton rows={3} avatar={false} />
+          ) : archivedUsersQuery.isError ? (
+            <Alert
+              type="error"
+              message={t("加载用户列表失败")}
+              description={getErrorMessage(archivedUsersQuery.error)}
+              action={
+                <Button
+                  size="small"
+                  type="tertiary"
+                  loading={archivedUsersQuery.isFetching}
+                  onClick={() => void archivedUsersQuery.refetch()}
+                >
+                  {t("重试")}
+                </Button>
+              }
+            />
+          ) : archivedUsers.length === 0 ? (
+            <Empty description={trimmedUserSearch ? t("没有匹配的用户") : t("暂无可清理用户")} />
+          ) : (
+            <List
+              split
+              dataSource={archivedUsers}
+              renderItem={(u) => (
+                <List.Item key={u.userId || u.screenName}>
+                  <div className="flex w-full items-center justify-between gap-3 text-sm">
+                    <div className="min-w-0">
+                      <div className="truncate text-fg">@{u.screenName}{u.displayName ? ` (${u.displayName})` : ""}</div>
+                      <div className="text-xs text-fg-muted tabular-nums">
+                        {t("{{tweets}} 条推文 · {{media}} 个媒体 · {{bytes}}", {
+                          tweets: u.tweetCount,
+                          media: u.mediaCount,
+                          bytes: formatBytes(u.totalBytes),
+                        })}
+                      </div>
+                    </div>
+                    <Button
+                      size="small"
+                      type="tertiary"
+                      onClick={() => setCleanupTarget({
+                        screenName: u.screenName,
+                        displayName: u.displayName,
+                        userId: u.userId,
+                      })}
+                    >
+                      {t("清理")}
+                    </Button>
+                  </div>
+                </List.Item>
+              )}
+            />
+          )}
+        </div>
+      </Card>
 
       {scanResult && (
         <Card
@@ -347,5 +454,15 @@ export function MaintenanceSettings() {
         </div>
       </Card>
     </SettingsSection>
+    <UserCleanupModal
+      open={Boolean(cleanupTarget)}
+      target={cleanupTarget}
+      onClose={() => setCleanupTarget(null)}
+      onCleaned={() => {
+        void queryClient.invalidateQueries({ queryKey: maintenanceStatsQueryRoot });
+        void queryClient.invalidateQueries({ queryKey: archivedUsersQueryRoot });
+      }}
+    />
+    </>
   );
 }

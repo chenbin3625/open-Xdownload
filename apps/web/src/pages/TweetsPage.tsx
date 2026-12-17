@@ -75,6 +75,7 @@ import { anchorMonthOf, anchorPageParam, findMonthIndex, formatTweetMonth, tweet
 import { mediaOfRecord, resolveTweetDisplay, splitRelatedDownloads } from "../lib/tweetDisplay";
 import { safeCollectionList, safeTagList } from "../components/organize/organizeUtils";
 import { ArchivedMediaTable } from "../components/archive/ArchivedMediaTable";
+import { UserCleanupModal, type UserCleanupTarget } from "../components/modals/UserCleanupModal";
 
 const ArchiveDatePicker = lazy(() => import("../components/tweets/ArchiveDatePicker"));
 const OrganizeManagerModal = lazy(() =>
@@ -248,6 +249,7 @@ export function TweetsPage({ realtimeConnected = true }: { realtimeConnected?: b
     | null
   >(null);
   const [deleteLocalFiles, setDeleteLocalFiles] = useState(false);
+  const [cleanupTarget, setCleanupTarget] = useState<UserCleanupTarget | null>(null);
   const [preview, setPreview] = useState<{ tweet: ArchivedTweet; index: number } | null>(null);
   const [activeTweetId, setActiveTweetId] = useState<string | null>(null);
   const debounced = useDebouncedValue(search, 300);
@@ -878,7 +880,7 @@ export function TweetsPage({ realtimeConnected = true }: { realtimeConnected?: b
   }, []);
 
   // X 风格时间线快捷键：J/K 切换、Enter/O 打开详情、S 收藏、T 查看对话、/ 聚焦搜索
-  const hasOpenOverlay = Boolean(preview || detailId || threadId || organizeOpen || organizingTweet || deleteTarget);
+  const hasOpenOverlay = Boolean(preview || detailId || threadId || organizeOpen || organizingTweet || deleteTarget || cleanupTarget);
   useEffect(() => {
     if (hasOpenOverlay) return;
     const handleTimelineKeyDown = (event: KeyboardEvent) => {
@@ -1171,26 +1173,20 @@ export function TweetsPage({ realtimeConnected = true }: { realtimeConnected?: b
                   <div className="tweet-author-banner-handle">@{activeAuthorProfile.screenName}{feedFirstPage ? ` · ${t("archive.total", { count: totalMatching })}` : ""}</div>
                 </div>
                 <div className="tweet-author-banner-actions">
-                  {totalMatching > 0 && (
-                    <Button
-                      size="small"
-                      type="danger"
-                      icon={<Trash2 size={13} />}
-                      disabled={selectionDisabled}
-                      onClick={() => {
-                        setDeleteLocalFiles(false);
-                        setDeleteTarget({
-                          kind: "filter",
-                          filter: currentDeleteFilter,
-                          total: totalMatching,
-                          deleteAll: false,
-                          authorLabel: activeAuthorProfile.screenName,
-                        });
-                      }}
-                    >
-                      {t("删除该用户全部")}
-                    </Button>
-                  )}
+                  <Button
+                    size="small"
+                    type="danger"
+                    icon={<Trash2 size={13} />}
+                    onClick={() => {
+                      setCleanupTarget({
+                        screenName: activeAuthorProfile.screenName,
+                        displayName: activeAuthorProfile.name,
+                        userId: activeAuthorProfile.id || undefined,
+                      });
+                    }}
+                  >
+                    {t("清理该用户")}
+                  </Button>
                   <a
                     className="semi-button semi-button-size-small semi-button-light semi-button-tertiary"
                     href={`https://x.com/${encodeURIComponent(activeAuthorProfile.screenName)}`}
@@ -1697,6 +1693,18 @@ export function TweetsPage({ realtimeConnected = true }: { realtimeConnected?: b
         />
       </div>
     </Modal>
+
+    <UserCleanupModal
+      open={Boolean(cleanupTarget)}
+      target={cleanupTarget}
+      onClose={() => setCleanupTarget(null)}
+      onCleaned={(result) => {
+        const activeAuthor = (filters.get("author") ?? "").trim().replace(/^@/, "").toLowerCase();
+        if (activeAuthor && activeAuthor === result.screenName.toLowerCase()) {
+          change({ author: "" });
+        }
+      }}
+    />
 
     {organizeOpen && (
       <Suspense fallback={null}>

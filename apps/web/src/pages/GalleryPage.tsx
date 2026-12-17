@@ -75,6 +75,7 @@ import { Checkbox as ControlCheckbox, Field, Select as ControlSelect } from "../
 import { toast } from "../components/semi/toast";
 import { safeCollectionList, safeTagList } from "../components/organize/organizeUtils";
 import { ArchivedMediaTable } from "../components/archive/ArchivedMediaTable";
+import { UserCleanupModal, type UserCleanupTarget } from "../components/modals/UserCleanupModal";
 
 const OrganizeManagerModal = React.lazy(() =>
   import("../components/organize/OrganizeManagerModal").then((module) => ({ default: module.OrganizeManagerModal })),
@@ -402,9 +403,11 @@ const GalleryCard = React.memo(function GalleryCard({
 const UserCard = React.memo(function UserCard({
   summary,
   onOpen,
+  onCleanup,
 }: {
   summary: LibraryUserSummary;
   onOpen: (screenName: string) => void;
+  onCleanup: (summary: LibraryUserSummary) => void;
 }) {
   useTranslation();
   const initial = (summary.displayName || summary.screenName).trim().charAt(0).toUpperCase();
@@ -451,7 +454,22 @@ const UserCard = React.memo(function UserCard({
       </Button>
       <div className="gallery-card-meta gallery-user-card-meta mt-3">
         <span>{t("{{value0}} 个媒体 · {{value1}}", { value0: summary.mediaCount, value1: formatBytes(summary.totalBytes) })}</span>
-        <time>{formatDateTime(summary.latestAt)}</time>
+        <span className="flex items-center gap-1">
+          <time>{formatDateTime(summary.latestAt)}</time>
+          <Tooltip title={t("清理该用户全部推文和媒体")}>
+            <Button
+              size="small"
+              theme="borderless"
+              type="danger"
+              icon={<Trash2 size={14} />}
+              aria-label={t("清理该用户")}
+              onClick={(event) => {
+                event.stopPropagation();
+                onCleanup(summary);
+              }}
+            />
+          </Tooltip>
+        </span>
       </div>
     </Card>
   );
@@ -482,6 +500,7 @@ export function GalleryPage({ filter: controlledFilter, onFilterChange }: Galler
   const [organizeLoaded, setOrganizeLoaded] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<{ item: DownloadRecord } | { items: DownloadRecord[] } | null>(null);
   const [deleteLocalFiles, setDeleteLocalFiles] = useState(false);
+  const [cleanupTarget, setCleanupTarget] = useState<UserCleanupTarget | null>(null);
   const [deleteTweetChoice, setDeleteTweetChoice] = useState("");
   const singleDeleteItem = deleteTarget && "item" in deleteTarget ? deleteTarget.item : null;
   const canDeleteSourceTweet = Boolean(singleDeleteItem && singleDeleteItem.id > 0 && singleDeleteItem.tweetId);
@@ -817,6 +836,7 @@ export function GalleryPage({ filter: controlledFilter, onFilterChange }: Galler
     filter.kind !== "all" || filter.user !== "all" || searchInput.trim() !== "" ||
     filter.from !== "" || filter.to !== "" || minBytesInput !== "" || maxBytesInput !== "" ||
     Boolean(filter.starred) || Boolean(filter.tagId) || Boolean(filter.collectionId);
+  const cleanupFilterUser = filter.user && !["all", "unknown"].includes(filter.user.toLowerCase()) ? filter.user : "";
 
   const starMutation = useMutation({
     mutationFn: ({ id, starred }: { id: number; starred: boolean }) => setDownloadStar(id, starred),
@@ -1339,6 +1359,17 @@ export function GalleryPage({ filter: controlledFilter, onFilterChange }: Galler
       <div className={`gallery-result-bar${selectedEntries.length > 0 ? " gallery-result-bar-active" : ""}`}>
         <Checkbox checked={Boolean(visibleEntries.length) && selectedEntries.length === visibleEntries.length} indeterminate={selectedEntries.length > 0 && selectedEntries.length < visibleEntries.length} disabled={selectionDisabled || !visibleEntries.length} onChange={event => setSelected(event.target.checked ? new Set(visibleEntries.map(({ item }) => entryKey(item))) : new Set())}>{t("选择本页")}</Checkbox>
         <span className="gallery-result-count text-xs text-fg-muted" aria-live="polite">{rangeError ? `${t("筛选结果")} —` : showingInitialPage ? t("加载中...") : libraryQuery.isPlaceholderData && libraryQuery.isFetching ? t("正在应用筛选...") : `${t("筛选结果")} ${totalEntries} ${t("项")}`}</span>
+        {cleanupFilterUser && (
+          <Button
+            className="gallery-cleanup-user"
+            size="small"
+            type="danger"
+            icon={<Trash2 size={14} />}
+            onClick={() => setCleanupTarget({ screenName: cleanupFilterUser })}
+          >
+            {t("清理 @{{value0}}", { value0: cleanupFilterUser })}
+          </Button>
+        )}
         {selectedEntries.length > 0 && <div className="gallery-batch-actions"><span className="gallery-selected-label text-xs">{t("已选")} <span className="gallery-selected-count">{selectedEntries.length}</span></span><Button size="small" type="tertiary" icon={<Copy size={14} />} disabled={selectionDisabled} onClick={() => void copyToClipboard(selectedEntries.map(({ item }) => item.filePath).join("\n"), t("所选文件路径"))}>{t("复制路径")}</Button><Button size="small" type="tertiary" icon={<Download size={14} />} disabled={selectionDisabled} onClick={downloadSelected}>{t("批量下载")}</Button><Button size="small" type="tertiary" icon={<Archive size={14} />} disabled={selectionDisabled || zipExportMutation.isPending} loading={zipExportMutation.isPending} onClick={() => zipExportMutation.mutate()}>{t("打包 ZIP")}</Button><Button size="small" type="tertiary" icon={<FolderPlus size={14} />} disabled={selectionDisabled} onClick={() => { setOrganizeLoaded(true); setSelectedCollectionId(""); setBatchCollectionOpen(true); }}>{t("加入合集")}</Button><Button size="small" type="tertiary" icon={<ExternalLink size={14} />} disabled={selectionDisabled} onClick={exportSelected}>{t("导出清单")}</Button>
           <Button size="small" type="danger" icon={<Trash2 size={14} />} disabled={selectionDisabled} onClick={() => {
             setDeleteLocalFiles(false);
@@ -1425,6 +1456,11 @@ export function GalleryPage({ filter: controlledFilter, onFilterChange }: Galler
                     key={summary.screenName}
                     summary={summary}
                     onOpen={openUserMedia}
+                    onCleanup={(user) => setCleanupTarget({
+                      screenName: user.screenName,
+                      displayName: user.displayName,
+                      userId: user.userId,
+                    })}
                   />
                 ))}
               </div>
@@ -1847,6 +1883,17 @@ export function GalleryPage({ filter: controlledFilter, onFilterChange }: Galler
           />
         </Field>
       </Modal>
+
+      <UserCleanupModal
+        open={Boolean(cleanupTarget)}
+        target={cleanupTarget}
+        onClose={() => setCleanupTarget(null)}
+        onCleaned={(result) => {
+          if (filter.user.toLowerCase() === result.screenName.toLowerCase()) {
+            updateFilter({ user: "all", page: 1 });
+          }
+        }}
+      />
 
       {organizeOpen && (
         <React.Suspense fallback={null}>

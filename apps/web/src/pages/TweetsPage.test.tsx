@@ -5,11 +5,11 @@ import { act, fireEvent, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { renderWithProviders, screen } from "../test/render";
-import { batchDeleteTweets, batchDeleteTweetsByFilter, deleteTweet, getTweetAuthors, getTweetMonths, getTweetProgress, getTweets, getTweetThread, retryTweetMedia, setTweetStar, tweetsQueryKey, type ArchivedTweet } from "../lib/archive";
+import { batchDeleteTweets, batchDeleteTweetsByFilter, cleanupUserData, deleteTweet, getTweetAuthors, getTweetMonths, getTweetProgress, getTweets, getTweetThread, getUserCleanupPreview, retryTweetMedia, setTweetStar, tweetsQueryKey, type ArchivedTweet } from "../lib/archive";
 import { api, downloadArchivedMedia, downloadArchivedMediaByFilter, getArchivedMediaPage, type Job } from "../lib/api";
 import { TweetsPage } from "./TweetsPage";
 
-vi.mock("../lib/archive", async original => ({ ...await original<typeof import("../lib/archive")>(), batchDeleteTweets: vi.fn(), batchDeleteTweetsByFilter: vi.fn(), deleteTweet: vi.fn(), getTweetAuthors: vi.fn(), getTweetMonths: vi.fn(), getTweets: vi.fn(), getTweetProgress: vi.fn(), getTweetThread: vi.fn(), retryTweetMedia: vi.fn(), setTweetStar: vi.fn() }));
+vi.mock("../lib/archive", async original => ({ ...await original<typeof import("../lib/archive")>(), batchDeleteTweets: vi.fn(), batchDeleteTweetsByFilter: vi.fn(), cleanupUserData: vi.fn(), deleteTweet: vi.fn(), getTweetAuthors: vi.fn(), getTweetMonths: vi.fn(), getTweets: vi.fn(), getTweetProgress: vi.fn(), getTweetThread: vi.fn(), getUserCleanupPreview: vi.fn(), retryTweetMedia: vi.fn(), setTweetStar: vi.fn() }));
 vi.mock("../lib/api", async original => ({ ...await original<typeof import("../lib/api")>(), api: vi.fn(), getArchivedMediaPage: vi.fn(), downloadArchivedMedia: vi.fn(), downloadArchivedMediaByFilter: vi.fn() }));
 
 const tweet: ArchivedTweet = {
@@ -75,6 +75,17 @@ beforeEach(() => {
   vi.mocked(getArchivedMediaPage).mockResolvedValue({ items: [], counts: { total: 0, downloaded: 0, missing: 0 }, pagination: { page: 1, pageSize: 50, total: 0, totalPages: 1 } });
   vi.mocked(downloadArchivedMedia).mockResolvedValue({ jobs: [job] });
   vi.mocked(downloadArchivedMediaByFilter).mockResolvedValue({ jobs: [job], total: 1, remaining: 0 });
+  vi.mocked(getUserCleanupPreview).mockResolvedValue({
+    userId: "42", screenName: "alice", displayName: "Alice", tweetCount: 1, downloadCount: 1,
+    downloadRecords: 1, orphanFileCount: 0, localFileCount: 1, sharedFileCount: 0,
+    remoteAssetCount: 0, estimatedBytes: 20, failedTweetCount: 0, hasSyncState: true,
+    activeJobs: [], matchedSchedules: [],
+  });
+  vi.mocked(cleanupUserData).mockResolvedValue({
+    userId: "42", screenName: "alice", deletedTweets: 1, deletedDownloads: 1, deletedLocalFiles: 1,
+    deletedOrphanFiles: 0, deletedRemoteAssets: 0, skippedFiles: 0, failedRemoteAssets: 0,
+    reclaimedBytes: 20, deletedFailedTweets: 0, removedEmptyDirs: 0, resetSync: true,
+  });
 });
 
 it("loads the first tweets before requesting months and authors", async () => {
@@ -978,8 +989,11 @@ it("deletes at most 500 IDs per request and retries only the failed remainder", 
 it.each([["true", true], ["0", false], ["false", false]] as const)("preserves starred=%s in author batch deletion", async (raw, starred) => {
   window.history.replaceState(null, "", "/tweets?author=alice&starred=" + raw);
   renderArchive();
-  await userEvent.click(await screen.findByRole("button", { name: "删除该用户全部" }));
-  await userEvent.click(screen.getByRole("button", { name: "确认删除" }));
+  await screen.findByText("Quoted text available offline");
+  await userEvent.click(screen.getByRole("checkbox", { name: "选择本页" }));
+  await userEvent.click(screen.getByRole("button", { name: "全选当前筛选的全部 40 条" }));
+  await userEvent.click(screen.getByRole("button", { name: "批量删除" }));
+  await userEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "确认删除" }));
   await waitFor(() => expect(batchDeleteTweetsByFilter).toHaveBeenCalledWith(
     { author: "alice", starred }, { deleteFiles: false, deleteAll: false },
   ));
@@ -1009,23 +1023,28 @@ it("supports selecting all matching tweets across pages and deleting by author f
   );
 });
 
-it("allows deleting all tweets of a filtered author directly from the author banner", async () => {
+it("opens user cleanup from the author banner and clears the author filter after cleanup", async () => {
   const user = userEvent.setup();
   window.history.replaceState(null, "", "/tweets?author=alice");
   renderArchive();
   await screen.findByText("Quoted text available offline");
 
-  await user.click(screen.getByRole("button", { name: "删除该用户全部" }));
-  const dialog = within(screen.getByRole("dialog"));
-  expect(dialog.getByText("确定删除 @alice 在当前筛选条件下的全部 40 条归档推文？")).toBeTruthy();
-  await user.click(dialog.getByRole("button", { name: "确认删除" }));
+  await user.click(screen.getByRole("button", { name: "清理该用户" }));
+  const dialog = within(await screen.findByRole("dialog"));
+  expect(await dialog.findByText("Alice")).toBeTruthy();
+  expect(getUserCleanupPreview).toHaveBeenCalledWith("alice", "42", expect.any(AbortSignal));
+  await user.click(dialog.getByRole("button", { name: "确认清理" }));
 
   await waitFor(() =>
-    expect(batchDeleteTweetsByFilter).toHaveBeenCalledWith(
-      { author: "alice" },
-      { deleteFiles: false, deleteAll: false },
-    ),
+    expect(vi.mocked(cleanupUserData).mock.calls[0]?.[0]).toEqual({
+      user: "alice",
+      userId: "42",
+      deleteFiles: true,
+      resetSync: true,
+    }),
   );
+  await waitFor(() => expect(window.location.search).toBe(""));
+  await waitFor(() => expect(screen.queryByRole("button", { name: "清理该用户" })).toBeNull());
 });
 
 it("requires explicit confirmation warning when selecting all archived tweets without filters", async () => {

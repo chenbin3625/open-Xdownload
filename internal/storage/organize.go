@@ -583,7 +583,8 @@ func deleteDownloadsTx(ctx context.Context, tx *sqlx.Tx, ids []int64, deleteFile
 	return result, safeToRemove, nil
 }
 
-// removeDeletedDownloadFiles 删除已提交事务确认无人引用的本地文件及其 JSON sidecar。
+// removeDeletedDownloadFiles 删除已提交事务确认无人引用的本地文件及其 JSON sidecar、
+// 视频海报（.preview.jpg）。
 func (s *Store) removeDeletedDownloadFiles(ctx context.Context, paths []string, result *DeleteResult) {
 	if len(paths) == 0 {
 		return
@@ -592,8 +593,9 @@ func (s *Store) removeDeletedDownloadFiles(ctx context.Context, paths []string, 
 	for _, p := range paths {
 		if removeFileWithinRoots(p, roots) {
 			result.DeletedFiles++
-			// 同步清理伴随 JSON sidecar（如果存在）
+			// 同步清理伴随 JSON sidecar 与视频海报（如果存在）。
 			_ = removeFileWithinRoots(p+".json", roots)
+			_ = removeFileWithinRoots(p+videoPosterSuffix, roots)
 		} else {
 			result.SkippedFiles++
 		}
