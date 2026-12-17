@@ -168,7 +168,8 @@ it("显示全量作者候选，搜索正文时高亮命中并切换预览媒体"
   });
   const user = userEvent.setup(); renderArchive();
   await screen.findByText("Offline note and offline update");
-  await waitFor(() => expect(document.querySelector('#archive-author-options option[value="bob"]')).not.toBeNull());
+  await user.click(screen.getByRole("textbox", { name: "作者" }));
+  await waitFor(() => expect(screen.getByRole("option", { name: "Bob" })).toBeTruthy());
   await user.type(screen.getByRole("textbox", { name: "搜索正文" }), "offline");
   await waitFor(() => expect(document.querySelectorAll(".tweet-body mark").length).toBe(3));
   await user.click(screen.getByRole("button", { name: /查看图片.*alice.*123.*7/ }));
@@ -192,7 +193,7 @@ it("persists search and author in the URL, drops legacy page params and restores
   expect(new URLSearchParams(window.location.search).get("pageSize")).toBeNull();
   act(() => { window.history.replaceState(null, "", "/tweets?author=bob&search=restored"); window.dispatchEvent(new PopStateEvent("popstate")); });
   await waitFor(() => expect((screen.getByRole("textbox", { name: "搜索正文" }) as HTMLInputElement).value).toBe("restored"));
-  expect((screen.getByRole("combobox", { name: "作者" }) as HTMLInputElement).value).toBe("bob");
+  expect((screen.getByRole("textbox", { name: "作者" }) as HTMLInputElement).value).toBe("bob");
   await waitFor(() => expect(vi.mocked(getTweets).mock.calls.at(-1)?.[0].get("author")).toBe("bob"));
 });
 
@@ -769,7 +770,7 @@ it("keeps authors beyond the API's 500-row limit reachable from the sidebar", as
   await waitFor(() => expect(new URLSearchParams(window.location.search).get("author")).toBe("user501"));
 });
 
-it("caps author datalist DOM options to 100 and filters dynamically on large author lists", async () => {
+it("caps author suggestion options to 100 and filters dynamically on large author lists", async () => {
   const manyAuthors = Array.from({ length: 250 }, (_, index) => ({
     value: `author_${index}`,
     label: `Author ${index}`,
@@ -781,14 +782,16 @@ it("caps author datalist DOM options to 100 and filters dynamically on large aut
   renderArchive();
   await screen.findByText("Quoted text available offline");
 
+  const authorInput = screen.getByRole("textbox", { name: "作者" });
+  await user.click(authorInput);
   await waitFor(() => {
-    expect(document.querySelectorAll("#archive-author-options option").length).toBe(100);
+    expect(screen.getAllByRole("option").length).toBe(100);
   });
-  expect(document.querySelector('#archive-author-options option[value="z_special_target"]')).toBeNull();
+  expect(screen.queryByRole("option", { name: "Special Target" })).toBeNull();
 
-  await user.type(screen.getByRole("combobox", { name: "作者" }), "z_special");
+  await user.type(authorInput, "z_special");
   await waitFor(() => {
-    expect(document.querySelector('#archive-author-options option[value="z_special_target"]')).not.toBeNull();
+    expect(screen.getByRole("option", { name: "Special Target" })).toBeTruthy();
   });
 });
 

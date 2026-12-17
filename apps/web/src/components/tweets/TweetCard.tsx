@@ -338,7 +338,7 @@ function MediaTile({ tweet, owner, record, overflow = 0, offlineThumbnails = fal
   const label = `${video ? t("播放视频") : t("archive.openImage")} · @${owner.screenName} · ${owner.id} · ${record.id}`;
   const tileStyle = naturalRatio ? ({ aspectRatio: String(naturalRatio) } as React.CSSProperties) : undefined;
   return <div className="tweet-media-item" style={tileStyle}>
-    <button type="button" aria-label={label} onClick={() => onOpen(record)}>
+    <Button theme="borderless" type="tertiary" className="tweet-media-open" aria-label={label} onClick={() => onOpen(record)}>
       {video ? (
         currentPoster ? (
           <img
@@ -365,8 +365,8 @@ function MediaTile({ tweet, owner, record, overflow = 0, offlineThumbnails = fal
       {video && <span className="tweet-play-icon" aria-hidden="true"><Play size={20} fill="currentColor" /></span>}
       {type === "animated_gif" && <span className="tweet-media-badge" aria-hidden="true">GIF</span>}
       {overflow > 0 && !onMore && <span className="tweet-media-count" aria-hidden="true">+{overflow}</span>}
-    </button>
-    {overflow > 0 && onMore && <button type="button" className="tweet-media-count" aria-label={t("archive.moreMedia", { count: overflow })} onClick={onMore}>+{overflow}</button>}
+    </Button>
+    {overflow > 0 && onMore && <Button theme="borderless" type="tertiary" className="tweet-media-count" aria-label={t("archive.moreMedia", { count: overflow })} onClick={onMore}>+{overflow}</Button>}
     {altText && (
       <Popover
         trigger="click"
@@ -379,15 +379,16 @@ function MediaTile({ tweet, owner, record, overflow = 0, offlineThumbnails = fal
           </div>
         }
       >
-        <button
-          type="button"
+        <Button
+          theme="borderless"
+          type="tertiary"
           className="tweet-media-alt-btn"
           title={altText}
           aria-label={t("图片描述")}
           onClick={(e) => e.stopPropagation()}
         >
           ALT
-        </button>
+        </Button>
       </Popover>
     )}
   </div>;
@@ -555,24 +556,25 @@ export const TweetCard = React.memo(function TweetCard({
     <div className="tweet-layout">
       <div className="tweet-avatar-col">
         {connectTop && <span className="tweet-thread-line tweet-thread-line-top" aria-hidden="true" />}
-        <button
-          type="button"
+        <Button
+          theme="borderless"
+          type="tertiary"
           className="tweet-avatar-btn"
           title={t("筛选此作者")}
           aria-label={`@${shown.author.screenName}`}
           onClick={() => onFilterAuthor(shown.author.screenName)}
         >
           <TweetAvatar name={shown.author.name} screenName={shown.author.screenName} avatarUrl={shown.author.avatarUrl} />
-        </button>
+        </Button>
         {connectBottom && <span className="tweet-thread-line tweet-thread-line-bottom" aria-hidden="true" />}
       </div>
       <div className="tweet-main">
         <header className="tweet-header">
           <div className="tweet-identity">
-            <button type="button" className="tweet-name-btn" title={t("筛选此作者")} onClick={() => onFilterAuthor(shown.author.screenName)}>
+            <Button theme="borderless" type="tertiary" className="tweet-name-btn" title={t("筛选此作者")} onClick={() => onFilterAuthor(shown.author.screenName)}>
               <strong className="tweet-name">{shown.author.name || shown.author.screenName}</strong>
-            </button>
-            <button type="button" className="tweet-author" title={t("筛选此作者")} onClick={() => onFilterAuthor(shown.author.screenName)}>@{shown.author.screenName}</button>
+            </Button>
+            <Button theme="borderless" type="tertiary" className="tweet-author" title={t("筛选此作者")} onClick={() => onFilterAuthor(shown.author.screenName)}>@{shown.author.screenName}</Button>
             <span className="tweet-separator" aria-hidden="true">·</span>
             <time dateTime={shown.createdAt} title={timeTitle}>{formatTweetTime(shown.createdAt)}</time>
           </div>
@@ -603,15 +605,16 @@ export const TweetCard = React.memo(function TweetCard({
               <div className="tweet-tag-list">
                 {tweet.tags.map((tg) => (
                   onFilterTag ? (
-                    <button
+                    <Button
                       key={tg.id}
-                      type="button"
+                      theme="borderless"
+                      type="tertiary"
                       className="tweet-tag-btn"
                       title={t("按标签 {{value0}} 筛选", { value0: tg.name })}
                       onClick={() => onFilterTag(tg.id)}
                     >
                       <Tag size="sm">{tg.name}</Tag>
-                    </button>
+                    </Button>
                   ) : (
                     <Tag key={tg.id} size="sm">{tg.name}</Tag>
                   )

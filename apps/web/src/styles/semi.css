@@ -97,3 +97,7 @@ body .semi-modal-wrap {
   flex: none;
   text-decoration: none;
 }
+
+.toolbar-select .semi-autocomplete {
+  width: 100%;
+}

@@ -2,6 +2,7 @@ import { memo, useLayoutEffect, useMemo, useRef } from "react";
 import { CalendarDays } from "lucide-react";
 import "../../styles/tweet-month-nav.css";
 import { useTranslation } from "../../lib/i18n";
+import Button from "@douyinfe/semi-ui/lib/es/button";
 import type { TweetMonth } from "../../lib/archive";
 import { formatTweetMonth, groupTweetMonths } from "../../lib/tweetMonths";
 
@@ -53,8 +54,9 @@ export const TweetMonthNav = memo(function TweetMonthNav({ months, activeMonth, 
             const yearActive = expanded && !group.months.some(item => item.month === activeMonth);
             return (
               <li key={group.year} className={`tweet-month-nav-year${expanded ? " tweet-month-nav-year-expanded" : ""}`}>
-                <button
-                  type="button"
+                <Button
+                  theme="borderless"
+                  type="tertiary"
                   className="tweet-month-nav-year-button"
                   title={t("archive.total", { count: group.count })}
                   aria-expanded={expanded}
@@ -62,7 +64,7 @@ export const TweetMonthNav = memo(function TweetMonthNav({ months, activeMonth, 
                   onClick={() => onJump(group.months[0].month)}
                 >
                   {group.year}
-                </button>
+                </Button>
                 {expanded && (
                   <ol className="tweet-month-nav-months">
                     {group.months.map(item => {
@@ -70,8 +72,9 @@ export const TweetMonthNav = memo(function TweetMonthNav({ months, activeMonth, 
                       const label = formatTweetMonth(item.month, i18n.language, "short");
                       return (
                         <li key={item.month}>
-                          <button
-                            type="button"
+                          <Button
+                            theme="borderless"
+                            type="tertiary"
                             className={`tweet-month-nav-month${active ? " tweet-month-nav-month-active" : ""}`}
                             aria-label={`${formatTweetMonth(item.month, i18n.language, "long")} · ${t("archive.total", { count: item.count })}`}
                             aria-current={active ? "true" : undefined}
@@ -79,7 +82,7 @@ export const TweetMonthNav = memo(function TweetMonthNav({ months, activeMonth, 
                           >
                             <span>{label}</span>
                             <span className="tweet-month-nav-count" aria-hidden="true">{item.count}</span>
-                          </button>
+                          </Button>
                         </li>
                       );
                     })}

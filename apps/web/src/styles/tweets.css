@@ -519,28 +519,38 @@ body {
 }
 
 /* X 风格"查看 N 条新推文"通栏条 */
-.archive-new-records-bar {
+body .archive-new-records-bar.semi-button {
   display: flex;
   width: 100%;
+  height: auto;
+  min-height: 0;
   align-items: center;
   justify-content: center;
-  gap: 6px;
+  gap: 0;
   padding: 10px 16px;
   border: 0;
   border-bottom: 1px solid var(--line);
+  border-radius: 0;
   background: var(--surface);
   color: var(--semi-color-primary);
   font-size: 13px;
   font-weight: 600;
-  cursor: pointer;
+  line-height: 20px;
   transition: background-color 0.15s ease, color 0.15s ease;
 }
 
-.archive-new-records-bar:hover {
+body .archive-new-records-bar.semi-button .semi-button-content {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+}
+
+body .archive-new-records-bar.semi-button:hover {
   background: var(--semi-color-primary-light-default);
 }
 
-.archive-new-records-bar:focus-visible {
+body .archive-new-records-bar.semi-button:focus-visible {
   outline: var(--tweet-focus-ring);
   outline-offset: -3px;
 }
@@ -641,9 +651,11 @@ body {
   align-items: center;
 }
 
-.tweet-avatar-btn {
+body .tweet-avatar-btn.semi-button {
   position: relative;
   display: inline-flex;
+  height: auto;
+  min-height: 0;
   padding: 0;
   border: 0;
   border-radius: 999px;
@@ -658,7 +670,8 @@ body {
   box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.04);
 }
 
-.tweet-avatar-btn:hover {
+body .tweet-avatar-btn.semi-button:hover {
+  background: none;
   transform: scale(1.04);
   box-shadow: 0 0 0 3px var(--semi-color-primary-light-default);
 }
@@ -719,12 +732,26 @@ body {
   overflow-wrap: anywhere;
 }
 
-.tweet-name-btn {
+body .tweet-name-btn.semi-button {
+  height: auto;
+  min-height: 0;
   padding: 0;
   border: 0;
+  border-radius: var(--semi-border-radius-small);
   background: none;
+  font-weight: 400;
+  line-height: 20px;
+  white-space: normal;
   text-align: left;
   cursor: pointer;
+}
+
+body .tweet-name-btn.semi-button .semi-button-content {
+  display: block;
+}
+
+body .tweet-name-btn.semi-button:hover {
+  background: none;
 }
 
 .tweet-name-btn:hover .tweet-name {
@@ -743,22 +770,32 @@ body {
   color: var(--semi-color-primary);
 }
 
-.tweet-author {
+body .tweet-author.semi-button {
   min-width: 0;
   max-width: 100%;
+  height: auto;
+  min-height: 0;
   padding: 0;
   border: 0;
+  border-radius: var(--semi-border-radius-small);
   background: none;
   color: var(--fg-muted);
   font-size: 14px;
+  font-weight: 400;
   line-height: 20px;
+  white-space: normal;
   text-align: left;
   overflow-wrap: anywhere;
   cursor: pointer;
   transition: color 0.15s ease;
 }
 
-.tweet-author:hover {
+body .tweet-author.semi-button .semi-button-content {
+  display: inline;
+}
+
+body .tweet-author.semi-button:hover {
+  background: none;
   color: var(--semi-color-link);
   text-decoration: underline;
 }
@@ -888,7 +925,9 @@ body {
   margin-top: 2px;
 }
 
-.tweet-tag-btn {
+body .tweet-tag-btn.semi-button {
+  height: auto;
+  min-height: 0;
   padding: 0;
   border: 0;
   border-radius: var(--semi-border-radius-full);
@@ -897,7 +936,8 @@ body {
   transition: transform 0.15s ease;
 }
 
-.tweet-tag-btn:hover {
+body .tweet-tag-btn.semi-button:hover {
+  background: none;
   transform: translateY(-1px);
 }
 
@@ -959,6 +999,10 @@ body {
   background: var(--surface-muted);
 }
 
+body .tweet-media-item > button.semi-button:first-child:hover {
+  background: none;
+}
+
 .tweet-media-item > button:first-child {
   position: relative;
   display: block;
@@ -966,8 +1010,15 @@ body {
   height: 100%;
   padding: 0;
   border: 0;
+  border-radius: 0;
   background: none;
   cursor: zoom-in;
+}
+
+.tweet-media-item > button:first-child > .semi-button-content {
+  display: block;
+  width: 100%;
+  height: 100%;
 }
 
 .tweet-media-item > button:first-child:focus-visible {
@@ -1046,11 +1097,13 @@ body {
   letter-spacing: 0.04em;
 }
 
-.tweet-media-alt-btn {
+body .tweet-media-alt-btn.semi-button {
   position: absolute;
   bottom: 8px;
   left: 8px;
   z-index: 2;
+  height: auto;
+  min-height: 0;
   padding: 2px 7px;
   border: 0;
   border-radius: var(--semi-border-radius-small);
@@ -1065,11 +1118,11 @@ body {
   transition: background-color 0.15s ease;
 }
 
-.tweet-media-alt-btn:hover {
+body .tweet-media-alt-btn.semi-button:hover {
   background: rgba(0, 0, 0, 0.88);
 }
 
-.tweet-media-alt-btn:focus-visible {
+body .tweet-media-alt-btn.semi-button:focus-visible {
   outline: var(--tweet-focus-ring);
   outline-offset: 2px;
 }
@@ -1091,13 +1144,29 @@ body {
   transition: background-color 0.15s ease;
 }
 
+body .tweet-media-count.semi-button {
+  display: flex;
+  width: auto;
+  height: auto;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: rgba(0, 0, 0, 0.45);
+  color: var(--semi-color-white);
+  font-size: 20px;
+  font-weight: 600;
+  line-height: 28px;
+}
+
 /* 紧凑视图里“+N”叠层是独立按钮：点击打开详情。 */
 button.tweet-media-count {
   z-index: 1;
   cursor: pointer;
 }
 
-button.tweet-media-count:hover {
+body button.tweet-media-count.semi-button:hover {
   background: rgba(0, 0, 0, 0.58);
 }
 
@@ -1624,23 +1693,36 @@ button.tweet-media-count:focus-visible {
   gap: 8px;
 }
 
-.tweet-detail-file {
+body .tweet-detail-file.semi-button {
   display: flex;
   width: 100%;
+  height: auto;
+  min-height: 0;
   align-items: center;
-  gap: 10px;
+  justify-content: flex-start;
+  gap: 0;
   padding: 10px 12px;
   border: 1px solid var(--line);
   border-radius: var(--semi-border-radius-medium);
   background: var(--surface);
   color: var(--fg);
   font-size: 13px;
+  font-weight: 400;
+  line-height: 20px;
+  white-space: normal;
   text-align: left;
   cursor: pointer;
   transition: background-color 0.15s ease, border-color 0.15s ease, box-shadow 0.15s ease;
 }
 
-.tweet-detail-file:hover {
+body .tweet-detail-file.semi-button .semi-button-content {
+  display: flex;
+  width: 100%;
+  align-items: center;
+  gap: 10px;
+}
+
+body .tweet-detail-file.semi-button:hover {
   border-color: var(--tweet-panel-border-hover);
   background: var(--surface-muted);
   box-shadow: var(--tweet-panel-shadow);
@@ -1656,7 +1738,7 @@ button.tweet-media-count:focus-visible {
   color: var(--fg-subtle);
 }
 
-.tweet-detail-file span {
+.tweet-detail-file .semi-button-content > span {
   min-width: 0;
   flex: 1;
   overflow-wrap: anywhere;

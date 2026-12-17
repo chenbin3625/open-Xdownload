@@ -163,9 +163,10 @@ function VideoPoster({
   const [sourceIndex, setSourceIndex] = useState(0);
 
   return (
-    <button
-      type="button"
-      className="group relative h-full w-full cursor-pointer border-0 bg-media-bg p-0 overflow-hidden"
+    <Button
+      theme="borderless"
+      type="tertiary"
+      className="gallery-video-poster group relative h-full w-full cursor-pointer border-0 bg-media-bg p-0 overflow-hidden"
       onClick={onOpen}
       aria-label={t("预览视频 {{value0}}", { value0: fileName })}
     >
@@ -189,7 +190,7 @@ function VideoPoster({
           <PictureInPicture className="size-5" />
         </div>
       </div>
-    </button>
+    </Button>
   );
 }
 
@@ -258,13 +259,14 @@ const GalleryCard = React.memo(function GalleryCard({
                 <div className="gallery-card-fallback flex h-full flex-col items-center justify-center gap-1.5 text-fg-subtle">
                   <ImageIcon className="size-8" />
                   <span className="text-xs">{t("预览不可用")}</span>
-                  <button type="button" className="gallery-card-retry text-xs text-brand-600 hover:underline" onClick={() => { setImageFailed(false); setImageIndex(0); }}>
+                  <Button theme="borderless" type="primary" className="gallery-card-retry text-xs text-brand-600 hover:underline" onClick={() => { setImageFailed(false); setImageIndex(0); }}>
                     {t("重试预览")}
-                  </button>
+                  </Button>
                 </div>
               ) : (
-                <button
-                  type="button"
+                <Button
+                  theme="borderless"
+                  type="tertiary"
                   className="group/img gallery-card-open relative block h-full w-full cursor-pointer border-0 bg-transparent p-0 overflow-hidden"
                   onClick={() => onOpen(entryKey(item))}
                   aria-label={t("查看图片 {{value0}}", { value0: fileName })}
@@ -285,7 +287,7 @@ const GalleryCard = React.memo(function GalleryCard({
                     }}
                     className={`relative z-10 h-full w-full ${thumbnailFit === "cover" ? "object-cover" : "object-contain"} transition-transform duration-200 group-hover/img:scale-[1.03]`}
                   />
-                </button>
+                </Button>
               )}
             </div>
           ) : (
@@ -420,8 +422,9 @@ const UserCard = React.memo(function UserCard({
   useEffect(() => { setAvatarIdx(0); }, [summary.screenName, summary.avatarUrl]);
   return (
     <Card shadows="hover" className="gallery-card gallery-user-card min-w-0">
-      <button
-        type="button"
+      <Button
+        theme="borderless"
+        type="tertiary"
         onClick={() => onOpen(summary.screenName)}
         className="gallery-user-card-trigger flex w-full cursor-pointer items-center gap-3 border-0 bg-transparent p-0 text-left"
         aria-label={t("查看 @{{value0}} 的媒体", { value0: summary.screenName })}
@@ -445,7 +448,7 @@ const UserCard = React.memo(function UserCard({
           <span className="gallery-user-card-name block truncate text-sm font-semibold text-fg">{summary.displayName || summary.screenName}</span>
           <span className="block truncate text-xs text-fg-muted">@{summary.screenName}</span>
         </span>
-      </button>
+      </Button>
       <div className="gallery-card-meta gallery-user-card-meta mt-3">
         <span>{t("{{value0}} 个媒体 · {{value1}}", { value0: summary.mediaCount, value1: formatBytes(summary.totalBytes) })}</span>
         <time>{formatDateTime(summary.latestAt)}</time>
@@ -1555,24 +1558,26 @@ export function GalleryPage({ filter: controlledFilter, onFilterChange }: Galler
                 )}
 
                 {/* 左右切图浮动按钮（当前服务端分页内循环） */}
-                <button
-                  type="button"
+                <Button
+                  theme="borderless"
+                  type="tertiary"
                   aria-label={t("上一个媒体文件")}
                   disabled={filter.page === 1 && previewIndex === 0 || Boolean(pendingPreviewEdge)}
                   onClick={() => stepPreview(-1)}
                   className="gallery-preview-nav absolute left-3 top-1/2 -translate-y-1/2 flex size-10 items-center justify-center rounded-full bg-black/60 text-white hover:bg-black/90 transition-colors cursor-pointer"
                 >
                   <ChevronLeft className="size-5" />
-                </button>
-                <button
-                  type="button"
+                </Button>
+                <Button
+                  theme="borderless"
+                  type="tertiary"
                   aria-label={t("下一个媒体文件")}
                   disabled={filter.page === totalPages && previewIndex === visibleEntries.length - 1 || Boolean(pendingPreviewEdge)}
                   onClick={() => stepPreview(1)}
                   className="gallery-preview-nav absolute right-3 top-1/2 -translate-y-1/2 flex size-10 items-center justify-center rounded-full bg-black/60 text-white hover:bg-black/90 transition-colors cursor-pointer"
                 >
                   <ChevronRight className="size-5" />
-                </button>
+                </Button>
               </div>
               <div className="gallery-preview-details"><span className="tabular-nums">{showingInitialPage || pendingPreviewEdge || libraryQuery.isPlaceholderData ? t("加载中...") : `${((libraryQuery.data?.pagination.page ?? filter.page) - 1) * pageSize + previewIndex + 1} / ${totalEntries}`}</span><span className="text-fg-subtle">{isVideo ? t("按 ← / → 切换") : t("按 ← / → 切换，点击图片缩放")}</span>{item.jobId > 0 && <a href="/tasks">{t("来源任务")} #{item.jobId}</a>}{item.tweetId && <a href={`/tweets?id=${encodeURIComponent(item.tweetId)}`}>{t("archive.title")} <ExternalLink size={12} /></a>}<code title={item.filePath}>{item.filePath}</code></div>
 

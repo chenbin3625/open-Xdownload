@@ -31,16 +31,31 @@
   gap: 14px;
 }
 
-.task-stat-button {
+body .task-stat-button.semi-button {
   display: block;
   width: 100%;
+  height: auto;
   min-width: 0;
+  min-height: 0;
   padding: 0;
   border: 0;
   border-radius: var(--semi-border-radius-medium);
   background: transparent;
+  color: inherit;
+  font-weight: inherit;
+  line-height: inherit;
+  white-space: normal;
   text-align: left;
   cursor: pointer;
+}
+
+body .task-stat-button.semi-button .semi-button-content {
+  display: block;
+  width: 100%;
+}
+
+body .task-stat-button.semi-button:hover {
+  background: transparent;
 }
 
 .task-center .task-stat-button:focus-visible {
@@ -468,14 +483,17 @@
   flex: 1;
 }
 
-.task-title-link {
+body .task-title-link.semi-button {
   display: block;
   max-width: 100%;
+  height: auto;
+  min-height: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
   padding: 0;
   border: 0;
+  border-radius: 0;
   background: transparent;
   color: var(--fg);
   font-size: 14px;
@@ -486,8 +504,37 @@
   transition: color 0.15s ease;
 }
 
-.task-title-link:hover {
+body .task-title-link.semi-button .semi-button-content {
+  display: block;
+  width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+body .task-title-link.semi-button:hover {
+  background: transparent;
   color: var(--semi-color-link);
+}
+
+body .task-error-expand.semi-button {
+  height: auto;
+  min-height: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--semi-color-primary);
+  font-size: 12px;
+  font-weight: 400;
+  line-height: 18px;
+  white-space: normal;
+  cursor: pointer;
+}
+
+body .task-error-expand.semi-button:hover {
+  background: transparent;
+  text-decoration: underline;
 }
 
 .task-title-meta {

@@ -188,8 +188,9 @@ function ArchiveScheduleRunRow({
   if (run.canceledJobs > 0) counts.push(`${t("已取消")} ${run.canceledJobs}`);
   return (
     <div className={`schedule-run-row${expanded ? " schedule-run-row-expanded" : ""}`}>
-      <button
-        type="button"
+      <Button
+        theme="borderless"
+        type="tertiary"
         className="schedule-run-head"
         aria-expanded={expanded}
         onClick={onToggle}
@@ -208,7 +209,7 @@ function ArchiveScheduleRunRow({
         <span className="text-xs tabular-nums text-fg-muted">
           {t("推文 {{value0}}", { value0: run.tweets })} · {t("媒体 {{value0}}", { value0: run.media })}
         </span>
-      </button>
+      </Button>
       {run.error && <p className="schedule-run-error break-all text-xs text-danger">{run.error}</p>}
       {expanded && (
         <div className="schedule-run-jobs">
@@ -384,8 +385,9 @@ export function SchedulesPage({
         </Button>
       </div>
       <div className="schedule-summary">
-        <button
-          type="button"
+        <Button
+          theme="borderless"
+          type="tertiary"
           className={`schedule-summary-btn schedule-summary-btn-all${status === "all" ? " schedule-summary-btn-active" : ""}`}
           aria-pressed={status === "all"}
           onClick={() => setStatus("all")}
@@ -393,9 +395,10 @@ export function SchedulesPage({
           <span className="schedule-summary-icon" aria-hidden="true"><Clock size={15} /></span>
           <span className="schedule-summary-label">{t("全部计划")}</span>
           <strong>{schedules.length}</strong>
-        </button>
-        <button
-          type="button"
+        </Button>
+        <Button
+          theme="borderless"
+          type="tertiary"
           className={`schedule-summary-btn schedule-summary-btn-enabled${status === "enabled" ? " schedule-summary-btn-active" : ""}`}
           aria-pressed={status === "enabled"}
           onClick={() => setStatus((current) => (current === "enabled" ? "all" : "enabled"))}
@@ -403,9 +406,10 @@ export function SchedulesPage({
           <span className="schedule-summary-icon" aria-hidden="true"><CheckCircle2 size={15} /></span>
           <span className="schedule-summary-label">{t("已启用")}</span>
           <strong>{enabledCount}</strong>
-        </button>
-        <button
-          type="button"
+        </Button>
+        <Button
+          theme="borderless"
+          type="tertiary"
           className={`schedule-summary-btn schedule-summary-btn-paused${status === "paused" ? " schedule-summary-btn-active" : ""}`}
           aria-pressed={status === "paused"}
           onClick={() => setStatus((current) => (current === "paused" ? "all" : "paused"))}
@@ -413,7 +417,7 @@ export function SchedulesPage({
           <span className="schedule-summary-icon" aria-hidden="true"><PauseCircle size={15} /></span>
           <span className="schedule-summary-label">{t("已暂停")}</span>
           <strong>{pausedCount}</strong>
-        </button>
+        </Button>
         <span className="schedule-summary-tz text-xs text-fg-muted">
           <Globe size={13} aria-hidden="true" />
           {t("时区")}: {timeZone}
@@ -502,13 +506,14 @@ export function SchedulesPage({
             return <article className={`schedule-row${schedule.enabled ? "" : " schedule-row-paused"}`} key={schedule.id}>
               <div className="schedule-identity">
                 <div className="schedule-identity-head">
-                  <button
+                  <Button
+                    theme="borderless"
+                    type="tertiary"
                     className="task-title-link"
-                    type="button"
                     onClick={() => setDetailId(schedule.id)}
                   >
                     {schedule.name}
-                  </button>
+                  </Button>
                   {runStatus && <Tag size="sm" tone={runStatus.tone}>{runStatus.label}</Tag>}
                 </div>
                 <div className="schedule-identity-targets">

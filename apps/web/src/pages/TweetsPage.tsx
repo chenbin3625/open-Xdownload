@@ -26,6 +26,7 @@ import {
   Trash2,
   X,
 } from "lucide-react";
+import AutoComplete from "@douyinfe/semi-ui/lib/es/autoComplete";
 import Button from "@douyinfe/semi-ui/lib/es/button";
 import SemiCheckbox from "@douyinfe/semi-ui/lib/es/checkbox";
 import Input from "@douyinfe/semi-ui/lib/es/input";
@@ -82,8 +83,8 @@ const OrganizeManagerModal = lazy(() =>
 );
 
 const VALID_SORTS = new Set(["desc", "asc", "likes_desc", "retweets_desc", "views_desc"]);
-// 限制原生 <datalist> 挂载的 <option> 数量，避免数千归档作者撑爆 DOM。
-const MAX_AUTHOR_DATALIST_OPTIONS = 100;
+// 限制作者候选数量，避免数千归档作者一次性撑爆下拉列表 DOM。
+const MAX_AUTHOR_SUGGESTION_OPTIONS = 100;
 // 无限时间线：每页 30 条；最后一个已渲染项距末尾不足 8 条时预取下一页。
 const FEED_PAGE_SIZE = 30;
 const FEED_PREFETCH_THRESHOLD = 8;
@@ -609,7 +610,7 @@ export function TweetsPage({ realtimeConnected = true }: { realtimeConnected?: b
           option.label.toLowerCase().includes(needle),
         )
       : options;
-    const limited = matched.slice(0, MAX_AUTHOR_DATALIST_OPTIONS);
+    const limited = matched.slice(0, MAX_AUTHOR_SUGGESTION_OPTIONS);
     if (author && !limited.some(option => option.value.toLowerCase() === author.toLowerCase())) {
       return [{ value: author, label: `@${author.replace(/^@/, "")}` }, ...limited];
     }
@@ -1030,7 +1031,7 @@ export function TweetsPage({ realtimeConnected = true }: { realtimeConnected?: b
             </div>
             <Button className="archive-filter-toggle" type="tertiary" icon={<SlidersHorizontal size={16} />} aria-controls="archive-filter-fields" aria-expanded={filtersOpen} onClick={() => setFiltersOpen(!filtersOpen)}>{t("筛选")}</Button>
             <div className="archive-filter-fields" id="archive-filter-fields">
-              <div className="toolbar-select"><label className="sr-only" htmlFor="archive-author">{t("archive.author")}</label><Input id="archive-author" list="archive-author-options" value={author} onChange={setAuthor} placeholder={t("所有用户")} showClear /><datalist id="archive-author-options">{authorOptions.map(option => <option key={option.value} value={option.value}>{option.label}</option>)}</datalist></div>
+              <div className="toolbar-select"><AutoComplete aria-label={t("archive.author")} value={author} data={authorOptions} onChange={value => setAuthor(String(value))} onClear={() => setAuthor("")} placeholder={t("所有用户")} showClear /></div>
               <label className="sr-only" id="archive-media-label" htmlFor="archive-media">{t("archive.mediaType")}</label><Select className="toolbar-select" id="archive-media" aria-labelledby="archive-media-label" value={filters.get("mediaType") ?? ""} onChange={value => change({ mediaType: String(value) })} optionList={[{ value: "", label: t("全部") }, { value: "text", label: t("archive.textOnly") }, { value: "photo", label: t("图片") }, { value: "video", label: t("视频") }, { value: "animated_gif", label: "GIF" }]} />
               <label className="sr-only" id="archive-sort-label" htmlFor="archive-sort">{t("排序顺序")}</label><Select className="toolbar-select" id="archive-sort" aria-labelledby="archive-sort-label" value={sortValue} onChange={value => change({ sort: String(value) })} optionList={[{ value: "desc", label: t("最新发布优先"), showTick: false }, { value: "asc", label: t("最早发布优先"), showTick: false }, { value: "likes_desc", label: t("最多点赞优先"), showTick: false }, { value: "retweets_desc", label: t("最多转发优先"), showTick: false }, { value: "views_desc", label: t("最多浏览优先"), showTick: false }]} />
               <div className="archive-quick-toggles">
@@ -1274,14 +1275,15 @@ export function TweetsPage({ realtimeConnected = true }: { realtimeConnected?: b
 
           {(feed.isPlaceholderData || search !== debounced || author !== debouncedAuthor) && <div role="status" className="archive-query-status">{t("正在应用筛选...")}</div>}
           {newRecords > 0 && (
-            <button
-              type="button"
+            <Button
+              theme="borderless"
+              type="primary"
               className="archive-new-records-bar"
               onClick={showNewRecords}
             >
               <RefreshCw size={14} aria-hidden="true" />
               <span>{t("有 {{count}} 条新记录", { count: newRecords })}</span>
-            </button>
+            </Button>
           )}
           {feed.isError && !feed.isFetchNextPageError && <div className="tweet-archive-inline-state"><Alert type="error" message={feed.error.message} action={<Button onClick={() => void feed.refetch()}>{t("重试")}</Button>} /></div>}
           {!feed.data && feed.isLoading && <div className="tweet-archive-inline-state"><ListSkeleton /></div>}
@@ -1368,8 +1370,9 @@ export function TweetsPage({ realtimeConnected = true }: { realtimeConnected?: b
             <TweetAvatar name={detailShown.author?.name} screenName={detailShown.author?.screenName} avatarUrl={detailShown.author?.avatarUrl} />
             <div className="min-w-0 flex-1">
               <div className="font-semibold text-fg truncate">{detailShown.author?.name || detailShown.author?.screenName}</div>
-              <button
-                type="button"
+              <Button
+                theme="borderless"
+                type="tertiary"
                 className="tweet-author"
                 onClick={() => {
                   handleFilterAuthor(detailShown.author?.screenName ?? "");
@@ -1377,7 +1380,7 @@ export function TweetsPage({ realtimeConnected = true }: { realtimeConnected?: b
                 }}
               >
                 @{detailShown.author?.screenName ?? ""}
-              </button>
+              </Button>
             </div>
             <Button
               theme="borderless"
@@ -1430,9 +1433,10 @@ export function TweetsPage({ realtimeConnected = true }: { realtimeConnected?: b
           {detail.tags && detail.tags.length > 0 && (
             <div className="flex flex-wrap gap-1.5">
               {detail.tags.map(tg => (
-                <button
+                <Button
                   key={tg.id}
-                  type="button"
+                  theme="borderless"
+                  type="tertiary"
                   className="tweet-tag-btn"
                   onClick={() => {
                     handleFilterTag(tg.id);
@@ -1440,7 +1444,7 @@ export function TweetsPage({ realtimeConnected = true }: { realtimeConnected?: b
                   }}
                 >
                   <Tag size="sm">{tg.name}</Tag>
-                </button>
+                </Button>
               ))}
             </div>
           )}
@@ -1455,8 +1459,9 @@ export function TweetsPage({ realtimeConnected = true }: { realtimeConnected?: b
               <div className="text-xs font-semibold text-fg-muted">{t("本地归档文件")} ({detail.downloads.length})</div>
               <div className="tweet-detail-files">
                 {detail.downloads.map(record => (
-                  <button
-                    type="button"
+                  <Button
+                    theme="borderless"
+                    type="tertiary"
                     className="tweet-detail-file"
                     key={record.id}
                     onClick={() => setPreview({ tweet: detail, index: Math.max(0, detail.downloads.findIndex(item => item.id === record.id)) })}
@@ -1464,7 +1469,7 @@ export function TweetsPage({ realtimeConnected = true }: { realtimeConnected?: b
                     <FileText size={16} />
                     <span>{record.filePath.split(/[\\/]/).pop()}</span>
                     <ExternalLink size={14} />
-                  </button>
+                  </Button>
                 ))}
               </div>
             </div>
