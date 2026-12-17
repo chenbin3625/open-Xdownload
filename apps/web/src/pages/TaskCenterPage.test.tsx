@@ -425,6 +425,54 @@ describe("TaskCenterPage", () => {
     expect(screen.getByText("10.0 MB")).not.toBeNull();
   });
 
+  it("下载中的任务在文件列表展示待下载与正在下载的文件", async () => {
+    const user = userEvent.setup();
+    const activeJob: Job = {
+      ...mockJobs[0],
+      id: 9,
+      kind: "tweet_link",
+      status: "downloading",
+      progress: 0.5,
+      message: "正在下载 @alice 的媒体",
+    };
+    vi.mocked(api.getJobFiles).mockResolvedValue({
+      downloads: [],
+      pending: [
+        {
+          tweetId: "123",
+          mediaId: "m-1",
+          position: 0,
+          screenName: "alice",
+          mediaUrl: "https://pbs.twimg.com/media/clip.mp4",
+          type: "video",
+          fileName: "视频文案.mp4",
+        },
+      ],
+      failed: [],
+    });
+
+    renderWithClient(
+      <TaskCenterPage
+        jobs={[activeJob]}
+        failedTweetCount={0}
+        pagination={{ page: 1, pageSize: 20, total: 1, totalPages: 1 }}
+        onPageChange={vi.fn()}
+        onPageSizeChange={vi.fn()}
+        onOpenCreateModal={vi.fn()}
+        onOpenFailedDrawer={vi.fn()}
+      />,
+    );
+
+    await user.click(screen.getByLabelText("查看任务详情"));
+    await waitFor(() => {
+      expect(screen.getByText("视频文案.mp4")).toBeTruthy();
+    });
+    expect(screen.getByText("https://pbs.twimg.com/media/clip.mp4")).toBeTruthy();
+    expect(screen.getAllByText("下载中").length).toBeGreaterThan(0);
+    expect(screen.getByText(/正在下载的文件/)).toBeTruthy();
+    expect(screen.queryByText("任务正在执行中，等待媒体拉取入库...")).toBeNull();
+  });
+
   it("展开含有失败媒体的任务时，展示失败媒体列表", async () => {
     const user = userEvent.setup();
     vi.mocked(api.getJobFiles).mockResolvedValue({

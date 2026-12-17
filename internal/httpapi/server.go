@@ -958,6 +958,7 @@ type failedTweetPage struct {
 
 type jobFilesResponse struct {
 	Downloads []storage.DownloadRecord `json:"downloads"`
+	Pending   []storage.PendingMedia   `json:"pending"`
 	Failed    []storage.FailedMedia    `json:"failed"`
 	Truncated bool                     `json:"truncated"`
 }
@@ -1200,7 +1201,22 @@ func (s *Server) getJobFiles(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, jobFilesResponse{Downloads: downloads, Failed: failed, Truncated: truncated})
+	pending, pendingTruncated, err := s.store.JobPendingMedia(r.Context(), id, storage.MaxJobFilesPerKind)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	if cfg, cfgErr := s.store.GetConfig(r.Context()); cfgErr == nil {
+		for i := range pending {
+			pending[i].FileName = jobs.PendingMediaFileName(cfg, pending[i])
+		}
+	}
+	writeJSON(w, http.StatusOK, jobFilesResponse{
+		Downloads: downloads,
+		Pending:   pending,
+		Failed:    failed,
+		Truncated: truncated || pendingTruncated,
+	})
 }
 
 func (s *Server) cancelJob(w http.ResponseWriter, r *http.Request) {

@@ -679,8 +679,20 @@ export interface JobsPage {
   counts?: { all: number; active: number; completed: number; failed: number; withErrors: number };
 }
 
+export interface PendingMedia {
+  tweetId: string;
+  mediaId: string;
+  position: number;
+  screenName?: string;
+  mediaUrl: string;
+  previewUrl?: string;
+  type?: string;
+  fileName?: string;
+}
+
 export interface JobFiles {
   downloads: DownloadRecord[];
+  pending?: PendingMedia[];
   failed: FailedMedia[];
   truncated?: boolean;
 }

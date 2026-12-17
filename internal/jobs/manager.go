@@ -4938,6 +4938,26 @@ func tweetFilename(cfg config.AppConfig, tweet parser.TweetData, index int) stri
 	return base
 }
 
+// PendingMediaFileName 按当前文件命名配置推导待下载媒体将要落盘的文件名。
+// 与 tweetFilename + downloader.Filename 使用同一套规则，下载完成前即可在详情中展示。
+func PendingMediaFileName(cfg config.AppConfig, item storage.PendingMedia) string {
+	cfg = cfg.Normalized()
+	tweet := parser.TweetData{
+		ID:   item.TweetID,
+		Text: item.Body,
+		Author: parser.Author{
+			ID:         item.AuthorID,
+			ScreenName: item.ScreenName,
+		},
+		Media: make([]parser.Media, max(item.MediaCount, item.Position+1)),
+	}
+	hint := tweetFilename(cfg, tweet, item.Position)
+	if name := downloader.Filename(item.MediaURL, hint, "", cfg.MaxFilenameLength); name != "" {
+		return name
+	}
+	return hint
+}
+
 func cleanTweetFilenameText(text string) string {
 	text = tweetShortLinkPattern.ReplaceAllString(text, " ")
 	text = filenameSpacePattern.ReplaceAllString(text, " ")
