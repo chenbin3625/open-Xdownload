@@ -587,6 +587,28 @@ body {
   outline-offset: -3px;
 }
 
+body .gallery-card-cover .gallery-card-open.semi-button,
+body .gallery-card-cover .gallery-video-poster.semi-button {
+  display: block;
+  width: 100%;
+  height: 100%;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+}
+
+body .gallery-card-cover .gallery-video-poster.semi-button {
+  background: var(--color-media-bg, var(--semi-color-black));
+}
+
+body .gallery-card-cover .gallery-card-open.semi-button .semi-button-content,
+body .gallery-card-cover .gallery-video-poster.semi-button .semi-button-content {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
 .gallery-card-fallback {
   width: 100%;
   height: 100%;
