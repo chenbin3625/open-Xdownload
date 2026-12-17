@@ -764,9 +764,9 @@ export interface ArchivedMediaPage {
   counts: { total: number; downloaded: number; missing: number };
   pagination: DashboardPagination;
 }
-export const getArchivedMediaPage = (options: { page: number; pageSize: number; status?: string; search?: string; author?: string; tweetId?: string }, signal?: AbortSignal) => {
+export const getArchivedMediaPage = (options: { page: number; pageSize: number; status?: string; search?: string; author?: string; tweetId?: string; jobId?: string }, signal?: AbortSignal) => {
   const params = new URLSearchParams({ page: String(options.page), pageSize: String(options.pageSize) });
-  for (const key of ["status", "search", "author", "tweetId"] as const) {
+  for (const key of ["status", "search", "author", "tweetId", "jobId"] as const) {
     if (options[key]?.trim()) params.set(key, options[key]!.trim());
   }
   return api<ArchivedMediaPage>(`/api/archive/media?${params}`, { signal, timeoutMs: LONG_TIMEOUT_MS });

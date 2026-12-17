@@ -47,8 +47,6 @@ import {
   getCollections,
   getConfig,
   getLibraryDownloadsPage,
-  getArchivedMediaPage,
-  downloadArchivedMedia,
   getLibraryUsers,
   getTags,
   libraryDownloadsQueryRoot,
@@ -59,7 +57,6 @@ import {
   type AppConfig,
   type DownloadRecord,
   type LibraryUserSummary,
-  type ArchivedMediaEntry,
 } from "../lib/api";
 import { tweetAuthorsQueryKey, tweetsFeedQueryRoot, tweetsQueryKey } from "../lib/archive";
 import { copyToClipboard, formatDateTime, getErrorMessage, notifyError } from "../components/common/CommonUI";
@@ -77,6 +74,7 @@ import { Pagination, Tag } from "../components/semi/data";
 import { Checkbox as ControlCheckbox, Field, SearchSelect, Select as ControlSelect } from "../components/semi/controls";
 import { toast } from "../components/semi/toast";
 import { safeCollectionList, safeTagList } from "../components/organize/organizeUtils";
+import { ArchivedMediaTable } from "../components/archive/ArchivedMediaTable";
 
 const OrganizeManagerModal = React.lazy(() =>
   import("../components/organize/OrganizeManagerModal").then((module) => ({ default: module.OrganizeManagerModal })),
@@ -455,38 +453,6 @@ const UserCard = React.memo(function UserCard({
     </Card>
   );
 });
-
-function ArchivedMediaPanel() {
-  useTranslation();
-  const client = useQueryClient();
-  const [status, setStatus] = useState("");
-  const [search, setSearch] = useState("");
-  const [page, setPage] = useState(1);
-  const [selected, setSelected] = useState<Set<string>>(() => new Set());
-  const query = useQuery({ queryKey: ["archived-media", page, status, search], queryFn: ({ signal }) => getArchivedMediaPage({ page, pageSize: 50, status, search }, signal) });
-  const download = useMutation({
-    mutationFn: (items: Array<{ tweetId: string; mediaId: string }>) => downloadArchivedMedia(items),
-    onSuccess: result => {
-      setSelected(new Set());
-      void client.invalidateQueries({ queryKey: ["archived-media"] });
-      toast.success({ message: t("已加入 {{value0}} 个媒体下载任务", { value0: result.jobs.length }) });
-    },
-    onError: notifyError(t("媒体下载失败")),
-  });
-  const items = query.data?.items ?? [];
-  const toggle = (item: ArchivedMediaEntry) => { const key = item.tweetId + "\\x00" + item.mediaId; setSelected(current => { const next = new Set(current); if (next.has(key)) next.delete(key); else next.add(key); return next; }); };
-  const selectedItems = items.filter(item => selected.has(item.tweetId + "\\x00" + item.mediaId) && item.status === "missing").map(item => ({ tweetId: item.tweetId, mediaId: item.mediaId }));
-  return (<section className="space-y-3" aria-label={t("媒体完整性")}>
-    <div className="page-toolbar gallery-toolbar"><div className="toolbar-filters"><Input prefix={<Search size={16} />} value={search} placeholder={t("搜索推文 ID、作者或媒体地址")} onChange={value => { setSearch(String(value)); setPage(1); }} /><Select value={status} onChange={value => { setStatus(String(value)); setPage(1); }} optionList={[{ value: "", label: t("全部媒体") }, { value: "missing", label: t("未下载") }, { value: "downloaded", label: t("已下载") }]} /></div><div className="flex items-center gap-2 text-xs text-fg-muted"><span>{t("媒体 {{value0}} · 已下载 {{value1}} · 未下载 {{value2}}", { value0: query.data?.counts.total ?? 0, value1: query.data?.counts.downloaded ?? 0, value2: query.data?.counts.missing ?? 0 })}</span><Button size="small" type="primary" disabled={selectedItems.length === 0 || download.isPending} loading={download.isPending} onClick={() => download.mutate(selectedItems)}>{t("下载选中媒体")}</Button></div></div>
-    {query.isError && <Alert type="error" message={getErrorMessage(query.error)} />}
-    <div className="overflow-x-auto rounded-card border border-line bg-surface"><table className="w-full text-sm"><thead><tr className="border-b border-line text-left text-xs text-fg-muted"><th className="w-10 p-3" /><th className="p-3">{t("推文")}</th><th className="p-3">{t("作者")}</th><th className="p-3">{t("类型")}</th><th className="p-3">{t("状态")}</th><th className="p-3">{t("媒体地址")}</th></tr></thead><tbody>
-      {items.map(item => { const key = item.tweetId + "\\x00" + item.mediaId; return <tr key={key} className="border-b border-line last:border-0"><td className="p-3"><Checkbox checked={selected.has(key)} disabled={item.status === "downloaded"} onChange={() => toggle(item)} aria-label={t("选择媒体 {{value0}}", { value0: item.mediaId })} /></td><td className="p-3"><a className="text-brand-600 hover:underline" href={"/tweets?id=" + encodeURIComponent(item.tweetId)}>{item.tweetId}</a></td><td className="p-3">@{item.screenName || "—"}</td><td className="p-3">{item.type}</td><td className="p-3"><Tag tone={item.status === "downloaded" ? "success" : "warning"}>{item.status === "downloaded" ? t("已下载") : t("未下载")}</Tag></td><td className="max-w-xs truncate p-3 text-xs text-fg-muted" title={item.sourceUrl}>{item.sourceUrl || "—"}</td></tr>; })}
-      {items.length === 0 && <tr><td colSpan={6} className="p-8 text-center text-fg-muted">{query.isLoading ? t("加载中...") : t("没有匹配的媒体")}</td></tr>}
-    </tbody></table></div>
-    {(query.data?.pagination.totalPages ?? 1) > 1 && <Pagination page={page} pageSize={query.data?.pagination.pageSize ?? 50} total={query.data?.pagination.total ?? 0} onPageChange={setPage} />}
-  </section>);
-}
-
 
 export function GalleryPage({ filter: controlledFilter, onFilterChange }: GalleryPageProps) {
   const [duplicatesOpen, setDuplicatesOpen] = useState(false);
@@ -1336,7 +1302,7 @@ export function GalleryPage({ filter: controlledFilter, onFilterChange }: Galler
 
       {/* 按账号浏览：头像 + 名字的分页卡片网格，点卡片回到该账号的媒体列表 */}
       {viewMode === "archive" ? (
-        <ArchivedMediaPanel />
+        <ArchivedMediaTable />
       ) : viewMode === "users" ? (
         <>
           <div className="page-toolbar gallery-toolbar gallery-users-toolbar">

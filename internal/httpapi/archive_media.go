@@ -7,7 +7,6 @@ import (
 	"strings"
 
 	"github.com/chenbin3625/open-Xdownload/internal/downloader"
-	"github.com/chenbin3625/open-Xdownload/internal/jobs"
 	"github.com/chenbin3625/open-Xdownload/internal/parser"
 	"github.com/chenbin3625/open-Xdownload/internal/storage"
 )
@@ -21,7 +20,8 @@ func (s *Server) listArchivedMedia(w http.ResponseWriter, r *http.Request) {
 	}
 	page := parsePositiveInt(r, "page", 1, 1, 1000000)
 	pageSize := parsePositiveInt(r, "pageSize", 60, 1, 200)
-	result, err := s.store.ListArchivedMedia(r.Context(), q.Get("tweetId"), q.Get("author"), q.Get("search"), status, page, pageSize)
+	jobID := int64(parsePositiveInt(r, "jobId", 0, 1, 2147483647))
+	result, err := s.store.ListArchivedMedia(r.Context(), q.Get("tweetId"), jobID, q.Get("author"), q.Get("search"), status, page, pageSize)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err)
 		return
@@ -80,24 +80,18 @@ func (s *Server) downloadArchivedMedia(w http.ResponseWriter, r *http.Request) {
 		} else if len(copies) > 0 {
 			continue
 		}
-		active, err := s.store.HasActiveMediaURLJob(r.Context(), mediaURL)
-		if err != nil {
-			writeError(w, http.StatusInternalServerError, err)
-			return
-		}
-		if active {
+		job, err := s.store.CreateHiddenMediaURLJob(r.Context(), mediaURL, tweetID)
+		if errors.Is(err, storage.ErrJobAlreadyActive) {
 			continue
 		}
-		job, err := s.store.CreateJob(r.Context(), storage.JobKindMediaURL, mediaURL, "媒体库补下载")
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, err)
 			return
 		}
 		created = append(created, job)
 	}
-	for _, job := range created {
-		s.publish(s.withMeta(r.Context(), jobs.Event{Type: "job.created", JobID: job.ID, Payload: job}))
-	}
+	// Hidden media jobs are intentionally absent from the task-center event stream.
+	// ArchivedMediaTable refreshes their status through its existing polling query.
 	if len(created) > 0 && s.manager != nil {
 		s.manager.Notify()
 	}

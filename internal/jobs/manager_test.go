@@ -2219,6 +2219,43 @@ func TestDownloadMediaJobSkipsAlreadyDownloadedURL(t *testing.T) {
 	}
 }
 
+func TestHiddenMediaURLJobStoresTheSelectedTweetID(t *testing.T) {
+	mediaServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "image/jpeg")
+		_, _ = w.Write([]byte("media"))
+	}))
+	defer mediaServer.Close()
+
+	store, err := storage.Open(filepath.Join(t.TempDir(), "hidden-media-worker.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	ctx := context.Background()
+	root := t.TempDir()
+	if _, err := store.UpdateConfig(ctx, config.AppConfig{DownloadDir: root}); err != nil {
+		t.Fatal(err)
+	}
+	manager := NewManager(store, parser.NewService(), NewEventBus())
+	useLegacyTestDownloader(t, manager)
+	job, err := store.CreateHiddenMediaURLJob(ctx, mediaServer.URL+"/selected.jpg", "tweet-77")
+	if err != nil {
+		t.Fatal(err)
+	}
+	claimed, err := store.ClaimPendingJobs(ctx, 1)
+	if err != nil || len(claimed) != 1 {
+		t.Fatalf("claim hidden media job = %+v, err=%v", claimed, err)
+	}
+	manager.processMediaURL(ctx, ctx, claimed[0], claimed[0].Input, claimed[0].TargetStatus)
+	record, err := store.GetDownloadByTweetMedia(ctx, "tweet-77", claimed[0].Input)
+	if err != nil || record == nil {
+		t.Fatalf("download record = %+v, err=%v", record, err)
+	}
+	if record.JobID != job.ID || record.TweetID != "tweet-77" {
+		t.Fatalf("download ownership = %+v, want job=%d tweet=tweet-77", record, job.ID)
+	}
+}
+
 // TestDownloadMediaConcurrentSameTargetDownloadsOnce 验证并发归档同一目录下的同一份
 // 媒体只下载一次：媒体锁按媒体身份串行化，先到者下载，其余任务命中已有媒体记录并跳过，
 // 不会并发写出 (1)/(2) 之类的副本。

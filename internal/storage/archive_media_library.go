@@ -45,7 +45,7 @@ type archivedMediaRow struct {
 
 // ListArchivedMedia derives media-level status from archive_media/tweet_media
 // and downloads. This keeps tweet-only archives visible in the media library.
-func (s *Store) ListArchivedMedia(ctx context.Context, tweetID, author, search, status string, page, pageSize int) (ArchivedMediaPage, error) {
+func (s *Store) ListArchivedMedia(ctx context.Context, tweetID string, jobID int64, author, search, status string, page, pageSize int) (ArchivedMediaPage, error) {
 	if page < 1 {
 		page = 1
 	}
@@ -57,6 +57,10 @@ func (s *Store) ListArchivedMedia(ctx context.Context, tweetID, author, search, 
 	if tweetID = strings.TrimSpace(tweetID); tweetID != "" {
 		where = append(where, "tm.tweet_id=?")
 		args = append(args, tweetID)
+	}
+	if jobID > 0 {
+		where = append(where, "EXISTS (SELECT 1 FROM tweet_jobs tj_filter WHERE tj_filter.tweet_id=tm.tweet_id AND tj_filter.job_id=?)")
+		args = append(args, jobID)
 	}
 	if author = strings.TrimPrefix(strings.TrimSpace(author), "@"); author != "" {
 		where = append(where, "lower(t.screen_name)=lower(?)")
@@ -135,7 +139,7 @@ func (s *Store) ArchivedMediaForDownload(ctx context.Context, tweetID, mediaID s
 		Media    string `db:"media"`
 		Position int    `db:"position"`
 	}
-	if err := s.reader().GetContext(ctx, &row, `SELECT t.payload,m.payload,tm.position FROM tweet_media tm JOIN archive_media m ON m.id=tm.media_id JOIN tweets t ON t.id=tm.tweet_id WHERE tm.tweet_id=? AND tm.media_id=?`, tweetID, mediaID); err != nil {
+	if err := s.reader().GetContext(ctx, &row, `SELECT t.payload AS tweet,m.payload AS media,tm.position FROM tweet_media tm JOIN archive_media m ON m.id=tm.media_id JOIN tweets t ON t.id=tm.tweet_id WHERE tm.tweet_id=? AND tm.media_id=?`, tweetID, mediaID); err != nil {
 		return parser.TweetData{}, parser.Media{}, 0, err
 	}
 	var tweet parser.TweetData
@@ -153,4 +157,26 @@ func (s *Store) HasActiveMediaURLJob(ctx context.Context, mediaURL string) (bool
 	var exists bool
 	err := s.reader().GetContext(ctx, &exists, `SELECT EXISTS(SELECT 1 FROM jobs WHERE kind=? AND input=? AND status IN (`+activeJobStatusesSQL+`))`, JobKindMediaURL, mediaURL)
 	return exists, err
+}
+
+// CreateHiddenMediaURLJob creates a media-library download handled by the
+// normal worker while omitting it from task history. The row remains as the
+// foreign-key owner of the resulting download and asset records.
+func (s *Store) CreateHiddenMediaURLJob(ctx context.Context, mediaURL, tweetID string) (Job, error) {
+	drafts := []JobDraft{{
+		Kind:           JobKindMediaURL,
+		Input:          mediaURL,
+		Title:          "媒体库补下载",
+		Source:         JobSourceMediaLibrary,
+		TargetStatus:   strings.TrimSpace(tweetID),
+		HistoryCleared: true,
+	}}
+	jobs, err := s.createJobs(ctx, drafts, true)
+	if err != nil {
+		return Job{}, err
+	}
+	if len(jobs) == 0 {
+		return Job{}, ErrJobAlreadyActive
+	}
+	return jobs[0], nil
 }

@@ -347,6 +347,9 @@ func isTerminalJobStatus(status storage.JobStatus) bool {
 }
 
 func (m *Manager) publishJob(ctx context.Context, typ string, job storage.Job) {
+	if job.HistoryCleared && job.Source == storage.JobSourceMediaLibrary {
+		return
+	}
 	event := Event{Type: typ, JobID: job.ID, Payload: job}
 	if typ == "job.created" || isTerminalJobStatus(job.Status) {
 		m.attachMeta(ctx, &event)
@@ -772,7 +775,11 @@ func (m *Manager) process(ctx context.Context, saveCtx context.Context, job stor
 	case storage.JobKindTweetLink:
 		m.processTweetLink(ctx, saveCtx, job)
 	case storage.JobKindMediaURL:
-		m.processMediaURL(ctx, saveCtx, job, job.Input, "")
+		tweetID := ""
+		if job.Source == storage.JobSourceMediaLibrary {
+			tweetID = job.TargetStatus
+		}
+		m.processMediaURL(ctx, saveCtx, job, job.Input, tweetID)
 	case storage.JobKindUser:
 		m.processUser(ctx, saveCtx, job)
 	case storage.JobKindList:
