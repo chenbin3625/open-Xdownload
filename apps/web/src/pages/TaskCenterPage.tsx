@@ -751,8 +751,8 @@ export const TaskCenterPage = React.memo(function TaskCenterPage({
     {
       key: "action",
       title: t("操作"),
-      /* 详情 + 取消/重试 + 删除，四枚 32px 控件在 148px 里会溢出。 */
-      width: 212,
+      /* 详情 + 取消/重试 + 删除，四枚控件固定占位以保证各行对齐。 */
+      width: 248,
       align: "right",
       render: record => (
         <JobActionCell
@@ -1301,6 +1301,10 @@ const JobActionCell = React.memo(function JobActionCell({
 }) {
   useTranslation();
   const isRowMutating = isCanceling || isRemoving;
+  const canCancel = cancelableStatuses.includes(status);
+  const canRetry = retryableStatuses.includes(status);
+  const canRemove = isJobTerminal(status);
+  const removeDisabled = tableLoading || isRowMutating || !canRemove;
   return (
     <div className="task-action-cell">
       {includeDetails && (
@@ -1314,45 +1318,42 @@ const JobActionCell = React.memo(function JobActionCell({
           {t("详情")}
         </Button>
       )}
-      {cancelableStatuses.includes(status) && (
+      <Button
+        type="danger"
+        loading={isCanceling}
+        disabled={tableLoading || isRowMutating || !canCancel}
+        aria-busy={isCanceling}
+        onClick={() => onCancel(id)}
+      >
+        {t("取消")}
+      </Button>
+      <Button
+        type="tertiary"
+        loading={isRetrying}
+        aria-busy={isRetrying}
+        disabled={tableLoading || retryDisabled || isRowMutating || !canRetry}
+        onClick={() => onRetry(id)}
+      >
+        {t("重试")}
+      </Button>
+      <Popconfirm
+        title={t("删除任务")}
+        description={t("确定删除任务 #JOB-{{value0}}？该任务的下载索引会一并移除，磁盘上的媒体文件不受影响。", { value0: id })}
+        okText={t("删除")}
+        cancelText={t("取消")}
+        disabled={removeDisabled}
+        onConfirm={() => onRemove(id)}
+      >
         <Button
+          theme="borderless"
           type="danger"
-          loading={isCanceling}
-          disabled={tableLoading || isRowMutating}
-          aria-busy={isCanceling}
-          onClick={() => onCancel(id)}
-        >
-          {t("取消")}</Button>
-      )}
-      {retryableStatuses.includes(status) && (
-        <Button
-          type="tertiary"
-          loading={isRetrying}
-          aria-busy={isRetrying}
-          disabled={tableLoading || retryDisabled || isRowMutating}
-          onClick={() => onRetry(id)}
-        >
-          {t("重试")}</Button>
-      )}
-      {isJobTerminal(status) && (
-        <Popconfirm
-          title={t("删除任务")}
-          description={t("确定删除任务 #JOB-{{value0}}？该任务的下载索引会一并移除，磁盘上的媒体文件不受影响。", { value0: id })}
-          okText={t("删除")}
-          cancelText={t("取消")}
-          onConfirm={() => onRemove(id)}
-        >
-          <Button
-            theme="borderless"
-            type="danger"
-            icon={<Trash2 className="size-4 text-danger" />}
-            loading={isRemoving}
-            disabled={tableLoading || isRowMutating}
-            aria-busy={isRemoving}
-            aria-label={t("删除任务")}
-          />
-        </Popconfirm>
-      )}
+          icon={<Trash2 className={cn("size-4", canRemove ? "text-danger" : "text-fg-subtle")} />}
+          loading={isRemoving}
+          disabled={removeDisabled}
+          aria-busy={isRemoving}
+          aria-label={t("删除任务")}
+        />
+      </Popconfirm>
     </div>
   );
 });
@@ -1405,25 +1406,32 @@ const JobProgress = React.memo(function JobProgress({ job }: { job: Job }) {
   const countOnly = job.kind === "user" && active;
   const showBar = job.kind === "following" ? active : job.kind !== "user" && job.status === "downloading";
   const archive = job.kind === "following" || job.kind === "user";
-  const showSummary = archive && hasError && (job.status === "completed" || job.status === "completed_with_errors") && job.message && job.message !== displayMsg;
-  return (
-    <Tooltip content={
-      <div className="task-progress-tooltip">
-        <div className="flex items-center justify-between gap-4 font-medium">
-          <span>{meta.label}</span>{!countOnly && <span className="tabular-nums">{percent}%</span>}
-        </div>
-        <div className={cn("mt-2", hasError && "font-medium")}>{displayMsg}</div>
-        {tooltip !== displayMsg && <div className="mt-2 whitespace-pre-wrap">{tooltip}</div>}
+  const tag = <Tag tone={meta.tone} icon={meta.icon}>{meta.label}</Tag>;
+  const ariaLabel = countOnly ? meta.label : `${meta.label} · ${percent}%`;
+  const tooltipContent = (
+    <div className="task-progress-tooltip">
+      <div className="flex items-center justify-between gap-4 font-medium">
+        <span>{meta.label}</span>{!countOnly && <span className="tabular-nums">{percent}%</span>}
       </div>
-    }>
-      <div className="task-progress" aria-label={countOnly ? meta.label : `${meta.label} · ${percent}%`}>
-        <div className="task-progress-head"><Tag tone={meta.tone} icon={meta.icon}>{meta.label}</Tag>{showBar && <span className="task-progress-percent">{percent}%</span>}</div>
-        {showBar && <Progress percent={percent} showInfo={false} aria-label={job.kind === "following" ? t("执行进度") : t("下载进度")} />}
-        {showSummary && <span className="task-progress-message task-archive-message">{job.message}</span>}
-        <span className={cn("task-progress-message", archive && !hasError && "task-archive-message", hasError && "text-danger")}>{displayMsg}</span>
-      </div>
-    </Tooltip>
+      <div className={cn("mt-2", hasError && "font-medium")}>{displayMsg}</div>
+      {tooltip !== displayMsg && <div className="mt-2 whitespace-pre-wrap">{tooltip}</div>}
+    </div>
   );
+  const content = (
+    <div className="task-progress" aria-label={ariaLabel}>
+      <div className="task-progress-head">
+        {hasError ? (
+          <Tooltip content={tooltipContent}>
+            <span className="task-progress-tag-trigger" tabIndex={0} aria-label={meta.label}>{tag}</span>
+          </Tooltip>
+        ) : tag}
+        {showBar && <span className="task-progress-percent">{percent}%</span>}
+      </div>
+      {showBar && <Progress percent={percent} showInfo={false} aria-label={job.kind === "following" ? t("执行进度") : t("下载进度")} />}
+      {!hasError && <span className={cn("task-progress-message", archive && "task-archive-message")}>{displayMsg}</span>}
+    </div>
+  );
+  return hasError ? content : <Tooltip content={tooltipContent}>{content}</Tooltip>;
 });
 
 const MobileJobCard = React.memo(function MobileJobCard({

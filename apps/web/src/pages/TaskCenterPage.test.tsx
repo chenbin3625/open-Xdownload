@@ -157,8 +157,10 @@ describe("TaskCenterPage 移动端", () => {
 
     expect(screen.queryByRole("table")).toBeNull();
     expect(screen.getByRole("list", { name: "任务列表" })).toBeTruthy();
-    expect(screen.getByText("部分媒体链接已过期")).toBeTruthy();
     expect(screen.getByLabelText("部分失败 · 80%")).toBeTruthy();
+    expect(screen.queryByText("部分媒体链接已过期")).toBeNull();
+    await user.hover(screen.getByLabelText("部分失败"));
+    expect(await screen.findByText("部分媒体链接已过期")).toBeTruthy();
     expect(api.getJobFiles).not.toHaveBeenCalled();
 
     await user.click(screen.getAllByRole("button", { name: "查看任务详情" })[0]);
@@ -249,9 +251,13 @@ describe("TaskCenterPage 移动端", () => {
     vi.mocked(api.retryJob).mockResolvedValue(mockJobs[1]);
     renderWithClient(<TaskCenterPage {...props} jobs={[activeJob, mockJobs[1]]} />);
 
-    await user.click(screen.getByRole("button", { name: "取消" }));
+    const cancelButtons = screen.getAllByRole("button", { name: "取消" }) as HTMLButtonElement[];
+    expect(cancelButtons.some(button => button.disabled)).toBe(true);
+    await user.click(cancelButtons.find(button => !button.disabled)!);
     await waitFor(() => expect(api.cancelJob).toHaveBeenCalledWith(4, expect.anything()));
-    await user.click(screen.getByRole("button", { name: "重试" }));
+    const retryButtons = screen.getAllByRole("button", { name: "重试" }) as HTMLButtonElement[];
+    expect(retryButtons.some(button => button.disabled)).toBe(true);
+    await user.click(retryButtons.find(button => !button.disabled)!);
     await waitFor(() => expect(api.retryJob).toHaveBeenCalledWith(2, expect.anything()));
     await user.type(screen.getByPlaceholderText("搜索本页任务、用户名或错误..."), "failed_user");
     expect(screen.queryByText("推文 123")).toBeNull();
@@ -266,6 +272,7 @@ describe("TaskCenterPage", () => {
   });
 
   it("直接展示进度和错误摘要，详情仍按需加载", async () => {
+    const user = userEvent.setup();
     renderWithClient(
       <TaskCenterPage
         jobs={[...mockJobs, { ...mockJobs[0], id: 4, status: "downloading", progress: 0.4, message: "正在下载媒体" }]}
@@ -278,7 +285,9 @@ describe("TaskCenterPage", () => {
       />,
     );
 
-    expect(screen.getByText("用户不存在或已被封禁 (404 Not Found)")).toBeTruthy();
+    expect(screen.queryByText("用户不存在或已被封禁 (404 Not Found)")).toBeNull();
+    await user.hover(screen.getByLabelText("失败"));
+    expect(await screen.findByText("用户不存在或已被封禁 (404 Not Found)")).toBeTruthy();
     expect(screen.getByText("下载完成")).toBeTruthy();
     expect(screen.getByRole("progressbar").getAttribute("aria-valuenow")).toBe("40");
     expect(screen.getByText("正在下载媒体")).toBeTruthy();
@@ -630,8 +639,10 @@ describe("TaskCenterPage", () => {
       />,
     );
 
-    expect(screen.getByText("X 客户端暂时全部限流，请稍后重试 (31项)")).toBeTruthy();
-    expect(screen.getByText(mockAggregatedJob.message)).toBeTruthy();
+    expect(screen.queryByText("X 客户端暂时全部限流，请稍后重试 (31项)")).toBeNull();
+    await user.hover(screen.getByLabelText("部分失败"));
+    const tooltipText = await screen.findByText("X 客户端暂时全部限流，请稍后重试 (31项)");
+    expect(tooltipText.parentElement?.textContent).toContain(mockAggregatedJob.message);
 
     // 查看任务详情
     const expandBtn = screen.getByLabelText("查看任务详情");
@@ -975,7 +986,7 @@ describe("TaskCenterPage 回归修复", () => {
     await user.keyboard("{Escape}");
 
     // Clicking cancel twice while in-flight only invokes cancelJob once
-    const cancelBtn = screen.getByRole("button", { name: "取消" }) as HTMLButtonElement;
+    const cancelBtn = (screen.getAllByRole("button", { name: "取消" }) as HTMLButtonElement[]).find(button => !button.disabled)!;
     await user.click(cancelBtn);
     await waitFor(() => expect(cancelBtn.disabled).toBe(true));
     expect(api.cancelJob).toHaveBeenCalledTimes(1);
