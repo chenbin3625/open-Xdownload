@@ -5,6 +5,7 @@ import React, { createContext, useCallback, useEffect, useRef, useState } from "
 import { ApiError, getLoginSession, loginAccount, type LoginSession } from "../../lib/api";
 import { noteSessionChange, sessionChangedKey, sessionInvalidatedEvent } from "../../lib/session";
 import Button from "@douyinfe/semi-ui/lib/es/button";
+import Card from "@douyinfe/semi-ui/lib/es/card";
 import { Field, Input } from "../semi/field";
 import { Spinner } from "../semi/feedback";
 
@@ -92,7 +93,7 @@ export function AuthGate({ children, initialSession = null }: { children: React.
 
   return (
     <main className="auth-page flex min-h-dvh items-center justify-center bg-canvas px-4 py-10">
-      <div className="auth-card">
+      <Card className="auth-card w-full max-w-[26rem]">
         <div className="mb-7 flex items-center gap-3">
           <img src="/icon.svg" alt="" className="size-10 shrink-0" />
           <div className="min-w-0">
@@ -124,7 +125,7 @@ export function AuthGate({ children, initialSession = null }: { children: React.
             <Spinner className="size-5 text-brand-500" />
           </div>
         )}
-      </div>
+      </Card>
     </main>
   );
 }

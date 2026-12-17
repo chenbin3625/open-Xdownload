@@ -57,7 +57,7 @@ it("associates settings controls with their visible labels and renders proxy man
 
   expect(screen.queryByRole("textbox", { name: "网络代理 (Proxy)" })).toBeNull();
   expect(screen.getByRole("heading", { name: "代理管理" })).toBeTruthy();
-  expect(screen.getByRole("link", { name: "代理管理" })).toBeTruthy();
+  expect(screen.getByRole("button", { name: "代理管理" })).toBeTruthy();
   expect(screen.queryByRole("spinbutton", { name: "最大文件名长度" })).toBeNull();
   expect(screen.queryByRole("combobox", { name: "文件命名策略" })).toBeNull();
   expect(screen.getByRole("heading", { name: "下载与归档" })).toBeTruthy();

@@ -175,32 +175,6 @@
   opacity: 0.65;
 }
 
-body .dedup-thumb.semi-button {
-  width: 44px;
-  height: 44px;
-  padding: 0;
-  border: 1px solid var(--line);
-  border-radius: 8px;
-  overflow: hidden;
-  background: var(--color-surface-muted);
-  color: var(--color-fg-subtle);
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  cursor: pointer;
-}
-
-body .dedup-thumb.semi-button:hover {
-  background: var(--color-surface-muted);
-}
-
-body .dedup-thumb.semi-button .semi-button-content {
-  width: 100%;
-  height: 100%;
-  align-items: center;
-  justify-content: center;
-}
-
 .dedup-thumb img {
   width: 100%;
   height: 100%;
@@ -228,19 +202,6 @@ body .dedup-thumb.semi-button .semi-button-content {
   flex-wrap: wrap;
   font-size: 11px;
   color: var(--color-fg-muted);
-}
-
-body .dedup-keep.semi-radio {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  font-size: 12px;
-  white-space: nowrap;
-  cursor: pointer;
-}
-
-body .dedup-keep.semi-radio.is-static {
-  cursor: default;
 }
 
 .dedup-file-status {
@@ -272,17 +233,6 @@ body .dedup-keep.semi-radio.is-static {
   box-shadow: 0 -6px 16px rgb(0 0 0 / 6%);
 }
 
-body .dedup-select-all.semi-checkbox {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  font-size: 12px;
-}
-
-.dedup-footer > .semi-button {
-  margin-left: auto;
-}
-
 @media (max-width: 639.98px) {
   .dedup-summary {
     grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -302,8 +252,5 @@ body .dedup-select-all.semi-checkbox {
     justify-self: start;
   }
 
-  .dedup-footer > .semi-button {
-    width: 100%;
-    margin-left: 0;
-  }
 }
+

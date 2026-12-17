@@ -329,7 +329,8 @@ describe("CreateJobModal", () => {
     renderWithProviders(<QueryClientProvider client={client}><Harness /></QueryClientProvider>);
 
     // Enable backfill on user tab, then switch to tweet_link
-    await user.click(screen.getByRole("checkbox"));
+    const backfillCheckbox = () => screen.getByRole("checkbox", { name: "补抓完整推文历史" });
+    await user.click(backfillCheckbox());
     await user.click(screen.getByRole("tab", { name: /单条推文/ }));
     await user.type(screen.getByPlaceholderText("https://x.com/username/status/1234567890"), "https://x.com/OpenAI/status/9");
     await user.click(screen.getByRole("button", { name: /立即下载/ }));
@@ -338,10 +339,10 @@ describe("CreateJobModal", () => {
 
     // Reopen and verify backfill was reset to false
     await user.click(screen.getByRole("button", { name: "Open" }));
-    expect((screen.getByRole("checkbox") as HTMLInputElement).checked).toBe(false);
+    expect((backfillCheckbox() as HTMLInputElement).checked).toBe(false);
 
     // Enable backfill, switch archiveMode to media, and submit batch
-    await user.click(screen.getByRole("checkbox"));
+    await user.click(backfillCheckbox());
     await user.click(screen.getByRole("combobox", { name: "归档内容" }));
     await user.click(screen.getByRole("option", { name: "仅媒体" }));
     await user.type(screen.getByPlaceholderText(/elonmusk/), "alice");

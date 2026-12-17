@@ -72,25 +72,6 @@ body {
   gap: 2px;
 }
 
-.tweet-author-nav-item.semi-button {
-  min-width: 0;
-  justify-content: flex-start;
-  overflow: hidden;
-  text-align: left;
-  transition: background-color 0.15s ease, color 0.15s ease;
-}
-
-.tweet-author-nav-item.semi-button .semi-button-content {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.tweet-author-nav > .semi-button:last-child {
-  margin-top: 4px;
-}
-
 .tweet-timeline-col {
   order: 1;
   display: flex;
@@ -125,11 +106,6 @@ body {
   box-shadow: var(--tweet-panel-shadow);
 }
 
-.tweet-sidebar-col .archive-filters input,
-.tweet-sidebar-col .archive-filters .semi-select {
-  border-radius: var(--semi-border-radius-medium, 6px);
-}
-
 .tweet-sidebar-col .archive-filters .toolbar-filters {
   flex-direction: column;
   align-items: stretch;
@@ -154,35 +130,9 @@ body {
   gap: 8px;
 }
 
-.archive-quick-toggles .semi-button {
-  flex: 1 1 auto;
-  width: auto;
-  min-width: fit-content;
-  padding-inline: 8px;
-  border: 1px solid var(--line);
-  transition: border-color 0.15s ease, background-color 0.15s ease, color 0.15s ease;
-}
-
-.archive-quick-toggles .semi-button:hover {
-  border-color: var(--tweet-panel-border-hover);
-}
-
-.archive-quick-toggles .semi-button[aria-pressed="true"] {
-  border-color: transparent;
-}
-
 .archive-filters .archive-date {
   min-width: 0;
   max-width: 100%;
-}
-
-.archive-date .semi-datepicker {
-  width: 100%;
-  min-width: 0;
-}
-
-.archive-date .semi-button {
-  width: 100%;
 }
 
 .archive-kbd-hint {
@@ -217,20 +167,6 @@ body {
   border: 1px solid var(--line);
   border-radius: var(--semi-border-radius-medium);
   background: var(--surface);
-}
-
-.archive-active-filters .filter-chip.semi-button {
-  border: 1px solid var(--line);
-  border-radius: var(--semi-border-radius-full);
-  background: var(--surface-muted);
-  color: var(--fg-body);
-  transition: border-color 0.15s ease, color 0.15s ease, background-color 0.15s ease;
-}
-
-.archive-active-filters .filter-chip.semi-button:hover {
-  border-color: var(--tweet-panel-border-hover);
-  background: var(--semi-color-primary-light-default);
-  color: var(--semi-color-primary);
 }
 
 .tweet-shortcuts-card {
@@ -332,16 +268,6 @@ body {
     display: none;
   }
 
-  .tweet-author-nav-item.semi-button {
-    flex: 0 0 auto;
-    border-radius: var(--semi-border-radius-full);
-  }
-
-  .tweet-author-nav > .semi-button {
-    flex: 0 0 auto;
-    margin-top: 0;
-  }
-
   .tweet-timeline-col {
     order: 1;
   }
@@ -377,13 +303,10 @@ body {
     align-items: center;
   }
 
-  .archive-quick-toggles .semi-button {
-    width: auto;
-  }
-
   .tweet-shortcuts-card {
     display: none;
   }
+
 }
 
 /* ---------------- 时间线容器与吸顶栏 ---------------- */
@@ -469,10 +392,6 @@ body {
   overflow: visible;
 }
 
-.tweet-timeline-tabs .semi-radioGroup {
-  border-radius: var(--semi-border-radius-full);
-}
-
 .tweet-batch-bar {
   display: flex;
   align-items: center;
@@ -488,10 +407,6 @@ body {
 
 .tweet-batch-bar-active {
   background: var(--semi-color-primary-light-default);
-}
-
-.tweet-batch-bar .semi-checkbox {
-  margin: 0;
 }
 
 .tweet-batch-actions {
@@ -516,43 +431,6 @@ body {
   line-height: 20px;
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
-}
-
-/* X 风格"查看 N 条新推文"通栏条 */
-body .archive-new-records-bar.semi-button {
-  display: flex;
-  width: 100%;
-  height: auto;
-  min-height: 0;
-  align-items: center;
-  justify-content: center;
-  gap: 0;
-  padding: 10px 16px;
-  border: 0;
-  border-bottom: 1px solid var(--line);
-  border-radius: 0;
-  background: var(--surface);
-  color: var(--semi-color-primary);
-  font-size: 13px;
-  font-weight: 600;
-  line-height: 20px;
-  transition: background-color 0.15s ease, color 0.15s ease;
-}
-
-body .archive-new-records-bar.semi-button .semi-button-content {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  gap: 6px;
-}
-
-body .archive-new-records-bar.semi-button:hover {
-  background: var(--semi-color-primary-light-default);
-}
-
-body .archive-new-records-bar.semi-button:focus-visible {
-  outline: var(--tweet-focus-ring);
-  outline-offset: -3px;
 }
 
 /* ---------------- 推文列表：X 时间线 ---------------- */
@@ -651,31 +529,6 @@ body .archive-new-records-bar.semi-button:focus-visible {
   align-items: center;
 }
 
-body .tweet-avatar-btn.semi-button {
-  position: relative;
-  display: inline-flex;
-  height: auto;
-  min-height: 0;
-  padding: 0;
-  border: 0;
-  border-radius: 999px;
-  background: none;
-  cursor: pointer;
-  transition: transform 0.15s ease, box-shadow 0.15s ease;
-}
-
-.tweet-avatar-btn .semi-avatar,
-.tweet-avatar-btn img {
-  font-weight: 600;
-  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.04);
-}
-
-body .tweet-avatar-btn.semi-button:hover {
-  background: none;
-  transform: scale(1.04);
-  box-shadow: 0 0 0 3px var(--semi-color-primary-light-default);
-}
-
 .tweet-avatar-btn:focus-visible,
 .tweet-name-btn:focus-visible,
 .tweet-tag-btn:focus-visible {
@@ -732,28 +585,6 @@ body .tweet-avatar-btn.semi-button:hover {
   overflow-wrap: anywhere;
 }
 
-body .tweet-name-btn.semi-button {
-  height: auto;
-  min-height: 0;
-  padding: 0;
-  border: 0;
-  border-radius: var(--semi-border-radius-small);
-  background: none;
-  font-weight: 400;
-  line-height: 20px;
-  white-space: normal;
-  text-align: left;
-  cursor: pointer;
-}
-
-body .tweet-name-btn.semi-button .semi-button-content {
-  display: block;
-}
-
-body .tweet-name-btn.semi-button:hover {
-  background: none;
-}
-
 .tweet-name-btn:hover .tweet-name {
   text-decoration: underline;
 }
@@ -768,36 +599,6 @@ body .tweet-name-btn.semi-button:hover {
 .tweet-name-btn:hover .tweet-name,
 .tweet-name-btn:focus-visible .tweet-name {
   color: var(--semi-color-primary);
-}
-
-body .tweet-author.semi-button {
-  min-width: 0;
-  max-width: 100%;
-  height: auto;
-  min-height: 0;
-  padding: 0;
-  border: 0;
-  border-radius: var(--semi-border-radius-small);
-  background: none;
-  color: var(--fg-muted);
-  font-size: 14px;
-  font-weight: 400;
-  line-height: 20px;
-  white-space: normal;
-  text-align: left;
-  overflow-wrap: anywhere;
-  cursor: pointer;
-  transition: color 0.15s ease;
-}
-
-body .tweet-author.semi-button .semi-button-content {
-  display: inline;
-}
-
-body .tweet-author.semi-button:hover {
-  background: none;
-  color: var(--semi-color-link);
-  text-decoration: underline;
 }
 
 .tweet-separator,
@@ -884,20 +685,6 @@ body .tweet-author.semi-button:hover {
   color: inherit;
 }
 
-.tweet-expand.semi-button {
-  height: auto;
-  margin-top: -2px;
-  padding: 0;
-  color: var(--semi-color-link);
-  font-weight: 500;
-}
-
-.tweet-expand.semi-button:hover {
-  background: transparent;
-  color: var(--semi-color-primary-hover, var(--semi-color-primary));
-  text-decoration: underline;
-}
-
 .tweet-note {
   color: var(--fg-muted);
   font-size: 13px;
@@ -923,26 +710,6 @@ body .tweet-author.semi-button:hover {
   flex-wrap: wrap;
   gap: 6px;
   margin-top: 2px;
-}
-
-body .tweet-tag-btn.semi-button {
-  height: auto;
-  min-height: 0;
-  padding: 0;
-  border: 0;
-  border-radius: var(--semi-border-radius-full);
-  background: none;
-  cursor: pointer;
-  transition: transform 0.15s ease;
-}
-
-body .tweet-tag-btn.semi-button:hover {
-  background: none;
-  transform: translateY(-1px);
-}
-
-.tweet-tag-btn:hover .semi-tag {
-  filter: brightness(0.96);
 }
 
 /* 主媒体：1 张自适应比例，2 张并排，3 张左大右小，4 张九宫格。 */
@@ -999,10 +766,6 @@ body .tweet-tag-btn.semi-button:hover {
   background: var(--surface-muted);
 }
 
-body .tweet-media-item > button.semi-button:first-child:hover {
-  background: none;
-}
-
 .tweet-media-item > button:first-child {
   position: relative;
   display: block;
@@ -1013,12 +776,6 @@ body .tweet-media-item > button.semi-button:first-child:hover {
   border-radius: 0;
   background: none;
   cursor: zoom-in;
-}
-
-.tweet-media-item > button:first-child > .semi-button-content {
-  display: block;
-  width: 100%;
-  height: 100%;
 }
 
 .tweet-media-item > button:first-child:focus-visible {
@@ -1080,6 +837,7 @@ body .tweet-media-item > button.semi-button:first-child:hover {
   .tweet-media-item > button:first-child:hover img {
     transform: none;
   }
+
 }
 
 .tweet-media-badge {
@@ -1095,36 +853,6 @@ body .tweet-media-item > button.semi-button:first-child:hover {
   font-weight: 600;
   line-height: 16px;
   letter-spacing: 0.04em;
-}
-
-body .tweet-media-alt-btn.semi-button {
-  position: absolute;
-  bottom: 8px;
-  left: 8px;
-  z-index: 2;
-  height: auto;
-  min-height: 0;
-  padding: 2px 7px;
-  border: 0;
-  border-radius: var(--semi-border-radius-small);
-  background: rgba(0, 0, 0, 0.68);
-  backdrop-filter: blur(4px);
-  color: var(--semi-color-white);
-  font-size: 11px;
-  font-weight: 600;
-  line-height: 16px;
-  letter-spacing: 0.04em;
-  cursor: pointer;
-  transition: background-color 0.15s ease;
-}
-
-body .tweet-media-alt-btn.semi-button:hover {
-  background: rgba(0, 0, 0, 0.88);
-}
-
-body .tweet-media-alt-btn.semi-button:focus-visible {
-  outline: var(--tweet-focus-ring);
-  outline-offset: 2px;
 }
 
 .tweet-media-count {
@@ -1144,30 +872,10 @@ body .tweet-media-alt-btn.semi-button:focus-visible {
   transition: background-color 0.15s ease;
 }
 
-body .tweet-media-count.semi-button {
-  display: flex;
-  width: auto;
-  height: auto;
-  align-items: center;
-  justify-content: center;
-  padding: 0;
-  border: 0;
-  border-radius: 0;
-  background: rgba(0, 0, 0, 0.45);
-  color: var(--semi-color-white);
-  font-size: 20px;
-  font-weight: 600;
-  line-height: 28px;
-}
-
 /* 紧凑视图里“+N”叠层是独立按钮：点击打开详情。 */
 button.tweet-media-count {
   z-index: 1;
   cursor: pointer;
-}
-
-body button.tweet-media-count.semi-button:hover {
-  background: rgba(0, 0, 0, 0.58);
 }
 
 button.tweet-media-count:focus-visible {
@@ -1317,13 +1025,6 @@ button.tweet-media-count:focus-visible {
   opacity: 0.8;
 }
 
-.tweet-metric-action.semi-button {
-  gap: 4px;
-  padding-inline: 6px;
-  border-radius: var(--semi-border-radius-full);
-  color: var(--fg-muted);
-}
-
 .tweet-metric-count {
   font-size: 12px;
   font-variant-numeric: tabular-nums;
@@ -1342,38 +1043,6 @@ button.tweet-media-count:focus-visible {
   display: flex;
   align-items: center;
   gap: 2px;
-}
-
-.tweet-action.semi-button,
-.tweet-toolbar .tweet-original {
-  color: var(--fg-muted);
-  transition: background-color 0.15s ease, color 0.15s ease;
-}
-
-.tweet-action.semi-button:hover,
-.tweet-toolbar .tweet-original:hover {
-  background: var(--semi-color-primary-light-default);
-  color: var(--semi-color-primary);
-}
-
-.tweet-action-starred.semi-button {
-  color: var(--semi-color-warning);
-}
-
-.tweet-action-starred.semi-button:hover {
-  background: var(--semi-color-warning-light-default);
-  color: var(--semi-color-warning);
-}
-
-.tweet-retry.semi-button {
-  color: var(--fg-muted);
-  font-size: 12px;
-  border-radius: var(--semi-border-radius-full);
-}
-
-.tweet-retry.semi-button:hover {
-  background: var(--surface-hover);
-  color: var(--semi-color-link);
 }
 
 .tweet-archive-meta {
@@ -1638,32 +1307,9 @@ button.tweet-media-count:focus-visible {
   gap: 4px;
 }
 
-.tweet-archive-compact .tweet-engagement-bar > .tweet-metric-action.semi-button:first-child {
-  margin-left: -6px;
-}
-
-.tweet-archive-compact .tweet-toolbar .semi-button-size-small {
-  height: 28px;
-}
-
-.tweet-archive-compact .tweet-toolbar .semi-button-size-small.semi-button-with-icon-only {
-  width: 28px;
-  padding: 0;
-  border-radius: var(--semi-border-radius-full);
-}
-
 .tweet-archive-compact .tweet-toolbar svg {
   width: 15px;
   height: 15px;
-}
-
-.tweet-archive-compact .tweet-retry.semi-button {
-  padding-inline: 6px;
-}
-
-.tweet-archive-compact .tweet-retry.semi-button svg {
-  width: 13px;
-  height: 13px;
 }
 
 /* 工具按钮（标签/详情/复制/原文/删除）在精确指针设备上悬停/聚焦才显示；
@@ -1679,53 +1325,20 @@ button.tweet-media-count:focus-visible {
   .tweet-archive-compact .tweet-entry-active .tweet-utility-actions {
     opacity: 1;
   }
+
 }
 
 @media (hover: hover) and (pointer: fine) and (prefers-reduced-motion: reduce) {
   .tweet-archive-compact .tweet-utility-actions {
     transition: none;
   }
+
 }
 
 .tweet-detail-files {
   display: flex;
   flex-direction: column;
   gap: 8px;
-}
-
-body .tweet-detail-file.semi-button {
-  display: flex;
-  width: 100%;
-  height: auto;
-  min-height: 0;
-  align-items: center;
-  justify-content: flex-start;
-  gap: 0;
-  padding: 10px 12px;
-  border: 1px solid var(--line);
-  border-radius: var(--semi-border-radius-medium);
-  background: var(--surface);
-  color: var(--fg);
-  font-size: 13px;
-  font-weight: 400;
-  line-height: 20px;
-  white-space: normal;
-  text-align: left;
-  cursor: pointer;
-  transition: background-color 0.15s ease, border-color 0.15s ease, box-shadow 0.15s ease;
-}
-
-body .tweet-detail-file.semi-button .semi-button-content {
-  display: flex;
-  width: 100%;
-  align-items: center;
-  gap: 10px;
-}
-
-body .tweet-detail-file.semi-button:hover {
-  border-color: var(--tweet-panel-border-hover);
-  background: var(--surface-muted);
-  box-shadow: var(--tweet-panel-shadow);
 }
 
 .tweet-detail-file svg:first-child {
@@ -1736,12 +1349,6 @@ body .tweet-detail-file.semi-button:hover {
 .tweet-detail-file svg:last-child {
   flex: none;
   color: var(--fg-subtle);
-}
-
-.tweet-detail-file .semi-button-content > span {
-  min-width: 0;
-  flex: 1;
-  overflow-wrap: anywhere;
 }
 
 .tweet-detail-footer {
@@ -1770,29 +1377,7 @@ body .tweet-detail-file.semi-button:hover {
   text-align: center;
 }
 
-.tweet-archive-state .semi-empty {
-  margin: 0;
-}
-
-.tweet-archive-state .semi-empty-description {
-  margin-top: 4px;
-  color: var(--fg-muted);
-  font-size: 14px;
-}
-
-.tweet-archive-state .semi-empty-footer {
-  margin-top: 16px;
-}
-
-.archive-filters .archive-filter-toggle.semi-button {
-  display: none;
-}
-
 @media (max-width: 767.98px) {
-  .archive-filters .archive-filter-toggle.semi-button {
-    display: inline-flex;
-    align-self: flex-end;
-  }
 
   .tweet-archive .archive-filters .archive-search {
     flex: 1 1 0;
@@ -1839,6 +1424,7 @@ body .tweet-detail-file.semi-button:hover {
   .archive-query-status {
     padding-inline: 14px;
   }
+
 }
 
 @media (max-width: 639.98px) {
@@ -1850,10 +1436,6 @@ body .tweet-detail-file.semi-button:hover {
     max-width: calc(100vw - 24px);
     max-height: 70dvh;
     overflow: auto;
-  }
-
-  .archive-date-picker .semi-datepicker-month-grid {
-    flex-direction: column;
   }
 
   /* 推文归档紧凑视图：单列时媒体移到正文下方。 */
@@ -1874,15 +1456,6 @@ body .tweet-detail-file.semi-button:hover {
 
   .archive-retweets {
     width: 100%;
-  }
-
-  .archive-retweets .semi-radioGroup {
-    display: flex;
-  }
-
-  .archive-retweets .semi-radio {
-    flex: 1;
-    text-align: center;
   }
 
   /* 推文媒体 */
@@ -1909,22 +1482,16 @@ body .tweet-detail-file.semi-button:hover {
   .tweet-toolbar-actions {
     gap: 2px;
   }
+
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .tweet-entry,
-  .tweet-avatar-btn,
-  .tweet-tag-btn,
-  .tweet-quote,
-  .tweet-action.semi-button,
-  .tweet-toolbar .tweet-original {
-    transition: none;
-  }
 
   .tweet-avatar-btn:hover,
   .tweet-tag-btn:hover {
     transform: none;
   }
+
 }
 
 /* ---------------- 大屏（2K / 4K 且未开启 HiDPI） ---------------- */
@@ -2027,12 +1594,6 @@ body .tweet-detail-file.semi-button:hover {
     font-size: 13px;
   }
 
-  .tweet-back-to-top.semi-button {
-    right: 28px;
-    bottom: 28px;
-    width: 48px;
-    height: 48px;
-  }
 }
 
 @media (min-width: 3200px) and (max-resolution: 1.1dppx) {
@@ -2133,10 +1694,5 @@ body .tweet-detail-file.semi-button:hover {
     font-size: 15px;
   }
 
-  .tweet-back-to-top.semi-button {
-    right: 32px;
-    bottom: 32px;
-    width: 54px;
-    height: 54px;
-  }
 }
+

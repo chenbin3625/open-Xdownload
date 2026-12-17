@@ -235,7 +235,7 @@ export function TweetsPage({ realtimeConnected = true }: { realtimeConnected?: b
   const [detailId, setDetailId] = useState<string | null>(null);
   const [detailSnapshot, setDetailSnapshot] = useState<ArchivedTweet | null>(null);
   const [threadId, setThreadId] = useState<string | null>(null);
-  const [filtersOpen, setFiltersOpen] = useState(false);
+  const [filtersOpen, setFiltersOpen] = useState(true);
   const [mediaTableOpen, setMediaTableOpen] = useState(false);
   const [organizeOpen, setOrganizeOpen] = useState(false);
   const [organizeLoaded, setOrganizeLoaded] = useState(false);
@@ -967,9 +967,25 @@ export function TweetsPage({ realtimeConnected = true }: { realtimeConnected?: b
           trigger={<Button type="tertiary" icon={<Download size={16} />}>{t("导出与订阅")}</Button>}
         >
           <div className="flex min-w-48 flex-col gap-1.5 text-xs">
-            <a className="semi-button semi-button-borderless semi-button-tertiary justify-start" href={exportUrlFor("markdown")} download>{t("导出 Markdown (.md)")}</a>
-            <a className="semi-button semi-button-borderless semi-button-tertiary justify-start" href={exportUrlFor("html")} download>{t("导出离线 HTML (.html)")}</a>
-            <a className="semi-button semi-button-borderless semi-button-tertiary justify-start" href={exportUrlFor("json")} download>{t("导出 JSON (.json)")}</a>
+            {(["markdown", "html", "json"] as const).map((format) => (
+              <Button
+                key={format}
+                theme="borderless"
+                type="tertiary"
+                icon={<FileText size={14} />}
+                className="justify-start"
+                onClick={() => {
+                  const anchor = document.createElement("a");
+                  anchor.href = exportUrlFor(format);
+                  anchor.download = "";
+                  document.body.appendChild(anchor);
+                  anchor.click();
+                  anchor.remove();
+                }}
+              >
+                {format === "markdown" ? t("导出 Markdown (.md)") : format === "html" ? t("导出离线 HTML (.html)") : t("导出 JSON (.json)")}
+              </Button>
+            ))}
             <div className="my-1 border-t border-line" />
             <Button theme="borderless" type="tertiary" icon={<Rss size={14} />} className="justify-start" onClick={() => void copyToClipboard(rssUrl, t("RSS 订阅地址"))}>
               {t("复制 RSS 订阅地址")}
@@ -1483,7 +1499,7 @@ export function TweetsPage({ realtimeConnected = true }: { realtimeConnected?: b
               </Button>
             )}
             {/^https?:\/\//i.test(detail.url) && <a href={detail.url} target="_blank" rel="noreferrer" className="semi-button semi-button-light semi-button-tertiary semi-button-size-default"><ExternalLink size={14} /><span>{t("archive.original")}</span></a>}
-            {detail.downloads[0] && <a href={`/gallery?q=${encodeURIComponent(detail.downloads[0].filePath.split(/[\\/]/).pop() || "")}`} className="semi-button semi-button-light semi-button-tertiary semi-button-size-default"><span>{t("定位媒体库")}</span></a>}
+            {detail.downloads[0] && <a href={`/gallery?q=${encodeURIComponent(detail.downloads[0].filePath.split(/[\\/]/).pop() || "")}`} className="semi-button semi-button-light semi-button-tertiary semi-button-size-default"><FolderPlus size={14} /><span>{t("定位媒体库")}</span></a>}
           </div>
         </div>
       )}

@@ -6,7 +6,7 @@ import Button from "@douyinfe/semi-ui/lib/es/button";
 import Checkbox from "@douyinfe/semi-ui/lib/es/checkbox";
 import Radio from "@douyinfe/semi-ui/lib/es/radio";
 import Select from "@douyinfe/semi-ui/lib/es/select";
-import { CheckCircle2, ChevronLeft, ChevronRight, Film, Image as ImageIcon, ScanSearch, Sparkles, Trash2 } from "lucide-react";
+import { CheckCircle2, ChevronLeft, ChevronRight, Eye, EyeOff, Film, Image as ImageIcon, ScanSearch, Sparkles, Trash2 } from "lucide-react";
 import {
   cleanDuplicates,
   duplicateListQueryRoot,
@@ -222,7 +222,7 @@ export function DuplicatesDrawer({ open, onClose }: DuplicatesDrawerProps) {
             <label id="dedup-strategy-label" className="sr-only">{t("保留策略")}</label>
             <Select aria-labelledby="dedup-strategy-label" motion={false} value={strategy} onChange={value => setStrategy(value as DedupStrategy)} optionList={strategyOptions} className="dedup-strategy" />
           </div>
-          <Button theme="borderless" type="tertiary" size="small" onClick={() => { setShowResolved(value => !value); setPage(1); }} aria-pressed={showResolved}>
+          <Button theme="borderless" type="tertiary" size="small" icon={showResolved ? <EyeOff size={14} /> : <Eye size={14} />} onClick={() => { setShowResolved(value => !value); setPage(1); }} aria-pressed={showResolved}>
             {showResolved ? t("隐藏已处理") : t("显示已处理")}
           </Button>
         </div>

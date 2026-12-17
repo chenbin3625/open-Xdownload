@@ -4,12 +4,16 @@ import {
   Database,
   FileJson,
   HardDriveDownload,
+  Link2,
   RefreshCw,
   ScanSearch,
   Sparkles,
+  Trash2,
   Upload,
 } from "lucide-react";
 import Button from "@douyinfe/semi-ui/lib/es/button";
+import Card from "@douyinfe/semi-ui/lib/es/card";
+import List from "@douyinfe/semi-ui/lib/es/list";
 import Progress from "@douyinfe/semi-ui/lib/es/progress";
 import SemiUpload from "@douyinfe/semi-ui/lib/es/upload";
 import {
@@ -29,6 +33,7 @@ import { t, useTranslation } from "../../lib/i18n";
 import { notifyError } from "../common/CommonUI";
 import { Popconfirm } from "../semi/overlays";
 import { toast } from "../semi/toast";
+import { SettingsSection, SettingsStat, downloadUrl } from "./SettingsSection";
 
 export function MaintenanceSettings() {
   useTranslation();
@@ -133,13 +138,13 @@ export function MaintenanceSettings() {
       : 0;
 
   return (
-    <section ref={sectionRef} id="settings-maintenance" className="semi-settings-section space-y-4">
-      <div className="settings-section-heading">
-        <h2 className="settings-section-title">
-          <Database size={16} className="shrink-0" />
-          {t("存储统计与库维护")}
-        </h2>
-        <div className="flex flex-wrap items-center gap-2">
+    <SettingsSection
+      id="settings-maintenance"
+      sectionRef={sectionRef}
+      icon={<Database size={16} className="shrink-0" aria-hidden="true" />}
+      title={t("存储统计与库维护")}
+      actions={
+        <>
           <Button
             type="tertiary"
             size="small"
@@ -161,103 +166,99 @@ export function MaintenanceSettings() {
           >
             {t("扫描异常与重复")}
           </Button>
-        </div>
-      </div>
-
+        </>
+      }
+    >
       {stats && (
-        <div className="space-y-4">
-          <div className="settings-stat-grid">
-            <div className="settings-stat-card">
-              <div className="settings-stat-label">{t("归档推文")}</div>
-              <div className="settings-stat-value">{stats.totalTweets.toLocaleString()}</div>
-            </div>
-            <div className="settings-stat-card">
-              <div className="settings-stat-label">{t("媒体文件")}</div>
-              <div className="settings-stat-value">{stats.totalDownloads.toLocaleString()}</div>
-              <div className="settings-stat-sub">{formatBytes(stats.totalBytes)}</div>
-            </div>
-            <div className="settings-stat-card">
-              <div className="settings-stat-label">{t("数据库大小")}</div>
-              <div className="settings-stat-value">{formatBytes(stats.databaseBytes)}</div>
-            </div>
-            <div className="settings-stat-card">
-              <div className="settings-stat-label">{t("重复文件组")}</div>
-              <div className="settings-stat-value">{stats.duplicateGroups}</div>
-              <div className="settings-stat-sub">{t("可省")} {formatBytes(stats.duplicateBytes)}</div>
-            </div>
+        <div className="flex flex-col gap-4">
+          <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+            <SettingsStat label={t("归档推文")} value={stats.totalTweets.toLocaleString()} />
+            <SettingsStat label={t("媒体文件")} value={stats.totalDownloads.toLocaleString()} sub={formatBytes(stats.totalBytes)} />
+            <SettingsStat label={t("数据库大小")} value={formatBytes(stats.databaseBytes)} />
+            <SettingsStat label={t("重复文件组")} value={stats.duplicateGroups} sub={`${t("可省")} ${formatBytes(stats.duplicateBytes)}`} />
           </div>
 
           {stats.diskAvailable && stats.diskTotalBytes > 0 && (
-            <div className="settings-panel">
+            <Card bodyStyle={{ padding: 16 }}>
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="settings-panel-title">{t("下载盘空间")} ({stats.downloadDir})</span>
-                <span className="text-fg-muted tabular-nums">
+                <span className="text-sm font-semibold leading-5 text-fg">{t("下载盘空间")} ({stats.downloadDir})</span>
+                <span className="text-xs text-fg-muted tabular-nums">
                   {t("可用")} {formatBytes(stats.diskFreeBytes)} / {formatBytes(stats.diskTotalBytes)} ({diskUsedPct}%)
                 </span>
               </div>
               <Progress percent={diskUsedPct} showInfo={false} />
-            </div>
+            </Card>
           )}
 
           {stats.byKind && (
-            <div className="settings-kind-grid">
-              {(["images", "videos", "gifs", "other"] as const).map((key) => {
-                const item = stats.byKind[key] ?? { count: 0, bytes: 0 };
-                const label = key === "images" ? t("图片") : key === "videos" ? t("视频") : key === "gifs" ? "GIF" : t("其他");
-                return (
-                  <div key={key} className="settings-kind-item">
-                    <span className="text-fg-muted">{label}</span>
-                    <span className="font-mono text-fg tabular-nums">{item.count} · {formatBytes(item.bytes)}</span>
-                  </div>
-                );
-              })}
-            </div>
+            <Card bodyStyle={{ padding: 16 }}>
+              <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+                {(["images", "videos", "gifs", "other"] as const).map((key) => {
+                  const item = stats.byKind[key] ?? { count: 0, bytes: 0 };
+                  const label = key === "images" ? t("图片") : key === "videos" ? t("视频") : key === "gifs" ? "GIF" : t("其他");
+                  return (
+                    <div key={key} className="flex min-w-0 flex-col gap-1">
+                      <span className="text-xs text-fg-muted">{label}</span>
+                      <span className="font-mono text-sm text-fg tabular-nums">{item.count} · {formatBytes(item.bytes)}</span>
+                    </div>
+                  );
+                })}
+              </div>
+            </Card>
           )}
 
           {stats.topUsers && stats.topUsers.length > 0 && (
-            <div className="settings-panel">
-              <div className="settings-panel-title">{t("空间占用 Top 账号")}</div>
-              <div className="settings-top-users">
-                {stats.topUsers.slice(0, 5).map((u) => (
-                  <div key={u.screenName} className="flex items-center justify-between gap-2">
-                    <span className="truncate text-fg">@{u.screenName} {u.displayName ? `(${u.displayName})` : ""}</span>
-                    <span className="shrink-0 font-mono text-fg-muted tabular-nums">
-                      {u.mediaCount} · {formatBytes(u.totalBytes)}
-                    </span>
-                  </div>
-                ))}
-              </div>
-            </div>
+            <Card header={<span className="text-sm font-semibold leading-5 text-fg">{t("空间占用 Top 账号")}</span>}>
+              <List
+                split
+                dataSource={stats.topUsers.slice(0, 5)}
+                renderItem={(u) => (
+                  <List.Item key={u.screenName}>
+                    <div className="flex w-full items-center justify-between gap-2 text-sm">
+                      <span className="truncate text-fg">@{u.screenName} {u.displayName ? `(${u.displayName})` : ""}</span>
+                      <span className="shrink-0 font-mono text-fg-muted tabular-nums">
+                        {u.mediaCount} · {formatBytes(u.totalBytes)}
+                      </span>
+                    </div>
+                  </List.Item>
+                )}
+              />
+            </Card>
           )}
         </div>
       )}
 
       {scanResult && (
-        <div className="settings-scan-result">
-          <div className="flex flex-wrap items-center gap-2 font-semibold text-fg">
-            <Sparkles size={15} className="text-brand-500" />
-            <span>{t("扫描结果")}</span>
-          </div>
-          <div className="settings-scan-grid">
-            <div className="settings-scan-card">
-              <div className="font-semibold text-fg">{t("断链记录")}: {scanResult.brokenCount}</div>
-              <p>{t("数据库有索引但磁盘文件已缺失")}</p>
+        <Card
+          header={
+            <div className="flex items-center gap-2 text-sm font-semibold leading-5 text-fg">
+              <Sparkles size={16} className="shrink-0 text-brand-500" aria-hidden="true" />
+              <span>{t("扫描结果")}</span>
+            </div>
+          }
+        >
+          <div className="grid gap-4 md:grid-cols-3">
+            <div className="flex min-w-0 flex-col items-start gap-2">
+              <div className="text-sm font-semibold text-fg">{t("断链记录")}: {scanResult.brokenCount}</div>
+              <p className="m-0 text-xs leading-4 text-fg-muted">{t("数据库有索引但磁盘文件已缺失")}</p>
               <Button
                 size="small"
                 type="tertiary"
+                icon={<Trash2 size={14} />}
                 disabled={scanResult.brokenCount === 0 || cleanupMutation.isPending}
                 onClick={() => cleanupMutation.mutate("prune_broken")}
               >
                 {t("清理断链记录")}
               </Button>
             </div>
-            <div className="settings-scan-card">
-              <div className="font-semibold text-fg">{t("孤儿文件")}: {scanResult.orphanCount}</div>
-              <p>{t("磁盘存在但未登记入库的媒体文件")}</p>
-              <div className="flex flex-wrap gap-1.5">
+            <div className="flex min-w-0 flex-col items-start gap-2">
+              <div className="text-sm font-semibold text-fg">{t("孤儿文件")}: {scanResult.orphanCount}</div>
+              <p className="m-0 text-xs leading-4 text-fg-muted">{t("磁盘存在但未登记入库的媒体文件")}</p>
+              <div className="flex flex-wrap gap-2">
                 <Button
                   size="small"
                   type="tertiary"
+                  icon={<Upload size={14} />}
                   disabled={scanResult.orphanCount === 0 || cleanupMutation.isPending}
                   onClick={() => cleanupMutation.mutate("import_orphans")}
                 >
@@ -273,6 +274,7 @@ export function MaintenanceSettings() {
                   <Button
                     size="small"
                     type="danger"
+                    icon={<Trash2 size={14} />}
                     disabled={scanResult.orphanCount === 0 || cleanupMutation.isPending}
                   >
                     {t("清理文件")}
@@ -280,11 +282,11 @@ export function MaintenanceSettings() {
                 </Popconfirm>
               </div>
             </div>
-            <div className="settings-scan-card">
-              <div className="font-semibold text-fg">
+            <div className="flex min-w-0 flex-col items-start gap-2">
+              <div className="text-sm font-semibold text-fg">
                 {t("重复文件组")}: {scanResult.duplicateCount} ({formatBytes(scanResult.reclaimableBytes)})
               </div>
-              <p>{t("相同 SHA-256 哈希文件可用硬链接合并节省空间")}</p>
+              <p className="m-0 text-xs leading-4 text-fg-muted">{t("相同 SHA-256 哈希文件可用硬链接合并节省空间")}</p>
               <Popconfirm
                 title={t("硬链接去重")}
                 description={t("将重复文件内容合并为同一 inode 硬链接，保留所有文件路径不受影响。")}
@@ -294,6 +296,7 @@ export function MaintenanceSettings() {
                 <Button
                   size="small"
                   type="tertiary"
+                  icon={<Link2 size={14} />}
                   disabled={scanResult.duplicateCount === 0 || cleanupMutation.isPending}
                 >
                   {t("硬链接去重")}
@@ -301,27 +304,25 @@ export function MaintenanceSettings() {
               </Popconfirm>
             </div>
           </div>
-        </div>
+        </Card>
       )}
 
       {/* 备份与配置迁移 */}
-      <div className="settings-maintenance-actions">
-        <a
-          href="/api/maintenance/backup"
-          download
-          className="semi-button semi-button-light semi-button-tertiary semi-button-size-default"
+      <div className="flex flex-wrap items-center gap-2">
+        <Button
+          type="tertiary"
+          icon={<HardDriveDownload size={16} />}
+          onClick={() => downloadUrl("/api/maintenance/backup")}
         >
-          <HardDriveDownload size={15} />
-          <span>{t("下载数据库热备份 (.db)")}</span>
-        </a>
-        <a
-          href="/api/maintenance/export-config"
-          download
-          className="semi-button semi-button-light semi-button-tertiary semi-button-size-default"
+          {t("下载数据库热备份 (.db)")}
+        </Button>
+        <Button
+          type="tertiary"
+          icon={<FileJson size={16} />}
+          onClick={() => downloadUrl("/api/maintenance/export-config")}
         >
-          <FileJson size={15} />
-          <span>{t("导出配置与计划 (.json)")}</span>
-        </a>
+          {t("导出配置与计划 (.json)")}
+        </Button>
         <SemiUpload
           action=""
           accept=".json,application/json"
@@ -333,13 +334,13 @@ export function MaintenanceSettings() {
         >
           <Button
             type="tertiary"
-            icon={<Upload size={15} />}
+            icon={<Upload size={16} />}
             loading={importMutation.isPending}
           >
             {t("导入配置包 (.json)")}
           </Button>
         </SemiUpload>
       </div>
-    </section>
+    </SettingsSection>
   );
 }

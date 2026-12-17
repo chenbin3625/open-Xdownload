@@ -64,38 +64,3 @@
   content: "";
 }
 
-/* 回到顶部浮动按钮：固定在视口右下角；移动端让出底部导航。 */
-.tweet-back-to-top.semi-button {
-  position: fixed;
-  right: 24px;
-  bottom: 24px;
-  z-index: var(--z-sticky);
-  width: 44px;
-  height: 44px;
-  padding: 0;
-  border-radius: 999px;
-  box-shadow: var(--semi-shadow-elevated, 0 4px 14px rgba(0, 0, 0, 0.12));
-  transition: transform 0.15s ease, box-shadow 0.15s ease;
-}
-
-.tweet-back-to-top.semi-button:hover {
-  transform: translateY(-2px);
-  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.18);
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .tweet-back-to-top.semi-button {
-    transition: none;
-  }
-
-  .tweet-back-to-top.semi-button:hover {
-    transform: none;
-  }
-}
-
-@media (max-width: 767.98px) {
-  .tweet-back-to-top.semi-button {
-    right: 16px;
-    bottom: calc(96px + env(safe-area-inset-bottom));
-  }
-}

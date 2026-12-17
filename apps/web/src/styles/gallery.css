@@ -21,50 +21,6 @@ body {
   gap: 8px;
 }
 
-.gallery-heading-actions .semi-select {
-  min-width: 112px;
-}
-
-.gallery-scope-switch.semi-radioGroup,
-.gallery-view-switch.semi-radioGroup {
-  display: inline-flex;
-  align-items: center;
-  gap: 2px;
-  padding: 3px;
-  border-radius: var(--semi-border-radius-medium);
-  background: var(--surface-muted);
-}
-
-.gallery-view-switch.semi-radioGroup {
-  gap: 1px;
-}
-
-.gallery-scope-switch .semi-radio-addon-buttonRadio,
-.gallery-view-switch .semi-radio-addon-buttonRadio {
-  transition: background-color 0.15s ease, color 0.15s ease, box-shadow 0.15s ease;
-}
-
-.gallery-view-switch .semi-radio-addon-buttonRadio {
-  display: inline-flex;
-  min-width: 30px;
-  align-items: center;
-  justify-content: center;
-  padding-inline: 8px;
-}
-
-.gallery-scope-switch .semi-radio-addon-buttonRadio-checked,
-.gallery-view-switch .semi-radio-addon-buttonRadio-checked {
-  background: var(--surface);
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.14);
-}
-
-@media (hover: hover) {
-  .gallery-scope-switch .semi-radio-buttonRadioGroup:hover:not(.semi-radio-checked) .semi-radio-addon-buttonRadio,
-  .gallery-view-switch .semi-radio-buttonRadioGroup:hover:not(.semi-radio-checked) .semi-radio-addon-buttonRadio {
-    background: var(--surface-hover);
-  }
-}
-
 /* ---------------- 工作区与用户导航 ---------------- */
 
 .gallery-workspace {
@@ -141,64 +97,6 @@ body {
   gap: 2px;
 }
 
-.gallery-user-nav-item.semi-button {
-  min-width: 0;
-  height: 32px;
-  justify-content: flex-start;
-  overflow: hidden;
-  padding-inline: 10px;
-  border-radius: var(--semi-border-radius-small);
-  color: var(--fg-body);
-  text-align: left;
-  transition: background-color 0.15s ease, color 0.15s ease, box-shadow 0.15s ease;
-}
-
-.gallery-user-nav-item.semi-button .semi-button-content {
-  min-width: 0;
-  overflow: hidden;
-}
-
-.gallery-user-nav-item.semi-button:hover {
-  background: var(--surface-hover);
-  color: var(--fg);
-}
-
-.gallery-user-nav-item-active.semi-button,
-.gallery-user-nav-item-active.semi-button:hover {
-  background: var(--semi-color-primary-light-default);
-  box-shadow: inset 2px 0 0 var(--semi-color-primary);
-  color: var(--semi-color-primary);
-  font-weight: 600;
-}
-
-.gallery-user-nav-more.semi-button {
-  width: 100%;
-  min-height: 30px;
-  justify-content: flex-start;
-  margin-top: 0;
-  padding-inline: 10px;
-  border-radius: var(--semi-border-radius-small);
-  color: var(--fg-muted);
-  font-size: 12px;
-  transition: background-color 0.15s ease, color 0.15s ease;
-}
-
-.gallery-user-nav-more.semi-button:hover {
-  background: var(--surface-hover);
-  color: var(--fg);
-}
-
-.gallery-user-nav-accounts.semi-button {
-  height: auto;
-  min-height: 36px;
-  margin-top: 2px;
-  padding-top: 8px;
-  border-top: 1px solid var(--line);
-  border-radius: var(--semi-border-radius-small);
-  color: var(--semi-color-link, var(--semi-color-primary));
-  white-space: normal;
-}
-
 /* ---------------- 工具栏 ---------------- */
 
 .gallery-toolbar.page-toolbar {
@@ -221,35 +119,6 @@ body {
   display: none;
 }
 
-.gallery-toolbar .toolbar-status .semi-radioGroup {
-  display: inline-flex;
-  align-items: center;
-  gap: 2px;
-  padding: 3px;
-  border-radius: var(--semi-border-radius-medium);
-  background: var(--surface-muted);
-  white-space: nowrap;
-}
-
-.gallery-toolbar .toolbar-status .semi-radio-addon-buttonRadio {
-  padding: 4px 14px;
-  border-radius: var(--semi-border-radius-small);
-  color: var(--fg-body);
-  transition: background-color 0.15s ease, color 0.15s ease, box-shadow 0.15s ease;
-}
-
-.gallery-toolbar .toolbar-status .semi-radio-addon-buttonRadio-checked {
-  background: var(--surface);
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.14);
-  color: var(--semi-color-primary);
-}
-
-@media (hover: hover) {
-  .gallery-toolbar .toolbar-status .semi-radio-buttonRadioGroup:hover:not(.semi-radio-checked) .semi-radio-addon-buttonRadio {
-    background: var(--surface-hover);
-  }
-}
-
 .gallery-toolbar .toolbar-filters {
   gap: 8px;
 }
@@ -260,10 +129,6 @@ body {
 
 .gallery-toolbar .toolbar-options {
   gap: 6px;
-}
-
-.gallery-toolbar .toolbar-options .semi-button {
-  min-width: 32px;
 }
 
 .gallery-users-toolbar .toolbar-filters {
@@ -284,22 +149,6 @@ body {
   gap: 6px;
 }
 
-.gallery-page .active-filter-tags .filter-chip.semi-button {
-  min-height: 26px;
-  padding: 2px 10px;
-  border: 1px solid var(--line);
-  border-radius: 999px;
-  background: var(--surface);
-  color: var(--fg-body);
-  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
-}
-
-.gallery-page .active-filter-tags .filter-chip.semi-button:hover {
-  border-color: var(--semi-color-primary-light-active, var(--line));
-  background: var(--semi-color-primary-light-default);
-  color: var(--semi-color-primary);
-}
-
 .gallery-tag-nav {
   display: flex;
   flex-wrap: wrap;
@@ -313,12 +162,6 @@ body {
   color: var(--fg-muted);
   font-size: 12px;
   font-weight: 600;
-}
-
-.gallery-tag-nav .semi-button {
-  height: 26px;
-  padding-inline: 10px;
-  border-radius: 999px;
 }
 
 /* ---------------- 结果栏与批量操作 ---------------- */
@@ -382,20 +225,6 @@ body {
   line-height: 1;
 }
 
-.gallery-batch-actions .semi-button {
-  border-radius: 999px;
-}
-
-.gallery-batch-actions .semi-button:not(.semi-button-danger):not(.semi-button-borderless) {
-  border: 1px solid var(--line);
-  background: var(--surface);
-}
-
-.gallery-batch-actions .semi-button:not(.semi-button-danger):not(.semi-button-borderless):hover {
-  border-color: var(--line-strong);
-  background: var(--surface-hover);
-}
-
 /* ---------------- 视图容器 ---------------- */
 
 .gallery-grid {
@@ -424,12 +253,6 @@ body {
   display: flex;
   flex: 1;
   height: 100%;
-  flex-direction: column;
-}
-
-.gallery-grid .gallery-card > .semi-card-body {
-  display: flex;
-  flex: 1;
   flex-direction: column;
 }
 
@@ -482,6 +305,7 @@ body {
   .gallery-masonry:not(.gallery-selecting) .gallery-entry:focus-within > .gallery-entry-checkbox {
     opacity: 1;
   }
+
 }
 
 /* 瀑布流 */
@@ -646,11 +470,6 @@ body {
   max-width: calc(100% - 8px);
 }
 
-.gallery-list .gallery-card .semi-card-body {
-  min-width: 0;
-  padding: 10px 14px;
-}
-
 .gallery-list .gallery-card-body {
   display: grid;
   min-height: 84px;
@@ -741,10 +560,6 @@ body {
   transform: none;
 }
 
-.gallery-card .semi-card-body {
-  padding: 12px;
-}
-
 .gallery-card-cover {
   position: relative;
   aspect-ratio: 4 / 3;
@@ -777,29 +592,6 @@ body {
   height: 100%;
   padding: 12px;
   text-align: center;
-}
-
-body .gallery-card-retry.semi-button {
-  height: auto;
-  min-height: 0;
-  padding: 2px 8px;
-  border: 0;
-  border-radius: 999px;
-  background: transparent;
-  font-size: 12px;
-  font-weight: 400;
-  line-height: inherit;
-  white-space: normal;
-  cursor: pointer;
-}
-
-body .gallery-card-retry.semi-button:hover {
-  background: var(--semi-color-primary-light-default);
-}
-
-body .gallery-card-retry.semi-button:focus-visible {
-  outline: 2px solid var(--semi-color-focus-border, var(--semi-color-primary));
-  outline-offset: 1px;
 }
 
 .gallery-card-badge {
@@ -847,15 +639,6 @@ body .gallery-card-retry.semi-button:focus-visible {
 
 .gallery-card-tags {
   margin-top: 2px;
-}
-
-.gallery-card-tags .semi-tag {
-  max-width: 100%;
-}
-
-.gallery-card-tags .semi-tag-content {
-  overflow: hidden;
-  text-overflow: ellipsis;
 }
 
 .gallery-card-meta {
@@ -913,17 +696,6 @@ body .gallery-card-retry.semi-button:focus-visible {
   margin-top: 2px;
 }
 
-.gallery-card-actions .semi-button,
-.gallery-card-actions .gallery-download,
-.gallery-card-actions .gallery-source-link {
-  width: 28px;
-  height: 28px;
-  min-width: 28px;
-  padding: 0;
-  border-radius: var(--semi-border-radius-small);
-  transition: background-color 0.15s ease, color 0.15s ease;
-}
-
 .gallery-card-actions .gallery-download,
 .gallery-card-actions .gallery-source-link {
   display: inline-flex;
@@ -931,78 +703,11 @@ body .gallery-card-retry.semi-button:focus-visible {
   justify-content: center;
 }
 
-.gallery-card-actions .semi-button:hover,
-.gallery-card-actions .gallery-download:hover,
-.gallery-card-actions .gallery-source-link:hover {
-  background: var(--surface-hover);
-}
-
-.gallery-card-actions .semi-button-danger:hover {
-  background: var(--semi-color-danger-light-default);
-}
-
-.gallery-card-actions .semi-button-warning:hover {
-  background: var(--semi-color-warning-light-default);
-}
-
 .gallery-download:focus-visible,
 .gallery-source-link:focus-visible {
   outline: 2px solid var(--semi-color-focus-border, var(--semi-color-primary));
   outline-offset: -2px;
   border-radius: var(--semi-border-radius-small);
-}
-
-.gallery-density-compact .gallery-card .semi-card-body {
-  padding: 10px;
-}
-
-.gallery-density-compact .gallery-card-actions .semi-button,
-.gallery-density-compact .gallery-card-actions .gallery-download,
-.gallery-density-compact .gallery-card-actions .gallery-source-link {
-  width: 24px;
-  height: 24px;
-  min-width: 24px;
-}
-
-/* 账号卡片 */
-.gallery-user-card .semi-card-body {
-  padding: 14px;
-}
-
-body .gallery-user-card-trigger.semi-button {
-  display: flex;
-  width: 100%;
-  height: auto;
-  min-width: 0;
-  min-height: 0;
-  align-items: center;
-  justify-content: flex-start;
-  gap: 0;
-  padding: 0;
-  border: 0;
-  border-radius: var(--semi-border-radius-small);
-  background: transparent;
-  font-weight: 400;
-  line-height: inherit;
-  white-space: normal;
-  text-align: left;
-}
-
-body .gallery-user-card-trigger.semi-button .semi-button-content {
-  display: flex;
-  width: 100%;
-  min-width: 0;
-  align-items: center;
-  gap: 12px;
-}
-
-body .gallery-user-card-trigger.semi-button:hover {
-  background: transparent;
-}
-
-body .gallery-user-card-trigger.semi-button:focus-visible {
-  outline: 2px solid var(--semi-color-focus-border, var(--semi-color-primary));
-  outline-offset: 3px;
 }
 
 .gallery-user-card-avatar {
@@ -1043,10 +748,6 @@ body .gallery-user-card-trigger.semi-button:focus-visible {
   transform: none;
 }
 
-.gallery-skeleton-card .semi-card-body {
-  padding: 12px;
-}
-
 /* ---------------- 空状态与分页 ---------------- */
 
 .gallery-empty-state {
@@ -1073,35 +774,11 @@ body .gallery-user-card-trigger.semi-button:focus-visible {
   color: var(--semi-color-primary);
 }
 
-.gallery-empty-state .semi-empty {
-  padding: 0;
-}
-
-.gallery-empty-state .semi-empty .semi-empty-image {
-  display: none;
-}
-
-.gallery-empty-state .semi-empty .semi-empty-content {
-  margin-top: 12px;
-}
-
-.gallery-empty-state .semi-empty-description {
-  max-width: 46ch;
-  color: var(--fg-muted);
-  font-size: 13px;
-  line-height: 20px;
-}
-
 .gallery-pagination {
   display: flex;
   justify-content: center;
   padding-top: 4px;
   border-top: 1px solid var(--line);
-}
-
-.gallery-pagination .semi-pagination-bar {
-  width: 100%;
-  padding: 10px 0 2px;
 }
 
 /* ---------------- 范围筛选面板 ---------------- */
@@ -1115,12 +792,6 @@ body .gallery-user-card-trigger.semi-button:focus-visible {
   grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
   align-items: center;
   gap: 8px;
-}
-
-.gallery-range-inputs .semi-input-wrapper,
-.gallery-range-inputs .semi-input-number {
-  width: 100%;
-  min-width: 0;
 }
 
 .gallery-range-inputs input {
@@ -1151,59 +822,6 @@ body .gallery-user-card-trigger.semi-button:focus-visible {
 .gallery-preview-frame button:disabled {
   cursor: default;
   opacity: 0.3;
-}
-
-body .gallery-preview-frame .gallery-preview-nav.semi-button {
-  display: inline-flex;
-  width: 40px;
-  height: 40px;
-  align-items: center;
-  justify-content: center;
-  padding: 0;
-  border: 1px solid rgba(255, 255, 255, 0.16);
-  border-radius: 999px;
-  background: rgba(12, 13, 16, 0.62);
-  color: var(--semi-color-white);
-  backdrop-filter: blur(8px);
-  transition: background-color 0.15s ease, opacity 0.15s ease;
-}
-
-body .gallery-preview-frame .gallery-preview-nav.semi-button:hover:not(:disabled) {
-  background: rgba(12, 13, 16, 0.88);
-}
-
-body .gallery-card-open.semi-button:hover,
-body .gallery-video-poster.semi-button:hover {
-  background: transparent;
-}
-
-body .gallery-card-open.semi-button,
-body .gallery-video-poster.semi-button {
-  display: block;
-  width: 100%;
-  height: 100%;
-  padding: 0;
-  border: 0;
-  border-radius: 0;
-  background: transparent;
-}
-
-body .gallery-card-open.semi-button {
-  position: relative;
-  overflow: hidden;
-}
-
-body .gallery-video-poster.semi-button {
-  position: relative;
-  overflow: hidden;
-  background: var(--color-media-bg, var(--semi-color-black));
-}
-
-body .gallery-card-open.semi-button .semi-button-content,
-body .gallery-video-poster.semi-button .semi-button-content {
-  display: block;
-  width: 100%;
-  height: 100%;
 }
 
 .gallery-preview-details {
@@ -1258,28 +876,11 @@ body .gallery-video-poster.semi-button .semi-button-content {
   background: var(--surface);
 }
 
-.gallery-preview-bar .semi-button,
-.gallery-preview-bar .gallery-download,
-.gallery-preview-bar .gallery-source-link {
-  width: 32px;
-  height: 32px;
-  min-width: 32px;
-  padding: 0;
-  border-radius: var(--semi-border-radius-small);
-  transition: background-color 0.15s ease, color 0.15s ease;
-}
-
 .gallery-preview-bar .gallery-download,
 .gallery-preview-bar .gallery-source-link {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-}
-
-.gallery-preview-bar .semi-button:hover,
-.gallery-preview-bar .gallery-download:hover,
-.gallery-preview-bar .gallery-source-link:hover {
-  background: var(--surface-hover);
 }
 
 /* ---------------- 弹窗与标签/合集管理 ---------------- */
@@ -1360,6 +961,7 @@ body .gallery-video-poster.semi-button .semi-button-content {
     flex-wrap: wrap;
     margin-left: auto;
   }
+
 }
 
 @media (max-width: 767.98px) {
@@ -1415,56 +1017,9 @@ body .gallery-video-poster.semi-button .semi-button-content {
     gap: 6px;
   }
 
-  .gallery-user-nav-item.semi-button {
-    flex: 0 0 auto;
-    height: 30px;
-    padding-inline: 12px;
-    border-radius: 999px;
-  }
-
-  .gallery-user-nav-item-active.semi-button,
-  .gallery-user-nav-item-active.semi-button:hover {
-    box-shadow: inset 0 0 0 1px var(--semi-color-primary-light-active, var(--line));
-  }
-
-  .gallery-user-nav-more.semi-button {
-    flex: 0 0 auto;
-    width: auto;
-    min-height: 30px;
-    align-self: flex-start;
-    margin-top: 0;
-    padding-inline: 10px;
-    border-top: 0;
-    border-radius: 999px;
-  }
-
-  .gallery-user-nav-accounts.semi-button {
-    padding-top: 0;
-    border: 1px solid var(--line);
-    border-radius: 999px;
-  }
-
   .gallery-toolbar .toolbar-status {
     flex-basis: 100%;
     overflow: visible;
-  }
-
-  .gallery-toolbar .toolbar-status .semi-radioGroup {
-    display: flex;
-    width: 100%;
-  }
-
-  .gallery-toolbar .toolbar-status .semi-radio {
-    flex: 1;
-    min-width: 0;
-    text-align: center;
-  }
-
-  .gallery-toolbar .toolbar-status .semi-radio-addon-buttonRadio {
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    padding-inline: 6px;
   }
 
   .gallery-result-bar-active {
@@ -1509,6 +1064,7 @@ body .gallery-video-poster.semi-button .semi-button-content {
   .gallery-empty-state {
     padding: 36px 16px;
   }
+
 }
 
 @media (max-width: 639.98px) {
@@ -1545,6 +1101,7 @@ body .gallery-video-poster.semi-button .semi-button-content {
   .gallery-users-count {
     margin-left: auto;
   }
+
 }
 
 @media (max-width: 639.98px) {
@@ -1555,22 +1112,6 @@ body .gallery-video-poster.semi-button .semi-button-content {
 
   .gallery-card-actions {
     column-gap: 0;
-  }
-
-  .gallery-density-compact .gallery-card .semi-card-body {
-    padding: 8px;
-  }
-
-  .gallery-card-actions .semi-button,
-  .gallery-card-actions .gallery-download,
-  .gallery-card-actions .gallery-source-link {
-    width: 24px;
-    height: 24px;
-    min-width: 24px;
-  }
-
-  .gallery-card .semi-card-body {
-    padding: 10px;
   }
 
   .gallery-result-bar {
@@ -1585,22 +1126,16 @@ body .gallery-video-poster.semi-button .semi-button-content {
   .gallery-preview-details {
     padding: 8px 12px;
   }
+
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .gallery-card.gallery-card,
-  .gallery-card-cover::after,
-  .gallery-timeline .gallery-entry::before,
-  .gallery-entry > .gallery-entry-checkbox,
-  .gallery-user-card-avatar,
-  .gallery-preview-nav.semi-button {
-    transition: none;
-  }
 
   .gallery-card.gallery-card:hover,
   .gallery-timeline .gallery-entry:hover::before {
     transform: none;
   }
+
 }
 
 /* ---------------- 大屏（2K / 4K 且未开启 HiDPI） ---------------- */
@@ -1621,24 +1156,9 @@ body .gallery-video-poster.semi-button .semi-button-content {
     padding: 16px 14px 14px;
   }
 
-  .gallery-user-nav-item.semi-button {
-    height: 36px;
-    padding-inline: 12px;
-    font-size: 15px;
-  }
-
-  .gallery-user-nav-more.semi-button {
-    font-size: 13px;
-  }
-
   .gallery-toolbar.page-toolbar {
     gap: 14px;
     padding: 14px 16px;
-  }
-
-  .gallery-toolbar .toolbar-status .semi-radio-addon-buttonRadio {
-    padding: 5px 16px;
-    font-size: 14px;
   }
 
   .gallery-grid {
@@ -1653,10 +1173,6 @@ body .gallery-video-poster.semi-button .semi-button-content {
   .gallery-grid.gallery-density-compact {
     grid-template-columns: repeat(auto-fill, minmax(min(100%, 208px), 1fr));
     gap: 16px;
-  }
-
-  .gallery-card .semi-card-body {
-    padding: 14px;
   }
 
   .gallery-card-title {
@@ -1675,14 +1191,6 @@ body .gallery-video-poster.semi-button .semi-button-content {
     line-height: 18px;
   }
 
-  .gallery-card-actions .semi-button,
-  .gallery-card-actions .gallery-download,
-  .gallery-card-actions .gallery-source-link {
-    width: 32px;
-    height: 32px;
-    min-width: 32px;
-  }
-
   .gallery-tag-nav-label {
     font-size: 13px;
   }
@@ -1691,17 +1199,9 @@ body .gallery-video-poster.semi-button .semi-button-content {
     padding: 56px 24px;
   }
 
-  .gallery-empty-state .semi-empty-description {
-    font-size: 14px;
-  }
-
   .gallery-list .gallery-card.gallery-card {
     grid-template-columns: 136px minmax(0, 1fr);
     contain-intrinsic-block-size: auto 108px;
-  }
-
-  .gallery-list .gallery-card .semi-card-body {
-    padding: 12px 16px;
   }
 
   .gallery-list .gallery-card-body {
@@ -1713,9 +1213,6 @@ body .gallery-video-poster.semi-button .semi-button-content {
     min-height: 96px;
   }
 
-  .gallery-skeleton-card .semi-card-body {
-    padding: 14px;
-  }
 }
 
 @media (min-width: 3200px) and (max-resolution: 1.1dppx) {
@@ -1734,24 +1231,9 @@ body .gallery-video-poster.semi-button .semi-button-content {
     padding: 18px 16px 16px;
   }
 
-  .gallery-user-nav-item.semi-button {
-    height: 42px;
-    padding-inline: 16px;
-    font-size: 17px;
-  }
-
-  .gallery-user-nav-more.semi-button {
-    font-size: 15px;
-  }
-
   .gallery-toolbar.page-toolbar {
     gap: 16px;
     padding: 16px 18px;
-  }
-
-  .gallery-toolbar .toolbar-status .semi-radio-addon-buttonRadio {
-    padding: 6px 18px;
-    font-size: 16px;
   }
 
   .gallery-grid {
@@ -1766,10 +1248,6 @@ body .gallery-video-poster.semi-button .semi-button-content {
   .gallery-grid.gallery-density-compact {
     grid-template-columns: repeat(auto-fill, minmax(min(100%, 260px), 1fr));
     gap: 20px;
-  }
-
-  .gallery-card .semi-card-body {
-    padding: 16px;
   }
 
   .gallery-card-title {
@@ -1788,14 +1266,6 @@ body .gallery-video-poster.semi-button .semi-button-content {
     line-height: 20px;
   }
 
-  .gallery-card-actions .semi-button,
-  .gallery-card-actions .gallery-download,
-  .gallery-card-actions .gallery-source-link {
-    width: 36px;
-    height: 36px;
-    min-width: 36px;
-  }
-
   .gallery-tag-nav-label {
     font-size: 15px;
   }
@@ -1804,17 +1274,9 @@ body .gallery-video-poster.semi-button .semi-button-content {
     padding: 72px 24px;
   }
 
-  .gallery-empty-state .semi-empty-description {
-    font-size: 16px;
-  }
-
   .gallery-list .gallery-card.gallery-card {
     grid-template-columns: 160px minmax(0, 1fr);
     contain-intrinsic-block-size: auto 128px;
-  }
-
-  .gallery-list .gallery-card .semi-card-body {
-    padding: 14px 18px;
   }
 
   .gallery-list .gallery-card-body {
@@ -1826,7 +1288,5 @@ body .gallery-video-poster.semi-button .semi-button-content {
     min-height: 112px;
   }
 
-  .gallery-skeleton-card .semi-card-body {
-    padding: 16px;
-  }
 }
+

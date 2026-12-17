@@ -38,7 +38,6 @@ it("preserves edits made during a save and uses the returned policy version on t
   vi.mocked(saveStorage).mockImplementationOnce(() => new Promise(resolve => { resolveSave = resolve; }));
   vi.mocked(saveStorage).mockImplementationOnce(async submitted => ({ ...submitted, version: 3 }));
   const user = userEvent.setup(); renderStorage();
-  await user.click(await screen.findByRole("button", { name: "展开默认规则" }));
   await user.click(await screen.findByRole("combobox", { name: "分类存储策略" }));
   await user.click(screen.getByRole("option", { name: "按用户 / 年 / 月" }));
   await user.click(screen.getByRole("button", { name: "保存存储设置" }));
@@ -60,7 +59,7 @@ it("preserves edits made during a save and uses the returned policy version on t
 
 it("uses readable policies without exposing template variables and exposes preview failures", async () => {
   const user = userEvent.setup(); renderStorage();
-  await screen.findByRole("button", { name: "展开默认规则" });
+  await screen.findByRole("combobox", { name: "分类存储策略" });
   expect(screen.queryByRole("textbox", { name: "目录模板" })).toBeNull();
   expect(screen.queryByRole("textbox", { name: "命名模板" })).toBeNull();
   expect(screen.queryByText(/\{author_id\}/)).toBeNull();
@@ -105,7 +104,6 @@ it("can turn off separation from an existing media-kind directory template", asy
   vi.mocked(getStorage).mockResolvedValue({ ...structuredClone(document), default: { ...document.default, directoryTemplate: "{kind}/{username}" } });
   vi.mocked(saveStorage).mockImplementation(async submitted => submitted);
   const user = userEvent.setup(); renderStorage();
-  await user.click(await screen.findByRole("button", { name: "展开默认规则" }));
   const separate = await screen.findByRole("switch", { name: "按媒体类型分文件夹" });
   expect(separate.getAttribute("aria-checked")).toBe("true");
   await user.click(separate);
@@ -119,7 +117,6 @@ it("does not show a stale preview after a rule changes", async () => {
   vi.mocked(api).mockImplementationOnce(() => new Promise(resolve => { resolvePreview = resolve; }));
   const user = userEvent.setup(); renderStorage();
   await user.click(await screen.findByRole("button", { name: "图片原文件 预览实际路径" }));
-  await user.click(screen.getByRole("button", { name: "展开默认规则" }));
   await user.click(screen.getByRole("switch", { name: "按媒体类型分文件夹" }));
   await act(async () => resolvePreview({ location: "/stale/image.jpg" }));
   expect(screen.queryByText("/stale/image.jpg")).toBeNull();
@@ -134,7 +131,6 @@ it("shows inherited default folder separation in an existing category override",
 it("supports text alone and tweet ID alone without allowing an empty filename", async () => {
   vi.mocked(saveStorage).mockImplementation(async submitted => ({ ...submitted, version: submitted.version + 1 }));
   const user = userEvent.setup(); renderStorage();
-  await user.click(await screen.findByRole("button", { name: "展开默认规则" }));
   await user.click(await screen.findByRole("combobox", { name: "命名策略" }));
   await user.click(screen.getByRole("option", { name: "自定义组合" }));
   await user.click(screen.getByRole("combobox", { name: "添加命名字段" }));
@@ -152,10 +148,9 @@ it("supports text alone and tweet ID alone without allowing an empty filename", 
   expect(vi.mocked(saveStorage).mock.calls[1][0].default.filenameTemplate).toBe("{tweet_id}.{ext}");
 });
 
-it("summarizes inherited rules and keeps custom rules editable", async () => {
+it("shows default rules expanded and keeps custom rules editable", async () => {
   renderStorage();
-  await screen.findByRole("button", { name: "展开默认规则" });
-  expect(screen.queryByRole("combobox", { name: "分类存储策略" })).toBeNull();
+  expect(await screen.findByRole("combobox", { name: "分类存储策略" })).toBeTruthy();
   expect(globalThis.document.querySelector("details")).toBeNull();
   expect(screen.getByRole("button", { name: "迁移历史资源" })).toBeTruthy();
   const inherited = screen.getByRole("group", { name: "图片原文件" });
@@ -165,14 +160,11 @@ it("summarizes inherited rules and keeps custom rules editable", async () => {
   expect(screen.getByRole("combobox", { name: "视频及 GIF 原文件 存储目标" }).textContent).toContain("NAS");
 });
 
-it("折叠默认规则时仍保留草稿，并在离开前触发保护", async () => {
+it("默认规则默认展开，编辑草稿并在离开前触发保护", async () => {
   const user = userEvent.setup(); renderStorage();
-  await screen.findByRole("button", { name: "展开默认规则" });
-  expect(screen.queryByRole("combobox", { name: "分类存储策略" })).toBeNull();
-  await user.click(screen.getByRole("button", { name: "展开默认规则" }));
-  await user.click(screen.getByRole("switch", { name: "按媒体类型分文件夹" }));
-  await user.click(screen.getByRole("button", { name: "收起默认规则" }));
-  await user.click(screen.getByRole("button", { name: "展开默认规则" }));
+  const separate = await screen.findByRole("switch", { name: "按媒体类型分文件夹" });
+  expect(separate.getAttribute("aria-checked")).toBe("false");
+  await user.click(separate);
   expect(screen.getByRole("switch", { name: "按媒体类型分文件夹" }).getAttribute("aria-checked")).toBe("true");
   await waitFor(() => expect(window.dispatchEvent(new Event("settings:before-navigate", { cancelable: true }))).toBe(false));
   expect(window.dispatchEvent(new Event("beforeunload", { cancelable: true }))).toBe(false);
@@ -211,7 +203,7 @@ it("disables migration Popconfirm when disabled or dirty", async () => {
 it("does not mark StorageManagement dirty when switching FilenameStrategy to custom without changing template", async () => {
   const user = userEvent.setup();
   renderStorage();
-  await user.click(await screen.findByRole("button", { name: "展开默认规则" }));
+  await screen.findByRole("combobox", { name: "分类存储策略" });
   expect(screen.queryByText("尚未保存")).toBeNull();
   expect(screen.getByRole("button", { name: "保存存储设置" }).hasAttribute("disabled")).toBe(true);
 
@@ -235,7 +227,7 @@ it("fetches sample preview tweets lazily only when clicking preview", async () =
   vi.mocked(api).mockResolvedValue({ location: "/downloads/example.jpg" } as never);
   const user = userEvent.setup();
   renderStorage();
-  await screen.findByRole("button", { name: "展开默认规则" });
+  await screen.findByRole("combobox", { name: "分类存储策略" });
   expect(getTweets).not.toHaveBeenCalled();
 
   await user.click(screen.getByRole("button", { name: "图片原文件 预览实际路径" }));

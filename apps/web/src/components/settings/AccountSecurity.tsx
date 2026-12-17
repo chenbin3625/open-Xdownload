@@ -1,5 +1,6 @@
 import { t, useTranslation } from "../../lib/i18n";
 import { KeyRound, LogOut } from "lucide-react";
+import { Tag } from "../semi/data";
 import React, { useContext, useId, useState } from "react";
 import { changeAccountPassword, logoutAccount } from "../../lib/api";
 import { invalidateSession } from "../../lib/session";
@@ -49,10 +50,10 @@ export function AccountSecurity({ compact = false }: { compact?: boolean }) {
   }
 
   return (
-    <section className={`semi-settings-section${compact ? " settings-account-shortcut" : ""}`}>
-      <h2 className="settings-section-title"><KeyRound size={16} />{t("账号安全")}</h2>
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <p className="settings-account-name">{username}</p>
+    <section className="min-w-0">
+      <h2 className="m-0 flex items-center gap-2 text-base font-semibold leading-6 text-fg"><KeyRound size={16} className="shrink-0" aria-hidden="true" />{t("账号安全")}</h2>
+      <div className="mt-3 flex flex-wrap items-center justify-between gap-3">
+        <Tag size="sm">{username}</Tag>
         <div className="flex flex-wrap gap-2">
           <Button type="tertiary" icon={<KeyRound className="size-4" />} disabled={logoutPending} onClick={() => { setError(""); setOpen(true); }}>{t("修改密码")}</Button>
           <Button type="tertiary" icon={<LogOut className="size-4" />} loading={logoutPending} disabled={logoutPending || pending} aria-busy={logoutPending} onClick={async () => {
@@ -68,10 +69,10 @@ export function AccountSecurity({ compact = false }: { compact?: boolean }) {
           }}>{t("退出登录")}</Button>
         </div>
       </div>
-      {logoutError && <p role="alert" className="settings-form-error">{logoutError}</p>}
+      {logoutError && <p role="alert" className="mt-3 text-xs text-danger">{logoutError}</p>}
       <Modal open={open} onClose={close} title={t("修改密码")} description={t("修改成功后需重新登录。")} footer={<>
         <Button type="tertiary" onClick={close} disabled={pending}>{t("取消")}</Button>
-        <Button htmlType="submit" form={formId} theme="solid" icon={<KeyRound className="size-4" />} loading={pending} disabled={pending} aria-busy={pending}>{t("修改密码")}</Button>
+        <Button htmlType="submit" form={formId} theme="solid" loading={pending} disabled={pending} aria-busy={pending}>{t("修改密码")}</Button>
       </>}>
         <form id={formId} onSubmit={submit} className="grid gap-4 sm:grid-cols-2">
           <input type="text" autoComplete="username" value={username} readOnly hidden />
@@ -84,7 +85,7 @@ export function AccountSecurity({ compact = false }: { compact?: boolean }) {
           <Field label={t("确认新密码")}>
             <Input type="password" autoComplete="new-password" value={confirmation} onChange={(e) => setConfirmation(e.target.value)} minLength={8} required disabled={pending} />
           </Field>
-          {error && <p role="alert" className="settings-form-error sm:col-span-2">{error}</p>}
+          {error && <p role="alert" className="text-xs text-danger sm:col-span-2">{error}</p>}
         </form>
       </Modal>
     </section>

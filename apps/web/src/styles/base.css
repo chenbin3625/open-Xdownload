@@ -234,21 +234,3 @@ body {
 .active-filter-tags .filter-chip svg {
   flex-shrink: 0;
 }
-
-/* ---------------- 行内提示（Semi Banner 的 in-container 形态） ----------------
-   Semi 默认把 Banner 标题渲染成 h5（18/24），在卡片和抽屉里比正文大一级；
-   这里压到与正文一致，并让底色块与卡片使用同一个圆角。 */
-.semi-banner.semi-banner-in-container {
-  border-radius: var(--semi-border-radius-medium);
-}
-
-.semi-banner .semi-banner-title.semi-typography {
-  font-size: 14px;
-  font-weight: 600;
-  line-height: 20px;
-}
-
-.semi-banner .semi-banner-description.semi-typography {
-  font-size: 14px;
-  line-height: 20px;
-}

@@ -2,6 +2,7 @@ import { t, useTranslation } from "../../lib/i18n";
 import {
   AlertCircle,
   CheckCircle2,
+  Gauge,
   LockKeyhole,
   Pencil,
   RefreshCw,
@@ -39,6 +40,7 @@ import { Modal, Popconfirm, Tooltip } from "../semi/overlays";
 import { Tag } from "../semi/data";
 import { Table, type TableColumn } from "../semi/table";
 import { toast } from "../semi/toast";
+import { SettingsSection, SettingsStat } from "./SettingsSection";
 import { cn } from "../../lib/cn";
 import { proxyDisplayName } from "./ProxySettings";
 
@@ -102,11 +104,11 @@ const LockCountdown = React.memo(function LockCountdown({ locks }: { locks: XAcc
     return <span className="text-fg-subtle">—</span>;
   }
   return (
-    <div className="x-account-locks">
+    <div className="flex flex-wrap gap-1">
       {currentLocks.map((lock) => (
         <span
           key={lock.queue}
-          className="x-account-lock"
+          className="inline-flex items-center gap-1"
           title={
             lock.reason
               ? `${formatDateTime(lock.until)} · ${lock.reason}`
@@ -437,21 +439,21 @@ export function XAccountsSettings() {
   }, [checkAllPending, deletingIds, remove.mutate]);
   const accountRowKey = useCallback((account: XAccountView) => account.id, []);
   const renderExpandedAccount = useCallback((account: XAccountView) => (
-    <div className="x-account-requests">
-      <h3 className="settings-subsection-title">{t("今日请求明细")}</h3>
+    <div className="flex flex-col gap-2">
+      <h3 className="m-0 text-sm font-semibold text-fg">{t("今日请求明细")}</h3>
       {account.requestsByQueue.length > 0 ? (
-        <ul className="x-account-request-list">
+        <ul className="m-0 flex list-none flex-col gap-1 p-0">
           {account.requestsByQueue.map((item) => (
-            <li key={item.queue}>
+            <li key={item.queue} className="flex flex-wrap items-center gap-x-3 gap-y-0.5">
               <span className="font-mono text-xs">{queueLabel(item.queue)}</span>
-              <span className="tabular-nums">{t("{{value0}} 次尝试 · {{value1}} 次成功 · {{value2}} 次 429", {
+              <span className="text-xs tabular-nums">{t("{{value0}} 次尝试 · {{value1}} 次成功 · {{value2}} 次 429", {
                 value0: item.attempts, value1: item.requests, value2: item.http429,
               })}</span>
             </li>
           ))}
         </ul>
       ) : (
-        <p className="text-xs text-fg-muted">{t("今天还没有请求")}</p>
+        <p className="m-0 text-xs text-fg-muted">{t("今天还没有请求")}</p>
       )}
     </div>
   ), [t]);
@@ -521,13 +523,13 @@ export function XAccountsSettings() {
       title: t("账号"),
       width: 170,
       render: (account) => (
-        <div className="x-account-identity">
+        <div className="flex min-w-0 flex-col gap-0.5">
           {account.screenName ? (
-            <span className="x-account-name">@{account.screenName}</span>
+            <span className="truncate text-sm font-semibold text-fg">@{account.screenName}</span>
           ) : (
-            <code className="x-account-token">{account.authToken}</code>
+            <code className="truncate font-mono text-xs text-fg">{account.authToken}</code>
           )}
-          <span className="x-account-id">#{account.id}</span>
+          <span className="text-xs text-fg-subtle">#{account.id}</span>
         </div>
       ),
     },
@@ -591,11 +593,11 @@ export function XAccountsSettings() {
       title: t("状态"),
       width: 120,
       render: (account) => (
-        <div className="x-account-status">
+        <div className="flex flex-col items-start gap-1">
           <Tag tone={account.active ? "success" : "danger"} size="sm">
             {account.active ? t("启用") : t("停用")}
           </Tag>
-          {account.errorMsg && <p className="x-account-error">{account.errorMsg}</p>}
+          {account.errorMsg && <p className="m-0 break-all text-xs text-danger">{account.errorMsg}</p>}
         </div>
       ),
     },
@@ -657,7 +659,7 @@ export function XAccountsSettings() {
         const rowDeleting = deletingIds.has(account.id);
         const busy = rowUpdating || rowDeleting || checkAllPending;
         return (
-          <div className="x-account-actions">
+          <div className="flex flex-wrap items-center gap-1">
             <Tooltip content={t("检测")}>
               <Button
                 theme="borderless"
@@ -764,13 +766,12 @@ export function XAccountsSettings() {
     updatingIds,
   ]);
 
-  const heading = (
-    <div className="settings-section-heading x-accounts-heading">
-      <div className="x-accounts-title">
-        <h2 className="settings-section-title">
-          <Users size={16} />
-          {t("X 账号池")}
-        </h2>
+  return (
+    <SettingsSection
+      id="settings-x-accounts"
+      icon={<Users size={16} className="shrink-0" aria-hidden="true" />}
+      title={t("X 账号池")}
+      titleExtra={
         <Tooltip content={t("当前后端生效的爬虫实现，由 OPEN_XDOWNLOAD_SCRAPER 决定")}>
           <span tabIndex={0}>
             <Tag tone={scraping === "xscrape" ? "brand" : "neutral"} size="sm">
@@ -778,50 +779,45 @@ export function XAccountsSettings() {
             </Tag>
           </span>
         </Tooltip>
-      </div>
-      <div className="flex flex-wrap items-center gap-2">
-        {dailyLimits && (
-          <Button type="tertiary" onClick={() => setGlobalLimitsEdit({
-            original: dailyLimits,
-            draft: { userTweets: String(dailyLimits.userTweets), http429: String(dailyLimits.http429) },
-          })}>
-            {t("默认每日预算")}
+      }
+      description={t("账号只通过导入 Cookie 添加，用于在多个账号间轮换以降低限流概率。")}
+      actions={
+        <div className="flex flex-wrap items-center gap-2">
+          {dailyLimits && (
+            <Button type="tertiary" icon={<Gauge size={16} />} onClick={() => setGlobalLimitsEdit({
+              original: dailyLimits,
+              draft: { userTweets: String(dailyLimits.userTweets), http429: String(dailyLimits.http429) },
+            })}>
+              {t("默认每日预算")}
+            </Button>
+          )}
+          <Button
+            type="tertiary"
+            icon={<RefreshCw className={cn("size-4", checkAll.isPending && "animate-spin")} />}
+            loading={checkAll.isPending}
+            disabled={checkAll.isPending || anyRowBusy || accounts.length === 0}
+            onClick={() => {
+              if (!checkAll.isPending && !anyRowBusy) checkAll.mutate();
+            }}
+          >
+            {t("全部检测")}
           </Button>
-        )}
-        <Button
-          type="tertiary"
-          icon={<RefreshCw className={cn("size-4", checkAll.isPending && "animate-spin")} />}
-          loading={checkAll.isPending}
-          disabled={checkAll.isPending || anyRowBusy || accounts.length === 0}
-          onClick={() => {
-            if (!checkAll.isPending && !anyRowBusy) checkAll.mutate();
-          }}
-        >
-          {t("全部检测")}
-        </Button>
-        <Button
-          theme="solid"
-          icon={<Upload className="size-4" />}
-          onClick={openImport}
-        >
-          {t("导入账号")}
-        </Button>
+          <Button
+            theme="solid"
+            icon={<Upload className="size-4" />}
+            onClick={openImport}
+          >
+            {t("导入账号")}
+          </Button>
+        </div>
+      }
+    >
+      <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+        <SettingsStat label={t("全部账号")} value={accounts.length} />
+        <SettingsStat label={t("已启用")} value={accounts.filter(account => account.active).length} />
+        <SettingsStat label={t("受限账号")} value={<LockedAccountsCount accounts={accounts} />} />
+        <SettingsStat label={t("异常账号")} value={accounts.filter(account => account.errorMsg).length} />
       </div>
-    </div>
-  );
-
-  return (
-    <section id="settings-x-accounts" className="semi-settings-section settings-accounts">
-      {heading}
-      <p className="settings-section-description">
-        {t("账号只通过导入 Cookie 添加，用于在多个账号间轮换以降低限流概率。")}
-      </p>
-      <dl className="account-overview">
-        <div><dt>{t("全部账号")}</dt><dd>{accounts.length}</dd></div>
-        <div><dt>{t("已启用")}</dt><dd>{accounts.filter(account => account.active).length}</dd></div>
-        <div><dt>{t("受限账号")}</dt><dd><LockedAccountsCount accounts={accounts} /></dd></div>
-        <div><dt>{t("异常账号")}</dt><dd>{accounts.filter(account => account.errorMsg).length}</dd></div>
-      </dl>
 
       {query.isError ? (
         <Alert
@@ -837,13 +833,13 @@ export function XAccountsSettings() {
           rowKey={accountRowKey}
           loading={query.isLoading}
           minWidth={1196}
-          className="x-accounts-table data-table"
+          className="rounded-card border border-line bg-surface"
           emptyText={
             <Empty
               description={
-                <div className="x-accounts-empty">
-                  <p>{t("还没有 X 账号。导入第一个账号后即可开始下载。")}</p>
-                  <Button icon={<Upload className="size-4" />} onClick={openImport}>
+                <div className="flex flex-col items-center gap-2">
+                  <p className="m-0">{t("还没有 X 账号。导入第一个账号后即可开始下载。")}</p>
+                  <Button theme="solid" icon={<Upload className="size-4" />} onClick={openImport}>
                     {t("导入第一个账号")}
                   </Button>
                 </div>
@@ -859,26 +855,35 @@ export function XAccountsSettings() {
         onClose={() => { if (!updateDailyLimits.isPending) setGlobalLimitsEdit(null); }}
         title={t("默认每日预算")}
         footer={
-          <Button
-            theme="solid"
-            loading={updateDailyLimits.isPending}
-            disabled={!globalLimitsEdit || !validDailyLimit(globalLimitsEdit.draft.userTweets, false) || !validDailyLimit(globalLimitsEdit.draft.http429, false)}
-            onClick={() => {
-              if (!globalLimitsEdit) return;
-              const { draft, original } = globalLimitsEdit;
-              const patch: Partial<XAccountDailyLimits> = {};
-              if (Number(draft.userTweets) !== original.userTweets) patch.userTweets = Number(draft.userTweets);
-              if (Number(draft.http429) !== original.http429) patch.http429 = Number(draft.http429);
-              if (Object.keys(patch).length > 0) updateDailyLimits.mutate(patch);
-              else setGlobalLimitsEdit(null);
-            }}
-          >
-            {t("保存")}
-          </Button>
+          <>
+            <Button
+              type="tertiary"
+              disabled={updateDailyLimits.isPending}
+              onClick={() => setGlobalLimitsEdit(null)}
+            >
+              {t("取消")}
+            </Button>
+            <Button
+              theme="solid"
+              loading={updateDailyLimits.isPending}
+              disabled={!globalLimitsEdit || !validDailyLimit(globalLimitsEdit.draft.userTweets, false) || !validDailyLimit(globalLimitsEdit.draft.http429, false)}
+              onClick={() => {
+                if (!globalLimitsEdit) return;
+                const { draft, original } = globalLimitsEdit;
+                const patch: Partial<XAccountDailyLimits> = {};
+                if (Number(draft.userTweets) !== original.userTweets) patch.userTweets = Number(draft.userTweets);
+                if (Number(draft.http429) !== original.http429) patch.http429 = Number(draft.http429);
+                if (Object.keys(patch).length > 0) updateDailyLimits.mutate(patch);
+                else setGlobalLimitsEdit(null);
+              }}
+            >
+              {t("保存")}
+            </Button>
+          </>
         }
       >
         {globalLimitsEdit && (
-          <div className="settings-modal-body">
+          <div className="flex flex-col gap-4">
             <DailyLimitFields
               value={globalLimitsEdit.draft}
               disabled={updateDailyLimits.isPending}
@@ -903,7 +908,6 @@ export function XAccountsSettings() {
             </Button>
             <Button
               theme="solid"
-              icon={<Upload className="size-4" />}
               loading={importMutation.isPending}
               disabled={!importText.trim() || importMutation.isPending}
               onClick={submitImport}
@@ -913,15 +917,15 @@ export function XAccountsSettings() {
           </>
         }
       >
-        <div className="x-account-import settings-modal-body">
+        <div className="flex flex-col gap-4">
           <p className="text-sm text-fg-body">
             {t("需要登录 x.com 后从浏览器复制 Cookie。支持以下 4 种格式：")}
           </p>
-          <ul className="x-account-import-formats">
+          <ul className="m-0 flex list-none flex-col gap-1 rounded-card border border-line bg-surface-muted p-3 text-xs sm:grid sm:grid-cols-2">
             {importFormats.map((format) => (
-              <li key={format.label}>
+              <li key={format.label} className="flex min-w-0 flex-col gap-0.5">
                 <span>{format.label}</span>
-                <code>{format.example}</code>
+                <code className="break-all text-fg-muted">{format.example}</code>
               </li>
             ))}
           </ul>
@@ -939,7 +943,7 @@ export function XAccountsSettings() {
             />
           </Field>
           {importResult && (
-            <div className="x-account-import-result" role="status">
+            <div className="flex flex-col gap-2" role="status">
               <Alert
                 type={importResult.created.length > 0 ? "success" : "warning"}
                 message={t("已导入 {{value0}} 个账号", { value0: importResult.created.length })}
@@ -950,13 +954,13 @@ export function XAccountsSettings() {
                 }
               />
               {importResult.issues.length > 0 && (
-                <div className="x-account-import-issues">
-                  <p className="text-xs font-semibold text-fg-body">
+                <div className="flex flex-col gap-1">
+                  <p className="m-0 text-xs font-semibold text-fg-body">
                     {t("以下 {{value0}} 个条目未导入：", { value0: importResult.issues.length })}
                   </p>
-                  <ul>
+                  <ul className="m-0 mt-1.5 flex list-none flex-col gap-1 p-0">
                     {importResult.issues.map((issue) => (
-                      <li key={`${issue.index}-${issue.reason}`}>
+                      <li key={`${issue.index}-${issue.reason}`} className="flex flex-wrap gap-1.5 break-all">
                         <span className="font-semibold">
                           {t("第 {{value0}} 条", { value0: issue.index + 1 })}
                         </span>
@@ -997,7 +1001,7 @@ export function XAccountsSettings() {
           </>
         }
       >
-        <div className="settings-modal-body">
+        <div className="flex flex-col gap-4">
           <Field label={t("User-Agent（留空使用全局默认）")}>
             <Input
               value={editUserAgent}
@@ -1043,6 +1047,6 @@ export function XAccountsSettings() {
           )}
         </div>
       </Modal>
-    </section>
+    </SettingsSection>
   );
 }

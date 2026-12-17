@@ -60,19 +60,19 @@ export function FilenameStrategy({ value, onChange, disabled, labelPrefix }: {
     onChange(nextValue);
   }
 
-  return <div className="storage-filename-strategy">
-    <Select disabled={disabled} ariaLabel={aria(t("命名策略"))} value={custom ? "custom" : value} options={options} onChange={next => {
+  return <div className="flex min-w-0 flex-col gap-1.5">
+    <Select className="w-full" disabled={disabled} ariaLabel={aria(t("命名策略"))} value={custom ? "custom" : value} options={options} onChange={next => {
       const nextValue = next === "custom" ? composable ? value : "{text}.{ext}" : next;
       setEditing(next === "custom");
       if (nextValue === value) return;
       internalValueRef.current = nextValue;
       onChange(nextValue);
     }} />
-    {custom && <div className="storage-filename-parts">
+    {custom && <div className="flex min-w-0 flex-wrap items-center gap-2">
       {parts.map((part, index) => {
         const label = fields.find(item => item.value === part)!.label;
-        return <div className="storage-filename-part" key={`${part}-${index}`}>
-          <span>{label}</span>
+        return <div className="flex max-w-full min-w-0 items-center gap-0.5 rounded border border-line bg-surface-muted px-1.5 py-1" key={`${part}-${index}`}>
+          <span className="min-w-0 flex-1 break-all text-xs">{label}</span>
           {([-1, 1] as const).map(direction => {
             const action = t(direction < 0 ? "上移" : "下移");
             return <Tooltip content={action} key={direction}><Button size="small" type="tertiary" theme="borderless" icon={direction < 0 ? <ArrowUp size={14} /> : <ArrowDown size={14} />} aria-label={aria(`${label} ${action}`)} disabled={disabled || index + direction < 0 || index + direction >= parts.length} onClick={() => {
@@ -84,7 +84,7 @@ export function FilenameStrategy({ value, onChange, disabled, labelPrefix }: {
           <Tooltip content={t("移除")}><Button size="small" type="tertiary" theme="borderless" icon={<X size={14} />} aria-label={aria(`${label} ${t("移除")}`)} disabled={disabled || parts.length === 1} onClick={() => changeParts(parts.filter((_, position) => position !== index))} /></Tooltip>
         </div>;
       })}
-      {fields.some(field => !parts.includes(field.value)) && <Select motion={false} disabled={disabled} ariaLabel={aria(t("添加命名字段"))} placeholder={t("添加命名字段")} value="" options={fields.filter(field => !parts.includes(field.value))} onChange={part => changeParts([...parts, part])} />}
+      {fields.some(field => !parts.includes(field.value)) && <Select className="w-full" motion={false} disabled={disabled} ariaLabel={aria(t("添加命名字段"))} placeholder={t("添加命名字段")} value="" options={fields.filter(field => !parts.includes(field.value))} onChange={part => changeParts([...parts, part])} />}
     </div>}
   </div>;
 }
