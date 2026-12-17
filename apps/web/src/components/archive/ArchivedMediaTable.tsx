@@ -32,7 +32,7 @@ export function ArchivedMediaTable({ author = "", search: initialSearch = "", tw
   const query = useQuery({
     queryKey: ["archived-media", page, status, search, author, tweetId, jobId],
     queryFn: ({ signal }) => getArchivedMediaPage({ page, pageSize: 50, status, search, author, tweetId, jobId }, signal),
-    refetchInterval: 5000,
+    refetchInterval: query => query.state.data?.hasActiveDownloads ? 5000 : 60000,
   });
   const download = useMutation({
     mutationFn: (items: Array<{ tweetId: string; mediaId: string }>) => downloadArchivedMedia(items),
@@ -44,6 +44,7 @@ export function ArchivedMediaTable({ author = "", search: initialSearch = "", tw
     onError: notifyError(t("媒体下载失败")),
   });
   const items = query.data?.items ?? [];
+  const canDownload = (item: ArchivedMediaEntry) => item.status === "missing" && Boolean(item.sourceUrl.trim());
   const keyOf = (item: Pick<ArchivedMediaEntry, "tweetId" | "mediaId">) => item.tweetId + "\\x00" + item.mediaId;
   const setFilterStatus = (next: "" | "missing" | "downloaded") => {
     setPage(1);
@@ -59,7 +60,7 @@ export function ArchivedMediaTable({ author = "", search: initialSearch = "", tw
       return next;
     });
   };
-  const selectedItems = items.filter(item => selected.has(keyOf(item)) && item.status === "missing").map(item => ({ tweetId: item.tweetId, mediaId: item.mediaId }));
+  const selectedItems = items.filter(item => selected.has(keyOf(item)) && canDownload(item)).map(item => ({ tweetId: item.tweetId, mediaId: item.mediaId }));
   return (
     <section className="space-y-3" aria-label={t("媒体完整性")}>
       <div className="page-toolbar gallery-toolbar">
@@ -75,7 +76,7 @@ export function ArchivedMediaTable({ author = "", search: initialSearch = "", tw
       {query.isError && <Alert type="error" message={getErrorMessage(query.error)} />}
       <div className="overflow-x-auto rounded-card border border-line bg-surface">
         <table className="w-full text-sm"><thead><tr className="border-b border-line text-left text-xs text-fg-muted"><th className="w-10 p-3" /><th className="p-3">{t("推文")}</th><th className="p-3">{t("作者")}</th><th className="p-3">{t("类型")}</th><th className="p-3">{t("状态")}</th><th className="p-3">{t("媒体地址")}</th></tr></thead><tbody>
-          {items.map(item => { const key = keyOf(item); return <tr key={key} className="border-b border-line last:border-0"><td className="p-3"><Checkbox checked={selected.has(key)} disabled={item.status === "downloaded"} onChange={() => toggle(item)} aria-label={t("选择媒体 {{value0}}", { value0: item.mediaId })} /></td><td className="p-3"><a className="text-brand-600 hover:underline" href={"/tweets?id=" + encodeURIComponent(item.tweetId)}>{item.tweetId}</a></td><td className="p-3">@{item.screenName || "—"}</td><td className="p-3">{item.type}</td><td className="p-3"><Tag tone={item.status === "downloaded" ? "success" : "warning"}>{item.status === "downloaded" ? t("已下载") : t("未下载")}</Tag></td><td className="max-w-xs truncate p-3 text-xs text-fg-muted" title={item.sourceUrl}>{item.sourceUrl || "—"}</td></tr>; })}
+          {items.map(item => { const key = keyOf(item); return <tr key={key} className="border-b border-line last:border-0"><td className="p-3"><Checkbox checked={canDownload(item) && selected.has(key)} disabled={!canDownload(item)} onChange={() => toggle(item)} aria-label={t("选择媒体 {{value0}}", { value0: item.mediaId })} /></td><td className="p-3"><a className="text-brand-600 hover:underline" href={"/tweets?id=" + encodeURIComponent(item.tweetId)}>{item.tweetId}</a></td><td className="p-3">@{item.screenName || "—"}</td><td className="p-3">{item.type}</td><td className="p-3"><Tag tone={item.status === "downloaded" ? "success" : "warning"}>{item.status === "downloaded" ? t("已下载") : t("未下载")}</Tag></td><td className="max-w-xs truncate p-3 text-xs text-fg-muted" title={item.sourceUrl}>{item.sourceUrl || "—"}</td></tr>; })}
           {items.length === 0 && <tr><td colSpan={6} className="p-8 text-center text-fg-muted">{query.isLoading ? t("加载中...") : t("没有匹配的媒体")}</td></tr>}
         </tbody></table>
       </div>

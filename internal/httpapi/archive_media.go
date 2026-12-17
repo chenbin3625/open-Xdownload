@@ -1,13 +1,9 @@
 package httpapi
 
 import (
-	"database/sql"
-	"errors"
 	"net/http"
 	"strings"
 
-	"github.com/chenbin3625/open-Xdownload/internal/downloader"
-	"github.com/chenbin3625/open-Xdownload/internal/parser"
 	"github.com/chenbin3625/open-Xdownload/internal/storage"
 )
 
@@ -29,69 +25,19 @@ func (s *Server) listArchivedMedia(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, result)
 }
 
-type archivedMediaDownloadRequest struct {
-	Items []struct {
-		TweetID string `json:"tweetId"`
-		MediaID string `json:"mediaId"`
-	} `json:"items"`
-}
-
 func (s *Server) downloadArchivedMedia(w http.ResponseWriter, r *http.Request) {
-	var request archivedMediaDownloadRequest
+	var request struct {
+		Items []storage.ArchivedMediaSelection `json:"items"`
+	}
 	if err := decodeJSON(w, r, &request); err != nil {
 		writeError(w, http.StatusBadRequest, err)
 		return
 	}
-	if len(request.Items) == 0 || len(request.Items) > 100 {
-		writeError(w, http.StatusBadRequest, storage.ErrValidation("请选择 1 到 100 个媒体"))
+	created, err := s.store.EnqueueArchivedMediaDownloads(r.Context(), request.Items)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
-	seen := make(map[string]struct{}, len(request.Items))
-	created := make([]storage.Job, 0, len(request.Items))
-	for _, item := range request.Items {
-		tweetID, mediaID := strings.TrimSpace(item.TweetID), strings.TrimSpace(item.MediaID)
-		if tweetID == "" || mediaID == "" {
-			writeError(w, http.StatusBadRequest, storage.ErrValidation("媒体标识不能为空"))
-			return
-		}
-		key := tweetID + "\x00" + mediaID
-		if _, ok := seen[key]; ok {
-			continue
-		}
-		seen[key] = struct{}{}
-		_, media, _, err := s.store.ArchivedMediaForDownload(r.Context(), tweetID, mediaID)
-		if errors.Is(err, sql.ErrNoRows) {
-			writeError(w, http.StatusNotFound, storage.ErrNotFound("媒体不存在", err))
-			return
-		}
-		if err != nil {
-			writeError(w, http.StatusInternalServerError, err)
-			return
-		}
-		mediaURL := strings.TrimSpace(parser.MediaDownloadURL(media))
-		if mediaURL == "" {
-			writeError(w, http.StatusUnprocessableEntity, storage.ErrValidation("媒体没有可下载地址"))
-			return
-		}
-		mediaURL = downloader.NormalizeMediaURL(mediaURL)
-		if copies, err := s.store.FindDownloadsByMediaKey(r.Context(), downloader.MediaIdentity(mediaURL), 1); err != nil {
-			writeError(w, http.StatusInternalServerError, err)
-			return
-		} else if len(copies) > 0 {
-			continue
-		}
-		job, err := s.store.CreateHiddenMediaURLJob(r.Context(), mediaURL, tweetID)
-		if errors.Is(err, storage.ErrJobAlreadyActive) {
-			continue
-		}
-		if err != nil {
-			writeError(w, http.StatusInternalServerError, err)
-			return
-		}
-		created = append(created, job)
-	}
-	// Hidden media jobs are intentionally absent from the task-center event stream.
-	// ArchivedMediaTable refreshes their status through its existing polling query.
 	if len(created) > 0 && s.manager != nil {
 		s.manager.Notify()
 	}

@@ -2238,21 +2238,34 @@ func TestHiddenMediaURLJobStoresTheSelectedTweetID(t *testing.T) {
 	}
 	manager := NewManager(store, parser.NewService(), NewEventBus())
 	useLegacyTestDownloader(t, manager)
-	job, err := store.CreateHiddenMediaURLJob(ctx, mediaServer.URL+"/selected.jpg", "tweet-77")
+	source, err := store.CreateArchiveJob(ctx, storage.JobDraft{Kind: storage.JobKindTweetLink, ArchiveMode: storage.ArchiveTweets})
 	if err != nil {
 		t.Fatal(err)
+	}
+	source.Status = storage.JobCompleted
+	if err := store.UpdateJob(ctx, source); err != nil {
+		t.Fatal(err)
+	}
+	mediaURL := mediaServer.URL + "/selected.jpg"
+	tweet := parser.TweetData{ID: "tweet-77", Media: []parser.Media{{ID: "selected", Type: parser.MediaPhoto, URL: mediaURL}}}
+	if err := store.ArchiveTweet(ctx, source.ID, tweet, "not_requested"); err != nil {
+		t.Fatal(err)
+	}
+	queued, err := store.EnqueueArchivedMediaDownloads(ctx, []storage.ArchivedMediaSelection{{TweetID: tweet.ID, MediaID: "selected"}})
+	if err != nil || len(queued) != 1 {
+		t.Fatalf("queue hidden media job = %+v, err=%v", queued, err)
 	}
 	claimed, err := store.ClaimPendingJobs(ctx, 1)
 	if err != nil || len(claimed) != 1 {
 		t.Fatalf("claim hidden media job = %+v, err=%v", claimed, err)
 	}
-	manager.processMediaURL(ctx, ctx, claimed[0], claimed[0].Input, claimed[0].TargetStatus)
-	record, err := store.GetDownloadByTweetMedia(ctx, "tweet-77", claimed[0].Input)
+	manager.process(ctx, ctx, claimed[0])
+	record, err := store.GetDownloadByTweetMedia(ctx, tweet.ID, mediaURL)
 	if err != nil || record == nil {
 		t.Fatalf("download record = %+v, err=%v", record, err)
 	}
-	if record.JobID != job.ID || record.TweetID != "tweet-77" {
-		t.Fatalf("download ownership = %+v, want job=%d tweet=tweet-77", record, job.ID)
+	if record.JobID != queued[0].ID || record.TweetID != tweet.ID {
+		t.Fatalf("download ownership = %+v, want job=%d tweet=%s", record, queued[0].ID, tweet.ID)
 	}
 }
 

@@ -2361,9 +2361,6 @@ func (s *Store) CreateJobFromSource(ctx context.Context, kind JobKind, input str
 	if err != nil {
 		return Job{}, err
 	}
-	if len(jobs) == 0 {
-		return Job{}, ErrJobAlreadyActive
-	}
 	return jobs[0], nil
 }
 
@@ -3064,7 +3061,6 @@ func (s *Store) CreateJobs(ctx context.Context, drafts []JobDraft) ([]Job, error
 const MaxQueuedJobs = 500
 
 var ErrJobQueueFull = errors.New("任务队列已满")
-var ErrJobAlreadyActive = errors.New("相同任务正在执行")
 
 // 调用方必须持有写事务；冷却和运行中的任务也保留已接纳的队列容量。
 func checkJobQueueCapacity(ctx context.Context, tx *sqlx.Tx, additional int) error {

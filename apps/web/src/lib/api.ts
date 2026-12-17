@@ -763,6 +763,7 @@ export interface ArchivedMediaPage {
   items: ArchivedMediaEntry[];
   counts: { total: number; downloaded: number; missing: number };
   pagination: DashboardPagination;
+  hasActiveDownloads?: boolean;
 }
 export const getArchivedMediaPage = (options: { page: number; pageSize: number; status?: string; search?: string; author?: string; tweetId?: string; jobId?: string }, signal?: AbortSignal) => {
   const params = new URLSearchParams({ page: String(options.page), pageSize: String(options.pageSize) });

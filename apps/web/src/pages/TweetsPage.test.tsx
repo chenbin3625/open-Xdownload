@@ -134,12 +134,14 @@ it("keeps the full body and available relations when media fails, with local pre
 it("shows media completeness on the tweet page and queues a selected missing media item", async () => {
   const user = userEvent.setup();
   const media = { tweetId: "123", screenName: "alice", mediaId: "missing-photo", position: 0, type: "photo", sourceUrl: "https://pbs.twimg.com/media/missing.jpg", status: "missing" as const };
-  vi.mocked(getArchivedMediaPage).mockResolvedValue({ items: [media], counts: { total: 1, downloaded: 0, missing: 1 }, pagination: { page: 1, pageSize: 50, total: 1, totalPages: 1 } });
+  const noURL = { ...media, mediaId: "no-url", sourceUrl: "" };
+  vi.mocked(getArchivedMediaPage).mockResolvedValue({ items: [media, noURL], counts: { total: 2, downloaded: 0, missing: 2 }, pagination: { page: 1, pageSize: 50, total: 2, totalPages: 1 } });
   window.history.replaceState(null, "", "/tweets?id=123&jobId=9&author=alice");
   renderArchive();
   await screen.findByText("Quoted text available offline");
   await user.click(screen.getByRole("button", { name: "媒体状态表格" }));
   await screen.findByRole("checkbox", { name: "选择媒体 missing-photo" });
+  expect((screen.getByRole("checkbox", { name: "选择媒体 no-url" }) as HTMLInputElement).disabled).toBe(true);
   await user.click(screen.getByRole("checkbox", { name: "选择媒体 missing-photo" }));
   await user.click(screen.getByRole("button", { name: "下载选中媒体" }));
   await waitFor(() => expect(downloadArchivedMedia).toHaveBeenCalledWith([{ tweetId: "123", mediaId: "missing-photo" }]));
