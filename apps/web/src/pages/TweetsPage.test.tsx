@@ -770,6 +770,44 @@ it("keeps authors beyond the API's 500-row limit reachable from the sidebar", as
   await waitFor(() => expect(new URLSearchParams(window.location.search).get("author")).toBe("user501"));
 });
 
+it("searches the author navigation without changing the timeline filter until a user is selected", async () => {
+  vi.mocked(getTweetAuthors).mockImplementation(async arg => {
+    const q = (arg as { q?: string } | undefined)?.q;
+    if (q) {
+      return q === "target"
+        ? [{ value: "target_user", label: "Target User" }]
+        : [];
+    }
+    return [{ value: "alice", label: "Alice" }, { value: "bob", label: "Bob" }];
+  });
+  const user = userEvent.setup();
+  renderArchive();
+  const nav = within(await screen.findByRole("complementary", { name: "推文库用户导航" }));
+  await nav.findByRole("button", { name: "Alice" });
+  const feedCalls = vi.mocked(getTweets).mock.calls.length;
+
+  const searchInput = nav.getByRole("textbox", { name: "搜索用户..." });
+  await user.type(searchInput, "@target");
+  const targetButton = await nav.findByRole("button", { name: "Target User" });
+  await waitFor(() => {
+    expect(vi.mocked(getTweetAuthors).mock.calls.some(([arg]) => (arg as { q?: string } | undefined)?.q === "target")).toBe(true);
+  });
+  expect(new URLSearchParams(window.location.search).get("author")).toBeNull();
+  expect(vi.mocked(getTweets).mock.calls.length).toBe(feedCalls);
+
+  await user.clear(searchInput);
+  await user.type(searchInput, "nobody");
+  await nav.findByText("没有匹配的用户");
+
+  await user.clear(searchInput);
+  await user.type(searchInput, "target");
+  await user.click(await nav.findByRole("button", { name: "Target User" }));
+  await waitFor(() => expect(new URLSearchParams(window.location.search).get("author")).toBe("target_user"));
+
+  await user.clear(searchInput);
+  await nav.findByRole("button", { name: "Alice" });
+});
+
 it("caps author suggestion options to 100 and filters dynamically on large author lists", async () => {
   const manyAuthors = Array.from({ length: 250 }, (_, index) => ({
     value: `author_${index}`,

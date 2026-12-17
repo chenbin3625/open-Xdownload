@@ -973,6 +973,47 @@ it("paginates and searches the By Account view and omits users list on subsequen
   });
 });
 
+it("searches users from the Browse by user card without switching away from media", async () => {
+  const allUsers = [
+    { screenName: "alice", displayName: "Alice", avatarUrl: "", mediaCount: 5, totalBytes: 500, latestAt: "2026-06-02T00:00:00Z" },
+    { screenName: "bob", displayName: "Bob", avatarUrl: "", mediaCount: 2, totalBytes: 200, latestAt: "2026-06-01T00:00:00Z" },
+  ];
+  const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+    const url = new URL(String(input), "http://localhost");
+    if (url.pathname === "/api/library/users") {
+      const search = (url.searchParams.get("search") ?? "").toLowerCase();
+      const items = allUsers.filter(item => !search || item.screenName.includes(search) || item.displayName.toLowerCase().includes(search));
+      return new Response(
+        JSON.stringify({ items, pagination: { page: 1, pageSize: 100, total: items.length, totalPages: 1 } }),
+        { headers: { "Content-Type": "application/json" } },
+      );
+    }
+    return pagedResponse([records[0]], {
+      users: [{ value: "alice", label: "Alice (@alice)" }],
+      total: 1,
+    });
+  });
+  vi.stubGlobal("fetch", fetchMock);
+  const { onFilterChange } = renderControlled();
+  const user = userEvent.setup();
+  const nav = within(screen.getByRole("complementary", { name: "媒体库用户导航" }));
+  await nav.findByRole("button", { name: "Alice" });
+  const searchInput = nav.getByRole("textbox", { name: "搜索用户..." });
+
+  await user.type(searchInput, "@bob");
+  const bobButton = await nav.findByRole("button", { name: "Bob" });
+  await waitFor(() => {
+    expect(fetchMock.mock.calls.some(([request]) => requestParams(request).get("search") === "bob")).toBe(true);
+  });
+  expect(onFilterChange).not.toHaveBeenCalled();
+  await user.click(bobButton);
+  expect(onFilterChange.mock.calls.at(-1)?.[0]).toMatchObject({ user: "bob", page: 1 });
+
+  await user.clear(searchInput);
+  await user.type(searchInput, "nobody");
+  await nav.findByText("没有匹配的用户");
+});
+
 it("buffers gallery search input locally and updates thumbnails reactively when offlineThumbnails changes", async () => {
   vi.stubGlobal("fetch", vi.fn(async () => pagedResponse([{ ...records[0], previewUrl: "https://pbs.twimg.com/media/ABC.jpg" }])));
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
