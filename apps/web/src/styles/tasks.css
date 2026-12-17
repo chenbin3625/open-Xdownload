@@ -510,13 +510,16 @@
 
 .task-center .data-table.task-table .task-action-cell .semi-button {
   height: 28px;
+  min-width: 52px;
   padding-inline: 8px;
   border-radius: var(--semi-border-radius-small);
   font-size: 12px;
+  justify-content: center;
 }
 
 .task-center .data-table.task-table .task-action-cell .semi-button-with-icon-only {
   width: 28px;
+  min-width: 28px;
   padding-inline: 0;
 }
 
@@ -563,6 +566,18 @@
 
 .task-progress .semi-tag {
   white-space: nowrap;
+}
+
+.task-progress-tag-trigger {
+  display: inline-flex;
+  align-items: center;
+  border-radius: var(--semi-border-radius-small);
+  cursor: help;
+}
+
+.task-progress-tag-trigger:focus-visible {
+  outline: 2px solid var(--semi-color-primary, var(--brand-500));
+  outline-offset: 2px;
 }
 
 .task-progress-tooltip {
