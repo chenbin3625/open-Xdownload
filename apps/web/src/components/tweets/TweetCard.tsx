@@ -705,7 +705,7 @@ export const TweetCard = React.memo(function TweetCard({
               )}
               <Button className="tweet-action" size="small" theme="borderless" type="tertiary" icon={<FileText size={15} />} title={t("查看归档详情")} aria-label={t("查看归档详情")} onClick={() => onOpenDetail(tweet.id)} />
               <Button className="tweet-action" size="small" theme="borderless" type="tertiary" icon={copiedText ? <Check size={15} className="text-success" /> : <Copy size={15} />} title={t("复制正文")} aria-label={t("复制正文")} onClick={handleCopyText} />
-              {safeOriginalUrl ? <a className="tweet-action tweet-original semi-button semi-button-size-small semi-button-borderless semi-button-tertiary semi-button-with-icon-only" title={t("archive.original")} aria-label={t("archive.original")} href={safeOriginalUrl} target="_blank" rel="noreferrer"><ExternalLink size={15} /></a> : <Button className="tweet-action tweet-original" size="small" theme="borderless" type="tertiary" icon={<ExternalLink size={15} />} title={t("archive.original")} aria-label={t("archive.original")} disabled />}
+              <Button className="tweet-action tweet-original" size="small" theme="borderless" type="tertiary" icon={<ExternalLink size={15} />} title={t("archive.original")} aria-label={t("archive.original")} disabled={!safeOriginalUrl} onClick={() => { if (safeOriginalUrl) window.open(safeOriginalUrl, "_blank", "noopener,noreferrer"); }} />
               {onRequestDelete && (
                 <Button
                   className="tweet-action"

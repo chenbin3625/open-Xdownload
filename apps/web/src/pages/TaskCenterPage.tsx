@@ -999,7 +999,7 @@ export const TaskCenterPage = React.memo(function TaskCenterPage({
             </Button>
           )}
           {!(isMobile && filteredJobs.length === 0) && (
-            <Button size="small" theme="borderless" type="tertiary" onClick={clearFilters}>
+            <Button size="small" theme="borderless" type="tertiary" icon={<X className="size-4" />} onClick={clearFilters}>
               {t("清除筛选")}
             </Button>
           )}
@@ -1016,13 +1016,14 @@ export const TaskCenterPage = React.memo(function TaskCenterPage({
               <Button
                 size="small"
                 type="tertiary"
+                icon={<RotateCcw className="size-4" />}
                 loading={retryAllFailed.isPending}
                 disabled={retryAllFailed.isPending}
                 onClick={() => retryAllFailed.mutate()}
               >
                 {t("重试失败推文")}
               </Button>
-              <Button size="small" type="tertiary" onClick={onOpenFailedDrawer}>
+              <Button size="small" type="tertiary" icon={<AlertCircle className="size-4" />} onClick={onOpenFailedDrawer}>
                 {t("查看失败队列")}
               </Button>
             </div>
@@ -1037,6 +1038,7 @@ export const TaskCenterPage = React.memo(function TaskCenterPage({
             <Button
               type="danger"
               size="small"
+              icon={<XCircle className="size-4" />}
               loading={bulkCancel.isPending}
               disabled={tableLoading || bulkCancel.isPending || bulkRetry.isPending || bulkDelete.isPending}
               onClick={() => handleBulkCancel(cancelableSelectedIds)}
@@ -1048,6 +1050,7 @@ export const TaskCenterPage = React.memo(function TaskCenterPage({
             <Button
               size="small"
               type="tertiary"
+              icon={<RotateCcw className="size-4" />}
               loading={bulkRetry.isPending}
               disabled={tableLoading || bulkCancel.isPending || bulkRetry.isPending || bulkDelete.isPending}
               onClick={() => handleBulkRetry(retryableSelectedIds)}
@@ -1067,6 +1070,7 @@ export const TaskCenterPage = React.memo(function TaskCenterPage({
               <Button
                 size="small"
                 type="danger"
+                icon={<Trash2 className="size-4" />}
                 loading={bulkDelete.isPending}
                 disabled={tableLoading || bulkCancel.isPending || bulkRetry.isPending || bulkDelete.isPending}
               >
@@ -1074,7 +1078,7 @@ export const TaskCenterPage = React.memo(function TaskCenterPage({
               </Button>
             </Popconfirm>
           )}
-          <Button size="small" type="tertiary" disabled={tableLoading} onClick={() => setSelectedJobIds(new Set())}>{t("清除选择")}</Button>
+          <Button size="small" type="tertiary" icon={<X className="size-4" />} disabled={tableLoading} onClick={() => setSelectedJobIds(new Set())}>{t("清除选择")}</Button>
         </div>
       )}
 
@@ -1098,7 +1102,7 @@ export const TaskCenterPage = React.memo(function TaskCenterPage({
           <LoadingOverlay loading={tableLoading}>
             {filteredJobs.length === 0 ? (
               <Empty className="task-empty-state" description={hasActiveFilter ? t(serverFiltering ? "没有匹配的任务" : "本页没有匹配的任务") : t("暂无任务")}>
-                {hasActiveFilter && <Button onClick={clearFilters}>{t("清除筛选")}</Button>}
+                {hasActiveFilter && <Button icon={<X className="size-4" />} onClick={clearFilters}>{t("清除筛选")}</Button>}
               </Empty>
             ) : (
               <ul aria-label={t("任务列表")} className="mobile-job-list">
@@ -1214,29 +1218,32 @@ const JobActionCell = React.memo(function JobActionCell({
           type="tertiary"
           icon={<FolderCheck className="size-4" />}
           aria-label={t("查看任务详情")}
+          title={t("查看详情")}
           onClick={() => onOpenDetails(id)}
-        >
-          {t("详情")}
-        </Button>
+        />
       )}
       <Button
+        theme="borderless"
         type="danger"
+        icon={<XCircle className="size-4" />}
         loading={isCanceling}
         disabled={tableLoading || isRowMutating || !canCancel}
         aria-busy={isCanceling}
+        aria-label={t("取消")}
+        title={t("取消")}
         onClick={() => onCancel(id)}
-      >
-        {t("取消")}
-      </Button>
+      />
       <Button
+        theme="borderless"
         type="tertiary"
+        icon={<RotateCcw className="size-4" />}
         loading={isRetrying}
         aria-busy={isRetrying}
         disabled={tableLoading || retryDisabled || isRowMutating || !canRetry}
+        aria-label={t("重试")}
+        title={t("重试")}
         onClick={() => onRetry(id)}
-      >
-        {t("重试")}
-      </Button>
+      />
       <Popconfirm
         title={t("删除任务")}
         description={t("确定删除任务 #JOB-{{value0}}？该任务的下载索引会一并移除，磁盘上的媒体文件不受影响。", { value0: id })}
@@ -1253,6 +1260,7 @@ const JobActionCell = React.memo(function JobActionCell({
           disabled={removeDisabled}
           aria-busy={isRemoving}
           aria-label={t("删除任务")}
+          title={t("删除任务")}
         />
       </Popconfirm>
     </div>
@@ -1390,18 +1398,10 @@ const MobileJobCard = React.memo(function MobileJobCard({
           <time className="ml-auto text-xs tabular-nums" dateTime={job.updatedAt}>{formatDateTime(job.updatedAt)}</time>
         </div>
         <div className="mobile-job-actions">
-          <Button
-            theme="borderless"
-            type="tertiary"
-            aria-label={t("查看任务详情")}
-            onClick={() => onOpenDetails(job.id)}
-            icon={<FolderCheck className="size-4" />}
-          >
-            {t("查看详情")}
-          </Button>
           <JobActionCell
             id={job.id}
             status={job.status}
+            includeDetails
             isCanceling={isCanceling}
             isRemoving={isRemoving}
             isRetrying={isRetrying}
@@ -1423,7 +1423,6 @@ function JobErrorAlert({ job }: { job: Job }) {
   const groups = useMemo(() => parseAggregatedErrors(job.error), [job.error, i18n.resolvedLanguage]);
   const [copied, setCopied] = useState(false);
   const copiedTimerRef = useRef<number | null>(null);
-  const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>({});
 
   useEffect(
     () => () => {
@@ -1431,10 +1430,6 @@ function JobErrorAlert({ job }: { job: Job }) {
     },
     [],
   );
-
-  const toggleExpand = (id: string) => {
-    setExpandedGroups((prev) => ({ ...prev, [id]: !prev[id] }));
-  };
 
   const handleCopy = async () => {
     const textToCopy = [
@@ -1490,9 +1485,7 @@ function JobErrorAlert({ job }: { job: Job }) {
           ) : (
             <div className="space-y-2">
               {groups.map((group) => {
-                const isExpanded = expandedGroups[group.id] ?? false;
-                const visibleTargets = isExpanded ? group.targets : group.targets.slice(0, 8);
-                const hasMoreTargets = group.targets.length > 8;
+                const visibleTargets = group.targets;
                 const hiddenCount =
                   group.count > group.targets.length ? group.count - group.targets.length : 0;
 
@@ -1524,17 +1517,6 @@ function JobErrorAlert({ job }: { job: Job }) {
                       <div className="space-y-1.5 pt-1.5 border-t border-line/50">
                         <div className="flex items-center justify-between text-xs text-fg-muted">
                           <span>{t("受影响账号 (")}{group.targets.length}):</span>
-                          {hasMoreTargets && (
-                            <Button
-                              theme="borderless"
-                              type="primary"
-                              aria-expanded={isExpanded}
-                              onClick={() => toggleExpand(group.id)}
-                              className="task-error-expand"
-                            >
-                              {isExpanded ? t("收起") : t("展开更多 (+{{value0}})", { value0: group.targets.length - 8 })}
-                            </Button>
-                          )}
                         </div>
                         <div className="flex flex-wrap gap-1.5">
                           {visibleTargets.map((target) => (

@@ -2,17 +2,14 @@ import { t, useTranslation } from "../lib/i18n";
 import {
   AlertCircle,
   CalendarClock,
-  CheckCircle2,
-  ChevronDown,
-  ChevronRight,
   Clock,
   Globe,
-  PauseCircle,
   Pencil,
   Play,
   Plus,
   Search,
   Trash2,
+  X,
 } from "lucide-react";
 import "../styles/schedules.css";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -21,6 +18,7 @@ import Button from "@douyinfe/semi-ui/lib/es/button";
 import Input from "@douyinfe/semi-ui/lib/es/input";
 import InputNumber from "@douyinfe/semi-ui/lib/es/inputNumber";
 import Select from "@douyinfe/semi-ui/lib/es/select";
+import RadioGroup from "@douyinfe/semi-ui/lib/es/radio/radioGroup";
 import Switch from "@douyinfe/semi-ui/lib/es/switch";
 import {
   archiveScheduleQueryRoot,
@@ -48,6 +46,7 @@ import { Alert, Empty, ListSkeleton } from "../components/semi/feedback";
 import { Checkbox, Field } from "../components/semi/controls";
 import { Drawer, Modal, Popconfirm, Tooltip } from "../components/semi/overlays";
 import { Tag, type Tone } from "../components/semi/data";
+import { Table, type TableColumn } from "../components/semi/table";
 import { toast } from "../components/semi/toast";
 import { ArchiveFilterFields, cleanArchiveFilter } from "../components/common/ArchiveFilterFields";
 
@@ -169,15 +168,7 @@ function ArchiveScheduleRunJobRow({ job }: { job: ArchiveScheduleRunJob }) {
   );
 }
 
-function ArchiveScheduleRunRow({
-  run,
-  expanded,
-  onToggle,
-}: {
-  run: ArchiveScheduleRun;
-  expanded: boolean;
-  onToggle: () => void;
-}) {
+function ArchiveScheduleRunRow({ run }: { run: ArchiveScheduleRun }) {
   useTranslation();
   const meta = scheduleRunStatusMeta[run.status] ?? { label: run.status, tone: "default" as Tone };
   const counts = [
@@ -187,37 +178,24 @@ function ArchiveScheduleRunRow({
   if (run.failedJobs > 0) counts.push(`${t("失败")} ${run.failedJobs}`);
   if (run.canceledJobs > 0) counts.push(`${t("已取消")} ${run.canceledJobs}`);
   return (
-    <div className={`schedule-run-row${expanded ? " schedule-run-row-expanded" : ""}`}>
-      <Button
-        theme="borderless"
-        type="tertiary"
-        className="schedule-run-head"
-        aria-expanded={expanded}
-        onClick={onToggle}
-      >
-        <span className="schedule-run-time flex items-center gap-1 text-xs text-fg-muted tabular-nums">
-          <span className="schedule-run-chevron" aria-hidden="true">
-            {expanded ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
-          </span>
-          {formatDateTime(run.startedAt)}
-        </span>
+    <div className="schedule-run-row flex flex-col gap-2 border-b border-line py-3 last:border-b-0">
+      <div className="schedule-run-head flex flex-wrap items-center gap-2 text-xs">
+        <span className="schedule-run-time flex items-center gap-1 text-fg-muted tabular-nums">{formatDateTime(run.startedAt)}</span>
         <Tag size="sm" tone={run.trigger === "schedule" ? "info" : "default"}>
           {run.trigger === "schedule" ? t("定时触发") : t("手动触发")}
         </Tag>
         <Tag size="sm" tone={meta.tone}>{t(meta.label)}</Tag>
-        <span className="schedule-run-counts text-xs text-fg-muted">{counts.join(" · ")}</span>
-        <span className="text-xs tabular-nums text-fg-muted">
+        <span className="schedule-run-counts text-fg-muted">{counts.join(" · ")}</span>
+        <span className="tabular-nums text-fg-muted">
           {t("推文 {{value0}}", { value0: run.tweets })} · {t("媒体 {{value0}}", { value0: run.media })}
         </span>
-      </Button>
-      {run.error && <p className="schedule-run-error break-all text-xs text-danger">{run.error}</p>}
-      {expanded && (
-        <div className="schedule-run-jobs">
-          {run.jobs.length === 0 ? (
-            <span className="text-xs text-fg-muted">{t("没有任务明细")}</span>
-          ) : run.jobs.map((job) => <ArchiveScheduleRunJobRow key={job.id} job={job} />)}
-        </div>
-      )}
+      </div>
+      {run.error && <p className="schedule-run-error m-0 break-all text-xs text-danger">{run.error}</p>}
+      <div className="schedule-run-jobs flex flex-col gap-1.5 rounded-card bg-surface-muted p-2.5">
+        {run.jobs.length === 0 ? (
+          <span className="text-xs text-fg-muted">{t("没有任务明细")}</span>
+        ) : run.jobs.map((job) => <ArchiveScheduleRunJobRow key={job.id} job={job} />)}
+      </div>
     </div>
   );
 }
@@ -243,7 +221,6 @@ export function SchedulesPage({
   const [editing, setEditing] = useState<EditingSchedule | null>(null);
   const [lastRun, setLastRun] = useState<number[] | null>(null);
   const [runPage, setRunPage] = useState(1);
-  const [expandedRunId, setExpandedRunId] = useState<number | null>(null);
   const timeZone = useMemo(() => localTimeZone(), []);
   const detail = schedules.find((schedule) => schedule.id === detailId);
   const detailRunStatus = runStatusLabel(detail?.lastRunStatus);
@@ -251,7 +228,6 @@ export function SchedulesPage({
 
   useEffect(() => {
     setRunPage(1);
-    setExpandedRunId(null);
   }, [detailId]);
 
   const runsQuery = useQuery({
@@ -267,7 +243,6 @@ export function SchedulesPage({
     mutationFn: (id: number) => cleanupArchiveScheduleRuns(id),
     onSuccess: (result) => {
       setRunPage(1);
-      setExpandedRunId(null);
       void invalidateWorkbenchQueries(queryClient);
       void queryClient.invalidateQueries({ queryKey: [...archiveScheduleQueryRoot, detailId, "runs"] });
       toast.success({
@@ -372,6 +347,138 @@ export function SchedulesPage({
     onError: notifyError(t("删除失败")),
   });
 
+  const scheduleColumns: TableColumn<ArchiveSchedule>[] = [
+    {
+      key: "identity",
+      title: t("计划 / 目标"),
+      render: (schedule) => {
+        const runStatus = runStatusLabel(schedule.lastRunStatus);
+        return (
+          <div className="flex min-w-0 flex-col gap-1">
+            <div className="flex flex-wrap items-center gap-2">
+              <Button theme="borderless" type="primary" className="h-auto p-0 font-semibold" onClick={() => setDetailId(schedule.id)}>
+                {schedule.name}
+              </Button>
+              {runStatus && <Tag size="sm" tone={runStatus.tone}>{runStatus.label}</Tag>}
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5 text-xs text-fg-muted">
+              <span>{schedule.items.length} {t("个目标")}</span>
+              {schedule.items.slice(0, 2).map((item, index) => (
+                <Tag size="sm" key={`${item.kind}-${index}`} title={item.input}>{item.input}</Tag>
+              ))}
+              {schedule.items.length > 2 && <Tag size="sm">+{schedule.items.length - 2}</Tag>}
+            </div>
+            <div className="flex flex-wrap gap-x-3 gap-y-0.5 text-xs text-fg-muted">
+              <span>
+                {t("上次: ")}
+                {schedule.lastRunAt ? formatDateTime(schedule.lastRunAt) : t("从未")}
+              </span>
+              {schedule.stats && schedule.stats.runs > 0 && (
+                <span>
+                  {t("累计执行")} {schedule.stats.runs} · {t("推文 {{value0}}", { value0: schedule.stats.tweets })} · {t("媒体 {{value0}}", { value0: schedule.stats.media })}
+                </span>
+              )}
+            </div>
+            {schedule.lastRunStatus === "failed" && schedule.lastRunMessage && (
+              <span className="flex items-center gap-1 break-all text-xs text-danger">
+                <AlertCircle size={13} aria-hidden="true" />
+                <span>{schedule.lastRunMessage}</span>
+              </span>
+            )}
+          </div>
+        );
+      },
+    },
+    {
+      key: "frequency",
+      title: t("执行频率"),
+      render: (schedule) => (
+        <span className="inline-flex items-center gap-1.5 text-sm tabular-nums">
+          <Clock size={14} className="shrink-0 text-fg-muted" aria-hidden="true" />
+          <span>{formatScheduleFrequency(schedule)}</span>
+        </span>
+      ),
+    },
+    {
+      key: "nextRun",
+      title: t("下次运行"),
+      render: (schedule) => (
+        <time className="inline-flex items-center gap-1.5 text-sm tabular-nums" dateTime={schedule.nextRunAt}>
+          <CalendarClock size={14} className="shrink-0 text-fg-muted" aria-hidden="true" />
+          <span>
+            {schedule.enabled
+              ? schedule.nextRunAt
+                ? formatDateTime(schedule.nextRunAt)
+                : t("计算中")
+              : "—"}
+          </span>
+        </time>
+      ),
+    },
+    {
+      key: "status",
+      title: t("计划状态"),
+      render: (schedule) => (
+        <div className="flex items-center gap-2">
+          <Switch
+            size="small"
+            checked={schedule.enabled}
+            disabled={toggle.isPending || save.isPending}
+            loading={toggle.isPending && toggle.variables?.id === schedule.id}
+            onChange={() => toggle.mutate(schedule)}
+            aria-label={t("切换计划 {{value0}} 状态", { value0: schedule.name })}
+          />
+          <span className="text-xs text-fg-muted">{schedule.enabled ? t("已启用") : t("已暂停")}</span>
+        </div>
+      ),
+    },
+    {
+      key: "actions",
+      title: t("操作"),
+      render: (schedule) => (
+        <div className="schedule-actions flex items-center gap-1">
+          <Tooltip content={t("编辑计划")}>
+            <Button
+              theme="borderless"
+              type="tertiary"
+              icon={<Pencil size={16} />}
+              aria-label={`${t("编辑计划")} ${schedule.name}`}
+              disabled={toggle.isPending || save.isPending}
+              onClick={() => setEditing(editSchedule(schedule))}
+            />
+          </Tooltip>
+          <Button
+            className="schedule-action-run"
+            theme="borderless"
+            type="tertiary"
+            title={t("立即执行")}
+            aria-label={`${t("立即执行")} ${schedule.name}`}
+            disabled={run.isPending}
+            aria-busy={run.isPending && run.variables === schedule.id}
+            loading={run.isPending && run.variables === schedule.id}
+            icon={<Play size={16} />}
+            onClick={() => run.mutate(schedule.id)}
+          />
+          <Popconfirm
+            title={t("删除定时计划")}
+            description={t("确定删除计划 “{{value0}}”？已下载的媒体文件不受影响。", { value0: schedule.name })}
+            onConfirm={() => { if (!remove.isPending) remove.mutate(schedule.id); }}
+          >
+            <Button
+              theme="borderless"
+              type="danger"
+              icon={<Trash2 size={16} />}
+              aria-label={t("删除计划")}
+              title={t("删除计划")}
+              disabled={remove.isPending}
+              loading={remove.isPending && remove.variables === schedule.id}
+            />
+          </Popconfirm>
+        </div>
+      ),
+    },
+  ];
+
   return (
     <div className="workspace-page schedules-page">
       <div className="page-heading">
@@ -384,71 +491,52 @@ export function SchedulesPage({
           {t("新建归档计划")}
         </Button>
       </div>
-      <div className="schedule-summary">
-        <Button
-          theme="borderless"
-          type="tertiary"
-          className={`schedule-summary-btn schedule-summary-btn-all${status === "all" ? " schedule-summary-btn-active" : ""}`}
-          aria-pressed={status === "all"}
-          onClick={() => setStatus("all")}
-        >
-          <span className="schedule-summary-icon" aria-hidden="true"><Clock size={15} /></span>
-          <span className="schedule-summary-label">{t("全部计划")}</span>
-          <strong>{schedules.length}</strong>
-        </Button>
-        <Button
-          theme="borderless"
-          type="tertiary"
-          className={`schedule-summary-btn schedule-summary-btn-enabled${status === "enabled" ? " schedule-summary-btn-active" : ""}`}
-          aria-pressed={status === "enabled"}
-          onClick={() => setStatus((current) => (current === "enabled" ? "all" : "enabled"))}
-        >
-          <span className="schedule-summary-icon" aria-hidden="true"><CheckCircle2 size={15} /></span>
-          <span className="schedule-summary-label">{t("已启用")}</span>
-          <strong>{enabledCount}</strong>
-        </Button>
-        <Button
-          theme="borderless"
-          type="tertiary"
-          className={`schedule-summary-btn schedule-summary-btn-paused${status === "paused" ? " schedule-summary-btn-active" : ""}`}
-          aria-pressed={status === "paused"}
-          onClick={() => setStatus((current) => (current === "paused" ? "all" : "paused"))}
-        >
-          <span className="schedule-summary-icon" aria-hidden="true"><PauseCircle size={15} /></span>
-          <span className="schedule-summary-label">{t("已暂停")}</span>
-          <strong>{pausedCount}</strong>
-        </Button>
-        <span className="schedule-summary-tz text-xs text-fg-muted">
-          <Globe size={13} aria-hidden="true" />
+      <div className="schedule-summary flex flex-wrap items-center gap-3">
+        <RadioGroup
+          type="button"
+          buttonSize="middle"
+          value={status}
+          aria-label={t("计划状态")}
+          onChange={(event) => setStatus(String(event.target.value))}
+          options={[
+            { label: `${t("全部计划")} (${schedules.length})`, value: "all" },
+            { label: `${t("已启用")} (${enabledCount})`, value: "enabled" },
+            { label: `${t("已暂停")} (${pausedCount})`, value: "paused" },
+          ]}
+        />
+        <span className="schedule-summary-tz ml-auto inline-flex items-center gap-1.5 text-xs text-fg-muted">
+          <Globe size={14} aria-hidden="true" />
           {t("时区")}: {timeZone}
         </span>
       </div>
       <div className="page-toolbar">
-        <div className="toolbar-filters">
-          <Input
-            className="toolbar-search"
-            prefix={<Search size={16} />}
-            value={search}
-            onChange={setSearch}
-            placeholder={t("搜索计划名称或目标...")}
-            aria-label={t("搜索计划")}
-            showClear
-          />
-          <Select
-            className="toolbar-select"
-            aria-label={t("计划状态")}
-            value={status}
-            onChange={(value) => setStatus(String(value))}
-            optionList={[
-              { value: "all", label: t("全部状态") },
-              { value: "enabled", label: t("已启用") },
-              { value: "paused", label: t("已暂停") },
-            ]}
-          />
+        <div className="toolbar-row">
+          <div className="toolbar-filters">
+            <Input
+              className="toolbar-search"
+              prefix={<Search size={16} />}
+              value={search}
+              onChange={setSearch}
+              placeholder={t("搜索计划名称或目标...")}
+              aria-label={t("搜索计划")}
+              showClear
+            />
+            <Select
+              className="toolbar-select"
+              aria-label={t("计划状态")}
+              value={status}
+              onChange={(value) => setStatus(String(value))}
+              optionList={[
+                { value: "all", label: t("全部状态") },
+                { value: "enabled", label: t("已启用") },
+                { value: "paused", label: t("已暂停") },
+              ]}
+            />
+          </div>
+          <span className="toolbar-summary" aria-live="polite">
+            {t("匹配计划")} {filtered.length}
+          </span>
         </div>
-        <span className="toolbar-summary" aria-live="polite">
-          {t("匹配计划")} {filtered.length}
-        </span>
       </div>
       {lastRun && (
         <Alert
@@ -482,6 +570,8 @@ export function SchedulesPage({
         >
           <Button
             type={schedules.length ? "tertiary" : "primary"}
+            theme={schedules.length ? undefined : "solid"}
+            icon={schedules.length ? <X size={16} /> : <Plus size={16} />}
             onClick={() => {
               if (schedules.length) {
                 setSearch("");
@@ -493,150 +583,13 @@ export function SchedulesPage({
           </Button>
         </Empty>
       ) : (
-        <div className="schedule-list">
-          <div className="schedule-list-heading">
-            <span>{t("计划 / 目标")}</span>
-            <span>{t("执行频率")}</span>
-            <span>{t("下次运行")}</span>
-            <span>{t("计划状态")}</span>
-            <span>{t("操作")}</span>
-          </div>
-          {filtered.map((schedule) => {
-            const runStatus = runStatusLabel(schedule.lastRunStatus);
-            return <article className={`schedule-row${schedule.enabled ? "" : " schedule-row-paused"}`} key={schedule.id}>
-              <div className="schedule-identity">
-                <div className="schedule-identity-head">
-                  <Button
-                    theme="borderless"
-                    type="tertiary"
-                    className="task-title-link"
-                    onClick={() => setDetailId(schedule.id)}
-                  >
-                    {schedule.name}
-                  </Button>
-                  {runStatus && <Tag size="sm" tone={runStatus.tone}>{runStatus.label}</Tag>}
-                </div>
-                <div className="schedule-identity-targets">
-                  <span className="schedule-target-count">
-                    {schedule.items.length} {t("个目标")}
-                  </span>
-                  <span className="schedule-target-chips">
-                    {schedule.items.slice(0, 2).map((item, index) => (
-                      <span
-                        className="schedule-target-chip"
-                        key={`${item.kind}-${index}`}
-                        title={item.input}
-                      >
-                        {item.input}
-                      </span>
-                    ))}
-                    {schedule.items.length > 2 && (
-                      <span className="schedule-target-more">+{schedule.items.length - 2}</span>
-                    )}
-                  </span>
-                </div>
-                <div className="schedule-identity-meta">
-                  <span>
-                    {t("上次: ")}
-                    {schedule.lastRunAt
-                      ? formatDateTime(schedule.lastRunAt)
-                      : t("从未")}
-                  </span>
-                  {schedule.stats && schedule.stats.runs > 0 && (
-                    <span>
-                      {t("累计执行")} {schedule.stats.runs} ·{" "}
-                      {t("推文 {{value0}}", { value0: schedule.stats.tweets })} ·{" "}
-                      {t("媒体 {{value0}}", { value0: schedule.stats.media })}
-                    </span>
-                  )}
-                </div>
-                {schedule.lastRunStatus === "failed" && schedule.lastRunMessage && (
-                  <span className="schedule-row-error">
-                    <AlertCircle size={13} aria-hidden="true" />
-                    <span>{schedule.lastRunMessage}</span>
-                  </span>
-                )}
-              </div>
-              <span className="schedule-frequency tabular-nums">
-                <Clock size={13} aria-hidden="true" />
-                <span>{formatScheduleFrequency(schedule)}</span>
-              </span>
-              <time
-                className={`schedule-next-run tabular-nums${schedule.enabled ? "" : " schedule-next-run-disabled"}`}
-                dateTime={schedule.nextRunAt}
-              >
-                <CalendarClock size={13} aria-hidden="true" />
-                <span>
-                  {schedule.enabled
-                    ? schedule.nextRunAt
-                      ? formatDateTime(schedule.nextRunAt)
-                      : t("计算中")
-                    : "—"}
-                </span>
-              </time>
-              <div className="schedule-status-cell">
-                <Switch
-                  size="small"
-                  checked={schedule.enabled}
-                  disabled={toggle.isPending || save.isPending}
-                  loading={
-                    toggle.isPending && toggle.variables?.id === schedule.id
-                  }
-                  onChange={() => toggle.mutate(schedule)}
-                  aria-label={t("切换计划 {{value0}} 状态", {
-                    value0: schedule.name,
-                  })}
-                />
-                <span className={`schedule-status-label${schedule.enabled ? "" : " schedule-status-label-paused"}`}>
-                  {schedule.enabled ? t("已启用") : t("已暂停")}
-                </span>
-              </div>
-              <div className="schedule-actions">
-                <Tooltip content={t("编辑计划")}>
-                  <Button
-                    theme="borderless"
-                    type="tertiary"
-                    icon={<Pencil size={16} />}
-                    aria-label={`${t("编辑计划")} ${schedule.name}`}
-                    disabled={toggle.isPending || save.isPending}
-                    onClick={() => setEditing(editSchedule(schedule))}
-                  />
-                </Tooltip>
-                <Button
-                  className="schedule-action-run"
-                  theme="borderless"
-                  type="tertiary"
-                  title={t("立即执行")}
-                  aria-label={`${t("立即执行")} ${schedule.name}`}
-                  disabled={run.isPending}
-                  aria-busy={run.isPending && run.variables === schedule.id}
-                  loading={run.isPending && run.variables === schedule.id}
-                  icon={<Play size={16} />}
-                  onClick={() => run.mutate(schedule.id)}
-                />
-                <Popconfirm
-                  title={t("删除定时计划")}
-                  description={t(
-                    "确定删除计划 “{{value0}}”？已下载的媒体文件不受影响。",
-                    { value0: schedule.name },
-                  )}
-                  onConfirm={() => { if (!remove.isPending) remove.mutate(schedule.id); }}
-                >
-                  <Button
-                    theme="borderless"
-                    type="danger"
-                    icon={<Trash2 size={16} />}
-                    aria-label={t("删除计划")}
-                    disabled={remove.isPending}
-                    loading={
-                      remove.isPending && remove.variables === schedule.id
-                    }
-                  />
-                </Popconfirm>
-              </div>
-            </article>;
-          })}
-        </div>
+        <Table<ArchiveSchedule>
+          columns={scheduleColumns}
+          data={filtered}
+          rowKey={(schedule) => schedule.id}
+          className="rounded-card border border-line bg-surface"
+          emptyText={t("暂无定时归档计划")}
+        />
       )}
       <Drawer
         open={Boolean(detail)}
@@ -710,12 +663,7 @@ export function SchedulesPage({
               ) : (
                 <div className="schedule-run-list">
                   {runsQuery.data.items.map((run) => (
-                    <ArchiveScheduleRunRow
-                      key={run.id}
-                      run={run}
-                      expanded={expandedRunId === run.id}
-                      onToggle={() => setExpandedRunId((current) => (current === run.id ? null : run.id))}
-                    />
+                    <ArchiveScheduleRunRow key={run.id} run={run} />
                   ))}
                 </div>
               )}
@@ -727,7 +675,6 @@ export function SchedulesPage({
                   total={runsQuery.data.total}
                   onChange={(nextPage) => {
                     setRunPage(nextPage);
-                    setExpandedRunId(null);
                   }}
                 />
               )}

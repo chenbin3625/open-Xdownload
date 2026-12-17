@@ -239,7 +239,7 @@ export function LocalDirectoryPicker({
             />
           )}
 
-          <div className="directory-tree-panel">
+          <div className="relative min-h-24 p-1">
             {listing.isLoading ? (
               <div className="flex h-24 items-center justify-center">
                 <Spinner className="size-5" />

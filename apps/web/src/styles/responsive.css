@@ -78,7 +78,7 @@
     padding: 12px 16px 16px;
   }
 
-  /* 任务状态切换：等宽按钮组，手机端改为双列。 */
+  /* 任务状态切换：等宽按钮组，手机端改为三列避免窄屏换行。 */
   .task-center .toolbar-status {
     flex-basis: 100%;
     overflow: visible;
@@ -88,7 +88,7 @@
     display: grid;
     height: auto;
     min-height: 32px;
-    grid-template-columns: repeat(4, minmax(0, 1fr));
+    grid-template-columns: repeat(3, minmax(0, 1fr));
     gap: 4px;
     white-space: normal;
   }
@@ -164,22 +164,6 @@
     gap: 10px;
   }
 
-  /* 任务统计卡片 */
-  .task-stats {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 10px;
-  }
-
-  .task-center .task-stat .semi-card-body {
-    padding: 12px 14px;
-  }
-
-  .task-center .task-stat-value {
-    margin-top: 4px;
-    font-size: 22px;
-    line-height: 28px;
-  }
-
   .task-failure-label {
     display: none;
   }
@@ -214,6 +198,7 @@
     flex: 1 1 148px;
     width: auto;
   }
+
 }
 
 /* ---------------- ≤639.98px：手机 ---------------- */
@@ -249,6 +234,7 @@
   .semi-page-next {
     min-width: 32px;
   }
+
 }
 
 /* ---------------- ≤359.98px：极窄屏 ---------------- */
@@ -257,4 +243,6 @@
   .task-center .toolbar-status .semi-radioGroup {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
+
 }
+

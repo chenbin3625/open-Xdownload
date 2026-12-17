@@ -92,7 +92,7 @@ function ArchiveUserHistory({ jobId, userId }: { jobId: number; userId: string }
 
 function ArchiveRunRow({ run, jobId }: { run: ArchiveUserRun; jobId: number }) {
   useTranslation();
-  const [open, setOpen] = useState(false);
+  const [open, setOpen] = useState(true);
   const meta = statusMeta[run.status];
   const handle = run.screenName ? `@${run.screenName}` : run.userId;
   const zeroThisRun = run.status !== "running" && run.status !== "unchanged" && run.status !== "skipped" && run.status !== "suspended" && collected(run) === 0;

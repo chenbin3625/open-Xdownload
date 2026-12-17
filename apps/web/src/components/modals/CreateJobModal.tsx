@@ -1,8 +1,6 @@
 import { t, useTranslation } from "../../lib/i18n";
 import {
   Bookmark,
-  ChevronDown,
-  ChevronUp,
   Clock,
   Download,
   Eraser,
@@ -12,6 +10,7 @@ import {
   List as ListIcon,
   MessageSquareText,
   Plus,
+  RotateCcw,
   Search,
   User,
   UserPlus,
@@ -37,6 +36,7 @@ import { formatIntervalMinutes, notifyError } from "../common/CommonUI";
 import { ArchiveFilterFields, cleanArchiveFilter, countArchiveFilterRules } from "../common/ArchiveFilterFields";
 import { invalidateWorkbenchQueries } from "../../lib/useDashboardEvents";
 import Button from "@douyinfe/semi-ui/lib/es/button";
+import Card from "@douyinfe/semi-ui/lib/es/card";
 import RadioGroup from "@douyinfe/semi-ui/lib/es/radio/radioGroup";
 import { Checkbox, Tabs, type TabItem, Field, Input, NumberInput, Select, Textarea } from "../semi/controls";
 import { Modal } from "../semi/overlays";
@@ -316,7 +316,7 @@ function BatchTabContent({ tab, summary, value, onValueChange, onRemoveLine, onC
         className="font-mono text-xs"
       />
       {summary.lines.length > 0 && (
-        <div className="create-job-validation-list space-y-1.5" aria-label={t("逐行校验结果")}>
+        <div className="space-y-1.5" aria-label={t("逐行校验结果")}>
           {summary.lines.map((line, index) => (
             <div key={`${tab.kind}-${line.lineNumber}-${line.tokenIndex ?? index}`} className="flex min-w-0 items-center gap-2 text-xs">
               <span className="w-12 shrink-0 text-fg-subtle tabular-nums">{t("第 {{value0}} 行", { value0: line.lineNumber })}</span>
@@ -461,7 +461,6 @@ export const CreateJobModal = React.memo(function CreateJobModal({
   const [searchQuery, setSearchQuery] = useState("");
   const [searchProduct, setSearchProduct] = useState<"latest" | "top" | "media">("latest");
 
-  const [filterOpen, setFilterOpen] = useState(false);
   const [archiveFilter, setArchiveFilter] = useState<ArchiveFilter | null>(null);
 
   const [parsedTweet, setParsedTweet] = useState<TweetData | null>(null);
@@ -495,7 +494,6 @@ export const CreateJobModal = React.memo(function CreateJobModal({
     setSearchQuery("");
     setSearchProduct("latest");
     setArchiveFilter(null);
-    setFilterOpen(false);
     setScheduleName("");
     setIsSchedule(false);
     setScheduleTriggerType("interval");
@@ -1061,7 +1059,6 @@ export const CreateJobModal = React.memo(function CreateJobModal({
               loading={createJobsMutation.isPending}
               aria-busy={createJobsMutation.isPending}
               onClick={() => void requestCreate()}
-              icon={<Download className="size-4" />}
             >
               {scheduleMode
                 ? t("保存定时计划")
@@ -1074,7 +1071,7 @@ export const CreateJobModal = React.memo(function CreateJobModal({
       }
     >
       <div className="space-y-4 py-1" onKeyDown={handleModalKeyDown}>
-        <div className="create-job-options-bar">
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
           {!nonSchedulableTabs.has(activeTab) && (
             <Field label={t("执行方式")}>
               <RadioGroup
@@ -1113,60 +1110,53 @@ export const CreateJobModal = React.memo(function CreateJobModal({
           items={tabItems}
         />
 
-        {/* 可折叠归档过滤规则 */}
-        <div className="rounded-card border border-line bg-surface-muted/30 p-3">
-          <div className="flex items-center justify-between gap-2">
-            <Button
-              size="small"
-              theme="borderless"
-              type="tertiary"
-              icon={<Filter className="size-3.5" />}
-              aria-expanded={filterOpen}
-              onClick={() => setFilterOpen((openState) => !openState)}
-            >
-              <span className="flex items-center gap-1.5">
+        {/* 归档过滤规则（默认展开） */}
+        <Card
+          bodyStyle={{ padding: 12 }}
+          header={
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex min-w-0 items-center gap-2 text-sm font-semibold leading-5 text-fg">
+                <Filter className="size-4 shrink-0 text-fg-muted" aria-hidden="true" />
                 <span>{t("归档过滤规则")}</span>
                 {activeFilterCount > 0 && <Tag tone="brand" size="sm">{activeFilterCount}</Tag>}
-                {filterOpen ? <ChevronUp className="size-3.5" /> : <ChevronDown className="size-3.5" />}
-              </span>
-            </Button>
-            {activeFilterCount > 0 && (
-              <Button size="small" theme="borderless" type="tertiary" onClick={() => setArchiveFilter(null)}>
-                {t("重置过滤")}
-              </Button>
-            )}
-          </div>
-          {filterOpen && (
-            <div className="mt-3 border-t border-line pt-3">
-              <ArchiveFilterFields value={activeFilterRule} onChange={setArchiveFilter} showFollowingOverlap={activeTab === "following"} />
+              </div>
+              {activeFilterCount > 0 && (
+                <Button size="small" type="tertiary" icon={<RotateCcw size={14} />} onClick={() => setArchiveFilter(null)}>
+                  {t("重置过滤")}
+                </Button>
+              )}
             </div>
-          )}
-        </div>
+          }
+        >
+          <ArchiveFilterFields value={activeFilterRule} onChange={setArchiveFilter} showFollowingOverlap={activeTab === "following"} />
+        </Card>
 
         {/* 存为定时归档计划选项 (单条推文与长串除外) */}
         {scheduleMode && (
-          <div className="space-y-3 rounded-card border border-line bg-surface-muted/50 p-3.5">
-            <div className="flex items-center justify-between gap-3">
-              <div className="flex min-w-0 items-center gap-2">
-                <Clock className="size-4 shrink-0 text-brand-500" />
-                <span className="text-xs font-semibold text-fg">
-                  {t("调度设置")}</span>
+          <Card
+            bodyStyle={{ padding: 14 }}
+            header={
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="flex min-w-0 items-center gap-2 text-sm font-semibold leading-5 text-fg">
+                  <Clock className="size-4 shrink-0 text-fg-muted" aria-hidden="true" />
+                  <span>{t("调度设置")}</span>
+                </div>
+                <RadioGroup
+                  aria-label={t("触发方式")}
+                  type="button"
+                  buttonSize="small"
+                  value={scheduleTriggerType}
+                  onChange={(e) => setScheduleTriggerType(e.target.value as "interval" | "cron")}
+                  options={[
+                    { value: "interval", label: t("固定间隔") },
+                    { value: "cron", label: "Cron" },
+                  ]}
+                />
               </div>
-              <RadioGroup
-                aria-label={t("触发方式")}
-                type="button"
-                buttonSize="small"
-                value={scheduleTriggerType}
-                onChange={(e) => setScheduleTriggerType(e.target.value as "interval" | "cron")}
-                options={[
-                  { value: "interval", label: t("固定间隔") },
-                  { value: "cron", label: "Cron" },
-                ]}
-              />
-            </div>
-
+            }
+          >
             {isSchedule && (
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-3 border-t border-line text-xs">
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                 <Field label={t("计划名称")}>
                   <Input
                     value={scheduleName}
@@ -1229,7 +1219,7 @@ export const CreateJobModal = React.memo(function CreateJobModal({
                 )}
               </div>
             )}
-          </div>
+          </Card>
         )}
       </div>
       <LargeFollowingDialog

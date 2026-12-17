@@ -5,6 +5,7 @@ import type { JobKind } from "../../lib/api";
 import { cn } from "../../lib/cn";
 import Button from "@douyinfe/semi-ui/lib/es/button";
 import Empty from "@douyinfe/semi-ui/lib/es/empty";
+import List from "@douyinfe/semi-ui/lib/es/list";
 import { ListSkeleton as UiListSkeleton, LoadingOverlay } from "../semi/feedback";
 import { Tooltip } from "../semi/overlays";
 import { Pagination as UiPagination } from "../semi/data";
@@ -155,19 +156,18 @@ export function PaginatedList<TItem>({
   return (
     <LoadingSurface loading={loading}>
       <div className="flex w-full flex-col gap-2">
-        <div
-          style={maxHeight ? { maxHeight, overflow: "auto" } : undefined}
-          className={cn(
-            "flex flex-col divide-y divide-line rounded-card",
-            bordered && "border border-line bg-surface",
-            listClassName,
-          )}
-        >
-          {pagination.items.map((item, index) => (
-            <div key={`${pagination.page}-${index}`} className="p-3 transition-colors hover:bg-surface-hover">
-              {renderItem(item)}
-            </div>
-          ))}
+        <div style={maxHeight ? { maxHeight, overflow: "auto" } : undefined}>
+          <List
+            bordered={bordered}
+            split
+            className={cn("w-full", listClassName)}
+            dataSource={pagination.items}
+            renderItem={(item, index) => (
+              <List.Item key={`${pagination.page}-${index}`} className="p-3 transition-colors hover:bg-surface-hover">
+                {renderItem(item)}
+              </List.Item>
+            )}
+          />
         </div>
         <AppPagination
           current={pagination.page}

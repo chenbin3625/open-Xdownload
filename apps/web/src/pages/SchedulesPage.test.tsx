@@ -224,10 +224,8 @@ it("shows run history with job details and cleans completed runs after confirmat
   expect(await screen.findByText("执行记录")).toBeTruthy();
   expect(await screen.findByText("推文 12")).toBeTruthy();
   expect(screen.getByText("媒体 4")).toBeTruthy();
-  expect(await screen.findByRole("button", { name: /定时触发/ })).toBeTruthy();
-  expect(screen.queryByText("Job title")).toBeNull();
-
-  await user.click(screen.getByRole("button", { name: /定时触发/ }));
+  expect(await screen.findByText("定时触发")).toBeTruthy();
+  // 执行记录默认展开，任务明细直接可见
   expect(await screen.findByText("Job title")).toBeTruthy();
   expect(screen.getByRole("link", { name: "#11" }).getAttribute("href")).toBe("/tasks?q=11");
 

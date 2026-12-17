@@ -34,11 +34,6 @@
   background: var(--surface-muted);
 }
 
-.organize-list-row > .semi-tag {
-  flex: 0 1 auto;
-  min-width: 0;
-}
-
 .organize-list-main {
   display: flex;
   min-width: 0;
@@ -77,4 +72,6 @@
   .organize-submit {
     width: 100%;
   }
+
 }
+

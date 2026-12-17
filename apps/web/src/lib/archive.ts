@@ -38,7 +38,8 @@ export const getTweetAuthors = (options: TweetAuthorQuery = {}) => {
   if (options.limit && options.limit > 0) params.set("limit", String(options.limit));
   if (options.offset && options.offset > 0) params.set("offset", String(options.offset));
   const query = params.toString();
-  return api<TweetAuthor[]>(`/api/archive/authors${query ? `?${query}` : ""}`, { signal: options.signal });
+  return api<TweetAuthor[] | null>(`/api/archive/authors${query ? `?${query}` : ""}`, { signal: options.signal })
+    .then(data => (Array.isArray(data) ? data : []));
 };
 // 时间导航：与列表相同筛选条件下每个发布年月（UTC，YYYY-MM）的推文数，按年月倒序。
 export interface TweetMonth { month: string; count: number }

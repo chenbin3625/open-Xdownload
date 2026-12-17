@@ -2,6 +2,7 @@ import React, { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { BellRing, Pencil, Plus, Send, Trash2 } from "lucide-react";
 import Button from "@douyinfe/semi-ui/lib/es/button";
+import List from "@douyinfe/semi-ui/lib/es/list";
 import {
   createWebhook,
   deleteWebhook,
@@ -16,6 +17,8 @@ import { t, useTranslation } from "../../lib/i18n";
 import { formatDateTime, notifyError } from "../common/CommonUI";
 import { Checkbox, Field, Input, PasswordInput, Select, Switch } from "../semi/controls";
 import { Tag } from "../semi/data";
+import { Empty } from "../semi/feedback";
+import { SettingsSection } from "./SettingsSection";
 import { Modal, Popconfirm } from "../semi/overlays";
 import { toast } from "../semi/toast";
 
@@ -159,86 +162,90 @@ export function WebhookSettings() {
   }
 
   return (
-    <section id="settings-webhooks" className="semi-settings-section space-y-4">
-      <div className="settings-section-heading">
-        <h2 className="settings-section-title">
-          <BellRing size={16} className="shrink-0" />
-          {t("Webhook 与推送通知")}
-        </h2>
+    <SettingsSection
+      id="settings-webhooks"
+      icon={<BellRing size={16} className="shrink-0" aria-hidden="true" />}
+      title={t("Webhook 与推送通知")}
+      description={t("支持任务完成/失败、定时计划执行及 X 账号失效/限流告警推送至 Telegram、Discord、Bark、飞书、企微、钉钉或自定义 Webhook。")}
+      actions={
         <Button type="tertiary" icon={<Plus size={16} />} onClick={openCreate}>
           {t("添加通知通道")}
         </Button>
-      </div>
-      <p className="settings-section-description">
-        {t("支持任务完成/失败、定时计划执行及 X 账号失效/限流告警推送至 Telegram、Discord、Bark、飞书、企微、钉钉或自定义 Webhook。")}
-      </p>
-
+      }
+    >
       {webhooks.length === 0 ? (
-        <div className="settings-empty-state">
-          <BellRing aria-hidden="true" />
-          <span>{t("尚未配置推送通知通道")}</span>
-        </div>
+        <Empty description={t("尚未配置推送通知通道")} />
       ) : (
-        <div className="settings-list">
-          {webhooks.map((wh) => (
-            <div key={wh.id} className="settings-list-row flex flex-wrap items-center justify-between gap-3">
-              <div className="min-w-0 flex-1 space-y-1">
+        <List
+          bordered
+          split
+          dataSource={webhooks}
+          renderItem={(wh) => (
+            <List.Item
+              key={wh.id}
+              main={
+                <div className="min-w-0 space-y-1">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-sm font-semibold text-fg">{wh.name}</span>
+                    <Tag size="sm">{wh.kind}</Tag>
+                    {wh.lastStatus === "ok" && <Tag tone="success" size="sm">{t("最近推送成功")}</Tag>}
+                    {wh.lastStatus === "error" && <Tag tone="danger" size="sm">{t("最近推送失败")}</Tag>}
+                  </div>
+                  <div className="truncate font-mono text-xs text-fg-muted" title={wh.url}>{wh.url}</div>
+                  <div className="flex flex-wrap items-center gap-1.5 text-xs text-fg-subtle">
+                    {wh.events.map((ev) => (
+                      <Tag key={ev} size="sm">{ev}</Tag>
+                    ))}
+                    {wh.lastSentAt && <span>· {formatDateTime(wh.lastSentAt)}</span>}
+                  </div>
+                  {wh.lastError && <div className="break-all text-xs text-danger">{wh.lastError}</div>}
+                </div>
+              }
+              extra={
                 <div className="flex flex-wrap items-center gap-2">
-                  <span className="text-sm font-semibold text-fg">{wh.name}</span>
-                  <Tag size="sm">{wh.kind}</Tag>
-                  {wh.lastStatus === "ok" && <Tag tone="success" size="sm">{t("最近推送成功")}</Tag>}
-                  {wh.lastStatus === "error" && <Tag tone="danger" size="sm">{t("最近推送失败")}</Tag>}
-                </div>
-                <div className="truncate font-mono text-xs text-fg-muted" title={wh.url}>{wh.url}</div>
-                <div className="flex flex-wrap items-center gap-1.5 text-xs text-fg-subtle">
-                  {wh.events.map((ev) => (
-                    <Tag key={ev} size="sm">{ev}</Tag>
-                  ))}
-                  {wh.lastSentAt && <span>· {formatDateTime(wh.lastSentAt)}</span>}
-                </div>
-                {wh.lastError && <div className="text-xs text-danger break-all">{wh.lastError}</div>}
-              </div>
-              <div className="flex items-center gap-2">
-                <Switch
-                  checked={wh.enabled}
-                  ariaLabel={`${t("启用通道")} ${wh.name}`}
-                  onChange={() => toggleMutation.mutate(wh)}
-                />
-                <Button
-                  size="small"
-                  type="tertiary"
-                  icon={<Send size={14} />}
-                  loading={testMutation.isPending && testMutation.variables === wh.id}
-                  onClick={() => testMutation.mutate(wh.id)}
-                >
-                  {t("测试推送")}
-                </Button>
-                <Button
-                  size="small"
-                  theme="borderless"
-                  type="tertiary"
-                  icon={<Pencil size={14} />}
-                  aria-label={`${t("编辑通道")} ${wh.name}`}
-                  onClick={() => openEdit(wh)}
-                />
-                <Popconfirm
-                  title={t("删除通知通道")}
-                  description={t("确定删除通知通道 “{{value0}}”？", { value0: wh.name })}
-                  danger
-                  onConfirm={() => deleteMutation.mutate(wh.id)}
-                >
+                  <Switch
+                    checked={wh.enabled}
+                    ariaLabel={`${t("启用通道")} ${wh.name}`}
+                    onChange={() => toggleMutation.mutate(wh)}
+                  />
                   <Button
                     size="small"
-                    theme="borderless"
-                    type="danger"
-                    icon={<Trash2 size={14} />}
-                    aria-label={`${t("删除通道")} ${wh.name}`}
-                  />
-                </Popconfirm>
-              </div>
-            </div>
-          ))}
-        </div>
+                    type="tertiary"
+                    icon={<Send size={14} />}
+                    loading={testMutation.isPending && testMutation.variables === wh.id}
+                    onClick={() => testMutation.mutate(wh.id)}
+                  >
+                    {t("测试推送")}
+                  </Button>
+                  <Button
+                    size="small"
+                    type="tertiary"
+                    icon={<Pencil size={14} />}
+                    aria-label={`${t("编辑通道")} ${wh.name}`}
+                    onClick={() => openEdit(wh)}
+                  >
+                    {t("编辑")}
+                  </Button>
+                  <Popconfirm
+                    title={t("删除通知通道")}
+                    description={t("确定删除通知通道 “{{value0}}”？", { value0: wh.name })}
+                    danger
+                    onConfirm={() => deleteMutation.mutate(wh.id)}
+                  >
+                    <Button
+                      size="small"
+                      type="danger"
+                      icon={<Trash2 size={14} />}
+                      aria-label={`${t("删除通道")} ${wh.name}`}
+                    >
+                      {t("删除")}
+                    </Button>
+                  </Popconfirm>
+                </div>
+              }
+            />
+          )}
+        />
       )}
 
       <Modal
@@ -259,8 +266,8 @@ export function WebhookSettings() {
           </div>
         }
       >
-        <div className="settings-modal-body">
-          <div className="settings-modal-grid">
+        <div className="flex flex-col gap-4">
+          <div className="grid gap-4 sm:grid-cols-2">
             <Field label={t("通道名称")}>
               <Input
                 value={draft.name}
@@ -293,7 +300,7 @@ export function WebhookSettings() {
             />
           </Field>
           <div>
-            <div className="settings-group-label">{t("订阅事件")}</div>
+            <div className="mb-2 text-sm font-semibold text-fg">{t("订阅事件")}</div>
             <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
               {WEBHOOK_EVENTS.map((ev) => (
                 <Checkbox
@@ -305,12 +312,12 @@ export function WebhookSettings() {
               ))}
             </div>
           </div>
-          <div className="settings-inline-switches justify-between">
-            <span className="settings-inline-switch-label">{t("启用此通知通道")}</span>
+          <div className="flex items-center justify-between gap-3">
+            <span className="text-sm text-fg-body">{t("启用此通知通道")}</span>
             <Switch checked={draft.enabled} onChange={(enabled) => setDraft((c) => ({ ...c, enabled }))} />
           </div>
         </div>
       </Modal>
-    </section>
+    </SettingsSection>
   );
 }

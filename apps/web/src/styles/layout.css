@@ -86,14 +86,10 @@
 
 /* ---------------- 登录与初始化卡片 ---------------- */
 
+/* 登录卡片外观使用 Semi Card 原生样式，这里只约束宽度。 */
 .auth-card {
   width: 100%;
   max-width: 26rem;
-  padding: 28px;
-  border: 1px solid var(--line);
-  border-radius: var(--semi-border-radius-large, var(--semi-border-radius-medium));
-  background: var(--surface);
-  box-shadow: var(--semi-shadow-elevated, 0 4px 14px rgba(0, 0, 0, 0.06));
 }
 
 /* ---------------- 移动端底部导航 ---------------- */

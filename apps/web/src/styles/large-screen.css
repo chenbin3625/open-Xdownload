@@ -146,47 +146,6 @@
     line-height: 22px;
   }
 
-  /* 任务中心：五张统计卡并排，避免最后一张单独落行。 */
-  .task-stats {
-    grid-template-columns: repeat(5, minmax(0, 1fr));
-    gap: 16px;
-  }
-
-  .task-center .task-stat .semi-card-body {
-    padding: 18px 20px 19px;
-  }
-
-  .task-stat-icon {
-    width: 34px;
-    height: 34px;
-  }
-
-  .task-stat-label {
-    font-size: 13px;
-    line-height: 18px;
-  }
-
-  .task-stat-value {
-    margin-top: 8px;
-    font-size: 30px;
-    line-height: 36px;
-  }
-
-  .task-center .data-table.task-table .semi-table-thead > .semi-table-row > .semi-table-row-head {
-    padding: 12px 18px;
-    font-size: 13px;
-    line-height: 20px;
-  }
-
-  .task-center .data-table.task-table .semi-table-tbody > .semi-table-row > .semi-table-row-cell {
-    padding: 14px 18px;
-  }
-
-  .task-center .data-table.task-table .semi-table-thead > .semi-table-row > .semi-table-row-head:first-child,
-  .task-center .data-table.task-table .semi-table-tbody > .semi-table-row > .semi-table-row-cell:first-child {
-    padding-inline: 14px 8px;
-  }
-
   .task-title-cell {
     gap: 12px;
   }
@@ -201,23 +160,8 @@
     line-height: 18px;
   }
 
-  .task-center .data-table.task-table .task-action-cell .semi-button {
-    height: 30px;
-    padding-inline: 10px;
-    font-size: 13px;
-  }
-
-  .task-center .data-table.task-table .task-action-cell .semi-button-with-icon-only {
-    width: 30px;
-  }
-
-  .task-center .data-table.task-table .semi-table-footer .semi-pagination-bar > span:first-child {
-    font-size: 13px;
-  }
-
   .auth-card {
     max-width: 480px;
-    padding: 32px;
   }
 
   /* 弹窗与抽屉内的默认正文 */
@@ -239,6 +183,7 @@
     height: 36px;
     line-height: 36px;
   }
+
 }
 
 /* ---------------- ≥3200px（4K 级） ---------------- */
@@ -377,51 +322,6 @@
     line-height: 25px;
   }
 
-  .task-stats {
-    gap: 20px;
-  }
-
-  .task-center .task-stat .semi-card-body {
-    padding: 22px 24px 23px;
-  }
-
-  .task-stat-icon {
-    width: 38px;
-    height: 38px;
-  }
-
-  .task-stat-label {
-    font-size: 14px;
-    line-height: 20px;
-  }
-
-  .task-stat-value {
-    margin-top: 10px;
-    font-size: 36px;
-    line-height: 42px;
-  }
-
-  .task-center .data-table.task-table .semi-table-thead > .semi-table-row > .semi-table-row-head {
-    padding: 14px 20px;
-    font-size: 14px;
-    line-height: 20px;
-  }
-
-  .task-center .data-table.task-table .semi-table-tbody > .semi-table-row > .semi-table-row-cell {
-    padding: 16px 20px;
-  }
-
-  .task-center .data-table.task-table .semi-table-thead > .semi-table-row > .semi-table-row-head:first-child,
-  .task-center .data-table.task-table .semi-table-tbody > .semi-table-row > .semi-table-row-cell:first-child {
-    padding-inline: 16px 8px;
-  }
-
-  /* 更新时间列随字号放大：140px 在 17px 正文下会折成两行。 */
-  .task-center .data-table.task-table colgroup col:nth-child(5) {
-    width: 180px !important;
-    min-width: 180px !important;
-  }
-
   .task-title-link {
     font-size: 17px;
     line-height: 25px;
@@ -432,23 +332,8 @@
     line-height: 20px;
   }
 
-  .task-center .data-table.task-table .task-action-cell .semi-button {
-    height: 32px;
-    padding-inline: 11px;
-    font-size: 14px;
-  }
-
-  .task-center .data-table.task-table .task-action-cell .semi-button-with-icon-only {
-    width: 32px;
-  }
-
-  .task-center .data-table.task-table .semi-table-footer .semi-pagination-bar > span:first-child {
-    font-size: 14px;
-  }
-
   .auth-card {
     max-width: 560px;
-    padding: 36px;
   }
 
   body .semi-modal,
@@ -469,4 +354,6 @@
     height: 40px;
     line-height: 40px;
   }
+
 }
+

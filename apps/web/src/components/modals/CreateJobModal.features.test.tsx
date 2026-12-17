@@ -76,7 +76,7 @@ describe("v15 frontend features", () => {
 
     renderModal({ initialKind: "schedule" });
     await user.click(screen.getByRole("tab", { name: /书签归档/ }));
-    await user.click(screen.getByRole("button", { name: /归档过滤规则/ }));
+    // 归档过滤规则默认展开，无需先点击折叠按钮
     await user.click(screen.getByRole("checkbox", { name: "跳过转推" }));
     await user.click(screen.getByRole("radio", { name: "Cron" }));
     await user.click(screen.getByRole("button", { name: /保存定时计划/ }));

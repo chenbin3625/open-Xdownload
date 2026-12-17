@@ -1071,8 +1071,9 @@ describe("TaskCenterPage 目标用户采集记录", () => {
     await user.click(dialog.getByRole("button", { name: "只看这些用户" }));
     await waitFor(() => expect(api.getJobArchiveRuns).toHaveBeenLastCalledWith(30, expect.objectContaining({ show: "zero", page: 1 })));
 
-    await user.click(dialog.getAllByRole("button", { name: "归档历史" })[1]);
-    const history = await dialog.findByRole("list", { name: "归档历史" });
+    // 归档历史默认展开，无需点击折叠按钮
+    const histories = await dialog.findAllByRole("list", { name: "归档历史" });
+    const history = histories[1];
     expect(within(history).getByText("媒体 120")).toBeTruthy();
     expect(within(history).getByText("#10")).toBeTruthy();
     expect(api.getJobArchiveUserHistory).toHaveBeenCalledWith(30, "1", expect.anything());

@@ -4,7 +4,7 @@ import Button from "@douyinfe/semi-ui/lib/es/button";
 import Checkbox from "@douyinfe/semi-ui/lib/es/checkbox";
 import Input from "@douyinfe/semi-ui/lib/es/input";
 import Select from "@douyinfe/semi-ui/lib/es/select";
-import { Search } from "lucide-react";
+import { Download, Search } from "lucide-react";
 import { downloadArchivedMedia, getArchivedMediaPage, type ArchivedMediaEntry } from "../../lib/api";
 import { t, useTranslation } from "../../lib/i18n";
 import { getErrorMessage, notifyError } from "../common/CommonUI";
@@ -103,7 +103,7 @@ export function ArchivedMediaTable({ author = "", search: initialSearch = "", tw
         </div>
         <div className="flex items-center gap-2 text-xs text-fg-muted">
           <span>{t("媒体 {{value0}} · 已下载 {{value1}} · 未下载 {{value2}}", { value0: query.data?.counts.total ?? 0, value1: query.data?.counts.downloaded ?? 0, value2: query.data?.counts.missing ?? 0 })}</span>
-          <Button size="small" type="primary" disabled={selectedItems.length === 0 || download.isPending} loading={download.isPending} onClick={() => download.mutate(selectedItems)}>{t("下载选中媒体")}</Button>
+          <Button size="small" type="primary" icon={<Download size={14} />} disabled={selectedItems.length === 0 || download.isPending} loading={download.isPending} onClick={() => download.mutate(selectedItems)}>{t("下载选中媒体")}</Button>
         </div>
       </div>
       {query.isError && <Alert type="error" message={getErrorMessage(query.error)} />}

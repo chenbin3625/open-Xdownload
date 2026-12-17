@@ -19,9 +19,11 @@ import {
 } from "../../lib/api";
 import { notifyError } from "../common/CommonUI";
 import Button from "@douyinfe/semi-ui/lib/es/button";
+import Card from "@douyinfe/semi-ui/lib/es/card";
 import { Popconfirm, Tooltip } from "../semi/overlays";
 import { Tag } from "../semi/data";
 import { toast } from "../semi/toast";
+import { SettingsSection } from "./SettingsSection";
 import { XAccountsSettings } from "./XAccountsSettings";
 import { DownloadSettingsFields } from "./DownloadSettings";
 import { StorageManagement } from "./StorageManagement";
@@ -147,12 +149,22 @@ export function ConfigForm({
     />
   );
 
+  const jumpLinks = [
+    { id: "settings-download", icon: <Download size={14} />, label: t("下载与归档") },
+    { id: "settings-proxies", icon: <Network size={14} />, label: t("代理管理") },
+    { id: "settings-storage", icon: <HardDrive size={14} />, label: t("存储设置") },
+    { id: "settings-x-accounts", icon: <Users size={14} />, label: t("X 账号池") },
+    { id: "settings-webhooks", icon: <BellRing size={14} />, label: t("通知推送") },
+    { id: "settings-integrations", icon: <KeyRound size={14} />, label: t("API 与扩展") },
+    { id: "settings-maintenance", icon: <Database size={14} />, label: t("统计与维护") },
+  ];
+
   return (
-    <div className="workspace-page settings-form settings-flat">
+    <div className="workspace-page settings-form">
       <div className={`page-heading${draftDirty ? " is-dirty" : ""}`}>
         <h1 className="page-title">{t("系统配置")}</h1>
         <div className="page-actions">
-          {draftDirty && <Tag tone="warning">{t("未保存")}</Tag>}
+          {draftDirty && <Tag tone="warning" className="shrink-0">{t("未保存")}</Tag>}
           {draftDirty ? (
             <Popconfirm
               title={t("放弃未保存的修改？")}
@@ -188,25 +200,38 @@ export function ConfigForm({
         </div>
       </div>
 
-      <nav className="settings-jump-nav" aria-label={t("快速跳转")}>
-        <a href="#settings-download" className="settings-jump-link"><Download size={14} />{t("下载与归档")}</a>
-        <a href="#settings-proxies" className="settings-jump-link"><Network size={14} />{t("代理管理")}</a>
-        <a href="#settings-storage" className="settings-jump-link"><HardDrive size={14} />{t("存储设置")}</a>
-        <a href="#settings-x-accounts" className="settings-jump-link"><Users size={14} />{t("X 账号池")}</a>
-        <a href="#settings-webhooks" className="settings-jump-link"><BellRing size={14} />{t("通知推送")}</a>
-        <a href="#settings-integrations" className="settings-jump-link"><KeyRound size={14} />{t("API 与扩展")}</a>
-        <a href="#settings-maintenance" className="settings-jump-link"><Database size={14} />{t("统计与维护")}</a>
+      <nav className="flex flex-wrap items-center gap-2" aria-label={t("快速跳转")}>
+        {jumpLinks.map((item) => (
+          <Button
+            key={item.id}
+            type="tertiary"
+            size="small"
+            icon={item.icon}
+            onClick={() => document.getElementById(item.id)?.scrollIntoView({ behavior: "smooth", block: "start" })}
+          >
+            {item.label}
+          </Button>
+        ))}
       </nav>
 
-      <div className="settings-general-bar">
-        <LanguageSettings />
-        <AccountSecurity compact />
-      </div>
+      <Card bodyStyle={{ padding: 16 }}>
+        <div className="grid gap-4 lg:grid-cols-5 lg:items-center lg:gap-6">
+          <div className="min-w-0 lg:col-span-2">
+            <LanguageSettings />
+          </div>
+          <div className="min-w-0 lg:col-span-3">
+            <AccountSecurity compact />
+          </div>
+        </div>
+      </Card>
 
-      <section id="settings-download" className="semi-settings-section settings-download">
-        <h2 className="settings-section-title"><Download size={16} className="shrink-0" />{t("下载与归档")}</h2>
+      <SettingsSection
+        id="settings-download"
+        icon={<Download size={16} className="shrink-0" aria-hidden="true" />}
+        title={t("下载与归档")}
+      >
         <DownloadSettingsFields draft={draft} onChange={updateDraft} />
-      </section>
+      </SettingsSection>
 
       <ProxySettings />
 

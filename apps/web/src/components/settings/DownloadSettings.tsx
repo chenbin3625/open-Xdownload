@@ -1,11 +1,21 @@
 import { t, useTranslation } from "../../lib/i18n";
-import React, { useState } from "react";
-import { ChevronDown, ChevronUp, Filter } from "lucide-react";
+import React from "react";
+import { Filter, RotateCcw } from "lucide-react";
 import Button from "@douyinfe/semi-ui/lib/es/button";
+import Card from "@douyinfe/semi-ui/lib/es/card";
+import List from "@douyinfe/semi-ui/lib/es/list";
 import type { AppConfig } from "../../lib/api";
 import { ArchiveFilterFields, countArchiveFilterRules } from "../common/ArchiveFilterFields";
 import { Switch } from "../semi/controls";
 import { Tag } from "../semi/data";
+
+const toggleFields = [
+  ["autoRetryFailed", "失败推文自动重试", "自动创建独立任务，重试已到重试时间的失败推文。", "切换失败推文自动重试"],
+  ["includeNestedTweetMedia", "引用/转推媒体入库", "开启后会把引用或转推中的媒体也纳入单条下载和批量归档；关闭时只处理当前推文本体媒体。", "切换引用/转推媒体入库"],
+  ["incrementalArchive", "增量归档模式", "开启后重复归档从上次成功位置继续，节省 X API 配额。", "切换增量归档模式"],
+  ["writeMetadataSidecar", "写入元数据 Sidecar 与 XMP", "归档媒体时同步生成 .json 元数据，并向 JPEG/PNG 无损嵌入 XMP 来源链接与作者信息。", "切换写入元数据"],
+  ["offlineThumbnails", "离线优先缩略图", "开启后媒体库与推文页优先使用本地缩略图缓存，不访问外部 X 图床，适合离线或纯内网环境。", "切换离线优先缩略图"],
+] as const;
 
 export function DownloadSettingsFields({
   draft,
@@ -15,57 +25,78 @@ export function DownloadSettingsFields({
   onChange: React.Dispatch<React.SetStateAction<AppConfig>>;
 }) {
   useTranslation();
-  const [filterOpen, setFilterOpen] = useState(false);
   const filterCount = countArchiveFilterRules(draft.archiveFilter);
+  const toggleItems = [
+    ...toggleFields.map(([key, label, description, ariaLabel]) => ({
+      key,
+      label,
+      description,
+      ariaLabel,
+      checked: draft[key] ?? false,
+      onToggle: (checked: boolean) => onChange((current) => ({ ...current, [key]: checked })),
+    })),
+    {
+      key: "autoFollowProtected" as const,
+      label: "保护账号自动关注",
+      description: "遇到受保护账号时自动发送关注请求，需使用已登录的 X 账号。",
+      ariaLabel: "切换保护账号自动关注",
+      checked: draft.autoFollowProtected,
+      onToggle: (checked: boolean) => onChange((current) => ({ ...current, autoFollowProtected: checked })),
+    },
+  ];
 
-  return <div className="settings-download-grid">
-    <div className="settings-toggle-list">
-      {([
-        ["autoRetryFailed", "失败推文自动重试", "自动创建独立任务，重试已到重试时间的失败推文。", "切换失败推文自动重试"],
-        ["includeNestedTweetMedia", "引用/转推媒体入库", "开启后会把引用或转推中的媒体也纳入单条下载和批量归档；关闭时只处理当前推文本体媒体。", "切换引用/转推媒体入库"],
-        ["incrementalArchive", "增量归档模式", "开启后重复归档从上次成功位置继续，节省 X API 配额。", "切换增量归档模式"],
-        ["writeMetadataSidecar", "写入元数据 Sidecar 与 XMP", "归档媒体时同步生成 .json 元数据，并向 JPEG/PNG 无损嵌入 XMP 来源链接与作者信息。", "切换写入元数据"],
-        ["offlineThumbnails", "离线优先缩略图", "开启后媒体库与推文页优先使用本地缩略图缓存，不访问外部 X 图床，适合离线或纯内网环境。", "切换离线优先缩略图"],
-      ] as const).map(([key, label, description, ariaLabel]) => <div className="settings-toggle-row" key={key}><div><span className="settings-toggle-title">{t(label)}</span><p className="settings-toggle-description">{t(description)}</p></div><Switch checked={draft[key] ?? false} onChange={checked => onChange(current => ({ ...current, [key]: checked }))} ariaLabel={t(ariaLabel)} /></div>)}
-      <div className="settings-toggle-row">
-        <div>
-          <span className="settings-toggle-title">{t("保护账号自动关注")}</span>
-          <p className="settings-toggle-description">{t("遇到受保护账号时自动发送关注请求，需使用已登录的 X 账号。")}</p>
-        </div>
-        <Switch checked={draft.autoFollowProtected} onChange={checked => onChange(current => ({ ...current, autoFollowProtected: checked }))} ariaLabel={t("切换保护账号自动关注")} />
-      </div>
-    </div>
-
-    <div className={`settings-filter-panel${filterOpen ? " is-open" : ""}`}>
-      <div className="settings-filter-panel-header">
-        <Button
-          size="small"
-          theme="borderless"
-          type="tertiary"
-          icon={<Filter className="size-3.5" />}
-          aria-expanded={filterOpen}
-          onClick={() => setFilterOpen((v) => !v)}
-        >
-          <span className="flex items-center gap-1.5">
-            <span>{t("全局归档过滤规则")}</span>
-            {filterCount > 0 && <Tag tone="brand" size="sm">{filterCount}</Tag>}
-            {filterOpen ? <ChevronUp className="size-3.5" /> : <ChevronDown className="size-3.5" />}
-          </span>
-        </Button>
-        {filterCount > 0 && (
-          <Button size="small" theme="borderless" type="tertiary" onClick={() => onChange((c) => ({ ...c, archiveFilter: null }))}>
-            {t("重置过滤")}
-          </Button>
-        )}
-      </div>
-      {filterOpen && (
-        <div className="settings-filter-panel-body">
-          <ArchiveFilterFields
-            value={draft.archiveFilter}
-            onChange={(archiveFilter) => onChange((current) => ({ ...current, archiveFilter }))}
+  return (
+    <div className="flex flex-col gap-4">
+      <List
+        bordered
+        split
+        dataSource={toggleItems}
+        renderItem={(item) => (
+          <List.Item
+            key={item.key}
+            main={
+              <div className="min-w-0">
+                <div className="text-sm font-semibold leading-5 text-fg">{t(item.label)}</div>
+                <p className="m-0 mt-1 text-sm leading-5 text-fg-muted">{t(item.description)}</p>
+              </div>
+            }
+            extra={
+              <Switch
+                checked={item.checked}
+                onChange={item.onToggle}
+                ariaLabel={t(item.ariaLabel)}
+              />
+            }
           />
-        </div>
-      )}
+        )}
+      />
+
+      <Card
+        header={
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex min-w-0 items-center gap-2 text-sm font-semibold leading-5 text-fg">
+              <Filter className="size-4 shrink-0 text-fg-muted" aria-hidden="true" />
+              <span>{t("全局归档过滤规则")}</span>
+              {filterCount > 0 && <Tag tone="brand" size="sm">{filterCount}</Tag>}
+            </div>
+            {filterCount > 0 && (
+              <Button
+                size="small"
+                type="tertiary"
+                icon={<RotateCcw size={14} />}
+                onClick={() => onChange((c) => ({ ...c, archiveFilter: null }))}
+              >
+                {t("重置过滤")}
+              </Button>
+            )}
+          </div>
+        }
+      >
+        <ArchiveFilterFields
+          value={draft.archiveFilter}
+          onChange={(archiveFilter) => onChange((current) => ({ ...current, archiveFilter }))}
+        />
+      </Card>
     </div>
-  </div>;
+  );
 }
