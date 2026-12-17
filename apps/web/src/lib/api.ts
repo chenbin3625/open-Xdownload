@@ -291,6 +291,7 @@ export interface DeleteResult {
   deletedRecords: number;
   deletedFiles: number;
   skippedFiles: number;
+  deletedTweetId?: string;
 }
 
 export interface APIToken {
@@ -1358,8 +1359,13 @@ export const setDownloadStar = (id: number, starred: boolean) =>
   api<{ starred: boolean }>(`/api/library/downloads/${id}/star`, { method: "POST", body: JSON.stringify({ starred }) });
 export const setDownloadTags = (id: number, tagIds: number[]) =>
   api<{ tags: TagRecord[] }>(`/api/library/downloads/${id}/tags`, { method: "PUT", body: JSON.stringify({ tagIds }) });
-export const deleteDownload = (id: number, deleteFiles = false) =>
-  api<DeleteResult>(`/api/library/downloads/${id}${deleteFiles ? "?deleteFiles=1" : ""}`, { method: "DELETE" });
+export const deleteDownload = (id: number, deleteFiles = false, deleteTweet = false) => {
+  const params = new URLSearchParams();
+  if (deleteFiles) params.set("deleteFiles", "1");
+  if (deleteTweet) params.set("deleteTweet", "1");
+  const query = params.toString();
+  return api<DeleteResult>(`/api/library/downloads/${id}${query ? `?${query}` : ""}`, { method: "DELETE" });
+};
 export const batchDeleteDownloads = (ids: number[], deleteFiles = false, library?: { orphanPaths: string[] }) =>
   api<DeleteResult>("/api/library/downloads/batch-delete", {
     method: "POST",

@@ -231,6 +231,9 @@ func TestDeleteTweetsRollbackKeepsDownloadsAndFiles(t *testing.T) {
 	if _, err := s.db.Exec(`CREATE TRIGGER review_abort BEFORE DELETE ON tweets BEGIN SELECT RAISE(ABORT, 'test failure'); END;`); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := s.DeleteLibraryDownload(ctx, d.ID, true, true); err == nil {
+		t.Fatal("expected combined download and tweet deletion to fail")
+	}
 	if _, err := s.DeleteTweets(ctx, []string{tw.ID}, true); err == nil {
 		t.Fatal("expected tweet deletion to fail")
 	}

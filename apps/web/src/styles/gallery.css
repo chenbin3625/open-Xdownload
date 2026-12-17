@@ -664,9 +664,12 @@ body {
   row-gap: 2px;
 }
 
-.gallery-list .gallery-card-title {
+.gallery-list .gallery-card-heading {
   grid-area: title;
   align-self: end;
+}
+
+.gallery-list .gallery-card-title {
   overflow: visible;
   text-overflow: clip;
   white-space: normal;
@@ -1258,7 +1261,7 @@ body {
     row-gap: 2px;
   }
 
-  .gallery-list .gallery-card-title {
+  .gallery-list .gallery-card-heading {
     align-self: auto;
   }
 

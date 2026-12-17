@@ -34,9 +34,10 @@ type Collection struct {
 
 // DeleteResult 汇报删除记录与关联物理文件的结果。
 type DeleteResult struct {
-	DeletedRecords int `json:"deletedRecords"`
-	DeletedFiles   int `json:"deletedFiles"`
-	SkippedFiles   int `json:"skippedFiles"`
+	DeletedRecords int    `json:"deletedRecords"`
+	DeletedFiles   int    `json:"deletedFiles"`
+	SkippedFiles   int    `json:"skippedFiles"`
+	DeletedTweetID string `json:"deletedTweetId,omitempty"`
 }
 
 func (s *Store) migrateOrganize() error {
@@ -441,6 +442,57 @@ func (s *Store) DeleteDownloads(ctx context.Context, ids []int64, deleteFiles bo
 	return result, nil
 }
 
+// DeleteLibraryDownload 删除一条媒体库下载，可同时删除关联推文归档。
+func (s *Store) DeleteLibraryDownload(ctx context.Context, id int64, deleteFiles, deleteTweet bool) (DeleteResult, error) {
+	tx, err := s.db.BeginTxx(ctx, nil)
+	if err != nil {
+		return DeleteResult{}, err
+	}
+	defer tx.Rollback()
+	var tweetID string
+	if deleteTweet {
+		if err := tx.GetContext(ctx, &tweetID, `SELECT t.id FROM downloads d JOIN tweets t ON t.id = d.tweet_id WHERE d.id = ? AND d.tweet_id <> ''`, id); err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return DeleteResult{}, err
+		}
+	}
+	if !deleteFiles {
+		var path string
+		if err := tx.GetContext(ctx, &path, `SELECT file_path FROM downloads WHERE id = ?`, id); err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return DeleteResult{}, err
+		}
+		if IsLibraryMediaPath(path) {
+			if path, err := filepath.Abs(path); err == nil {
+				if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO library_hidden_files(file_path) VALUES (?)`, path); err != nil {
+					return DeleteResult{}, err
+				}
+			}
+		}
+	}
+	result, safeToRemove, err := deleteDownloadsTx(ctx, tx, []int64{id}, deleteFiles)
+	if err != nil {
+		return DeleteResult{}, err
+	}
+	if tweetID != "" && result.DeletedRecords > 0 {
+		deleted, err := deleteTweetsTx(ctx, tx, []string{tweetID})
+		if err != nil {
+			return DeleteResult{}, err
+		}
+		if deleted > 0 {
+			result.DeletedTweetID = tweetID
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return DeleteResult{}, err
+	}
+	if result.DeletedTweetID != "" {
+		s.invalidateTweetAuthorsCache()
+		s.invalidateTweetSummaryCache()
+	}
+	s.removeDeletedDownloadFiles(ctx, safeToRemove, &result)
+	s.invalidateLibraryDownloadsCache()
+	return result, nil
+}
+
 // deleteDownloadsTx 在调用方事务内删除下载记录，返回提交后可安全删除的本地文件。
 // 文件必须等事务提交成功后再删：回滚时记录仍在，文件也必须还在。
 func deleteDownloadsTx(ctx context.Context, tx *sqlx.Tx, ids []int64, deleteFiles bool) (DeleteResult, []string, error) {
@@ -597,44 +649,9 @@ func (s *Store) DeleteTweets(ctx context.Context, tweetIDs []string, deleteFiles
 		}
 	}
 
-	for start := 0; start < len(clean); start += deleteChunkSize {
-		chunk := clean[start:min(start+deleteChunkSize, len(clean))]
-		args := make([]any, len(chunk))
-		for i, id := range chunk {
-			args[i] = id
-		}
-		ph := sqlPlaceholders(len(chunk))
-		var rowIDs []int64
-		if err := tx.SelectContext(ctx, &rowIDs, `SELECT rowid FROM tweets WHERE id IN (`+ph+`)`, args...); err != nil {
-			return result, err
-		}
-		for _, stmt := range []string{
-			`DELETE FROM tweet_relations WHERE tweet_id IN (` + ph + `)`,
-			`DELETE FROM tweet_jobs WHERE tweet_id IN (` + ph + `)`,
-			`DELETE FROM tweet_media WHERE tweet_id IN (` + ph + `)`,
-			`DELETE FROM tweet_tags WHERE tweet_id IN (` + ph + `)`,
-			`DELETE FROM collection_items WHERE item_type = 'tweet' AND item_id IN (` + ph + `)`,
-		} {
-			if _, err := tx.ExecContext(ctx, stmt, args...); err != nil {
-				return result, err
-			}
-		}
-		if len(rowIDs) > 0 {
-			rowArgs := make([]any, len(rowIDs))
-			for i, rid := range rowIDs {
-				rowArgs[i] = rid
-			}
-			if _, err := tx.ExecContext(ctx, `DELETE FROM tweets_fts WHERE rowid IN (`+sqlPlaceholders(len(rowIDs))+`)`, rowArgs...); err != nil {
-				return result, err
-			}
-		}
-		res, err := tx.ExecContext(ctx, `DELETE FROM tweets WHERE id IN (`+ph+`)`, args...)
-		if err != nil {
-			return result, err
-		}
-		if n, err := res.RowsAffected(); err == nil {
-			result.DeletedRecords += int(n)
-		}
+	result.DeletedRecords, err = deleteTweetsTx(ctx, tx, clean)
+	if err != nil {
+		return result, err
 	}
 	if err := tx.Commit(); err != nil {
 		return result, err
@@ -644,6 +661,50 @@ func (s *Store) DeleteTweets(ctx context.Context, tweetIDs []string, deleteFiles
 	s.removeDeletedDownloadFiles(ctx, safeToRemove, &result)
 	s.invalidateLibraryDownloadsCache()
 	return result, nil
+}
+
+func deleteTweetsTx(ctx context.Context, tx *sqlx.Tx, ids []string) (int, error) {
+	deleted := 0
+	for start := 0; start < len(ids); start += deleteChunkSize {
+		chunk := ids[start:min(start+deleteChunkSize, len(ids))]
+		args := make([]any, len(chunk))
+		for i, id := range chunk {
+			args[i] = id
+		}
+		ph := sqlPlaceholders(len(chunk))
+		var rowIDs []int64
+		if err := tx.SelectContext(ctx, &rowIDs, `SELECT rowid FROM tweets WHERE id IN (`+ph+`)`, args...); err != nil {
+			return deleted, err
+		}
+		for _, stmt := range []string{
+			`DELETE FROM tweet_relations WHERE tweet_id IN (` + ph + `)`,
+			`DELETE FROM tweet_jobs WHERE tweet_id IN (` + ph + `)`,
+			`DELETE FROM tweet_media WHERE tweet_id IN (` + ph + `)`,
+			`DELETE FROM tweet_tags WHERE tweet_id IN (` + ph + `)`,
+			`DELETE FROM collection_items WHERE item_type = 'tweet' AND item_id IN (` + ph + `)`,
+		} {
+			if _, err := tx.ExecContext(ctx, stmt, args...); err != nil {
+				return deleted, err
+			}
+		}
+		if len(rowIDs) > 0 {
+			rowArgs := make([]any, len(rowIDs))
+			for i, rid := range rowIDs {
+				rowArgs[i] = rid
+			}
+			if _, err := tx.ExecContext(ctx, `DELETE FROM tweets_fts WHERE rowid IN (`+sqlPlaceholders(len(rowIDs))+`)`, rowArgs...); err != nil {
+				return deleted, err
+			}
+		}
+		res, err := tx.ExecContext(ctx, `DELETE FROM tweets WHERE id IN (`+ph+`)`, args...)
+		if err != nil {
+			return deleted, err
+		}
+		if n, err := res.RowsAffected(); err == nil {
+			deleted += int(n)
+		}
+	}
+	return deleted, nil
 }
 
 // DeleteTweetsByFilter 删除所有命中筛选条件的归档推文；deleteFiles=true 时同步删除关联下载记录与无共享引用的本地文件。
