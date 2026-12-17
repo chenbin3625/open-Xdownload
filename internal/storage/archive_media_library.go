@@ -40,6 +40,19 @@ type ArchivedMediaPage struct {
 	HasActiveDownloads bool                 `json:"hasActiveDownloads"`
 }
 
+type ArchivedMediaFilter struct {
+	TweetID string `json:"tweetId"`
+	JobID   int64  `json:"jobId"`
+	Author  string `json:"author"`
+	Search  string `json:"search"`
+}
+
+type ArchivedMediaBatchResult struct {
+	Jobs      []Job `json:"jobs"`
+	Total     int   `json:"total"`
+	Remaining int   `json:"remaining"`
+}
+
 func init() {
 	sqlite.MustRegisterDeterministicScalarFunction("archive_media_key", 1, func(_ *sqlite.FunctionContext, args []driver.Value) (driver.Value, error) {
 		return downloader.MediaIdentity(args[0].(string)), nil
@@ -111,14 +124,7 @@ media_status AS MATERIALIZED (
 	LEFT JOIN available_media shared ON shared.media_key=m.media_key
 )`
 
-// ListArchivedMedia paginates and counts against the same availability result.
-func (s *Store) ListArchivedMedia(ctx context.Context, tweetID string, jobID int64, author, search, status string, page, pageSize int) (ArchivedMediaPage, error) {
-	if page < 1 {
-		page = 1
-	}
-	if pageSize < 1 || pageSize > 200 {
-		pageSize = 60
-	}
+func archivedMediaScope(tweetID string, jobID int64, author, search string) (string, []any) {
 	where := []string{"1=1"}
 	args := []any{}
 	if tweetID = strings.TrimSpace(tweetID); tweetID != "" {
@@ -137,6 +143,18 @@ func (s *Store) ListArchivedMedia(ctx context.Context, tweetID string, jobID int
 		where = append(where, "(instr(lower(t.body),lower(?))>0 OR instr(lower(tm.tweet_id),lower(?))>0 OR instr(lower(m.source_url),lower(?))>0)")
 		args = append(args, search, search, search)
 	}
+	return strings.Join(where, " AND "), args
+}
+
+// ListArchivedMedia paginates and counts against the same availability result.
+func (s *Store) ListArchivedMedia(ctx context.Context, tweetID string, jobID int64, author, search, status string, page, pageSize int) (ArchivedMediaPage, error) {
+	if page < 1 {
+		page = 1
+	}
+	if pageSize < 1 || pageSize > 200 {
+		pageSize = 60
+	}
+	scope, args := archivedMediaScope(tweetID, jobID, author, search)
 	filter := "1=1"
 	switch status {
 	case "missing":
@@ -154,7 +172,7 @@ func (s *Store) ListArchivedMedia(ctx context.Context, tweetID string, jobID int
 	SELECT tm.tweet_id, tm.media_id, tm.position, t.screen_name, t.published_at,
 	       m.media_type, trim(m.source_url) AS source_url, archive_media_key(m.source_url) AS media_key
 	FROM tweet_media tm JOIN archive_media m ON m.id=tm.media_id JOIN tweets t ON t.id=tm.tweet_id
-	WHERE ` + strings.Join(where, " AND ") + `
+	WHERE ` + scope + `
 )` + archivedMediaAvailabilitySQL + `,
 counts AS (
 	SELECT COUNT(*) AS total, COUNT(NULLIF(download_id, 0)) AS downloaded,
@@ -272,4 +290,97 @@ FROM requested r LEFT JOIN media_status m ON m.seq=r.seq ORDER BY r.seq`
 		return nil, err
 	}
 	return jobs, nil
+}
+
+// EnqueueArchivedMediaDownloadsByFilter queues every missing downloadable
+// media item matching the current library scope. Items sharing the same media
+// identity are queued once, and at most the remaining task-queue capacity is
+// filled; Remaining reports missing entries that still need another batch.
+func (s *Store) EnqueueArchivedMediaDownloadsByFilter(ctx context.Context, filter ArchivedMediaFilter) (ArchivedMediaBatchResult, error) {
+	tx, err := s.db.BeginTxx(ctx, nil)
+	if err != nil {
+		return ArchivedMediaBatchResult{}, err
+	}
+	defer tx.Rollback()
+
+	scope, args := archivedMediaScope(filter.TweetID, filter.JobID, filter.Author, filter.Search)
+	var groups []struct {
+		TweetID      string `db:"tweet_id"`
+		SourceURL    string `db:"source_url"`
+		MissingCount int    `db:"missing_count"`
+	}
+	query := `WITH matched_media AS MATERIALIZED (
+	SELECT tm.tweet_id, tm.media_id, tm.position, t.screen_name, t.published_at,
+	       m.media_type, trim(m.source_url) AS source_url, archive_media_key(m.source_url) AS media_key
+	FROM tweet_media tm JOIN archive_media m ON m.id=tm.media_id JOIN tweets t ON t.id=tm.tweet_id
+	WHERE ` + scope + `
+)` + archivedMediaAvailabilitySQL + `,
+missing_ranked AS (
+	SELECT tweet_id, source_url, published_at,
+	       ROW_NUMBER() OVER (PARTITION BY media_key ORDER BY published_at DESC, tweet_id DESC, position, media_id) AS rn,
+	       COUNT(*) OVER (PARTITION BY media_key) AS missing_count
+	FROM media_status
+	WHERE download_id=0 AND media_key<>'' AND trim(source_url)<>''
+)
+SELECT tweet_id, source_url, missing_count
+FROM missing_ranked WHERE rn=1
+ORDER BY published_at DESC, tweet_id DESC`
+	if err := tx.SelectContext(ctx, &groups, query, args...); err != nil {
+		return ArchivedMediaBatchResult{}, err
+	}
+
+	var activeCount int
+	if err := tx.GetContext(ctx, &activeCount, `SELECT COUNT(*) FROM jobs WHERE status IN (`+activeJobStatusesSQL+`)`); err != nil {
+		return ArchivedMediaBatchResult{}, err
+	}
+	var activeInputs []string
+	if err := tx.SelectContext(ctx, &activeInputs, `SELECT input FROM jobs WHERE kind=? AND status IN (`+activeJobStatusesSQL+`)`, JobKindMediaURL); err != nil {
+		return ArchivedMediaBatchResult{}, err
+	}
+	active := make(map[string]struct{}, len(activeInputs))
+	for _, input := range activeInputs {
+		active[input] = struct{}{}
+	}
+
+	slots := max(0, MaxQueuedJobs-activeCount)
+	scheduled := make(map[string]struct{}, len(groups))
+	drafts := make([]JobDraft, 0, min(len(groups), slots))
+	total, covered := 0, 0
+	for _, group := range groups {
+		sourceURL := strings.TrimSpace(group.SourceURL)
+		if sourceURL == "" || group.MissingCount <= 0 {
+			continue
+		}
+		total += group.MissingCount
+		input := downloader.NormalizeMediaURL(sourceURL)
+		if _, ok := active[input]; ok {
+			covered += group.MissingCount
+			continue
+		}
+		if _, ok := scheduled[input]; ok {
+			covered += group.MissingCount
+			continue
+		}
+		if len(drafts) >= slots {
+			continue
+		}
+		scheduled[input] = struct{}{}
+		covered += group.MissingCount
+		drafts = append(drafts, JobDraft{
+			Kind: JobKindMediaURL, Input: input, Title: "媒体库补下载",
+			Source: JobSourceMediaLibrary, TargetStatus: group.TweetID, HistoryCleared: true,
+		})
+	}
+
+	jobs := []Job{}
+	if len(drafts) > 0 {
+		jobs, err = s.insertJobs(ctx, tx, drafts, "排队中", time.Now().UTC(), true)
+		if err != nil {
+			return ArchivedMediaBatchResult{}, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return ArchivedMediaBatchResult{}, err
+	}
+	return ArchivedMediaBatchResult{Jobs: jobs, Total: total, Remaining: total - covered}, nil
 }

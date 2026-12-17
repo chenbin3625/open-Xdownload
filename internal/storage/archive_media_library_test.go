@@ -127,3 +127,71 @@ func TestArchivedMediaChecksLocalAssetAvailability(t *testing.T) {
 		}
 	}
 }
+
+func TestEnqueueArchivedMediaDownloadsByFilterBatchesDistinctMissingMedia(t *testing.T) {
+	store, err := Open(filepath.Join(t.TempDir(), "filter-batch.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	ctx := t.Context()
+	job, err := store.CreateArchiveJob(ctx, JobDraft{Kind: JobKindTweetLink, ArchiveMode: ArchiveTweets})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const sharedURL = "https://pbs.twimg.com/media/shared.jpg"
+	tweets := []parser.TweetData{
+		{ID: "1", Author: parser.Author{ScreenName: "alice"}, Media: []parser.Media{
+			{ID: "shared-a", Type: parser.MediaPhoto, URL: sharedURL},
+			{ID: "two", Type: parser.MediaPhoto, URL: "https://pbs.twimg.com/media/two.jpg"},
+			{ID: "done", Type: parser.MediaPhoto, URL: "https://pbs.twimg.com/media/done.jpg"},
+		}},
+		{ID: "2", Author: parser.Author{ScreenName: "alice"}, Media: []parser.Media{
+			{ID: "shared-b", Type: parser.MediaPhoto, URL: sharedURL},
+		}},
+		{ID: "3", Author: parser.Author{ScreenName: "bob"}, Media: []parser.Media{
+			{ID: "bob-media", Type: parser.MediaPhoto, URL: "https://pbs.twimg.com/media/bob.jpg"},
+		}},
+	}
+	for _, tweet := range tweets {
+		if err := store.ArchiveTweet(ctx, job.ID, tweet, "not_requested"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	doneFile := filepath.Join(t.TempDir(), "done.jpg")
+	if err := os.WriteFile(doneFile, []byte("done"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.CreateDownload(ctx, DownloadRecord{JobID: job.ID, TweetID: "1", MediaURL: "https://pbs.twimg.com/media/done.jpg", FilePath: doneFile, Bytes: 4}); err != nil {
+		t.Fatal(err)
+	}
+
+	result, err := store.EnqueueArchivedMediaDownloadsByFilter(ctx, ArchivedMediaFilter{Author: "alice"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Total != 3 || result.Remaining != 0 || len(result.Jobs) != 2 {
+		t.Fatalf("alice filter batch = %+v", result)
+	}
+	for _, queued := range result.Jobs {
+		if queued.Kind != JobKindMediaURL || queued.Source != JobSourceMediaLibrary || !queued.HistoryCleared {
+			t.Fatalf("queued hidden job = %+v", queued)
+		}
+	}
+
+	again, err := store.EnqueueArchivedMediaDownloadsByFilter(ctx, ArchivedMediaFilter{Author: "alice"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if again.Total != 3 || again.Remaining != 0 || len(again.Jobs) != 0 {
+		t.Fatalf("repeat filter batch = %+v", again)
+	}
+
+	bob, err := store.EnqueueArchivedMediaDownloadsByFilter(ctx, ArchivedMediaFilter{Author: "bob"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bob.Total != 1 || bob.Remaining != 0 || len(bob.Jobs) != 1 || bob.Jobs[0].TargetStatus != "3" {
+		t.Fatalf("bob filter batch = %+v", bob)
+	}
+}
