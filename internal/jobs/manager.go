@@ -1424,7 +1424,7 @@ func (m *Manager) downloadMediaWithContext(ctx context.Context, saveCtx context.
 		if len(previewURLs) > 0 {
 			previewURL = previewURLs[0]
 		}
-		result, err = m.downloadLegacyMedia(ctx, saveCtx, job, cfg, existing, skipRemote, mediaKey, mediaURL, tweetID, dir, filenameHint, largePhoto, modTime, previewURL)
+		result, err = m.downloadLegacyMedia(ctx, saveCtx, job, cfg, opts.tweet, existing, skipRemote, mediaKey, mediaURL, tweetID, dir, filenameHint, largePhoto, modTime, previewURL)
 	}
 	if err != nil {
 		return result, err
@@ -1437,7 +1437,7 @@ func (m *Manager) downloadMediaWithContext(ctx context.Context, saveCtx context.
 	return result, err
 }
 
-func (m *Manager) downloadLegacyMedia(ctx, saveCtx context.Context, job storage.Job, cfg config.AppConfig, existing *storage.DownloadRecord, skipRemote mediaDownloadResult, mediaKey, mediaURL, tweetID, dir, filenameHint string, largePhoto bool, modTime time.Time, previewURL string) (mediaDownloadResult, error) {
+func (m *Manager) downloadLegacyMedia(ctx, saveCtx context.Context, job storage.Job, cfg config.AppConfig, tweetHint *parser.TweetData, existing *storage.DownloadRecord, skipRemote mediaDownloadResult, mediaKey, mediaURL, tweetID, dir, filenameHint string, largePhoto bool, modTime time.Time, previewURL string) (mediaDownloadResult, error) {
 	target, err := filestore.New(cfg)
 	if err != nil {
 		return mediaDownloadResult{}, err
@@ -1482,10 +1482,8 @@ func (m *Manager) downloadLegacyMedia(ctx, saveCtx context.Context, job storage.
 			return valid
 		}
 	}
-	result, err := m.runWithMediaProxyFailover(cfg, func(proxyURL string) (downloader.Result, error) {
-		attemptOptions := options
-		attemptOptions.ProxyURL = proxyURL
-		return target.SaveMedia(ctx, m.downloader, mediaURL, dir, filenameHint, attemptOptions)
+	result, err := m.downloadMediaFromCDN(ctx, cfg, mediaURL, tweetID, tweetHint, options, func(requestURL string, options downloader.Options) (downloader.Result, error) {
+		return target.SaveMedia(ctx, m.downloader, requestURL, dir, filenameHint, options)
 	})
 	if err != nil {
 		if isPermanentlyUnavailableMediaError(err) {
@@ -1992,6 +1990,78 @@ func (m *Manager) selectMediaProxy(cfg config.AppConfig, original bool) (string,
 // （流量超限或刚被停用），此时应尝试向代理池切换其他可用代理。
 func isSingleProxyUnavailableError(err error) bool {
 	return errors.Is(err, httpx.ErrProxyQuotaExceeded) || errors.Is(err, httpx.ErrProxyDisabled)
+}
+
+// downloadMediaFromCDN keeps the original URL as the archive key and only uses the
+// refreshed URL for a single additional CDN download through the existing proxy pool.
+func (m *Manager) downloadMediaFromCDN(ctx context.Context, cfg config.AppConfig, mediaURL, tweetID string, tweetHint *parser.TweetData, options downloader.Options, download func(string, downloader.Options) (downloader.Result, error)) (downloader.Result, error) {
+	attempt := func(requestURL string, options downloader.Options) (downloader.Result, error) {
+		return m.runWithMediaProxyFailover(cfg, func(proxyURL string) (downloader.Result, error) {
+			options.ProxyURL = proxyURL
+			return download(requestURL, options)
+		})
+	}
+	result, err := attempt(mediaURL, options)
+	var statusErr *downloader.HTTPStatusError
+	if !errors.As(err, &statusErr) || statusErr.StatusCode != http.StatusForbidden ||
+		isPermanentlyUnavailableMediaError(err) || tweetID == "" || ctx.Err() != nil {
+		return result, err
+	}
+	refreshedURL := m.refreshForbiddenMediaURL(ctx, cfg, mediaURL, statusErr.RequestURL, tweetID, tweetHint)
+	if ctx.Err() != nil {
+		return downloader.Result{}, ctx.Err()
+	}
+	if refreshedURL == "" {
+		return result, err
+	}
+	// Preserve the authenticated response's URL, including any signed image sizing parameters.
+	options.LargePhoto = false
+	return attempt(refreshedURL, options)
+}
+
+func (m *Manager) refreshForbiddenMediaURL(ctx context.Context, cfg config.AppConfig, mediaURL string, failedURL *url.URL, tweetID string, tweetHint *parser.TweetData) string {
+	fresh, err := m.FetchTweetWithAuth(ctx, cfg, tweetID, parserOptionsFromConfig(cfg))
+	if err != nil || fresh.ID != tweetID {
+		return ""
+	}
+	previousURL, err := url.Parse(strings.TrimSpace(mediaURL))
+	if err != nil {
+		return ""
+	}
+	if failedURL == nil {
+		failedURL = previousURL
+	}
+	previousKey := downloader.MediaIdentity(mediaURL)
+	if tweetHint == nil || tweetHint.ID != tweetID {
+		if archived, err := m.store.GetTweet(ctx, tweetID); err == nil {
+			tweetHint = &archived.TweetData
+		}
+	}
+	var previousID string
+	if tweetHint != nil && tweetHint.ID == tweetID {
+		for _, media := range tweetHint.Media {
+			if downloader.MediaIdentity(parser.MediaDownloadURL(media)) == previousKey {
+				previousID = media.ID
+				break
+			}
+		}
+	}
+	for _, media := range fresh.Media {
+		candidate := strings.TrimSpace(parser.MediaDownloadURL(media))
+		if candidate == "" || candidate == mediaURL || ((previousID == "" || media.ID != previousID) && downloader.MediaIdentity(candidate) != previousKey) {
+			continue
+		}
+		parsed, err := url.Parse(candidate)
+		if err != nil || parsed.User != nil || !httpx.IsTwimgHost(parsed.Hostname()) ||
+			(parsed.Scheme != "https" && (parsed.Scheme != "http" || previousURL.Scheme == "https" || failedURL.Scheme == "https")) {
+			continue
+		}
+		if parsed.Scheme == failedURL.Scheme && strings.EqualFold(parsed.Host, failedURL.Host) && parsed.RequestURI() == failedURL.RequestURI() {
+			continue
+		}
+		return candidate
+	}
+	return ""
 }
 
 // runWithMediaProxyFailover 为单次媒体下载选择代理；若选中的代理在并发请求期间刚触达上限或被停用，

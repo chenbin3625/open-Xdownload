@@ -69,6 +69,8 @@ type Downloader struct {
 type HTTPStatusError struct {
 	StatusCode int
 	Payload    string
+	// RequestURL is the URL that returned the status, after any rewrites and redirects.
+	RequestURL *url.URL
 }
 
 func (e *HTTPStatusError) Error() string {
@@ -569,6 +571,10 @@ func (d *Downloader) Open(ctx context.Context, rawURL string, options Options) (
 		statusErr := &HTTPStatusError{
 			StatusCode: response.StatusCode,
 			Payload:    strings.Join(strings.Fields(string(payload)), " "),
+			RequestURL: request.URL,
+		}
+		if response.Request != nil {
+			statusErr.RequestURL = response.Request.URL
 		}
 		lastErr = statusErr
 		if !isRetryableCDNStatus(response.StatusCode) || attempt+1 >= openMaxAttempts {
