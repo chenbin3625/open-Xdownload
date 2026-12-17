@@ -992,3 +992,154 @@
     transition: none;
   }
 }
+
+/* ---------------- 大屏（2K / 4K 且未开启 HiDPI） ---------------- */
+
+@media (min-width: 2000px) and (max-resolution: 1.1dppx) {
+  .schedule-summary-btn {
+    padding: 6px 14px 6px 10px;
+    font-size: 14px;
+  }
+
+  .schedule-summary-btn strong {
+    font-size: 13px;
+  }
+
+  .schedules-page .page-toolbar {
+    gap: 12px;
+    padding: 14px;
+  }
+
+  .schedule-list-heading {
+    gap: 18px;
+    padding: 11px 18px;
+    font-size: 13px;
+    line-height: 20px;
+  }
+
+  .schedule-row {
+    gap: 18px;
+    padding: 16px 18px;
+  }
+
+  .schedule-identity-head .task-title-link {
+    font-size: 16px;
+    line-height: 22px;
+  }
+
+  .schedule-identity-targets,
+  .schedule-identity-meta {
+    font-size: 13px;
+    line-height: 18px;
+  }
+
+  .schedule-frequency,
+  .schedule-status-label,
+  .schedule-row-error {
+    font-size: 13px;
+  }
+
+  .schedule-next-run {
+    font-size: 14px;
+  }
+
+  .schedule-detail-meta {
+    padding: 14px 16px;
+  }
+
+  .schedule-detail-meta dt {
+    font-size: 13px;
+  }
+
+  .schedule-detail-meta dd {
+    font-size: 14px;
+  }
+
+  .schedule-detail-heading,
+  .schedule-edit-heading {
+    font-size: 15px;
+  }
+
+  .schedule-stats {
+    font-size: 13px;
+  }
+
+  .schedule-run-row,
+  .schedule-detail-target {
+    padding: 12px 14px;
+  }
+}
+
+@media (min-width: 3200px) and (max-resolution: 1.1dppx) {
+  .schedule-summary-btn {
+    padding: 8px 16px 8px 12px;
+    font-size: 16px;
+  }
+
+  .schedule-summary-btn strong {
+    font-size: 14px;
+  }
+
+  .schedules-page .page-toolbar {
+    padding: 16px;
+  }
+
+  .schedule-list-heading {
+    gap: 20px;
+    padding: 13px 20px;
+    font-size: 14px;
+    line-height: 20px;
+  }
+
+  .schedule-row {
+    gap: 20px;
+    padding: 20px 22px;
+  }
+
+  .schedule-identity-head .task-title-link {
+    font-size: 18px;
+    line-height: 26px;
+  }
+
+  .schedule-identity-targets,
+  .schedule-identity-meta {
+    font-size: 15px;
+    line-height: 22px;
+  }
+
+  .schedule-frequency,
+  .schedule-status-label,
+  .schedule-row-error {
+    font-size: 14px;
+  }
+
+  .schedule-next-run {
+    font-size: 16px;
+  }
+
+  .schedule-detail-meta {
+    padding: 16px 18px;
+  }
+
+  .schedule-detail-meta dt {
+    font-size: 14px;
+  }
+
+  .schedule-detail-meta dd {
+    font-size: 15px;
+  }
+
+  .schedule-detail-heading,
+  .schedule-edit-heading {
+    font-size: 16px;
+  }
+
+  .schedule-stats {
+    font-size: 14px;
+  }
+
+  .schedule-run-row,
+  .schedule-detail-target {
+    padding: 14px 16px;
+  }
+}

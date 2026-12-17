@@ -29,6 +29,13 @@ describe("Semi 默认主题", () => {
     const maxWidths = new Set([...css.matchAll(/\(max-width:\s*([\d.]+)px\)/g)].map(match => match[1]));
     expect([...maxWidths].sort()).toEqual(["1099.98", "1279.98", "359.98", "639.98", "767.98"]);
     const minWidths = new Set([...css.matchAll(/\(min-width:\s*([\d.]+)px\)/g)].map(match => match[1]));
-    expect([...minWidths].sort()).toEqual(["1280", "768"]);
+    expect([...minWidths].sort()).toEqual(["1280", "2000", "3200", "768"]);
+  });
+
+  it("大屏断点只在未开启 HiDPI 时生效，且不使用缩放 hack", () => {
+    const largeScreen = sources.find(source => source.name === "large-screen.css")!.css;
+    expect(largeScreen).toContain("(min-width: 2000px) and (max-resolution: 1.1dppx)");
+    expect(largeScreen).toContain("(min-width: 3200px) and (max-resolution: 1.1dppx)");
+    expect(largeScreen).not.toMatch(/\bzoom\s*:|transform\s*:\s*scale\(/);
   });
 });

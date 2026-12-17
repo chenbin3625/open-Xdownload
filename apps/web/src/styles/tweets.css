@@ -1844,3 +1844,217 @@ button.tweet-media-count:focus-visible {
     transform: none;
   }
 }
+
+/* ---------------- 大屏（2K / 4K 且未开启 HiDPI） ---------------- */
+
+@media (min-width: 2000px) and (max-resolution: 1.1dppx) {
+  .tweet-workspace-grid {
+    grid-template-columns: 224px minmax(0, 780px) 340px;
+    gap: 24px;
+  }
+
+  .tweet-timeline-shell {
+    max-width: 840px;
+  }
+
+  .tweet-author-nav {
+    top: 20px;
+    gap: 6px;
+    padding: 14px 12px;
+  }
+
+  .tweet-author-nav-heading {
+    font-size: 14px;
+    line-height: 20px;
+  }
+
+  .tweet-sidebar-col {
+    top: 20px;
+    gap: 14px;
+  }
+
+  .tweet-sidebar-col .archive-filters {
+    gap: 14px;
+    padding: 16px;
+  }
+
+  .tweet-shortcuts-card {
+    padding: 14px 16px;
+    font-size: 13px;
+    line-height: 20px;
+  }
+
+  .tweet-author-banner {
+    gap: 12px;
+    padding: 14px 18px;
+  }
+
+  .tweet-author-banner-name {
+    font-size: 16px;
+    line-height: 22px;
+  }
+
+  .tweet-author-banner-handle {
+    font-size: 13px;
+    line-height: 18px;
+  }
+
+  .tweet-entry {
+    gap: 8px;
+    padding: 18px;
+  }
+
+  .tweet-layout {
+    gap: 14px;
+  }
+
+  .tweet-avatar-col {
+    width: 44px;
+  }
+
+  .tweet-name {
+    font-size: 16px;
+    line-height: 22px;
+  }
+
+  .tweet-author,
+  .tweet-separator,
+  .tweet-identity time {
+    font-size: 15px;
+    line-height: 22px;
+  }
+
+  .tweet-context,
+  .tweet-reply-context,
+  .tweet-note {
+    font-size: 14px;
+    line-height: 20px;
+  }
+
+  .tweet-body {
+    font-size: 16px;
+    line-height: 24px;
+  }
+
+  .tweet-timeline-tabs {
+    padding: 12px 18px;
+  }
+
+  .tweet-batch-bar {
+    padding: 10px 18px;
+    font-size: 13px;
+  }
+
+  .tweet-back-to-top.semi-button {
+    right: 28px;
+    bottom: 28px;
+    width: 48px;
+    height: 48px;
+  }
+}
+
+@media (min-width: 3200px) and (max-resolution: 1.1dppx) {
+  .tweet-workspace-grid {
+    grid-template-columns: 280px minmax(0, 980px) 420px;
+    gap: 30px;
+  }
+
+  .tweet-timeline-shell {
+    max-width: 1040px;
+  }
+
+  .tweet-author-nav {
+    top: 24px;
+    gap: 8px;
+    padding: 16px 14px;
+  }
+
+  .tweet-author-nav-heading {
+    font-size: 16px;
+    line-height: 24px;
+  }
+
+  .tweet-sidebar-col {
+    top: 24px;
+    gap: 16px;
+  }
+
+  .tweet-sidebar-col .archive-filters {
+    gap: 16px;
+    padding: 18px;
+  }
+
+  .tweet-shortcuts-card {
+    padding: 18px 20px;
+    font-size: 15px;
+    line-height: 22px;
+  }
+
+  .tweet-author-banner {
+    gap: 14px;
+    padding: 16px 20px;
+  }
+
+  .tweet-author-banner-name {
+    font-size: 18px;
+    line-height: 26px;
+  }
+
+  .tweet-author-banner-handle {
+    font-size: 15px;
+    line-height: 22px;
+  }
+
+  .tweet-entry {
+    gap: 10px;
+    padding: 22px;
+  }
+
+  .tweet-layout {
+    gap: 16px;
+  }
+
+  .tweet-avatar-col {
+    width: 48px;
+  }
+
+  .tweet-name {
+    font-size: 18px;
+    line-height: 26px;
+  }
+
+  .tweet-author,
+  .tweet-separator,
+  .tweet-identity time {
+    font-size: 17px;
+    line-height: 26px;
+  }
+
+  .tweet-context,
+  .tweet-reply-context,
+  .tweet-note {
+    font-size: 16px;
+    line-height: 24px;
+  }
+
+  .tweet-body {
+    font-size: 18px;
+    line-height: 28px;
+  }
+
+  .tweet-timeline-tabs {
+    padding: 14px 20px;
+  }
+
+  .tweet-batch-bar {
+    padding: 12px 20px;
+    font-size: 15px;
+  }
+
+  .tweet-back-to-top.semi-button {
+    right: 32px;
+    bottom: 32px;
+    width: 54px;
+    height: 54px;
+  }
+}
