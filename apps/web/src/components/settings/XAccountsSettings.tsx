@@ -617,14 +617,14 @@ export function XAccountsSettings() {
         const http429Limit = account.daily429Limit >= 0 ? account.daily429Limit : dailyLimits?.http429;
         return (
           <div className="tabular-nums">
-            <span>{account.requestsToday}</span>
+            <span className="text-sm font-semibold text-fg">{account.requestsToday}</span>
             {dailyLimits && (
-              <div className="whitespace-nowrap text-xs text-fg-muted">
-                <p className={cn(userTweetsLimit && account.userTweetsAttemptsToday >= userTweetsLimit && "text-amber-700 dark:text-amber-300")}
+              <div className="mt-0.5 space-y-0.5 whitespace-nowrap text-xs text-fg-muted">
+                <p className={cn("m-0", userTweetsLimit && account.userTweetsAttemptsToday >= userTweetsLimit && "text-amber-700 dark:text-amber-300")}
                   title={userTweetsLimit && account.userTweetsAttemptsToday >= userTweetsLimit ? t("每日预算已用尽") : undefined}>
                   UserTweets {account.userTweetsAttemptsToday}{userTweetsLimit ? ` / ${userTweetsLimit}` : ""}
                 </p>
-                <p className={cn(http429Limit && account.http429Today >= http429Limit && "text-amber-700 dark:text-amber-300")}
+                <p className={cn("m-0", http429Limit && account.http429Today >= http429Limit && "text-amber-700 dark:text-amber-300")}
                   title={http429Limit && account.http429Today >= http429Limit ? t("每日预算已用尽") : undefined}>
                   HTTP 429 {account.http429Today}{http429Limit ? ` / ${http429Limit}` : ""}
                 </p>

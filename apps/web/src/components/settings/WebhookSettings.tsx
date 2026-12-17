@@ -174,7 +174,7 @@ export function WebhookSettings() {
       }
     >
       {webhooks.length === 0 ? (
-        <Empty description={t("尚未配置推送通知通道")} />
+        <Empty className="py-4" description={t("尚未配置推送通知通道")} />
       ) : (
         <List
           bordered
@@ -184,7 +184,7 @@ export function WebhookSettings() {
             <List.Item
               key={wh.id}
               main={
-                <div className="min-w-0 space-y-1">
+                <div className="min-w-0 flex-1 space-y-1.5">
                   <div className="flex flex-wrap items-center gap-2">
                     <span className="text-sm font-semibold text-fg">{wh.name}</span>
                     <Tag size="sm">{wh.kind}</Tag>
@@ -193,16 +193,19 @@ export function WebhookSettings() {
                   </div>
                   <div className="truncate font-mono text-xs text-fg-muted" title={wh.url}>{wh.url}</div>
                   <div className="flex flex-wrap items-center gap-1.5 text-xs text-fg-subtle">
-                    {wh.events.map((ev) => (
-                      <Tag key={ev} size="sm">{ev}</Tag>
-                    ))}
+                    {wh.events.map((ev) => {
+                      const matched = WEBHOOK_EVENTS.find((item) => item.value === ev);
+                      return (
+                        <Tag key={ev} size="sm">{matched ? t(matched.labelKey) : ev}</Tag>
+                      );
+                    })}
                     {wh.lastSentAt && <span>· {formatDateTime(wh.lastSentAt)}</span>}
                   </div>
                   {wh.lastError && <div className="break-all text-xs text-danger">{wh.lastError}</div>}
                 </div>
               }
               extra={
-                <div className="flex flex-wrap items-center gap-2">
+                <div className="flex shrink-0 flex-wrap items-center gap-2">
                   <Switch
                     checked={wh.enabled}
                     ariaLabel={`${t("启用通道")} ${wh.name}`}

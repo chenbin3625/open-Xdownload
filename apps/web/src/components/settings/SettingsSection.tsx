@@ -29,27 +29,35 @@ export function SettingsSection({
   sectionRef?: React.Ref<HTMLElement>;
 }) {
   return (
-    <section ref={sectionRef} id={id} className={cn("min-w-0", className)}>
+    <section ref={sectionRef} id={id} className={cn("settings-section min-w-0", className)}>
       <Card
         header={
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="flex min-w-0 flex-wrap items-center gap-2">
-              <h2 className="m-0 flex min-w-0 items-center gap-2 text-base font-semibold leading-6 text-fg">
-                {icon}
-                <span>{title}</span>
-              </h2>
-              {titleExtra}
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div className="min-w-0 flex-1">
+              <div className="flex min-w-0 flex-wrap items-center gap-2">
+                <h2 className="m-0 flex min-w-0 items-center gap-2 text-base font-semibold leading-6 text-fg">
+                  {icon && (
+                    <span className="inline-flex shrink-0 items-center text-brand-500" aria-hidden="true">
+                      {icon}
+                    </span>
+                  )}
+                  <span>{title}</span>
+                </h2>
+                {titleExtra}
+              </div>
+              {description && (
+                <p className="m-0 mt-1 max-w-3xl text-xs leading-5 text-fg-muted">{description}</p>
+              )}
             </div>
-            {actions && <div className="flex flex-wrap items-center gap-2">{actions}</div>}
+            {actions && <div className="flex shrink-0 flex-wrap items-center gap-2">{actions}</div>}
           </div>
         }
         footer={footer}
         footerLine={Boolean(footer)}
       >
-        {description && (
-          <p className="m-0 mb-4 max-w-3xl text-sm leading-5 text-fg-muted">{description}</p>
-        )}
-        {children}
+        <div className="flex min-w-0 flex-col gap-4">
+          {children}
+        </div>
       </Card>
     </section>
   );

@@ -180,9 +180,9 @@ export function MaintenanceSettings() {
 
           {stats.diskAvailable && stats.diskTotalBytes > 0 && (
             <Card bodyStyle={{ padding: 16 }}>
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="text-sm font-semibold leading-5 text-fg">{t("下载盘空间")} ({stats.downloadDir})</span>
-                <span className="text-xs text-fg-muted tabular-nums">
+              <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
+                <span className="min-w-0 break-all text-sm font-semibold leading-5 text-fg">{t("下载盘空间")} ({stats.downloadDir})</span>
+                <span className="shrink-0 text-xs text-fg-muted tabular-nums">
                   {t("可用")} {formatBytes(stats.diskFreeBytes)} / {formatBytes(stats.diskTotalBytes)} ({diskUsedPct}%)
                 </span>
               </div>
@@ -192,14 +192,14 @@ export function MaintenanceSettings() {
 
           {stats.byKind && (
             <Card bodyStyle={{ padding: 16 }}>
-              <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+              <div className="grid grid-cols-2 gap-4 sm:grid-cols-4">
                 {(["images", "videos", "gifs", "other"] as const).map((key) => {
                   const item = stats.byKind[key] ?? { count: 0, bytes: 0 };
                   const label = key === "images" ? t("图片") : key === "videos" ? t("视频") : key === "gifs" ? "GIF" : t("其他");
                   return (
                     <div key={key} className="flex min-w-0 flex-col gap-1">
-                      <span className="text-xs text-fg-muted">{label}</span>
-                      <span className="font-mono text-sm text-fg tabular-nums">{item.count} · {formatBytes(item.bytes)}</span>
+                      <span className="text-xs leading-4 text-fg-muted">{label}</span>
+                      <span className="font-mono text-sm font-semibold text-fg tabular-nums">{item.count} · {formatBytes(item.bytes)}</span>
                     </div>
                   );
                 })}
@@ -208,15 +208,18 @@ export function MaintenanceSettings() {
           )}
 
           {stats.topUsers && stats.topUsers.length > 0 && (
-            <Card header={<span className="text-sm font-semibold leading-5 text-fg">{t("空间占用 Top 账号")}</span>}>
+            <Card
+              bodyStyle={{ padding: "4px 16px" }}
+              header={<span className="text-sm font-semibold leading-5 text-fg">{t("空间占用 Top 账号")}</span>}
+            >
               <List
                 split
                 dataSource={stats.topUsers.slice(0, 5)}
                 renderItem={(u) => (
                   <List.Item key={u.screenName}>
-                    <div className="flex w-full items-center justify-between gap-2 text-sm">
+                    <div className="flex w-full items-center justify-between gap-3 text-sm">
                       <span className="truncate text-fg">@{u.screenName} {u.displayName ? `(${u.displayName})` : ""}</span>
-                      <span className="shrink-0 font-mono text-fg-muted tabular-nums">
+                      <span className="shrink-0 font-mono text-xs text-fg-muted tabular-nums">
                         {u.mediaCount} · {formatBytes(u.totalBytes)}
                       </span>
                     </div>
@@ -308,39 +311,41 @@ export function MaintenanceSettings() {
       )}
 
       {/* 备份与配置迁移 */}
-      <div className="flex flex-wrap items-center gap-2">
-        <Button
-          type="tertiary"
-          icon={<HardDriveDownload size={16} />}
-          onClick={() => downloadUrl("/api/maintenance/backup")}
-        >
-          {t("下载数据库热备份 (.db)")}
-        </Button>
-        <Button
-          type="tertiary"
-          icon={<FileJson size={16} />}
-          onClick={() => downloadUrl("/api/maintenance/export-config")}
-        >
-          {t("导出配置与计划 (.json)")}
-        </Button>
-        <SemiUpload
-          action=""
-          accept=".json,application/json"
-          showUploadList={false}
-          beforeUpload={({ file }) => {
-            if (file.fileInstance) void handleImportFile(file.fileInstance);
-            return { shouldUpload: false, autoRemove: true };
-          }}
-        >
+      <Card bodyStyle={{ padding: 16 }}>
+        <div className="flex flex-wrap items-center gap-2.5">
           <Button
             type="tertiary"
-            icon={<Upload size={16} />}
-            loading={importMutation.isPending}
+            icon={<HardDriveDownload size={16} />}
+            onClick={() => downloadUrl("/api/maintenance/backup")}
           >
-            {t("导入配置包 (.json)")}
+            {t("下载数据库热备份 (.db)")}
           </Button>
-        </SemiUpload>
-      </div>
+          <Button
+            type="tertiary"
+            icon={<FileJson size={16} />}
+            onClick={() => downloadUrl("/api/maintenance/export-config")}
+          >
+            {t("导出配置与计划 (.json)")}
+          </Button>
+          <SemiUpload
+            action=""
+            accept=".json,application/json"
+            showUploadList={false}
+            beforeUpload={({ file }) => {
+              if (file.fileInstance) void handleImportFile(file.fileInstance);
+              return { shouldUpload: false, autoRemove: true };
+            }}
+          >
+            <Button
+              type="tertiary"
+              icon={<Upload size={16} />}
+              loading={importMutation.isPending}
+            >
+              {t("导入配置包 (.json)")}
+            </Button>
+          </SemiUpload>
+        </div>
+      </Card>
     </SettingsSection>
   );
 }

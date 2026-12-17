@@ -15,7 +15,7 @@ export function SettingsPage({
   refreshPending = false,
 }: SettingsPageProps) {
   return (
-    <div className="workspace-page settings-page">
+    <div className="settings-page">
       <ConfigForm
         config={config}
         onRefresh={onRefresh}

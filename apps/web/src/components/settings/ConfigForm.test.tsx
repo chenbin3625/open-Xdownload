@@ -165,3 +165,35 @@ it("does not overwrite saved values with stale pre-save props even after 3s, unt
   view.rerender(<TooltipProvider>{form({ ...config, maxConcurrency: 2 })}</TooltipProvider>);
   await waitFor(() => expect(toggle.getAttribute("aria-checked")).toBe("false"));
 });
+
+it("updates active quick-jump state on click, marks sticky header dirty on edit, and renders download toggles in a grid", async () => {
+  const config = baseConfig();
+  const user = userEvent.setup();
+  const scrollIntoViewSpy = vi.spyOn(HTMLElement.prototype, "scrollIntoView").mockImplementation(() => {});
+
+  try {
+    const { container } = renderWithProviders(
+      <QueryClientProvider client={new QueryClient()}><ConfigForm config={config} /></QueryClientProvider>,
+    );
+
+    const downloadJump = screen.getByRole("button", { name: "下载与归档" });
+    const proxyJump = screen.getByRole("button", { name: "代理管理" });
+    expect(downloadJump.getAttribute("aria-current")).toBe("location");
+    expect(proxyJump.getAttribute("aria-current")).toBeNull();
+
+    await user.click(proxyJump);
+    expect(proxyJump.getAttribute("aria-current")).toBe("location");
+    expect(downloadJump.getAttribute("aria-current")).toBeNull();
+    expect(scrollIntoViewSpy).toHaveBeenCalledOnce();
+
+    const stickyHeader = container.querySelector(".settings-sticky-header");
+    expect(stickyHeader?.classList.contains("is-dirty")).toBe(false);
+    await user.click(screen.getByRole("switch", { name: "切换保护账号自动关注" }));
+    expect(stickyHeader?.classList.contains("is-dirty")).toBe(true);
+
+    const toggleGrid = container.querySelector(".settings-toggle-grid");
+    expect(toggleGrid?.querySelectorAll('[role="switch"]').length).toBe(6);
+  } finally {
+    scrollIntoViewSpy.mockRestore();
+  }
+});

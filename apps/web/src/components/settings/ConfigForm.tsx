@@ -34,6 +34,16 @@ import { WebhookSettings } from "./WebhookSettings";
 import { ApiTokensSettings } from "./ApiTokensSettings";
 import { MaintenanceSettings } from "./MaintenanceSettings";
 
+const JUMP_SECTIONS = [
+  { id: "settings-download", icon: <Download size={14} />, labelKey: "下载与归档" },
+  { id: "settings-proxies", icon: <Network size={14} />, labelKey: "代理管理" },
+  { id: "settings-storage", icon: <HardDrive size={14} />, labelKey: "存储设置" },
+  { id: "settings-x-accounts", icon: <Users size={14} />, labelKey: "X 账号池" },
+  { id: "settings-webhooks", icon: <BellRing size={14} />, labelKey: "通知推送" },
+  { id: "settings-integrations", icon: <KeyRound size={14} />, labelKey: "API 与扩展" },
+  { id: "settings-maintenance", icon: <Database size={14} />, labelKey: "统计与维护" },
+] as const;
+
 export function ConfigForm({
   config,
   onRefresh,
@@ -149,77 +159,102 @@ export function ConfigForm({
     />
   );
 
-  const jumpLinks = [
-    { id: "settings-download", icon: <Download size={14} />, label: t("下载与归档") },
-    { id: "settings-proxies", icon: <Network size={14} />, label: t("代理管理") },
-    { id: "settings-storage", icon: <HardDrive size={14} />, label: t("存储设置") },
-    { id: "settings-x-accounts", icon: <Users size={14} />, label: t("X 账号池") },
-    { id: "settings-webhooks", icon: <BellRing size={14} />, label: t("通知推送") },
-    { id: "settings-integrations", icon: <KeyRound size={14} />, label: t("API 与扩展") },
-    { id: "settings-maintenance", icon: <Database size={14} />, label: t("统计与维护") },
-  ];
+  const [activeSectionId, setActiveSectionId] = useState<string>(JUMP_SECTIONS[0].id);
+
+  useEffect(() => {
+    if (typeof IntersectionObserver === "undefined") return;
+    const targets = JUMP_SECTIONS
+      .map((item) => document.getElementById(item.id))
+      .filter((node): node is HTMLElement => node !== null);
+    if (targets.length === 0) return;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        const visible = entries
+          .filter((entry) => entry.isIntersecting)
+          .sort((a, b) => a.boundingClientRect.top - b.boundingClientRect.top);
+        if (visible[0]?.target.id) {
+          setActiveSectionId(visible[0].target.id);
+        }
+      },
+      { rootMargin: "-90px 0px -60% 0px", threshold: 0 },
+    );
+    for (const node of targets) observer.observe(node);
+    return () => observer.disconnect();
+  }, []);
 
   return (
     <div className="workspace-page settings-form">
-      <div className={`page-heading${draftDirty ? " is-dirty" : ""}`}>
-        <h1 className="page-title">{t("系统配置")}</h1>
-        <div className="page-actions">
-          {draftDirty && <Tag tone="warning" className="shrink-0">{t("未保存")}</Tag>}
-          {draftDirty ? (
-            <Popconfirm
-              title={t("放弃未保存的修改？")}
-              description={t("将重新加载服务器上的最新配置，当前编辑内容会丢失。")}
-              okText={t("重新加载")}
-              cancelText={t("取消")}
-              onConfirm={reloadConfig}
+      <div className={`settings-sticky-header${draftDirty ? " is-dirty" : ""}`}>
+        <div className="page-heading">
+          <h1 className="page-title">{t("系统配置")}</h1>
+          <div className="page-actions">
+            {draftDirty && <Tag tone="warning" className="shrink-0">{t("未保存")}</Tag>}
+            {draftDirty ? (
+              <Popconfirm
+                title={t("放弃未保存的修改？")}
+                description={t("将重新加载服务器上的最新配置，当前编辑内容会丢失。")}
+                okText={t("重新加载")}
+                cancelText={t("取消")}
+                onConfirm={reloadConfig}
+              >
+                {reloadButton}
+              </Popconfirm>
+            ) : (
+              <Tooltip content={t("重新加载配置")}>
+                <Button
+                  type="tertiary"
+                  icon={<RefreshCw className={`size-4 ${refreshPending ? "animate-spin" : ""}`} />}
+                  loading={refreshPending}
+                  disabled={refreshPending}
+                  aria-busy={refreshPending}
+                  onClick={reloadConfig}
+                  aria-label={t("重新加载配置")}
+                />
+              </Tooltip>
+            )}
+            <Button
+              theme="solid"
+              icon={<Save className="size-4" />}
+              loading={mutation.isPending}
+              disabled={mutation.isPending}
+              aria-busy={mutation.isPending}
+              onClick={() => mutation.mutate(configDiff(draftBase, draft))}
             >
-              {reloadButton}
-            </Popconfirm>
-          ) : (
-            <Tooltip content={t("重新加载配置")}>
-              <Button
-                type="tertiary"
-                icon={<RefreshCw className={`size-4 ${refreshPending ? "animate-spin" : ""}`} />}
-                loading={refreshPending}
-                disabled={refreshPending}
-                aria-busy={refreshPending}
-                onClick={reloadConfig}
-                aria-label={t("重新加载配置")}
-              />
-            </Tooltip>
-          )}
-          <Button
-            theme="solid"
-            icon={<Save className="size-4" />}
-            loading={mutation.isPending}
-            disabled={mutation.isPending}
-            aria-busy={mutation.isPending}
-            onClick={() => mutation.mutate(configDiff(draftBase, draft))}
-          >
-            {t("保存")}</Button>
+              {t("保存")}
+            </Button>
+          </div>
         </div>
       </div>
 
-      <nav className="flex flex-wrap items-center gap-2" aria-label={t("快速跳转")}>
-        {jumpLinks.map((item) => (
-          <Button
-            key={item.id}
-            type="tertiary"
-            size="small"
-            icon={item.icon}
-            onClick={() => document.getElementById(item.id)?.scrollIntoView({ behavior: "smooth", block: "start" })}
-          >
-            {item.label}
-          </Button>
-        ))}
+      <nav className="settings-jump-nav" aria-label={t("快速跳转")}>
+        {JUMP_SECTIONS.map((item) => {
+          const isActive = activeSectionId === item.id;
+          return (
+            <Button
+              key={item.id}
+              className="settings-jump-btn"
+              type={isActive ? "primary" : "tertiary"}
+              theme={isActive ? "light" : "borderless"}
+              size="small"
+              icon={item.icon}
+              aria-current={isActive ? "location" : undefined}
+              onClick={() => {
+                setActiveSectionId(item.id);
+                document.getElementById(item.id)?.scrollIntoView({ behavior: "smooth", block: "start" });
+              }}
+            >
+              {t(item.labelKey)}
+            </Button>
+          );
+        })}
       </nav>
 
-      <Card bodyStyle={{ padding: 16 }}>
-        <div className="grid gap-4 lg:grid-cols-5 lg:items-center lg:gap-6">
-          <div className="min-w-0 lg:col-span-2">
+      <Card bodyStyle={{ padding: 20 }}>
+        <div className="grid gap-5 md:grid-cols-12 md:items-start">
+          <div className="min-w-0 md:col-span-5">
             <LanguageSettings />
           </div>
-          <div className="min-w-0 lg:col-span-3">
+          <div className="min-w-0 border-t border-line pt-4 md:col-span-7 md:border-t-0 md:border-l md:pt-0 md:pl-6">
             <AccountSecurity compact />
           </div>
         </div>

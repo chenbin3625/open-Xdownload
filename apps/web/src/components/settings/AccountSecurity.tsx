@@ -1,5 +1,5 @@
 import { t, useTranslation } from "../../lib/i18n";
-import { KeyRound, LogOut } from "lucide-react";
+import { KeyRound, LogOut, User } from "lucide-react";
 import { Tag } from "../semi/data";
 import React, { useContext, useId, useState } from "react";
 import { changeAccountPassword, logoutAccount } from "../../lib/api";
@@ -51,10 +51,13 @@ export function AccountSecurity({ compact = false }: { compact?: boolean }) {
 
   return (
     <section className="min-w-0">
-      <h2 className="m-0 flex items-center gap-2 text-base font-semibold leading-6 text-fg"><KeyRound size={16} className="shrink-0" aria-hidden="true" />{t("账号安全")}</h2>
+      <h2 className="m-0 flex items-center gap-2 text-base font-semibold leading-6 text-fg">
+        <KeyRound size={16} className="shrink-0 text-brand-500" aria-hidden="true" />
+        <span>{t("账号安全")}</span>
+      </h2>
       <div className="mt-3 flex flex-wrap items-center justify-between gap-3">
-        <Tag size="sm">{username}</Tag>
-        <div className="flex flex-wrap gap-2">
+        <Tag size="sm" icon={<User className="size-3" aria-hidden="true" />}>{username}</Tag>
+        <div className="flex flex-wrap items-center gap-2">
           <Button type="tertiary" icon={<KeyRound className="size-4" />} disabled={logoutPending} onClick={() => { setError(""); setOpen(true); }}>{t("修改密码")}</Button>
           <Button type="tertiary" icon={<LogOut className="size-4" />} loading={logoutPending} disabled={logoutPending || pending} aria-busy={logoutPending} onClick={async () => {
             setLogoutPending(true);

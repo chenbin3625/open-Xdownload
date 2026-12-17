@@ -60,10 +60,10 @@ function StoragePathPreview({ document, kind }: { document: StorageDocument; kin
     return api<{ location: string }>("/api/storage/preview", { method: "POST", body: JSON.stringify({ document: submitted, kind, tweet, media, index: Math.max(0, index), extension }) });
   }, onSuccess: (value, submitted) => { if (current.current === submitted) setLocation(value.location); } });
   return <div className="mt-3 flex flex-wrap items-center gap-2">
-    <Button type="tertiary" icon={<Eye size={16} />} aria-label={`${t(`storage.kind.${kind}`)} ${t("storage.preview")}`} loading={preview.isPending} disabled={preview.isPending} onClick={() => preview.mutate(document)}>{t("storage.preview")}</Button>
+    <Button type="tertiary" size="small" icon={<Eye size={14} />} aria-label={`${t(`storage.kind.${kind}`)} ${t("storage.preview")}`} loading={preview.isPending} disabled={preview.isPending} onClick={() => preview.mutate(document)}>{t("storage.preview")}</Button>
     {location && <>
-      <output className="min-w-0 flex-1 break-all rounded bg-surface-muted px-2 py-1 font-mono text-xs text-fg">{location}</output>
-      <Tooltip content={t("复制本地路径")}><Button theme="borderless" icon={<Copy size={16} />} aria-label={t("复制本地路径")} onClick={() => void copyToClipboard(location, t("本地路径"))} /></Tooltip>
+      <output className="min-w-0 flex-1 break-all rounded border border-line bg-surface-muted px-2.5 py-1.5 font-mono text-xs text-fg">{location}</output>
+      <Tooltip content={t("复制本地路径")}><Button size="small" theme="borderless" icon={<Copy size={14} />} aria-label={t("复制本地路径")} onClick={() => void copyToClipboard(location, t("本地路径"))} /></Tooltip>
     </>}
     {preview.isError && preview.variables === document && <span className="text-xs text-danger">{preview.error.message}</span>}
   </div>;
@@ -99,7 +99,25 @@ export function StorageManagement() {
     setDirty(edited); toast.success({ message: t("storage.saved") });
   }, onError: error => toast.error({ message: error.message }) });
   const migration = useMutation({ mutationFn: migrateStorage, onSuccess: job => { setMigrationId(job.id); void client.invalidateQueries({ queryKey: ["jobs"] }); toast.success({ message: t("storage.migrationQueued") }); }, onError: error => toast.error({ message: error.message }) });
-  if (!draft) return query.isError ? <Alert type="error" message={query.error.message} action={<Button type="tertiary" onClick={() => void query.refetch()}>{t("重试")}</Button>} /> : <ListSkeleton rows={3} />;
+  if (!draft) {
+    return (
+      <SettingsSection
+        id="settings-storage"
+        icon={<HardDrive size={16} className="shrink-0" aria-hidden="true" />}
+        title={t("存储设置")}
+      >
+        {query.isError ? (
+          <Alert
+            type="error"
+            message={query.error.message}
+            action={<Button type="tertiary" onClick={() => void query.refetch()}>{t("重试")}</Button>}
+          />
+        ) : (
+          <ListSkeleton rows={3} />
+        )}
+      </SettingsSection>
+    );
+  }
   const target = draft.targets.find(item => item.id === draft.default.targetId);
   function changeRoot(root: string) {
     if (root === target?.root) return;
@@ -119,12 +137,12 @@ export function StorageManagement() {
       <Field label={t("分类存储策略")} className={kind !== "default" ? "storage-media-field" : undefined}>
         <Select disabled={inherited} ariaLabel={kind === "default" ? t("分类存储策略") : `${t(`storage.kind.${kind}`)} ${t("分类存储策略")}`} value={rule.directoryTemplate} options={directories} onChange={directoryTemplate => { if (directoryTemplate !== rule.directoryTemplate) change({ directoryTemplate, directoryTemplateSet: true }); }} />
         {rule.prefix && <span className="break-all text-xs text-fg-muted">{t("storage.prefix")}: {rule.prefix}</span>}
-        <div className="flex items-center gap-2"><Switch disabled={inherited} checked={Boolean(rule.separateFolder || rule.directoryTemplate.includes("{kind}"))} ariaLabel={`${kind === "default" ? "" : `${t(`storage.kind.${kind}`)} `}${t("按媒体类型分文件夹")}`} onChange={separateFolder => change({
+        <div className="flex items-center gap-2 pt-0.5"><Switch disabled={inherited} checked={Boolean(rule.separateFolder || rule.directoryTemplate.includes("{kind}"))} ariaLabel={`${kind === "default" ? "" : `${t(`storage.kind.${kind}`)} `}${t("按媒体类型分文件夹")}`} onChange={separateFolder => change({
           separateFolder,
           ...(!separateFolder && rule.directoryTemplate.includes("{kind}") ? { directoryTemplate: rule.directoryTemplate.replaceAll("{kind}", "").split("/").filter(Boolean).join("/"), directoryTemplateSet: true } : {}),
-        })} /><span className="text-sm text-fg-body">{t("按媒体类型分文件夹")}</span></div>
+        })} /><span className="text-xs text-fg-body">{t("按媒体类型分文件夹")}</span></div>
       </Field>
-      <Field label={t("命名策略")} className={kind !== "default" ? "storage-media-field" : undefined}><FilenameStrategy disabled={inherited} labelPrefix={kind === "default" ? "" : t(`storage.kind.${kind}`)} value={rule.filenameTemplate} onChange={filenameTemplate => { if (filenameTemplate !== rule.filenameTemplate) change({ filenameTemplate }); }} /></Field>
+      <Field label={t("命名策略")} className={kind !== "default" ? "storage-media-field sm:col-span-2" : undefined}><FilenameStrategy disabled={inherited} labelPrefix={kind === "default" ? "" : t(`storage.kind.${kind}`)} value={rule.filenameTemplate} onChange={filenameTemplate => { if (filenameTemplate !== rule.filenameTemplate) change({ filenameTemplate }); }} /></Field>
     </>;
   }
   return <SettingsSection
@@ -136,49 +154,49 @@ export function StorageManagement() {
       <Button theme="solid" icon={<Save size={16} />} disabled={!dirty || save.isPending} loading={save.isPending} onClick={() => save.mutate(draft)}>{t("保存存储设置")}</Button>
     </>}
   >
-    <div className="flex flex-col gap-4">
-      <div className="grid gap-4 lg:grid-cols-5 lg:items-start">
-        <Card className="min-w-0 lg:col-span-2" header={
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <h3 className="m-0 text-sm font-semibold leading-5 text-fg">{t("storage.location")}</h3>
-            <Button type="tertiary" size="small" icon={<Server size={14} />} onClick={() => { setEditingTarget(null); setTargetsModalOpen(true); }}>
-              {t("管理存储目标")} ({draft.targets.length})
-            </Button>
-          </div>
-        }>
-          <div className="flex flex-col gap-3">
-            {draft.targets.length > 1 && <Field label={t("storage.target")}><Select ariaLabel={t("storage.target")} value={draft.default.targetId} options={draft.targets.map(item => ({ value: item.id, label: item.name || item.id }))} onChange={targetId => { if (targetId !== draft.default.targetId) update({ ...draft, default: { ...draft.default, targetId } }); }} /></Field>}
-            <Field label={t("保存目录")}><div className="flex min-w-0 gap-2"><Input aria-label={t("保存目录")} value={target?.type === "s3" ? `s3://${target.bucket ?? ""}` : target?.root ?? ""} disabled={target?.type === "s3"} onChange={event => changeRoot(event.target.value)} />{target?.type !== "s3" && <Tooltip content={t("选择目录")}><Button type="tertiary" icon={<FolderOpen size={16} />} aria-label={t("选择目录")} onClick={openDirectoryPicker} /></Tooltip>}</div></Field>
-          </div>
-        </Card>
-        <Card className="min-w-0 lg:col-span-3" header={
-          <h3 className="m-0 text-sm font-semibold leading-5 text-fg">{t("storage.default")}</h3>
-        }>
-          <div className="flex flex-col gap-4">
-            <div className="grid gap-4 md:grid-cols-2">{ruleFields("default", draft.default)}</div>
-            <div className="text-xs leading-4 text-fg-muted">{t("文件名上限：240 字节（含扩展名）")}</div>
-          </div>
-        </Card>
-      </div>
+    <div className="grid gap-4 lg:grid-cols-12 lg:items-stretch">
+      <Card className="h-full min-w-0 lg:col-span-5" header={
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h3 className="m-0 text-sm font-semibold leading-5 text-fg">{t("storage.location")}</h3>
+          <Button type="tertiary" size="small" icon={<Server size={14} />} onClick={() => { setEditingTarget(null); setTargetsModalOpen(true); }}>
+            {t("管理存储目标")} ({draft.targets.length})
+          </Button>
+        </div>
+      }>
+        <div className="flex flex-col gap-3">
+          {draft.targets.length > 1 && <Field label={t("storage.target")}><Select ariaLabel={t("storage.target")} value={draft.default.targetId} options={draft.targets.map(item => ({ value: item.id, label: item.name || item.id }))} onChange={targetId => { if (targetId !== draft.default.targetId) update({ ...draft, default: { ...draft.default, targetId } }); }} /></Field>}
+          <Field label={t("保存目录")}><div className="flex min-w-0 gap-2"><Input aria-label={t("保存目录")} value={target?.type === "s3" ? `s3://${target.bucket ?? ""}` : target?.root ?? ""} disabled={target?.type === "s3"} onChange={event => changeRoot(event.target.value)} />{target?.type !== "s3" && <Tooltip content={t("选择目录")}><Button type="tertiary" icon={<FolderOpen size={16} />} aria-label={t("选择目录")} onClick={openDirectoryPicker} /></Tooltip>}</div></Field>
+        </div>
+      </Card>
+      <Card className="h-full min-w-0 lg:col-span-7" header={
+        <h3 className="m-0 text-sm font-semibold leading-5 text-fg">{t("storage.default")}</h3>
+      }>
+        <div className="flex flex-col gap-3">
+          <div className="grid gap-4 md:grid-cols-2">{ruleFields("default", draft.default)}</div>
+          <div className="text-xs leading-4 text-fg-subtle">{t("文件名上限：240 字节（含扩展名）")}</div>
+        </div>
+      </Card>
+    </div>
 
-      <div className="flex flex-col gap-3">
-        <h3 className="m-0 text-sm font-semibold leading-5 text-fg">{t("按媒体类型单独设置")}</h3>
-        {kinds.map(kind => <div role="group" aria-label={t(`storage.kind.${kind}`)} key={kind}>
-          <Card bodyStyle={{ padding: 16 }}>
+    <div className="flex flex-col gap-3">
+      <h3 className="m-0 text-sm font-semibold leading-5 text-fg">{t("按媒体类型单独设置")}</h3>
+      <div className="grid gap-4 lg:grid-cols-2">
+        {kinds.map(kind => <div role="group" aria-label={t(`storage.kind.${kind}`)} key={kind} className="min-w-0">
+          <Card bodyStyle={{ padding: 16 }} className="h-full min-w-0">
             <div className="flex flex-wrap items-center justify-between gap-3">
               <span className="text-sm font-semibold text-fg">{t(`storage.kind.${kind}`)}</span>
               <div className="flex items-center gap-2">
                 <Switch checked={Boolean(draft.rules[kind])} ariaLabel={`${t(`storage.kind.${kind}`)} ${t("单独设置")}`} onChange={custom => { const rules = { ...draft.rules }; if (custom) rules[kind] = { ...draft.default }; else delete rules[kind]; update({ ...draft, rules }); }} />
-                <span className="text-sm text-fg-muted">{t(draft.rules[kind] ? "单独设置" : "使用默认")}</span>
+                <span className="text-xs text-fg-muted">{t(draft.rules[kind] ? "单独设置" : "使用默认")}</span>
               </div>
             </div>
             {draft.rules[kind] ? (
-              <div className="mt-4 grid gap-4 md:grid-cols-2 xl:grid-cols-3">
+              <div className="mt-4 grid gap-3.5 sm:grid-cols-2">
                 {ruleFields(kind, { ...draft.rules[kind]!, separateFolder: draft.rules[kind]?.separateFolder ?? draft.default.separateFolder })}
               </div>
             ) : (
-              <div className="mt-3 flex flex-wrap items-center gap-x-2 gap-y-1 text-sm text-fg-muted">
-                <span className="break-all">{target?.name || target?.id} · {target?.type === "s3" ? `s3://${target?.bucket ?? ""}` : target?.root}</span>
+              <div className="mt-3 flex flex-wrap items-center gap-x-2 gap-y-1 rounded-sm border border-line bg-surface-muted/50 px-3 py-2 text-xs leading-5 text-fg-muted">
+                <span className="break-all font-medium text-fg-body">{target?.name || target?.id} · {target?.type === "s3" ? `s3://${target?.bucket ?? ""}` : target?.root}</span>
                 <span aria-hidden="true">·</span>
                 <span>{directoryOptions().find(option => option.value === draft.default.directoryTemplate)?.label || t("保留现有分类方式")}</span>
                 <span aria-hidden="true">·</span>
@@ -189,20 +207,20 @@ export function StorageManagement() {
           </Card>
         </div>)}
       </div>
-
-      <Card bodyStyle={{ padding: 16 }}>
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="min-w-0">
-            <h3 className="m-0 text-sm font-semibold leading-5 text-fg">{t("历史文件整理")}</h3>
-            <p className="m-0 mt-1 text-xs text-fg-muted">{dirty ? t("请先保存存储设置") : t("storage.sourceRetained")}</p>
-            {migrationId && <a className="text-sm text-brand-600" href="/tasks">{t("查看整理任务")} #{migrationId}</a>}
-          </div>
-          <Popconfirm title={t("storage.migrateConfirm")} disabled={!draft.enabled || dirty || migration.isPending} onConfirm={() => { if (!draft.enabled || dirty || migration.isPending) return; migration.mutate(); }}>
-            <Button type="tertiary" disabled={!draft.enabled || dirty || migration.isPending} loading={migration.isPending} icon={<RefreshCw size={16} />}>{t("storage.migrate")}</Button>
-          </Popconfirm>
-        </div>
-      </Card>
     </div>
+
+    <Card bodyStyle={{ padding: 16 }}>
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="min-w-0">
+          <h3 className="m-0 text-sm font-semibold leading-5 text-fg">{t("历史文件整理")}</h3>
+          <p className="m-0 mt-1 text-xs leading-4 text-fg-muted">{dirty ? t("请先保存存储设置") : t("storage.sourceRetained")}</p>
+          {migrationId && <a className="mt-1 inline-block text-xs font-medium text-brand-600" href="/tasks">{t("查看整理任务")} #{migrationId}</a>}
+        </div>
+        <Popconfirm title={t("storage.migrateConfirm")} disabled={!draft.enabled || dirty || migration.isPending} onConfirm={() => { if (!draft.enabled || dirty || migration.isPending) return; migration.mutate(); }}>
+          <Button type="tertiary" disabled={!draft.enabled || dirty || migration.isPending} loading={migration.isPending} icon={<RefreshCw size={16} />}>{t("storage.migrate")}</Button>
+        </Popconfirm>
+      </div>
+    </Card>
 
     <Modal open={pickingDirectory} onClose={() => setPickingDirectory(false)} title={t("选择目录")} footer={null}>{pickingDirectory && <React.Suspense fallback={<ListSkeleton rows={4} />}><LocalDirectoryPicker path={target?.root ?? ""} onSelect={root => { if (!pickingDirectoryRef.current) return; changeRoot(root); setPickingDirectory(false); }} /></React.Suspense>}</Modal>
 

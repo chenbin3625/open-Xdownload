@@ -92,7 +92,7 @@ export function ApiTokensSettings() {
       )}
 
       {tokens.length === 0 ? (
-        <Empty description={t("尚未创建 Personal API Token")} />
+        <Empty className="py-4" description={t("尚未创建 Personal API Token")} />
       ) : (
         <List
           bordered
@@ -137,6 +137,7 @@ export function ApiTokensSettings() {
 
       {/* 浏览器伴侣脚本与外部集成卡片 */}
       <Card
+        bodyStyle={{ padding: 16 }}
         header={
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2 text-sm font-semibold leading-5 text-fg">
@@ -154,10 +155,10 @@ export function ApiTokensSettings() {
           </div>
         }
       >
-        <p className="m-0 text-sm leading-5 text-fg-muted">
+        <p className="m-0 text-xs leading-5 text-fg-muted">
           {t("安装后将在 X 页面每条推文旁注入“归档”按钮（按住 Shift 归档完整长串），并支持通过油猴菜单一键同步当前登录 X Cookie 到账号池。")}
         </p>
-        <code className="mt-3 block break-all rounded bg-surface-muted px-2 py-1 font-mono text-xs leading-4 text-fg-muted">
+        <code className="mt-3 block break-all rounded border border-line bg-surface-muted px-3 py-2 font-mono text-xs leading-4 text-fg-muted">
           {t("RSS 订阅示例")}: {typeof window !== "undefined" ? window.location.origin : ""}/api/rss/tweets?token=oxd_...
         </code>
       </Card>

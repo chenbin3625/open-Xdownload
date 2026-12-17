@@ -3,7 +3,6 @@ import React from "react";
 import { Filter, RotateCcw } from "lucide-react";
 import Button from "@douyinfe/semi-ui/lib/es/button";
 import Card from "@douyinfe/semi-ui/lib/es/card";
-import List from "@douyinfe/semi-ui/lib/es/list";
 import type { AppConfig } from "../../lib/api";
 import { ArchiveFilterFields, countArchiveFilterRules } from "../common/ArchiveFilterFields";
 import { Switch } from "../semi/controls";
@@ -47,31 +46,29 @@ export function DownloadSettingsFields({
 
   return (
     <div className="flex flex-col gap-4">
-      <List
-        bordered
-        split
-        dataSource={toggleItems}
-        renderItem={(item) => (
-          <List.Item
+      <div className="settings-toggle-grid">
+        {toggleItems.map((item) => (
+          <div
             key={item.key}
-            main={
-              <div className="min-w-0">
-                <div className="text-sm font-semibold leading-5 text-fg">{t(item.label)}</div>
-                <p className="m-0 mt-1 text-sm leading-5 text-fg-muted">{t(item.description)}</p>
-              </div>
-            }
-            extra={
+            className="flex min-w-0 items-start justify-between gap-4 rounded-card border border-line bg-surface-muted/35 px-4 py-3.5 transition-colors hover:border-line-strong"
+          >
+            <div className="min-w-0 flex-1">
+              <div className="text-sm font-semibold leading-5 text-fg">{t(item.label)}</div>
+              <p className="m-0 mt-1 text-xs leading-5 text-fg-muted">{t(item.description)}</p>
+            </div>
+            <div className="shrink-0 pt-0.5">
               <Switch
                 checked={item.checked}
                 onChange={item.onToggle}
                 ariaLabel={t(item.ariaLabel)}
               />
-            }
-          />
-        )}
-      />
+            </div>
+          </div>
+        ))}
+      </div>
 
       <Card
+        bodyStyle={{ padding: 16 }}
         header={
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex min-w-0 items-center gap-2 text-sm font-semibold leading-5 text-fg">
@@ -93,6 +90,7 @@ export function DownloadSettingsFields({
         }
       >
         <ArchiveFilterFields
+          wide
           value={draft.archiveFilter}
           onChange={(archiveFilter) => onChange((current) => ({ ...current, archiveFilter }))}
         />
