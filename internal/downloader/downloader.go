@@ -84,8 +84,8 @@ type Options struct {
 	LargePhoto        bool
 	ProxyURL          string
 	MaxFilenameLength int
-	// AuthToken、CSRFToken 和 ExtraCookies 是抓取推文时使用的 X 登录态。
-	// 受限账号的媒体 CDN 也会校验这组 Cookie，因此媒体请求必须复用同一登录态。
+	// AuthToken、CSRFToken 和 ExtraCookies 是供 X 图片和视频 CDN 使用的登录态。
+	// 仅通过明确允许的 HTTPS 地址发送。
 	AuthToken    string
 	CSRFToken    string
 	ExtraCookies map[string]string
@@ -509,6 +509,10 @@ func (d *Downloader) Open(ctx context.Context, rawURL string, options Options) (
 	if err != nil {
 		return nil, err
 	}
+	return d.openMedia(ctx, parsedURL, options, transport)
+}
+
+func (d *Downloader) openMedia(ctx context.Context, requestURL *url.URL, options Options, transport http.RoundTripper) (*http.Response, error) {
 	timeout := defaultDownloadTimeout
 	if d != nil && d.client != nil {
 		timeout = d.client.Timeout
@@ -527,15 +531,28 @@ func (d *Downloader) Open(ctx context.Context, rawURL string, options Options) (
 			if req.URL.Scheme != "http" && req.URL.Scheme != "https" {
 				return fmt.Errorf("拒绝非 HTTP 媒体重定向: %s", req.URL.String())
 			}
-			if strings.EqualFold(req.URL.Scheme, "http") {
-				for _, prev := range via {
-					if prev != nil && prev.URL != nil && strings.EqualFold(prev.URL.Scheme, "https") {
-						return errors.New("拒绝 HTTPS 媒体降级重定向")
-					}
-				}
-			}
 			if !d.hostAllowed(req.URL.Hostname()) {
 				return fmt.Errorf("拒绝媒体重定向到非 twimg.com 域名: %s", req.URL.Hostname())
+			}
+			useSession := isMediaSessionURL(req.URL)
+			for _, prev := range via {
+				if prev == nil || prev.URL == nil {
+					continue
+				}
+				if req.URL.Scheme == "http" && prev.URL.Scheme == "https" {
+					return errors.New("拒绝 HTTPS 媒体降级重定向")
+				}
+				useSession = useSession && isMediaSessionURL(prev.URL)
+			}
+			// net/http 会从首个请求复制自定义头。每次跳转都重新决定是否发送会话，
+			// 经过非授权地址后，后续请求继续匿名。
+			req.Header.Del("Cookie")
+			req.Header.Del("X-Csrf-Token")
+			req.Header.Del("X-Twitter-Auth-Type")
+			req.Header.Del("X-Twitter-Active-User")
+			req.Header.Set("User-Agent", defaultUserAgent)
+			if useSession {
+				setMediaSessionHeaders(req, options)
 			}
 			return nil
 		},
@@ -555,49 +572,14 @@ func (d *Downloader) Open(ctx context.Context, rawURL string, options Options) (
 				}
 			}
 		}
-		request, reqErr := http.NewRequestWithContext(ctx, http.MethodGet, requestURL, nil)
+		request, reqErr := http.NewRequestWithContext(ctx, http.MethodGet, requestURL.String(), nil)
 		if reqErr != nil {
 			return nil, reqErr
 		}
-		userAgent := strings.TrimSpace(options.UserAgent)
-		if userAgent == "" {
-			userAgent = defaultUserAgent
-		}
-		if strings.ContainsAny(userAgent, "\r\n") {
-			userAgent = defaultUserAgent
-		}
-		request.Header.Set("User-Agent", userAgent)
-		// X CDN 对受限媒体需要浏览器来源和登录 Cookie。Referer 即使没有登录态也
-		// 保持浏览器媒体请求形态，认证头只在调用方提供凭据时发送。
+		request.Header.Set("User-Agent", defaultUserAgent)
 		request.Header.Set("Referer", "https://x.com/")
-		csrfToken := strings.TrimSpace(options.CSRFToken)
-		if csrfToken != "" && !strings.ContainsAny(csrfToken, ";\r\n") {
-			request.Header.Set("X-Csrf-Token", csrfToken)
-		}
-		if strings.TrimSpace(options.AuthToken) != "" {
-			request.Header.Set("X-Twitter-Auth-Type", "OAuth2Session")
-			request.Header.Set("X-Twitter-Active-User", "yes")
-		}
-		if authToken := strings.TrimSpace(options.AuthToken); authToken != "" && !strings.ContainsAny(authToken, ";\r\n") {
-			request.AddCookie(&http.Cookie{Name: "auth_token", Value: authToken})
-		}
-		if csrfToken := strings.TrimSpace(options.CSRFToken); csrfToken != "" && !strings.ContainsAny(csrfToken, ";\r\n") {
-			request.AddCookie(&http.Cookie{Name: "ct0", Value: csrfToken})
-		}
-		if len(options.ExtraCookies) > 0 {
-			names := make([]string, 0, len(options.ExtraCookies))
-			for name := range options.ExtraCookies {
-				names = append(names, name)
-			}
-			sort.Strings(names)
-			for _, name := range names {
-				if name == "auth_token" || name == "ct0" || !config.IsValidCookieName(name) {
-					continue
-				}
-				if value := strings.TrimSpace(options.ExtraCookies[name]); value != "" && !strings.ContainsAny(value, ";\r\n") {
-					request.AddCookie(&http.Cookie{Name: name, Value: value})
-				}
-			}
+		if isMediaSessionURL(request.URL) {
+			setMediaSessionHeaders(request, options)
 		}
 
 		response, doErr := client.Do(request)
@@ -623,6 +605,43 @@ func (d *Downloader) Open(ctx context.Context, rawURL string, options Options) (
 		}
 	}
 	return nil, lastErr
+}
+
+// isMediaSessionURL 将会话限制在图片原图和视频变体使用的 CDN 主机的 HTTPS 端口。
+func isMediaSessionURL(target *url.URL) bool {
+	if target.Scheme != "https" || (target.Port() != "" && target.Port() != "443") {
+		return false
+	}
+	switch strings.ToLower(target.Hostname()) {
+	case "pbs.twimg.com", "video.twimg.com":
+		return true
+	}
+	return false
+}
+
+func setMediaSessionHeaders(request *http.Request, options Options) {
+	if userAgent := strings.TrimSpace(options.UserAgent); userAgent != "" && !strings.ContainsAny(userAgent, "\r\n") {
+		request.Header.Set("User-Agent", userAgent)
+	}
+	if authToken := strings.TrimSpace(options.AuthToken); authToken != "" && !strings.ContainsAny(authToken, ";\r\n") {
+		request.Header.Set("X-Twitter-Auth-Type", "OAuth2Session")
+		request.Header.Set("X-Twitter-Active-User", "yes")
+		request.AddCookie(&http.Cookie{Name: "auth_token", Value: authToken})
+	}
+	if csrfToken := strings.TrimSpace(options.CSRFToken); csrfToken != "" && !strings.ContainsAny(csrfToken, ";\r\n") {
+		request.Header.Set("X-Csrf-Token", csrfToken)
+		request.AddCookie(&http.Cookie{Name: "ct0", Value: csrfToken})
+	}
+	names := make([]string, 0, len(options.ExtraCookies))
+	for name, value := range options.ExtraCookies {
+		if name != "auth_token" && name != "ct0" && config.IsValidCookieName(name) && strings.TrimSpace(value) != "" && !strings.ContainsAny(value, ";\r\n") {
+			names = append(names, name)
+		}
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		request.AddCookie(&http.Cookie{Name: name, Value: strings.TrimSpace(options.ExtraCookies[name])})
+	}
 }
 
 func isRetryableCDNStatus(code int) bool {
