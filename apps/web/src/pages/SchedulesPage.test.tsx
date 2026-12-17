@@ -41,6 +41,12 @@ beforeEach(() => {
   vi.mocked(api.getArchiveScheduleRuns).mockResolvedValue(emptyRunPage);
 });
 
+it("keeps schedule status filtering in one place", () => {
+  renderSchedules();
+  expect(screen.getAllByRole("radio", { name: /已启用/ })).toHaveLength(1);
+  expect(screen.queryByRole("combobox", { name: "计划状态" })).toBeNull();
+});
+
 it("edits mixed targets without losing per-target options or rounding the interval", async () => {
   const user = userEvent.setup();
   vi.mocked(api.updateArchiveSchedule).mockResolvedValue(schedule);

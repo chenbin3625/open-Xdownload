@@ -521,17 +521,6 @@ export function SchedulesPage({
               aria-label={t("搜索计划")}
               showClear
             />
-            <Select
-              className="toolbar-select"
-              aria-label={t("计划状态")}
-              value={status}
-              onChange={(value) => setStatus(String(value))}
-              optionList={[
-                { value: "all", label: t("全部状态") },
-                { value: "enabled", label: t("已启用") },
-                { value: "paused", label: t("已暂停") },
-              ]}
-            />
           </div>
           <span className="toolbar-summary" aria-live="polite">
             {t("匹配计划")} {filtered.length}
