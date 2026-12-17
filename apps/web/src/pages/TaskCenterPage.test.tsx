@@ -995,7 +995,7 @@ describe("TaskCenterPage 回归修复", () => {
     });
   });
 
-  it("点击顶部统计卡片可快速切换状态筛选并显示可移除筛选标签", async () => {
+  it("工具栏状态筛选可切换失败任务并显示可移除筛选标签", async () => {
     const user = userEvent.setup();
     renderWithClient(
       <TaskCenterPage
@@ -1009,17 +1009,17 @@ describe("TaskCenterPage 回归修复", () => {
       />,
     );
 
-    const failedCard = screen.getByRole("button", { name: /^失败/ });
-    expect(failedCard.getAttribute("aria-pressed")).toBe("false");
-    await user.click(failedCard);
-    expect(failedCard.getAttribute("aria-pressed")).toBe("true");
+    const failedTab = screen.getByRole("radio", { name: /^失败 \(/ }) as HTMLInputElement;
+    expect(failedTab.checked).toBe(false);
+    await user.click(failedTab);
+    expect(failedTab.checked).toBe(true);
     expect(screen.queryByText("推文 123")).toBeNull();
     expect(screen.queryByText("推文 456")).toBeNull();
     expect(screen.getByText("用户 failed_user")).not.toBeNull();
 
     // 移除筛选标签可恢复全部任务
     await user.click(screen.getByRole("button", { name: "移除筛选 失败" }));
-    expect(failedCard.getAttribute("aria-pressed")).toBe("false");
+    expect(failedTab.checked).toBe(false);
     expect(screen.getByText("推文 123")).not.toBeNull();
   });
 });
