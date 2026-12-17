@@ -748,6 +748,33 @@ export interface LibraryDownloadsPage {
   partial?: boolean;
 }
 
+export interface ArchivedMediaEntry {
+  tweetId: string;
+  screenName: string;
+  mediaId: string;
+  position: number;
+  type: string;
+  sourceUrl: string;
+  previewUrl?: string;
+  status: "downloaded" | "missing";
+  downloadId?: number;
+}
+export interface ArchivedMediaPage {
+  items: ArchivedMediaEntry[];
+  counts: { total: number; downloaded: number; missing: number };
+  pagination: DashboardPagination;
+  hasActiveDownloads?: boolean;
+}
+export const getArchivedMediaPage = (options: { page: number; pageSize: number; status?: string; search?: string; author?: string; tweetId?: string; jobId?: string }, signal?: AbortSignal) => {
+  const params = new URLSearchParams({ page: String(options.page), pageSize: String(options.pageSize) });
+  for (const key of ["status", "search", "author", "tweetId", "jobId"] as const) {
+    if (options[key]?.trim()) params.set(key, options[key]!.trim());
+  }
+  return api<ArchivedMediaPage>(`/api/archive/media?${params}`, { signal, timeoutMs: LONG_TIMEOUT_MS });
+};
+export const downloadArchivedMedia = (items: Array<{ tweetId: string; mediaId: string }>) =>
+  api<{ jobs: Job[] }>("/api/archive/media/download", { method: "POST", body: JSON.stringify({ items }), timeoutMs: LONG_TIMEOUT_MS });
+
 export type DedupStrategy = "referenced" | "oldest" | "newest" | "shortest" | "manual";
 export type DedupGroupStatus = "pending" | "planned" | "resolved" | "skipped" | "failed";
 export type DedupFileStatus = "present" | "kept" | "deleted" | "skipped" | "delete_failed";

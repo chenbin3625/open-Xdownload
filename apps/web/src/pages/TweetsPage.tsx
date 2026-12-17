@@ -74,6 +74,7 @@ import { TweetMonthNav } from "../components/tweets/TweetMonthNav";
 import { anchorMonthOf, anchorPageParam, findMonthIndex, formatTweetMonth, tweetMonthOf } from "../lib/tweetMonths";
 import { mediaOfRecord, resolveTweetDisplay, splitRelatedDownloads } from "../lib/tweetDisplay";
 import { safeCollectionList, safeTagList } from "../components/organize/organizeUtils";
+import { ArchivedMediaTable } from "../components/archive/ArchivedMediaTable";
 
 const ArchiveDatePicker = lazy(() => import("../components/tweets/ArchiveDatePicker"));
 const OrganizeManagerModal = lazy(() =>
@@ -234,6 +235,7 @@ export function TweetsPage({ realtimeConnected = true }: { realtimeConnected?: b
   const [detailSnapshot, setDetailSnapshot] = useState<ArchivedTweet | null>(null);
   const [threadId, setThreadId] = useState<string | null>(null);
   const [filtersOpen, setFiltersOpen] = useState(false);
+  const [mediaTableOpen, setMediaTableOpen] = useState(false);
   const [organizeOpen, setOrganizeOpen] = useState(false);
   const [organizeLoaded, setOrganizeLoaded] = useState(false);
   const [organizingTweet, setOrganizingTweet] = useState<ArchivedTweet | null>(null);
@@ -1158,6 +1160,7 @@ export function TweetsPage({ realtimeConnected = true }: { realtimeConnected?: b
             <div className="tweet-timeline-tabs">
               <div className="toolbar-status archive-retweets" role="radiogroup" aria-label={t("archive.retweetFilter")}><RadioGroup name="archive-retweets" type="button" buttonSize="middle" value={retweets} onChange={event => change({ retweets: String(event.target.value) })} options={[{ value: "", label: t("archive.allTweets") }, { value: "exclude", label: t("archive.hideRetweets") }, { value: "only", label: t("archive.onlyRetweets") }]} /></div>
               {feedFirstPage && <span className="archive-result-count" aria-live="polite">{t("archive.total", { count: totalMatching })}</span>}
+              <Button size="small" type={mediaTableOpen ? "primary" : "tertiary"} onClick={() => setMediaTableOpen(current => !current)} aria-expanded={mediaTableOpen}>{t("媒体状态表格")}</Button>
             </div>
             {anchoredMonth && (
               <div className="tweet-month-anchor-bar" role="status">
@@ -1267,6 +1270,7 @@ export function TweetsPage({ realtimeConnected = true }: { realtimeConnected?: b
               </div>
             )}
           </div>
+          {mediaTableOpen && <div className="px-3 pb-3"><ArchivedMediaTable author={author} tweetId={filters.get("id") ?? ""} jobId={filters.get("jobId") ?? ""} /></div>}
 
           {(feed.isPlaceholderData || search !== debounced || author !== debouncedAuthor) && <div role="status" className="archive-query-status">{t("正在应用筛选...")}</div>}
           {newRecords > 0 && (

@@ -2617,6 +2617,7 @@ func (s *Store) ClaimPendingJobs(ctx context.Context, limit int) ([]Job, error) 
 	WHERE id IN (
 		SELECT id FROM jobs
 		WHERE status = ?
+		  AND (history_cleared = 0 OR (history_cleared = 1 AND source = ? AND kind = ?))
 		  AND (available_ns = 0 OR available_ns <= ?)
 		ORDER BY
 			-- 整数纳秒保留完整精度；各来源附加固定“迟到量”形成加权轮转：
@@ -2634,7 +2635,7 @@ func (s *Store) ClaimPendingJobs(ctx context.Context, limit int) ([]Job, error) 
 			id ASC
 		LIMIT ?
 	)
-	RETURNING *`, JobResolving, 0.1, "正在解析", now, JobPending, now.UnixNano(), limit)
+	RETURNING *`, JobResolving, 0.1, "正在解析", now, JobPending, JobSourceMediaLibrary, JobKindMediaURL, now.UnixNano(), limit)
 	if err != nil {
 		return nil, err
 	}
@@ -2701,9 +2702,9 @@ func (s *Store) UpdateJobAndGet(ctx context.Context, job Job) (*Job, error) {
 	err := getter.GetContext(ctx, &updated, `
 UPDATE jobs SET
 	status = ?, title = ?, progress = ?, message = ?, error = ?, target_status = ?, updated_at = ?
-WHERE id = ? AND history_cleared = 0
+WHERE id = ? AND (history_cleared = 0 OR (history_cleared = 1 AND source = ? AND kind = ?))
   AND (status NOT IN (`+terminalStatusesSQL+`) OR status = ?)
-RETURNING *`, job.Status, job.Title, job.Progress, job.Message, job.Error, job.TargetStatus, time.Now().UTC(), job.ID, job.Status)
+RETURNING *`, job.Status, job.Title, job.Progress, job.Message, job.Error, job.TargetStatus, time.Now().UTC(), job.ID, JobSourceMediaLibrary, JobKindMediaURL, job.Status)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return nil, err
 	}
@@ -3149,7 +3150,7 @@ SELECT kind, input FROM jobs WHERE status IN (`+activeJobStatusesSQL+`)`); err !
 
 	var query strings.Builder
 	query.WriteString(`
-INSERT INTO jobs (kind, status, input, title, progress, message, created_at, updated_at, enqueued_at, enqueue_ns, source, archive_mode, backfill, batch_size, filter_json)
+INSERT INTO jobs (kind, status, input, title, progress, message, created_at, updated_at, enqueued_at, enqueue_ns, source, archive_mode, backfill, batch_size, filter_json, target_status, history_cleared)
 VALUES `)
 	args := make([]any, 0, len(drafts)*12)
 	for index, draft := range drafts {
@@ -3166,8 +3167,8 @@ VALUES `)
 		if err != nil {
 			return nil, ErrValidation(err.Error())
 		}
-		query.WriteString("(?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
-		args = append(args, draft.Kind, JobPending, draft.Input, draft.Title, message, now, now, now, now.UnixNano(), draft.Source.Normalized(), draft.ArchiveMode.Normalized(), draft.Backfill, draft.BatchSize, filterJSON)
+		query.WriteString("(?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+		args = append(args, draft.Kind, JobPending, draft.Input, draft.Title, message, now, now, now, now.UnixNano(), draft.Source.Normalized(), draft.ArchiveMode.Normalized(), draft.Backfill, draft.BatchSize, filterJSON, draft.TargetStatus, draft.HistoryCleared)
 	}
 	query.WriteString(" RETURNING *")
 

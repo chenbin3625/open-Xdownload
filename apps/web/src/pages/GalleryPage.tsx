@@ -74,6 +74,7 @@ import { Pagination, Tag } from "../components/semi/data";
 import { Checkbox as ControlCheckbox, Field, SearchSelect, Select as ControlSelect } from "../components/semi/controls";
 import { toast } from "../components/semi/toast";
 import { safeCollectionList, safeTagList } from "../components/organize/organizeUtils";
+import { ArchivedMediaTable } from "../components/archive/ArchivedMediaTable";
 
 const OrganizeManagerModal = React.lazy(() =>
   import("../components/organize/OrganizeManagerModal").then((module) => ({ default: module.OrganizeManagerModal })),
@@ -458,8 +459,8 @@ export function GalleryPage({ filter: controlledFilter, onFilterChange }: Galler
   const { i18n } = useTranslation();
   const queryClient = useQueryClient();
   const [localFilter, setLocalFilter] = useState<GalleryRouteState>(defaultGalleryFilter);
-  // 归档库的两种浏览方式：媒体网格 / 按账号卡片。
-  const [viewMode, setViewMode] = useState<"media" | "users">("media");
+  // 归档库支持媒体网格、媒体完整性表格和按账号卡片。
+  const [viewMode, setViewMode] = useState<"media" | "users" | "archive">("media");
   const [usersPage, setUsersPage] = useState(1);
   const [usersSearch, setUsersSearch] = useState("");
   const debouncedUsersSearch = useDebouncedValue(usersSearch, GALLERY_SEARCH_DEBOUNCE_MS);
@@ -1056,9 +1057,10 @@ export function GalleryPage({ filter: controlledFilter, onFilterChange }: Galler
             className="gallery-scope-switch"
             aria-label={t("浏览方式")}
             value={viewMode}
-            onChange={(event) => setViewMode(String(event.target.value) as "media" | "users")}
+            onChange={(event) => setViewMode(String(event.target.value) as "media" | "users" | "archive")}
             options={[
               { label: t("媒体"), value: "media" },
+              { label: t("媒体完整性"), value: "archive" },
               { label: t("按账号"), value: "users" },
             ]}
           />
@@ -1299,7 +1301,9 @@ export function GalleryPage({ filter: controlledFilter, onFilterChange }: Galler
       </>}
 
       {/* 按账号浏览：头像 + 名字的分页卡片网格，点卡片回到该账号的媒体列表 */}
-      {viewMode === "users" ? (
+      {viewMode === "archive" ? (
+        <ArchivedMediaTable />
+      ) : viewMode === "users" ? (
         <>
           <div className="page-toolbar gallery-toolbar gallery-users-toolbar">
             <div className="toolbar-filters">

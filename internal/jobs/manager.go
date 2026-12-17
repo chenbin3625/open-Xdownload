@@ -347,6 +347,9 @@ func isTerminalJobStatus(status storage.JobStatus) bool {
 }
 
 func (m *Manager) publishJob(ctx context.Context, typ string, job storage.Job) {
+	if job.HistoryCleared && job.Source == storage.JobSourceMediaLibrary {
+		return
+	}
 	event := Event{Type: typ, JobID: job.ID, Payload: job}
 	if typ == "job.created" || isTerminalJobStatus(job.Status) {
 		m.attachMeta(ctx, &event)
@@ -772,7 +775,11 @@ func (m *Manager) process(ctx context.Context, saveCtx context.Context, job stor
 	case storage.JobKindTweetLink:
 		m.processTweetLink(ctx, saveCtx, job)
 	case storage.JobKindMediaURL:
-		m.processMediaURL(ctx, saveCtx, job, job.Input, "")
+		tweetID := ""
+		if job.Source == storage.JobSourceMediaLibrary {
+			tweetID = job.TargetStatus
+		}
+		m.processMediaURL(ctx, saveCtx, job, job.Input, tweetID)
 	case storage.JobKindUser:
 		m.processUser(ctx, saveCtx, job)
 	case storage.JobKindList:
@@ -1687,21 +1694,15 @@ func archivedFileState(ctx context.Context, record storage.DownloadRecord) (bool
 	if path == "" || assetIDFromPath(path) != "" {
 		return false, 0, nil
 	}
-	info, err := os.Stat(path)
-	if os.IsNotExist(err) {
-		return false, 0, nil
-	}
-	if err != nil {
+	size, available, err := filestore.RegularFileSize(path, record.Bytes)
+	if err != nil || !available {
 		return false, 0, err
-	}
-	if !info.Mode().IsRegular() || (record.Bytes > 0 && info.Size() != record.Bytes) {
-		return false, 0, nil
 	}
 	if len(record.ContentHash) == 64 {
 		hash, size, err := filestore.AssetHash(ctx, path)
 		return hash == record.ContentHash && err == nil, size, err
 	}
-	return true, info.Size(), nil
+	return true, size, nil
 }
 
 // keyLock 是按 key 串行化的令牌锁，带 waiter 计数（持有者 + 等待者）。在无人持有时从

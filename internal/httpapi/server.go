@@ -211,6 +211,8 @@ func (s *Server) Routes() http.Handler {
 	read("/api/library/downloads", s.listDownloads)
 	read("/api/library/users", s.listLibraryUsers)
 	read("/api/archive/tweets", s.listTweets)
+	read("/api/archive/media", s.listArchivedMedia)
+	r.Post("/api/archive/media/download", s.downloadArchivedMedia)
 	read("/api/archive/tweets/months", s.listTweetMonths)
 	read("/api/archive/authors", s.listTweetAuthors)
 	read("/api/archive/tweets/{tweetID}", s.getTweet)

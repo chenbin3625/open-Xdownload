@@ -41,17 +41,18 @@ const (
 type JobSource string
 
 const (
-	JobSourceManual      JobSource = "manual"
-	JobSourceSchedule    JobSource = "schedule"
-	JobSourceAutoRetry   JobSource = "auto_retry"
-	JobSourceMaintenance JobSource = "maintenance"
+	JobSourceManual       JobSource = "manual"
+	JobSourceSchedule     JobSource = "schedule"
+	JobSourceAutoRetry    JobSource = "auto_retry"
+	JobSourceMaintenance  JobSource = "maintenance"
+	JobSourceMediaLibrary JobSource = "media_library"
 )
 
 // Normalized 把未知/空来源收敛为 manual，避免历史数据或调用方拼写差异导致
 // 排序 CASE 落空（按 0 处理会让后台任务获得手动优先级）。
 func (s JobSource) Normalized() JobSource {
 	switch s {
-	case JobSourceSchedule, JobSourceAutoRetry, JobSourceMaintenance:
+	case JobSourceSchedule, JobSourceAutoRetry, JobSourceMaintenance, JobSourceMediaLibrary:
 		return s
 	default:
 		return JobSourceManual
@@ -112,6 +113,10 @@ type JobDraft struct {
 	// BatchSize 是全文归档每轮最多处理的用户数；0 表示不限制。
 	BatchSize int
 	Filter    *config.ArchiveFilter
+	// TargetStatus is reused by hidden media-library jobs to retain the tweet ID
+	// that must be written to the resulting download record.
+	TargetStatus   string
+	HistoryCleared bool
 	// Source 为空时按 manual 处理；定时计划由调度器显式设为 schedule。
 	Source JobSource
 }

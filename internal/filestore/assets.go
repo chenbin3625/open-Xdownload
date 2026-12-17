@@ -543,6 +543,48 @@ func AssetHash(ctx context.Context, source string) (string, int64, error) {
 	return hex.EncodeToString(h.Sum(nil)), size, err
 }
 
+// RegularFileSize checks the metadata of a legacy download without reading its contents.
+func RegularFileSize(path string, expectedSize int64) (size int64, available bool, err error) {
+	info, err := os.Stat(path)
+	if os.IsNotExist(err) {
+		return 0, false, nil
+	}
+	if err != nil {
+		return 0, false, err
+	}
+	return info.Size(), info.Mode().IsRegular() && (expectedSize <= 0 || info.Size() == expectedSize), nil
+}
+
+// LocalAssetSize reads file metadata inside a local or NAS storage root.
+func LocalAssetSize(rootPath, key string) (int64, error) {
+	if !validAssetKey(key) {
+		return 0, fmt.Errorf("无效的资产 key")
+	}
+	root, err := openLocalAssetRoot(rootPath)
+	if err != nil {
+		return 0, err
+	}
+	defer root.Close()
+	info, err := root.Stat(filepath.FromSlash(key))
+	if err != nil {
+		return 0, err
+	}
+	if !info.Mode().IsRegular() {
+		return 0, fmt.Errorf("资产不是有效的普通文件")
+	}
+	return info.Size(), nil
+}
+
+func openLocalAssetRoot(path string) (*os.Root, error) {
+	if !filepath.IsAbs(path) {
+		return nil, fmt.Errorf("本地或 NAS 目标必须使用绝对目录")
+	}
+	if err := config.ValidateDownloadRoot(path); err != nil {
+		return nil, err
+	}
+	return os.OpenRoot(path)
+}
+
 // OpenAsset uses a directory handle so symlink races cannot escape local/NAS roots.
 func OpenAsset(ctx context.Context, target config.StorageTarget, key string) (io.ReadSeekCloser, int64, error) {
 	if !validAssetKey(key) {
@@ -564,13 +606,7 @@ func OpenAsset(ctx context.Context, target config.StorageTarget, key string) (io
 		}
 		return object, stat.Size, nil
 	}
-	if !filepath.IsAbs(target.Root) {
-		return nil, 0, fmt.Errorf("本地或 NAS 目标必须使用绝对目录")
-	}
-	if err := config.ValidateDownloadRoot(target.Root); err != nil {
-		return nil, 0, err
-	}
-	root, err := os.OpenRoot(target.Root)
+	root, err := openLocalAssetRoot(target.Root)
 	if err != nil {
 		return nil, 0, err
 	}

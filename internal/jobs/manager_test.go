@@ -2219,6 +2219,56 @@ func TestDownloadMediaJobSkipsAlreadyDownloadedURL(t *testing.T) {
 	}
 }
 
+func TestHiddenMediaURLJobStoresTheSelectedTweetID(t *testing.T) {
+	mediaServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "image/jpeg")
+		_, _ = w.Write([]byte("media"))
+	}))
+	defer mediaServer.Close()
+
+	store, err := storage.Open(filepath.Join(t.TempDir(), "hidden-media-worker.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	ctx := context.Background()
+	root := t.TempDir()
+	if _, err := store.UpdateConfig(ctx, config.AppConfig{DownloadDir: root}); err != nil {
+		t.Fatal(err)
+	}
+	manager := NewManager(store, parser.NewService(), NewEventBus())
+	useLegacyTestDownloader(t, manager)
+	source, err := store.CreateArchiveJob(ctx, storage.JobDraft{Kind: storage.JobKindTweetLink, ArchiveMode: storage.ArchiveTweets})
+	if err != nil {
+		t.Fatal(err)
+	}
+	source.Status = storage.JobCompleted
+	if err := store.UpdateJob(ctx, source); err != nil {
+		t.Fatal(err)
+	}
+	mediaURL := mediaServer.URL + "/selected.jpg"
+	tweet := parser.TweetData{ID: "tweet-77", Media: []parser.Media{{ID: "selected", Type: parser.MediaPhoto, URL: mediaURL}}}
+	if err := store.ArchiveTweet(ctx, source.ID, tweet, "not_requested"); err != nil {
+		t.Fatal(err)
+	}
+	queued, err := store.EnqueueArchivedMediaDownloads(ctx, []storage.ArchivedMediaSelection{{TweetID: tweet.ID, MediaID: "selected"}})
+	if err != nil || len(queued) != 1 {
+		t.Fatalf("queue hidden media job = %+v, err=%v", queued, err)
+	}
+	claimed, err := store.ClaimPendingJobs(ctx, 1)
+	if err != nil || len(claimed) != 1 {
+		t.Fatalf("claim hidden media job = %+v, err=%v", claimed, err)
+	}
+	manager.process(ctx, ctx, claimed[0])
+	record, err := store.GetDownloadByTweetMedia(ctx, tweet.ID, mediaURL)
+	if err != nil || record == nil {
+		t.Fatalf("download record = %+v, err=%v", record, err)
+	}
+	if record.JobID != queued[0].ID || record.TweetID != tweet.ID {
+		t.Fatalf("download ownership = %+v, want job=%d tweet=%s", record, queued[0].ID, tweet.ID)
+	}
+}
+
 // TestDownloadMediaConcurrentSameTargetDownloadsOnce 验证并发归档同一目录下的同一份
 // 媒体只下载一次：媒体锁按媒体身份串行化，先到者下载，其余任务命中已有媒体记录并跳过，
 // 不会并发写出 (1)/(2) 之类的副本。
