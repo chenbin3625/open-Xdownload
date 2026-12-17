@@ -11,6 +11,7 @@ import {
 } from "lucide-react";
 import Button from "@douyinfe/semi-ui/lib/es/button";
 import Progress from "@douyinfe/semi-ui/lib/es/progress";
+import SemiUpload from "@douyinfe/semi-ui/lib/es/upload";
 import {
   archiveScheduleQueryRoot,
   cleanupMaintenance,
@@ -33,7 +34,6 @@ export function MaintenanceSettings() {
   useTranslation();
   const queryClient = useQueryClient();
   const sectionRef = useRef<HTMLElement>(null);
-  const fileInputRef = useRef<HTMLInputElement>(null);
   const [scanResult, setScanResult] = useState<MaintenanceScanResult | null>(null);
   const [statsEnabled, setStatsEnabled] = useState(() => typeof IntersectionObserver === "undefined");
 
@@ -116,10 +116,7 @@ export function MaintenanceSettings() {
     onError: notifyError(t("导入失败")),
   });
 
-  const handleImportFile = async (event: React.ChangeEvent<HTMLInputElement>) => {
-    const file = event.target.files?.[0];
-    event.target.value = "";
-    if (!file) return;
+  const handleImportFile = async (file: File) => {
     try {
       const text = await file.text();
       const parsed = JSON.parse(text);
@@ -325,21 +322,23 @@ export function MaintenanceSettings() {
           <FileJson size={15} />
           <span>{t("导出配置与计划 (.json)")}</span>
         </a>
-        <Button
-          type="tertiary"
-          icon={<Upload size={15} />}
-          loading={importMutation.isPending}
-          onClick={() => fileInputRef.current?.click()}
-        >
-          {t("导入配置包 (.json)")}
-        </Button>
-        <input
-          ref={fileInputRef}
-          type="file"
+        <SemiUpload
+          action=""
           accept=".json,application/json"
-          className="hidden"
-          onChange={handleImportFile}
-        />
+          showUploadList={false}
+          beforeUpload={({ file }) => {
+            if (file.fileInstance) void handleImportFile(file.fileInstance);
+            return { shouldUpload: false, autoRemove: true };
+          }}
+        >
+          <Button
+            type="tertiary"
+            icon={<Upload size={15} />}
+            loading={importMutation.isPending}
+          >
+            {t("导入配置包 (.json)")}
+          </Button>
+        </SemiUpload>
       </div>
     </section>
   );

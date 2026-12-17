@@ -10,6 +10,7 @@ import { t, useTranslation } from "../../lib/i18n";
 import { getErrorMessage, notifyError } from "../common/CommonUI";
 import { Alert } from "../semi/feedback";
 import { Pagination, Tag } from "../semi/data";
+import { Table, type TableColumn } from "../semi/table";
 import { toast } from "../semi/toast";
 
 export interface ArchivedMediaTableProps {
@@ -61,6 +62,38 @@ export function ArchivedMediaTable({ author = "", search: initialSearch = "", tw
     });
   };
   const selectedItems = items.filter(item => selected.has(keyOf(item)) && canDownload(item)).map(item => ({ tweetId: item.tweetId, mediaId: item.mediaId }));
+  const columns: TableColumn<ArchivedMediaEntry>[] = [
+    {
+      key: "select",
+      title: "",
+      width: 44,
+      render: item => (
+        <Checkbox
+          checked={canDownload(item) && selected.has(keyOf(item))}
+          disabled={!canDownload(item)}
+          onChange={() => toggle(item)}
+          aria-label={t("选择媒体 {{value0}}", { value0: item.mediaId })}
+        />
+      ),
+    },
+    {
+      key: "tweet",
+      title: t("推文"),
+      render: item => <a className="text-brand-600 hover:underline" href={"/tweets?id=" + encodeURIComponent(item.tweetId)}>{item.tweetId}</a>,
+    },
+    { key: "author", title: t("作者"), render: item => <>@{item.screenName || "—"}</> },
+    { key: "type", title: t("类型"), render: item => <>{item.type}</> },
+    {
+      key: "status",
+      title: t("状态"),
+      render: item => <Tag tone={item.status === "downloaded" ? "success" : "warning"}>{item.status === "downloaded" ? t("已下载") : t("未下载")}</Tag>,
+    },
+    {
+      key: "source",
+      title: t("媒体地址"),
+      render: item => <span className="block max-w-xs truncate text-xs text-fg-muted" title={item.sourceUrl}>{item.sourceUrl || "—"}</span>,
+    },
+  ];
   return (
     <section className="space-y-3" aria-label={t("媒体完整性")}>
       <div className="page-toolbar gallery-toolbar">
@@ -74,12 +107,14 @@ export function ArchivedMediaTable({ author = "", search: initialSearch = "", tw
         </div>
       </div>
       {query.isError && <Alert type="error" message={getErrorMessage(query.error)} />}
-      <div className="overflow-x-auto rounded-card border border-line bg-surface">
-        <table className="w-full text-sm"><thead><tr className="border-b border-line text-left text-xs text-fg-muted"><th className="w-10 p-3" /><th className="p-3">{t("推文")}</th><th className="p-3">{t("作者")}</th><th className="p-3">{t("类型")}</th><th className="p-3">{t("状态")}</th><th className="p-3">{t("媒体地址")}</th></tr></thead><tbody>
-          {items.map(item => { const key = keyOf(item); return <tr key={key} className="border-b border-line last:border-0"><td className="p-3"><Checkbox checked={canDownload(item) && selected.has(key)} disabled={!canDownload(item)} onChange={() => toggle(item)} aria-label={t("选择媒体 {{value0}}", { value0: item.mediaId })} /></td><td className="p-3"><a className="text-brand-600 hover:underline" href={"/tweets?id=" + encodeURIComponent(item.tweetId)}>{item.tweetId}</a></td><td className="p-3">@{item.screenName || "—"}</td><td className="p-3">{item.type}</td><td className="p-3"><Tag tone={item.status === "downloaded" ? "success" : "warning"}>{item.status === "downloaded" ? t("已下载") : t("未下载")}</Tag></td><td className="max-w-xs truncate p-3 text-xs text-fg-muted" title={item.sourceUrl}>{item.sourceUrl || "—"}</td></tr>; })}
-          {items.length === 0 && <tr><td colSpan={6} className="p-8 text-center text-fg-muted">{query.isLoading ? t("加载中...") : t("没有匹配的媒体")}</td></tr>}
-        </tbody></table>
-      </div>
+      <Table<ArchivedMediaEntry>
+        columns={columns}
+        data={items}
+        rowKey={keyOf}
+        loading={query.isLoading}
+        className="rounded-card border border-line bg-surface"
+        emptyText={query.isLoading ? t("加载中...") : t("没有匹配的媒体")}
+      />
       {(query.data?.pagination.totalPages ?? 1) > 1 && <Pagination page={page} pageSize={query.data?.pagination.pageSize ?? 50} total={query.data?.pagination.total ?? 0} onPageChange={setPage} />}
     </section>
   );

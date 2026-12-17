@@ -3,6 +3,8 @@ import "../../styles/dedup.css";
 import React, { useEffect, useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import Button from "@douyinfe/semi-ui/lib/es/button";
+import Checkbox from "@douyinfe/semi-ui/lib/es/checkbox";
+import Radio from "@douyinfe/semi-ui/lib/es/radio";
 import Select from "@douyinfe/semi-ui/lib/es/select";
 import { CheckCircle2, ChevronLeft, ChevronRight, Film, Image as ImageIcon, ScanSearch, Sparkles, Trash2 } from "lucide-react";
 import {
@@ -83,11 +85,11 @@ function Thumbnail({ file, kind }: { file: DuplicateFile; kind: DuplicateGroup["
   useEffect(() => { setSrcIndex(0); }, [sources]);
   const currentSrc = srcIndex < sources.length ? sources[srcIndex] : undefined;
   return (
-    <button type="button" className="dedup-thumb" onClick={() => window.open(file.fileUrl, "_blank", "noopener")} title={t("打开文件")} aria-label={t("打开文件")}>
+    <Button theme="borderless" type="tertiary" className="dedup-thumb" onClick={() => window.open(file.fileUrl, "_blank", "noopener")} title={t("打开文件")} aria-label={t("打开文件")}>
       {!currentSrc ? (kind === "image" || kind === "gif" ? <ImageIcon size={18} /> : <Film size={18} />) : (
         <img src={currentSrc} alt="" loading="lazy" decoding="async" onError={() => setSrcIndex(current => current + 1)} />
       )}
-    </button>
+    </Button>
   );
 }
 
@@ -259,7 +261,7 @@ export function DuplicatesDrawer({ open, onClose }: DuplicatesDrawerProps) {
               <section className={`dedup-group${group.status !== "pending" ? " is-settled" : ""}`} key={group.id} aria-label={`${t("重复分组")} ${group.id}`}>
                 <header className="dedup-group-head">
                   {group.status === "pending" ? (
-                    <input type="checkbox" checked={checked} onChange={event => toggleGroup(group.id, event.target.checked)} aria-label={t("选择该分组")} />
+                    <Checkbox checked={checked} onChange={event => toggleGroup(group.id, event.target.checked === true)} aria-label={t("选择该分组")} />
                   ) : group.status === "resolved" ? <CheckCircle2 className="size-4 text-success" /> : <span className="dedup-dot" />}
                   <Tag tone={group.kind === "video" ? "info" : "neutral"} size="sm">{groupKindLabel(group.kind)}</Tag>
                   <span className="dedup-group-title">{t("{{value0}} 个相同文件", { value0: group.fileCount })}</span>
@@ -284,16 +286,15 @@ export function DuplicatesDrawer({ open, onClose }: DuplicatesDrawerProps) {
                           </p>
                         </div>
                         {group.status === "pending" || group.status === "planned" ? (
-                          <label className={`dedup-keep${strategy !== "manual" ? " is-static" : ""}`}>
-                            <input
-                              type="radio"
-                              name={`dedup-keep-${group.id}`}
-                              checked={isKeeper}
-                              disabled={strategy !== "manual" || group.status !== "pending"}
-                              onChange={() => setManualKeep(current => ({ ...current, [group.id]: file.path }))}
-                            />
+                          <Radio
+                            className={`dedup-keep${strategy !== "manual" ? " is-static" : ""}`}
+                            name={`dedup-keep-${group.id}`}
+                            checked={isKeeper}
+                            disabled={strategy !== "manual" || group.status !== "pending"}
+                            onChange={() => setManualKeep(current => ({ ...current, [group.id]: file.path }))}
+                          >
                             {isKeeper ? t("将保留") : strategy === "manual" && group.status === "pending" ? t("改为保留") : t("将删除")}
-                          </label>
+                          </Radio>
                         ) : <span className="dedup-file-status">{file.status === "kept" ? t("已保留") : file.status === "deleted" ? t("已删除") : t("跳过")}</span>}
                       </li>
                     );
@@ -314,21 +315,20 @@ export function DuplicatesDrawer({ open, onClose }: DuplicatesDrawerProps) {
 
         {pendingGroups.length > 0 && (
           <div className="dedup-footer">
-            <label className="dedup-select-all">
-              <input
-                type="checkbox"
-                checked={selectedGroups.length === pendingGroups.length}
-                onChange={event => setExcluded(current => {
-                  const next = new Set(current);
-                  for (const group of pendingGroups) {
-                    if (event.target.checked) next.delete(group.id);
-                    else next.add(group.id);
-                  }
-                  return next;
-                })}
-              />
+            <Checkbox
+              className="dedup-select-all"
+              checked={selectedGroups.length === pendingGroups.length}
+              onChange={event => setExcluded(current => {
+                const next = new Set(current);
+                for (const group of pendingGroups) {
+                  if (event.target.checked === true) next.delete(group.id);
+                  else next.add(group.id);
+                }
+                return next;
+              })}
+            >
               {t("全选本页")}
-            </label>
+            </Checkbox>
             <span className="text-xs text-fg-muted">{t("已选 {{value0}} 组，可释放 {{value1}}", { value0: selectedGroups.length, value1: formatBytes(selectedBytes) })}</span>
             <Popconfirm
               title={t("删除选中的重复文件？")}

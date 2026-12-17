@@ -849,8 +849,9 @@ export const TaskCenterPage = React.memo(function TaskCenterPage({
       </div>
 
       <div className="task-stats">
-        <button
-          type="button"
+        <Button
+          theme="borderless"
+          type="tertiary"
           className="task-stat-button"
           aria-pressed={statusFilter === "active"}
           onClick={() => changeStatusFilter(statusFilter === "active" ? "all" : "active")}
@@ -864,9 +865,10 @@ export const TaskCenterPage = React.memo(function TaskCenterPage({
             </div>
             <div className="task-stat-value">{displayStats.active}</div>
           </Card>
-        </button>
-        <button
-          type="button"
+        </Button>
+        <Button
+          theme="borderless"
+          type="tertiary"
           className="task-stat-button"
           aria-pressed={statusFilter === "completed"}
           onClick={() => changeStatusFilter(statusFilter === "completed" ? "all" : "completed")}
@@ -880,9 +882,10 @@ export const TaskCenterPage = React.memo(function TaskCenterPage({
             </div>
             <div className="task-stat-value">{displayStats.completed}</div>
           </Card>
-        </button>
-        <button
-          type="button"
+        </Button>
+        <Button
+          theme="borderless"
+          type="tertiary"
           className="task-stat-button"
           aria-pressed={statusFilter === "with_errors"}
           onClick={() => changeStatusFilter(statusFilter === "with_errors" ? "all" : "with_errors")}
@@ -896,9 +899,10 @@ export const TaskCenterPage = React.memo(function TaskCenterPage({
             </div>
             <div className="task-stat-value">{displayStats.withErrors}</div>
           </Card>
-        </button>
-        <button
-          type="button"
+        </Button>
+        <Button
+          theme="borderless"
+          type="tertiary"
           className="task-stat-button"
           aria-pressed={statusFilter === "failed"}
           onClick={() => changeStatusFilter(statusFilter === "failed" ? "all" : "failed")}
@@ -912,9 +916,10 @@ export const TaskCenterPage = React.memo(function TaskCenterPage({
             </div>
             <div className="task-stat-value">{displayStats.failed}</div>
           </Card>
-        </button>
-        <button
-          type="button"
+        </Button>
+        <Button
+          theme="borderless"
+          type="tertiary"
           className="task-stat-button"
           aria-pressed={statusFilter === "all"}
           onClick={() => changeStatusFilter("all")}
@@ -928,7 +933,7 @@ export const TaskCenterPage = React.memo(function TaskCenterPage({
             </div>
             <div className="task-stat-value">{displayStats.total}</div>
           </Card>
-        </button>
+        </Button>
       </div>
 
       {/* 过滤筛选工具栏 */}
@@ -1362,9 +1367,9 @@ const JobTitleCell = React.memo(function JobTitleCell({ job, pinned = false, onO
       <div className="min-w-0 flex-1">
         <div className="flex items-center gap-1.5">
           {pinned && <Tag tone="warning" size="sm">{t("已置顶")}</Tag>}
-          <button type="button" className="task-title-link" onClick={() => onOpenDetails(job.id)} title={job.title || kindLabel(job.kind)}>
+          <Button theme="borderless" type="tertiary" className="task-title-link" onClick={() => onOpenDetails(job.id)} title={job.title || kindLabel(job.kind)}>
             {job.title || kindLabel(job.kind)}
-          </button>
+          </Button>
         </div>
         <div className="task-title-meta" title={job.input}>
           {t("目标: ")}{job.input} · #JOB-{job.id}
@@ -1611,14 +1616,15 @@ function JobErrorAlert({ job }: { job: Job }) {
                         <div className="flex items-center justify-between text-xs text-fg-muted">
                           <span>{t("受影响账号 (")}{group.targets.length}):</span>
                           {hasMoreTargets && (
-                            <button
-                              type="button"
+                            <Button
+                              theme="borderless"
+                              type="primary"
                               aria-expanded={isExpanded}
                               onClick={() => toggleExpand(group.id)}
-                              className="text-xs text-brand-600 hover:underline cursor-pointer"
+                              className="task-error-expand"
                             >
                               {isExpanded ? t("收起") : t("展开更多 (+{{value0}})", { value0: group.targets.length - 8 })}
-                            </button>
+                            </Button>
                           )}
                         </div>
                         <div className="flex flex-wrap gap-1.5">
