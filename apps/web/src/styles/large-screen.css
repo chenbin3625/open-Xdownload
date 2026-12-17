@@ -1,0 +1,472 @@
+/* =========================================================
+   大屏（2K / 4K 且未开启 HiDPI）适配
+   ---------------------------------------------------------
+   1080p 及以下（< 2000px）、移动端与已开启 HiDPI / 系统缩放的
+   设备都不命中：HiDPI 下 CSS 视口本来就已被放大，不需要再加码。
+   这里只调整响应式尺寸、间距与字号，不使用整页 transform/zoom。
+   ========================================================= */
+
+/* ---------------- ≥2000px（2K / 1440p 级） ---------------- */
+
+@media (min-width: 2000px) and (max-resolution: 1.1dppx) {
+  html {
+    /* rem 体系的 Tailwind 间距、图标和弹窗/抽屉宽度一起放大约 6%。 */
+    font-size: 17px;
+  }
+
+  body {
+    font-size: 15px;
+    line-height: 22px;
+  }
+
+  /* 页面容器：放宽上限，避免内容缩在中间、两侧大片留白。 */
+  .app-main .page-content {
+    max-width: 2048px;
+    gap: 20px;
+    padding: 28px 32px 20px;
+  }
+
+  .workspace-page {
+    gap: 24px;
+  }
+
+  /* 侧边栏与顶栏 */
+  .app-sidebar {
+    width: 224px;
+  }
+
+  .sidebar-content {
+    padding: 0 14px 24px;
+  }
+
+  .sidebar-brand {
+    min-height: 77px;
+    margin-bottom: 18px;
+    padding: 14px 6px;
+  }
+
+  .sidebar-brand img {
+    width: 36px;
+    height: 36px;
+  }
+
+  .sidebar-brand > div > .text-sm {
+    font-size: 15px;
+    line-height: 22px;
+  }
+
+  .sidebar-brand p {
+    font-size: 13px;
+    line-height: 18px;
+  }
+
+  .app-sidebar .semi-navigation-item-normal,
+  .app-sidebar .semi-navigation-sub-wrap .semi-navigation-sub-title {
+    padding: 10px 12px;
+    font-size: 15px;
+    line-height: 22px;
+  }
+
+  .app-sidebar .semi-navigation-item-icon-info,
+  .app-sidebar .semi-navigation-item-icon-toggle-left {
+    min-width: 22px;
+  }
+
+  .app-sidebar .semi-navigation-item-icon svg {
+    width: 20px;
+    height: 20px;
+  }
+
+  .header-inner {
+    min-height: 76px;
+    gap: 20px;
+    padding: 15px 32px;
+  }
+
+  .header-quick-submit {
+    max-width: 760px;
+    gap: 10px;
+  }
+
+  /* 页面标题与工具栏 */
+  .page-heading {
+    min-height: 44px;
+    gap: 14px;
+  }
+
+  .page-title {
+    font-size: 22px;
+    line-height: 30px;
+  }
+
+  .task-center .page-title {
+    font-size: 24px;
+    line-height: 32px;
+  }
+
+  .page-toolbar {
+    gap: 14px;
+    padding-block: 14px;
+  }
+
+  .toolbar-summary {
+    font-size: 13px;
+    line-height: 18px;
+  }
+
+  /* Semi 基础控件：与放大的正文保持同一字号节奏。 */
+  body .semi-button:not(.semi-button-size-small):not(.semi-button-size-large) {
+    font-size: 15px;
+  }
+
+  body .semi-input-wrapper-default,
+  body .semi-input-default,
+  body .semi-select,
+  body .semi-select-selection {
+    font-size: 15px;
+  }
+
+  body .semi-radio-addon-buttonRadio {
+    font-size: 14px;
+  }
+
+  body .semi-tag-default,
+  body .semi-tag-small {
+    font-size: 13px;
+  }
+
+  body .semi-tabs-tab,
+  body .semi-table {
+    font-size: 15px;
+  }
+
+  body .semi-dropdown-item,
+  body .semi-select-option {
+    font-size: 15px;
+    line-height: 22px;
+  }
+
+  /* 任务中心：五张统计卡并排，避免最后一张单独落行。 */
+  .task-stats {
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+    gap: 16px;
+  }
+
+  .task-center .task-stat .semi-card-body {
+    padding: 18px 20px 19px;
+  }
+
+  .task-stat-icon {
+    width: 34px;
+    height: 34px;
+  }
+
+  .task-stat-label {
+    font-size: 13px;
+    line-height: 18px;
+  }
+
+  .task-stat-value {
+    margin-top: 8px;
+    font-size: 30px;
+    line-height: 36px;
+  }
+
+  .task-center .data-table.task-table .semi-table-thead > .semi-table-row > .semi-table-row-head {
+    padding: 12px 18px;
+    font-size: 13px;
+    line-height: 20px;
+  }
+
+  .task-center .data-table.task-table .semi-table-tbody > .semi-table-row > .semi-table-row-cell {
+    padding: 14px 18px;
+  }
+
+  .task-center .data-table.task-table .semi-table-thead > .semi-table-row > .semi-table-row-head:first-child,
+  .task-center .data-table.task-table .semi-table-tbody > .semi-table-row > .semi-table-row-cell:first-child {
+    padding-inline: 14px 8px;
+  }
+
+  .task-title-cell {
+    gap: 12px;
+  }
+
+  .task-title-link {
+    font-size: 15px;
+    line-height: 22px;
+  }
+
+  .task-title-meta {
+    font-size: 13px;
+    line-height: 18px;
+  }
+
+  .task-center .data-table.task-table .task-action-cell .semi-button {
+    height: 30px;
+    padding-inline: 10px;
+    font-size: 13px;
+  }
+
+  .task-center .data-table.task-table .task-action-cell .semi-button-with-icon-only {
+    width: 30px;
+  }
+
+  .task-center .data-table.task-table .semi-table-footer .semi-pagination-bar > span:first-child {
+    font-size: 13px;
+  }
+
+  .auth-card {
+    max-width: 480px;
+    padding: 32px;
+  }
+
+  /* 弹窗与抽屉内的默认正文 */
+  body .semi-modal,
+  body .semi-sidesheet {
+    font-size: 15px;
+    line-height: 22px;
+  }
+
+  body .semi-sidesheet-title {
+    font-size: 20px;
+    line-height: 28px;
+  }
+
+  body .semi-page-item,
+  body .semi-page-prev,
+  body .semi-page-next {
+    min-width: 36px;
+    height: 36px;
+    line-height: 36px;
+  }
+}
+
+/* ---------------- ≥3200px（4K 级） ---------------- */
+
+@media (min-width: 3200px) and (max-resolution: 1.1dppx) {
+  html {
+    /* 4K 下 rem 体系再放大约 19%，弹窗与抽屉不会继续缩在角落。 */
+    font-size: 19px;
+  }
+
+  body {
+    font-size: 17px;
+    line-height: 25px;
+  }
+
+  .app-main .page-content {
+    max-width: 3072px;
+    gap: 26px;
+    padding: 36px 40px 24px;
+  }
+
+  .workspace-page {
+    gap: 28px;
+  }
+
+  .app-sidebar {
+    width: 264px;
+  }
+
+  .sidebar-content {
+    padding: 0 16px 28px;
+  }
+
+  .sidebar-brand {
+    min-height: 85px;
+    margin-bottom: 20px;
+    padding: 16px 6px;
+  }
+
+  .sidebar-brand img {
+    width: 40px;
+    height: 40px;
+  }
+
+  .sidebar-brand > div > .text-sm {
+    font-size: 16px;
+    line-height: 24px;
+  }
+
+  .sidebar-brand p {
+    font-size: 14px;
+    line-height: 20px;
+  }
+
+  .app-sidebar .semi-navigation-item-normal,
+  .app-sidebar .semi-navigation-sub-wrap .semi-navigation-sub-title {
+    padding: 12px 14px;
+    font-size: 17px;
+    line-height: 25px;
+  }
+
+  .app-sidebar .semi-navigation-item-icon-info,
+  .app-sidebar .semi-navigation-item-icon-toggle-left {
+    min-width: 24px;
+  }
+
+  .app-sidebar .semi-navigation-item-icon svg {
+    width: 23px;
+    height: 23px;
+  }
+
+  .header-inner {
+    min-height: 84px;
+    gap: 24px;
+    padding: 17px 40px;
+  }
+
+  .header-quick-submit {
+    max-width: 880px;
+    gap: 12px;
+  }
+
+  .page-heading {
+    min-height: 48px;
+    gap: 16px;
+  }
+
+  .page-title {
+    font-size: 26px;
+    line-height: 34px;
+  }
+
+  .task-center .page-title {
+    font-size: 28px;
+    line-height: 36px;
+  }
+
+  .page-toolbar {
+    gap: 16px;
+    padding-block: 16px;
+  }
+
+  .toolbar-summary {
+    font-size: 14px;
+    line-height: 20px;
+  }
+
+  body .semi-button:not(.semi-button-size-small):not(.semi-button-size-large) {
+    font-size: 17px;
+  }
+
+  body .semi-input-wrapper-default,
+  body .semi-input-default,
+  body .semi-select,
+  body .semi-select-selection {
+    font-size: 17px;
+  }
+
+  body .semi-radio-addon-buttonRadio {
+    font-size: 15px;
+  }
+
+  body .semi-tag-default,
+  body .semi-tag-small {
+    font-size: 14px;
+  }
+
+  body .semi-tabs-tab,
+  body .semi-table {
+    font-size: 17px;
+  }
+
+  body .semi-dropdown-item,
+  body .semi-select-option {
+    font-size: 17px;
+    line-height: 25px;
+  }
+
+  .task-stats {
+    gap: 20px;
+  }
+
+  .task-center .task-stat .semi-card-body {
+    padding: 22px 24px 23px;
+  }
+
+  .task-stat-icon {
+    width: 38px;
+    height: 38px;
+  }
+
+  .task-stat-label {
+    font-size: 14px;
+    line-height: 20px;
+  }
+
+  .task-stat-value {
+    margin-top: 10px;
+    font-size: 36px;
+    line-height: 42px;
+  }
+
+  .task-center .data-table.task-table .semi-table-thead > .semi-table-row > .semi-table-row-head {
+    padding: 14px 20px;
+    font-size: 14px;
+    line-height: 20px;
+  }
+
+  .task-center .data-table.task-table .semi-table-tbody > .semi-table-row > .semi-table-row-cell {
+    padding: 16px 20px;
+  }
+
+  .task-center .data-table.task-table .semi-table-thead > .semi-table-row > .semi-table-row-head:first-child,
+  .task-center .data-table.task-table .semi-table-tbody > .semi-table-row > .semi-table-row-cell:first-child {
+    padding-inline: 16px 8px;
+  }
+
+  /* 更新时间列随字号放大：140px 在 17px 正文下会折成两行。 */
+  .task-center .data-table.task-table colgroup col:nth-child(5) {
+    width: 180px !important;
+    min-width: 180px !important;
+  }
+
+  .task-title-link {
+    font-size: 17px;
+    line-height: 25px;
+  }
+
+  .task-title-meta {
+    font-size: 14px;
+    line-height: 20px;
+  }
+
+  .task-center .data-table.task-table .task-action-cell .semi-button {
+    height: 32px;
+    padding-inline: 11px;
+    font-size: 14px;
+  }
+
+  .task-center .data-table.task-table .task-action-cell .semi-button-with-icon-only {
+    width: 32px;
+  }
+
+  .task-center .data-table.task-table .semi-table-footer .semi-pagination-bar > span:first-child {
+    font-size: 14px;
+  }
+
+  .auth-card {
+    max-width: 560px;
+    padding: 36px;
+  }
+
+  body .semi-modal,
+  body .semi-sidesheet {
+    font-size: 17px;
+    line-height: 25px;
+  }
+
+  body .semi-sidesheet-title {
+    font-size: 22px;
+    line-height: 30px;
+  }
+
+  body .semi-page-item,
+  body .semi-page-prev,
+  body .semi-page-next {
+    min-width: 40px;
+    height: 40px;
+    line-height: 40px;
+  }
+}

@@ -1328,3 +1328,236 @@
   margin: 0;
   font-size: 14px;
 }
+
+/* ---------------- 大屏（2K / 4K 且未开启 HiDPI） ---------------- */
+
+@media (min-width: 2000px) and (max-resolution: 1.1dppx) {
+  .settings-form > .page-heading {
+    padding: 14px 0 16px;
+  }
+
+  .settings-jump-nav {
+    gap: 6px;
+    margin-top: 18px;
+    padding: 5px;
+  }
+
+  .settings-jump-link {
+    padding: 8px 14px;
+    font-size: 13px;
+    line-height: 20px;
+  }
+
+  .settings-general-bar {
+    gap: 16px 32px;
+    margin-top: 18px;
+    padding: 18px 24px;
+  }
+
+  .settings-general-bar .settings-account-shortcut .settings-section-title {
+    font-size: 15px;
+  }
+
+  .settings-flat > .semi-settings-section {
+    padding: 28px;
+  }
+
+  .settings-section-title {
+    font-size: 17px;
+    line-height: 24px;
+  }
+
+  .settings-subsection-title {
+    font-size: 15px;
+    line-height: 22px;
+  }
+
+  .settings-section-description {
+    margin: 10px 0 18px;
+    font-size: 14px;
+    line-height: 22px;
+  }
+
+  .settings-list-row,
+  .settings-toggle-row {
+    padding: 16px 20px;
+  }
+
+  .settings-toggle-title {
+    font-size: 15px;
+    line-height: 22px;
+  }
+
+  .settings-toggle-description {
+    font-size: 14px;
+    line-height: 21px;
+  }
+
+  .storage-location,
+  .storage-default-rules,
+  .storage-media-row {
+    padding: 18px;
+  }
+
+  .storage-migration-row {
+    padding: 16px 18px;
+  }
+
+  .settings-group-label,
+  .settings-field-hint,
+  .settings-field-error,
+  .storage-media-mode,
+  .storage-path-preview {
+    font-size: 13px;
+    line-height: 18px;
+  }
+
+  .account-overview > div {
+    padding: 14px 18px;
+  }
+
+  .account-overview dt {
+    font-size: 13px;
+  }
+
+  .account-overview dd {
+    font-size: 22px;
+    line-height: 28px;
+  }
+
+  .settings-stat-card {
+    padding: 14px 16px;
+  }
+
+  .settings-stat-label,
+  .settings-stat-sub,
+  .settings-panel {
+    font-size: 13px;
+  }
+
+  .settings-stat-value {
+    font-size: 22px;
+  }
+
+  .settings-empty-state {
+    padding: 32px 16px;
+    font-size: 14px;
+  }
+}
+
+@media (min-width: 3200px) and (max-resolution: 1.1dppx) {
+  .settings-form > .page-heading {
+    padding: 16px 0 18px;
+  }
+
+  .settings-jump-nav {
+    margin-top: 20px;
+    padding: 6px;
+  }
+
+  .settings-jump-link {
+    padding: 10px 16px;
+    font-size: 15px;
+    line-height: 22px;
+  }
+
+  .settings-general-bar {
+    gap: 18px 36px;
+    padding: 20px 28px;
+  }
+
+  .settings-general-bar .settings-account-shortcut .settings-section-title {
+    font-size: 16px;
+  }
+
+  .settings-flat > .semi-settings-section {
+    padding: 36px;
+  }
+
+  .settings-section-title {
+    font-size: 19px;
+    line-height: 28px;
+  }
+
+  .settings-subsection-title {
+    font-size: 17px;
+    line-height: 25px;
+  }
+
+  .settings-section-description {
+    font-size: 16px;
+    line-height: 25px;
+  }
+
+  .settings-list-row,
+  .settings-toggle-row {
+    padding: 18px 24px;
+  }
+
+  .settings-toggle-title {
+    font-size: 17px;
+    line-height: 25px;
+  }
+
+  .settings-toggle-description {
+    font-size: 16px;
+    line-height: 24px;
+  }
+
+  .storage-location,
+  .storage-default-rules {
+    padding: 22px;
+  }
+
+  .storage-media-row {
+    grid-template-columns:
+      168px 120px minmax(0, 1fr) minmax(0, 1fr)
+      minmax(0, 1.2fr) 176px;
+    padding: 22px;
+  }
+
+  .storage-migration-row {
+    padding: 18px 20px;
+  }
+
+  .settings-group-label,
+  .settings-field-hint,
+  .settings-field-error,
+  .storage-media-mode,
+  .storage-path-preview {
+    font-size: 14px;
+    line-height: 20px;
+  }
+
+  .account-overview > div {
+    padding: 16px 20px;
+  }
+
+  .account-overview dt {
+    font-size: 14px;
+  }
+
+  .account-overview dd {
+    font-size: 24px;
+    line-height: 30px;
+  }
+
+  .settings-stat-card {
+    padding: 16px 18px;
+  }
+
+  .settings-stat-label,
+  .settings-stat-sub,
+  .settings-panel {
+    font-size: 14px;
+  }
+
+  .settings-stat-value {
+    font-size: 24px;
+  }
+
+  .settings-empty-state {
+    padding: 36px 18px;
+    font-size: 15px;
+  }
+}
