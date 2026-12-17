@@ -1,5 +1,6 @@
 /* =========================================================
-   设置页：仅保留布局与粘性页头，组件外观统一使用 Semi 原生样式
+   设置页：排版层次、粘性页头、分段跳转栏与响应式布局
+   组件外观统一使用 Semi 原生样式与统一设计变量
    ========================================================= */
 
 .settings-page,
@@ -9,15 +10,17 @@
 }
 
 .settings-form {
+  max-width: 82rem;
+  margin-inline: auto;
   gap: 16px;
 }
 
-/* 顶部保存栏 */
-.settings-form > .page-heading {
+/* 顶部粘性保存栏 */
+.settings-sticky-header {
   position: sticky;
   z-index: var(--z-sticky);
   top: 0;
-  margin-bottom: 0;
+  margin-top: -4px;
   padding: 12px 0 14px;
   border-bottom: 1px solid var(--line);
   /* 粘性标题必须有实底，否则滚动时下方内容会透出。 */
@@ -25,12 +28,74 @@
   transition: border-color 0.15s ease;
 }
 
-.settings-form > .page-heading.is-dirty {
+.settings-sticky-header > .page-heading {
+  margin-bottom: 0;
+}
+
+.settings-sticky-header.is-dirty {
   border-bottom-color: var(--semi-color-warning);
+}
+
+/* 分段快速跳转导航栏 */
+.settings-jump-nav {
+  display: flex;
+  min-width: 0;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 6px;
+  border: 1px solid var(--line);
+  border-radius: var(--semi-border-radius-medium);
+  background: var(--surface);
+}
+
+.settings-jump-btn.semi-button {
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
+
+/* 锚点滚动时为顶部粘性保存栏留出安全间距 */
+.settings-section {
+  scroll-margin-top: 84px;
+}
+
+/* 下载开关双列卡片网格 */
+.settings-toggle-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+}
+
+@media (min-width: 768px) {
+  .settings-toggle-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 767.98px) {
+  .settings-sticky-header {
+    margin-top: 0;
+    padding: 10px 0 12px;
+  }
+
+  .settings-jump-nav {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    overscroll-behavior-x: contain;
+    scrollbar-width: none;
+  }
+
+  .settings-jump-nav::-webkit-scrollbar {
+    display: none;
+  }
+
+  .settings-section {
+    scroll-margin-top: 76px;
+  }
 }
 
 @media (min-width: 1280px) {
   .settings-form {
-    gap: 18px;
+    gap: 20px;
   }
 }
