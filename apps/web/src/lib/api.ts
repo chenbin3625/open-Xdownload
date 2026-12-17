@@ -874,6 +874,7 @@ export const maintenanceStatsQueryRoot = ["maintenance-stats"] as const;
 
 /** 归档库按账号聚合的统计（用户卡片视图）。 */
 export interface LibraryUserSummary {
+  userId?: string;
   screenName: string;
   displayName: string;
   avatarUrl: string;

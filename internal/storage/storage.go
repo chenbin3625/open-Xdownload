@@ -95,6 +95,8 @@ type Store struct {
 	// libraryCacheGen 每次失效递增；回填缓存前校验代数未变，避免查询期间新写入触发
 	// 的失效被随后到期的旧数据覆盖（脏缓存最长持续一个 TTL）。
 	libraryCacheGen atomic.Uint64
+	// userCleanupMu 串行化按用户清理，避免同一进程内并发重入与物理文件删除交错。
+	userCleanupMu sync.Mutex
 	// librarySnap 是分页接口使用的快照（孤儿/归属/facet/计数），与 libraryCacheGen
 	// 同步失效，见 library_page.go。
 	librarySnapMu sync.RWMutex
@@ -3897,6 +3899,7 @@ func (s *Store) listLibraryUsersFromSnapshot(ctx context.Context, snap *libraryS
 			displayName = entry.displayName
 		}
 		summaries = append(summaries, LibraryUserSummary{
+			UserID:      user.ID,
 			ScreenName:  screenName,
 			DisplayName: displayName,
 			AvatarURL:   user.AvatarURL,

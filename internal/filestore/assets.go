@@ -585,6 +585,42 @@ func openLocalAssetRoot(path string) (*os.Root, error) {
 	return os.OpenRoot(path)
 }
 
+// RemoveAsset 从存储目标安全删除单个资产对象（本地/NAS 走 os.OpenRoot 防止路径穿越，
+// S3 走 minio RemoveObject）。对象不存在时返回 nil（幂等）。
+func RemoveAsset(ctx context.Context, target config.StorageTarget, key string) error {
+	if target.Type == "s3" {
+		if strings.TrimSpace(key) == "" {
+			return nil
+		}
+		client, err := S3Client(target)
+		if err != nil {
+			return err
+		}
+		err = client.RemoveObject(ctx, target.Bucket, key, minio.RemoveObjectOptions{})
+		if err == nil {
+			return nil
+		}
+		response := minio.ToErrorResponse(err)
+		if response.StatusCode == 404 || response.Code == "NoSuchKey" || response.Code == "NotFound" {
+			return nil
+		}
+		return err
+	}
+	if !validAssetKey(key) {
+		return fmt.Errorf("无效的资产 key")
+	}
+	root, err := openLocalAssetRoot(target.Root)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	err = root.Remove(filepath.FromSlash(key))
+	if err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	return nil
+}
+
 // OpenAsset uses a directory handle so symlink races cannot escape local/NAS roots.
 func OpenAsset(ctx context.Context, target config.StorageTarget, key string) (io.ReadSeekCloser, int64, error) {
 	if !validAssetKey(key) {

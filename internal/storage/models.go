@@ -341,6 +341,7 @@ type Dashboard struct {
 
 // LibraryUserSummary 是归档库里一个账号的聚合统计，用于按用户浏览的卡片视图。
 type LibraryUserSummary struct {
+	UserID      string    `json:"userId,omitempty"`
 	ScreenName  string    `json:"screenName"`
 	DisplayName string    `json:"displayName"`
 	AvatarURL   string    `json:"avatarUrl"`
