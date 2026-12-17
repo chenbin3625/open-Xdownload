@@ -162,7 +162,9 @@ func (d *Downloader) DownloadWithOptions(ctx context.Context, rawURL string, dir
 	if response.ContentLength == 0 {
 		return Result{}, fmt.Errorf("媒体响应 Content-Length 为 0: %s", rawURL)
 	}
-	const maxMediaBytes = 4 << 30
+	// maxMediaBytes 限制单个媒体文件大小。放大到 8 GiB，避免 4K 长视频被误判超限;
+	// 下载仍先写临时文件并受磁盘剩余空间约束。
+	const maxMediaBytes = 8 << 30
 	if response.ContentLength > maxMediaBytes {
 		return Result{}, fmt.Errorf("媒体文件过大: %w", httpx.ErrBodyTooLarge)
 	}

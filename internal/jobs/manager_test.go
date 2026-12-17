@@ -2677,7 +2677,7 @@ func TestArchiveTweetsCountsOversizedMediaAsSkipped(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		hits.Add(1)
 		w.Header().Set("Content-Type", "video/mp4")
-		w.Header().Set("Content-Length", fmt.Sprintf("%d", int64(4<<30)+1))
+		w.Header().Set("Content-Length", fmt.Sprintf("%d", int64(8<<30)+1))
 	}))
 	defer server.Close()
 
@@ -2871,7 +2871,7 @@ func TestRetryFailedTweetsOversizedBypassesMaxAttempts(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		hits.Add(1)
 		w.Header().Set("Content-Type", "video/mp4")
-		w.Header().Set("Content-Length", fmt.Sprintf("%d", int64(4<<30)+1))
+		w.Header().Set("Content-Length", fmt.Sprintf("%d", int64(8<<30)+1))
 	}))
 	defer server.Close()
 
