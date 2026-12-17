@@ -30,8 +30,15 @@ func (s *Server) deleteDownload(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err)
 		return
 	}
-	deleteFiles := r.URL.Query().Get("deleteFiles") == "1" || r.URL.Query().Get("deleteFiles") == "true"
-	res, err := s.store.DeleteDownloads(r.Context(), []int64{id}, deleteFiles)
+	query := r.URL.Query()
+	deleteFiles := query.Get("deleteFiles") == "1" || query.Get("deleteFiles") == "true"
+	deleteTweet := query.Get("deleteTweet") == "1" || query.Get("deleteTweet") == "true"
+	var res storage.DeleteResult
+	if deleteTweet {
+		res, err = s.store.DeleteDownloadWithTweet(r.Context(), id, deleteFiles)
+	} else {
+		res, err = s.store.DeleteDownloads(r.Context(), []int64{id}, deleteFiles)
+	}
 	if err != nil {
 		writeStorageError(w, err)
 		return

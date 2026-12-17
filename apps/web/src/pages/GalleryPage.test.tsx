@@ -6,6 +6,7 @@ import React, { useState } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { TooltipProvider } from "../components/semi";
 import { configQueryRoot, type DownloadRecord } from "../lib/api";
+import { tweetAuthorsQueryKey, tweetsFeedQueryRoot } from "../lib/archive";
 import { invalidateWorkbenchQueries } from "../lib/useDashboardEvents";
 import { defaultGalleryFilter, type GalleryRouteState } from "../lib/useRouteState";
 import { GalleryPage } from "./GalleryPage";
@@ -258,6 +259,51 @@ it("selects deduplicated files on this page and preserves selection when changin
   expect((screen.getByRole("checkbox", { name: "选择文件 shared.jpg" }) as HTMLInputElement).checked).toBe(true);
   await user.click(screen.getByRole("button", { name: "复制路径" }));
   expect(copy).toHaveBeenCalledWith("/downloads/shared.jpg\n/downloads/other.jpg");
+});
+
+it.each([
+  { fromPreview: false, choice: "同时删除关联推文的本地归档（如有）", deleteTweet: true },
+  { fromPreview: true, choice: "保留关联推文的本地归档", deleteTweet: false },
+])("单条媒体删除确认可选择 $choice 并刷新列表", async ({ fromPreview, choice, deleteTweet }) => {
+  const item = records[2];
+  let items = [item, records[0]];
+  const deleteRequest = vi.fn((query: URLSearchParams) => {
+    items = [records[0]];
+    return Response.json({ deletedRecords: 1, deletedFiles: 1, skippedFiles: 0, deletedTweetId: query.has("deleteTweet") ? item.tweetId : undefined });
+  });
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = new URL(String(input), "http://localhost");
+    if (url.pathname === `/api/library/downloads/${item.id}` && init?.method === "DELETE") return deleteRequest(url.searchParams);
+    if (url.pathname === "/api/tags") return Response.json([]);
+    return pagedResponse(items);
+  }));
+  const user = userEvent.setup();
+  const { client } = renderControlled();
+  const feedKey = [...tweetsFeedQueryRoot, "test"];
+  client.setQueryData(feedKey, []);
+  client.setQueryData(tweetAuthorsQueryKey, []);
+  const fileName = await screen.findByText("other.jpg");
+  let target = fileName.closest<HTMLElement>(".gallery-card-heading")!;
+  if (fromPreview) {
+    await user.click(screen.getByRole("button", { name: "查看图片 other.jpg" }));
+    target = screen.getByRole("dialog");
+  }
+  await user.click(within(target).getByRole("button", { name: "删除媒体" }));
+  const dialog = within(await screen.findByRole("dialog", { name: "删除媒体" }));
+  const confirm = dialog.getByRole<HTMLButtonElement>("button", { name: "确认删除" });
+  expect(dialog.getByText("确定删除媒体记录 other.jpg？")).toBeTruthy();
+  expect(confirm.disabled).toBe(true);
+  expect(deleteRequest).not.toHaveBeenCalled();
+  await user.click(dialog.getByRole("radio", { name: choice }));
+  expect(confirm.disabled).toBe(false);
+  await user.click(dialog.getByRole("checkbox", { name: "同时删除本地磁盘上的对应文件（仅当无其他记录引用时）" }));
+  await user.click(confirm);
+  await waitFor(() => expect(screen.queryByText("other.jpg")).toBeNull());
+  expect(deleteRequest).toHaveBeenCalledExactlyOnceWith(new URLSearchParams(deleteTweet ? "deleteFiles=1&deleteTweet=1" : "deleteFiles=1"));
+  expect(screen.getByText("shared.jpg")).toBeTruthy();
+  expect(client.getQueryData(feedKey)).toEqual(deleteTweet ? undefined : []);
+  expect(client.getQueryState(feedKey)?.isInvalidated).toBe(!deleteTweet);
+  expect(client.getQueryState(tweetAuthorsQueryKey)?.isInvalidated).toBe(deleteTweet);
 });
 
 it("只有用户名时卡片和预览仍显示已识别的用户", async () => {
