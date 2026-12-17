@@ -217,6 +217,27 @@ func (p *Pool) Primary() *Client {
 // HasPrimary 实现 xapi.Source。
 func (p *Pool) HasPrimary() bool { return p.Primary() != nil }
 
+// MediaDownloadCredentials 返回主账号的登录态，供媒体 CDN 回源复用。
+// 主账号是受限用户内容所采用的固定访问视角，不能在这里退回备用账号。
+func (p *Pool) MediaDownloadCredentials(context.Context) (xapi.AccountCredentials, error) {
+	client := p.Primary()
+	if client == nil || client.isDisabled() {
+		return xapi.AccountCredentials{}, errors.New("没有可用 X 主账号")
+	}
+	extra := make(map[string]string, len(client.extraCookies))
+	for _, cookie := range client.extraCookies {
+		if cookie != nil && cookie.Name != "" {
+			extra[cookie.Name] = cookie.Value
+		}
+	}
+	return xapi.AccountCredentials{
+		AuthToken:    client.authToken,
+		CSRFToken:    client.csrfToken,
+		ExtraCookies: extra,
+		UserAgent:    client.requestUserAgent(),
+	}, nil
+}
+
 // GetUserByIDAsPrimary 用主账号查询用户，保持受保护账号关系字段的读取视角。
 func (p *Pool) GetUserByIDAsPrimary(ctx context.Context, id string) (User, error) {
 	client := p.Primary()

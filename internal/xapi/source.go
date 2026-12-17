@@ -37,3 +37,10 @@ type Source interface {
 	// HasPrimary 报告是否存在主账号。
 	HasPrimary() bool
 }
+
+// MediaDownloadCredentialSource 提供媒体 CDN 回源所需的登录态。它独立于 Source
+// 主接口，保留了测试数据源和第三方实现的兼容性。实现应返回当前账号池中用于
+// 受限内容访问的账号凭据。
+type MediaDownloadCredentialSource interface {
+	MediaDownloadCredentials(ctx context.Context) (AccountCredentials, error)
+}

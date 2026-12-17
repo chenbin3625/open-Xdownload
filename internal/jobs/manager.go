@@ -1344,11 +1344,35 @@ func (m *Manager) downloadMedia(ctx context.Context, saveCtx context.Context, jo
 }
 
 type mediaDownloadOptions struct {
-	document   *config.StorageDocument
-	tweet      *parser.TweetData
-	forceRetry bool
+	document    *config.StorageDocument
+	tweet       *parser.TweetData
+	forceRetry  bool
+	credentials downloader.Options
 	// 非零时核对该条目入队以来、当前 URL 的实际自动重试记录。
 	checkRetriesSince time.Time
+}
+
+// mediaDownloadCredentials 复用当前 X 数据源的主账号登录态。凭据获取失败时
+// 保留匿名下载路径，公开媒体仍应按原有行为继续处理。
+func (m *Manager) mediaDownloadCredentials(ctx context.Context, cfg config.AppConfig) downloader.Options {
+	source, err := m.XSource(ctx, cfg)
+	if err != nil || source == nil {
+		return downloader.Options{}
+	}
+	provider, ok := source.(xapi.MediaDownloadCredentialSource)
+	if !ok {
+		return downloader.Options{}
+	}
+	credentials, err := provider.MediaDownloadCredentials(ctx)
+	if err != nil {
+		return downloader.Options{}
+	}
+	return downloader.Options{
+		AuthToken:    credentials.AuthToken,
+		CSRFToken:    credentials.CSRFToken,
+		ExtraCookies: credentials.ExtraCookies,
+		UserAgent:    credentials.UserAgent,
+	}
 }
 
 func isManualMediaRetry(job storage.Job) bool {
@@ -1403,6 +1427,7 @@ func (m *Manager) downloadMediaWithContext(ctx context.Context, saveCtx context.
 			return mediaDownloadResult{}, err
 		}
 	}
+	opts.credentials = m.mediaDownloadCredentials(ctx, cfg)
 	// 两条存储路径都先验证已有文件或资产，再决定是否跳过回源。仅有下载记录
 	// 不能证明文件仍在，转推或引用也可能已经保存了可复用的副本。
 	var skipRemote mediaDownloadResult
@@ -1411,13 +1436,13 @@ func (m *Manager) downloadMediaWithContext(ctx context.Context, saveCtx context.
 	}
 	var result mediaDownloadResult
 	if document.Enabled {
-		result, err = m.downloadAssetMediaWithTweet(ctx, saveCtx, job, cfg, document, opts.tweet, existing, skipRemote, mediaKey, mediaURL, tweetID, largePhoto, modTime, previewURLs...)
+		result, err = m.downloadAssetMediaWithTweet(ctx, saveCtx, job, cfg, document, opts.tweet, existing, skipRemote, mediaKey, mediaURL, tweetID, largePhoto, modTime, opts.credentials, previewURLs...)
 	} else {
 		previewURL := ""
 		if len(previewURLs) > 0 {
 			previewURL = previewURLs[0]
 		}
-		result, err = m.downloadLegacyMedia(ctx, saveCtx, job, cfg, existing, skipRemote, mediaKey, mediaURL, tweetID, dir, filenameHint, largePhoto, modTime, previewURL)
+		result, err = m.downloadLegacyMedia(ctx, saveCtx, job, cfg, existing, skipRemote, mediaKey, mediaURL, tweetID, dir, filenameHint, largePhoto, modTime, opts.credentials, previewURL)
 	}
 	if err != nil {
 		return result, err
@@ -1430,7 +1455,7 @@ func (m *Manager) downloadMediaWithContext(ctx context.Context, saveCtx context.
 	return result, err
 }
 
-func (m *Manager) downloadLegacyMedia(ctx, saveCtx context.Context, job storage.Job, cfg config.AppConfig, existing *storage.DownloadRecord, skipRemote mediaDownloadResult, mediaKey, mediaURL, tweetID, dir, filenameHint string, largePhoto bool, modTime time.Time, previewURL string) (mediaDownloadResult, error) {
+func (m *Manager) downloadLegacyMedia(ctx, saveCtx context.Context, job storage.Job, cfg config.AppConfig, existing *storage.DownloadRecord, skipRemote mediaDownloadResult, mediaKey, mediaURL, tweetID, dir, filenameHint string, largePhoto bool, modTime time.Time, mediaOptions downloader.Options, previewURL string) (mediaDownloadResult, error) {
 	target, err := filestore.New(cfg)
 	if err != nil {
 		return mediaDownloadResult{}, err
@@ -1453,6 +1478,10 @@ func (m *Manager) downloadLegacyMedia(ctx, saveCtx context.Context, job storage.
 		ModTime:           modTime,
 		LargePhoto:        largePhoto,
 		MaxFilenameLength: cfg.MaxFilenameLength,
+		AuthToken:         mediaOptions.AuthToken,
+		CSRFToken:         mediaOptions.CSRFToken,
+		ExtraCookies:      mediaOptions.ExtraCookies,
+		UserAgent:         mediaOptions.UserAgent,
 	}
 	if existing != nil {
 		// 已有下载记录时把 content_hash 传给下载器：跳过已存在文件时无需为算哈希重读

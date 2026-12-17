@@ -64,6 +64,53 @@ func TestOpenRetriesTransientCDN5xxAndSkips4xx(t *testing.T) {
 	})
 }
 
+func TestOpenUsesBrowserSessionHeadersAndCookies(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if got := r.Header.Get("Referer"); got != "https://x.com/" {
+			t.Errorf("Referer = %q, want https://x.com/", got)
+		}
+		if got := r.Header.Get("User-Agent"); got != "test-browser" {
+			t.Errorf("User-Agent = %q, want test-browser", got)
+		}
+		if got := r.Header.Get("X-Csrf-Token"); got != "csrf-token" {
+			t.Errorf("X-Csrf-Token = %q, want csrf-token", got)
+		}
+		if got := r.Header.Get("X-Twitter-Auth-Type"); got != "OAuth2Session" {
+			t.Errorf("X-Twitter-Auth-Type = %q, want OAuth2Session", got)
+		}
+		if got := r.Header.Get("X-Twitter-Active-User"); got != "yes" {
+			t.Errorf("X-Twitter-Active-User = %q, want yes", got)
+		}
+		cookies := map[string]string{}
+		for _, cookie := range r.Cookies() {
+			cookies[cookie.Name] = cookie.Value
+		}
+		want := map[string]string{"auth_token": "auth-token", "ct0": "csrf-token", "guest_id": "guest"}
+		if len(cookies) != len(want) {
+			t.Errorf("cookies = %#v, want %#v", cookies, want)
+		}
+		for name, value := range want {
+			if cookies[name] != value {
+				t.Errorf("cookie %s = %q, want %q", name, cookies[name], value)
+			}
+		}
+		w.Header().Set("Content-Type", "image/jpeg")
+		_, _ = w.Write([]byte("jpegdata"))
+	}))
+	defer server.Close()
+
+	resp, err := newTestDownloader().Open(context.Background(), server.URL+"/pic.jpg", Options{
+		AuthToken:    "auth-token",
+		CSRFToken:    "csrf-token",
+		ExtraCookies: map[string]string{"guest_id": "guest", "bad;name": "ignored", "bad": "line\nfeed"},
+		UserAgent:    "test-browser",
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	resp.Body.Close()
+}
+
 func TestRemoveStaleTempFilesCleansXdlTmpSubdir(t *testing.T) {
 	root := t.TempDir()
 	staleDir := filepath.Join(root, ".xdl-tmp", "asset-old")

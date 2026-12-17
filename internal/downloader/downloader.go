@@ -16,6 +16,7 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 	"syscall"
 	"time"
@@ -83,6 +84,13 @@ type Options struct {
 	LargePhoto        bool
 	ProxyURL          string
 	MaxFilenameLength int
+	// AuthToken、CSRFToken 和 ExtraCookies 是抓取推文时使用的 X 登录态。
+	// 受限账号的媒体 CDN 也会校验这组 Cookie，因此媒体请求必须复用同一登录态。
+	AuthToken    string
+	CSRFToken    string
+	ExtraCookies map[string]string
+	// UserAgent 为空时使用下载器默认 UA。
+	UserAgent string
 	// ExistingFileOwner 判定 path 处的文件是否属于本次下载（同一推文同一媒体）。
 	// 为 nil 时已存在且完整则跳过；大小不一致的文件归属不明，保留它并使用编号后缀。
 	// 返回 false 表示该文件属于其他推文（命名冲突）：不得跳过也不得覆盖，应下载并
@@ -551,7 +559,46 @@ func (d *Downloader) Open(ctx context.Context, rawURL string, options Options) (
 		if reqErr != nil {
 			return nil, reqErr
 		}
-		request.Header.Set("User-Agent", defaultUserAgent)
+		userAgent := strings.TrimSpace(options.UserAgent)
+		if userAgent == "" {
+			userAgent = defaultUserAgent
+		}
+		if strings.ContainsAny(userAgent, "\r\n") {
+			userAgent = defaultUserAgent
+		}
+		request.Header.Set("User-Agent", userAgent)
+		// X CDN 对受限媒体需要浏览器来源和登录 Cookie。Referer 即使没有登录态也
+		// 保持浏览器媒体请求形态，认证头只在调用方提供凭据时发送。
+		request.Header.Set("Referer", "https://x.com/")
+		csrfToken := strings.TrimSpace(options.CSRFToken)
+		if csrfToken != "" && !strings.ContainsAny(csrfToken, ";\r\n") {
+			request.Header.Set("X-Csrf-Token", csrfToken)
+		}
+		if strings.TrimSpace(options.AuthToken) != "" {
+			request.Header.Set("X-Twitter-Auth-Type", "OAuth2Session")
+			request.Header.Set("X-Twitter-Active-User", "yes")
+		}
+		if authToken := strings.TrimSpace(options.AuthToken); authToken != "" && !strings.ContainsAny(authToken, ";\r\n") {
+			request.AddCookie(&http.Cookie{Name: "auth_token", Value: authToken})
+		}
+		if csrfToken := strings.TrimSpace(options.CSRFToken); csrfToken != "" && !strings.ContainsAny(csrfToken, ";\r\n") {
+			request.AddCookie(&http.Cookie{Name: "ct0", Value: csrfToken})
+		}
+		if len(options.ExtraCookies) > 0 {
+			names := make([]string, 0, len(options.ExtraCookies))
+			for name := range options.ExtraCookies {
+				names = append(names, name)
+			}
+			sort.Strings(names)
+			for _, name := range names {
+				if name == "auth_token" || name == "ct0" || !config.IsValidCookieName(name) {
+					continue
+				}
+				if value := strings.TrimSpace(options.ExtraCookies[name]); value != "" && !strings.ContainsAny(value, ";\r\n") {
+					request.AddCookie(&http.Cookie{Name: name, Value: value})
+				}
+			}
+		}
 
 		response, doErr := client.Do(request)
 		if doErr != nil {

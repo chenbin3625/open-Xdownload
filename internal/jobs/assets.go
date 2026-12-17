@@ -432,7 +432,7 @@ func (m *Manager) downloadAssetMedia(ctx, saveCtx context.Context, job storage.J
 	return m.downloadMediaWithContext(ctx, saveCtx, job, cfg, mediaDownloadOptions{document: &document}, mediaURL, tweetID, "", "", photo, published, previewURLs...)
 }
 
-func (m *Manager) downloadAssetMediaWithTweet(ctx, saveCtx context.Context, job storage.Job, cfg config.AppConfig, document config.StorageDocument, tweetHint *parser.TweetData, existing *storage.DownloadRecord, skipRemote mediaDownloadResult, key, mediaURL, tweetID string, photo bool, published time.Time, previewURLs ...string) (mediaDownloadResult, error) {
+func (m *Manager) downloadAssetMediaWithTweet(ctx, saveCtx context.Context, job storage.Job, cfg config.AppConfig, document config.StorageDocument, tweetHint *parser.TweetData, existing *storage.DownloadRecord, skipRemote mediaDownloadResult, key, mediaURL, tweetID string, photo bool, published time.Time, mediaOptions downloader.Options, previewURLs ...string) (mediaDownloadResult, error) {
 	kind := config.AssetVideo
 	mediaType := parser.MediaVideo
 	if photo {
@@ -569,7 +569,12 @@ func (m *Manager) downloadAssetMediaWithTweet(ctx, saveCtx context.Context, job 
 				return mediaDownloadResult{}, dirErr
 			}
 			result, downloadErr := m.runWithMediaProxyFailover(cfg, func(proxyURL string) (downloader.Result, error) {
-				return m.downloader.DownloadWithOptions(ctx, mediaURL, dir, "source", downloader.Options{ModTime: published, LargePhoto: photo, ProxyURL: proxyURL, MaxFilenameLength: 120})
+				attemptOptions := mediaOptions
+				attemptOptions.ModTime = published
+				attemptOptions.LargePhoto = photo
+				attemptOptions.ProxyURL = proxyURL
+				attemptOptions.MaxFilenameLength = 120
+				return m.downloader.DownloadWithOptions(ctx, mediaURL, dir, "source", attemptOptions)
 			})
 			if downloadErr != nil {
 				if isPermanentlyUnavailableMediaError(downloadErr) {

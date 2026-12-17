@@ -63,6 +63,10 @@ func (s *guestSource) Diagnostics() xapi.PoolDiagnostics { return xapi.PoolDiagn
 
 func (s *guestSource) HasPrimary() bool { return false }
 
+func (s *guestSource) MediaDownloadCredentials(context.Context) (xapi.AccountCredentials, error) {
+	return xapi.AccountCredentials{}, s.err
+}
+
 var (
 	_ xapi.Source = (*Pool)(nil)
 	_ xapi.Source = (*guestSource)(nil)

@@ -253,6 +253,16 @@ func (s *source) primaryAccount(ctx context.Context) (storage.XAccount, error) {
 	return storage.XAccount{}, errors.New("没有可用 X 主账号")
 }
 
+// MediaDownloadCredentials 返回媒体 CDN 回源使用的主账号登录态。受限用户的
+// 时间线和媒体访问都要求主账号视角，下载器因此复用同一账号的 Cookie。
+func (s *source) MediaDownloadCredentials(ctx context.Context) (xapi.AccountCredentials, error) {
+	account, err := s.primaryAccount(ctx)
+	if err != nil {
+		return xapi.AccountCredentials{}, err
+	}
+	return s.accountCredentials(account), nil
+}
+
 // lookupFetcher 在目标账号受年龄限制时累积排除当前账号并换号重试。
 func (s *source) lookupFetcher() xapi.LookupFetcher {
 	excluded := map[int64]bool{}
