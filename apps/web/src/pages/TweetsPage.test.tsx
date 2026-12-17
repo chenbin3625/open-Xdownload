@@ -160,7 +160,7 @@ it("defaults to all authors with newest first and supports reversing the timelin
   expect(screen.queryByText("同步进度")).toBeNull();
 });
 
-it("显示全量作者候选，搜索正文时高亮命中并切换预览媒体", async () => {
+it("在作者导航中显示全部作者，搜索正文时高亮命中并切换预览媒体", async () => {
   const second = { ...tweet.downloads[0], id: 8, filePath: "asset:photo/second.jpg", fileUrl: "/api/assets/second" };
   vi.mocked(getTweets).mockResolvedValue({
     items: [{ ...tweet, text: "Offline note and offline update", downloads: [tweet.downloads[0], second] }],
@@ -168,8 +168,8 @@ it("显示全量作者候选，搜索正文时高亮命中并切换预览媒体"
   });
   const user = userEvent.setup(); renderArchive();
   await screen.findByText("Offline note and offline update");
-  await user.click(screen.getByRole("textbox", { name: "作者" }));
-  await waitFor(() => expect(screen.getByRole("option", { name: "Bob" })).toBeTruthy());
+  const nav = within(screen.getByRole("complementary", { name: "推文库用户导航" }));
+  await nav.findByRole("button", { name: "Bob" });
   await user.type(screen.getByRole("textbox", { name: "搜索正文" }), "offline");
   await waitFor(() => expect(document.querySelectorAll(".tweet-body mark").length).toBe(3));
   await user.click(screen.getByRole("button", { name: /查看图片.*alice.*123.*7/ }));
@@ -193,7 +193,7 @@ it("persists search and author in the URL, drops legacy page params and restores
   expect(new URLSearchParams(window.location.search).get("pageSize")).toBeNull();
   act(() => { window.history.replaceState(null, "", "/tweets?author=bob&search=restored"); window.dispatchEvent(new PopStateEvent("popstate")); });
   await waitFor(() => expect((screen.getByRole("textbox", { name: "搜索正文" }) as HTMLInputElement).value).toBe("restored"));
-  expect((screen.getByRole("textbox", { name: "作者" }) as HTMLInputElement).value).toBe("bob");
+  expect(screen.queryByPlaceholderText("所有用户")).toBeNull();
   await waitFor(() => expect(vi.mocked(getTweets).mock.calls.at(-1)?.[0].get("author")).toBe("bob"));
 });
 
@@ -216,6 +216,7 @@ it("keeps the selected date when navigating authors and resets the page", async 
   const user = userEvent.setup();
   renderArchive();
   const nav = within(screen.getByRole("complementary", { name: "推文库用户导航" }));
+  expect(screen.queryByPlaceholderText("所有用户")).toBeNull();
   await user.click(await nav.findByRole("button", { name: "Bob" }));
   await waitFor(() => expect(new URLSearchParams(window.location.search).get("author")).toBe("bob"));
   expect(new URLSearchParams(window.location.search).get("from")).toBe("2026-11-10");
@@ -768,31 +769,6 @@ it("keeps authors beyond the API's 500-row limit reachable from the sidebar", as
   expect(nav.queryByText("更多用户")).toBeNull();
   fireEvent.click(nav.getByText("User 501"));
   await waitFor(() => expect(new URLSearchParams(window.location.search).get("author")).toBe("user501"));
-});
-
-it("caps author suggestion options to 100 and filters dynamically on large author lists", async () => {
-  const manyAuthors = Array.from({ length: 250 }, (_, index) => ({
-    value: `author_${index}`,
-    label: `Author ${index}`,
-  }));
-  manyAuthors.push({ value: "z_special_target", label: "Special Target" });
-  vi.mocked(getTweetAuthors).mockResolvedValue(manyAuthors);
-
-  const user = userEvent.setup();
-  renderArchive();
-  await screen.findByText("Quoted text available offline");
-
-  const authorInput = screen.getByRole("textbox", { name: "作者" });
-  await user.click(authorInput);
-  await waitFor(() => {
-    expect(screen.getAllByRole("option").length).toBe(100);
-  });
-  expect(screen.queryByRole("option", { name: "Special Target" })).toBeNull();
-
-  await user.type(authorInput, "z_special");
-  await waitFor(() => {
-    expect(screen.getByRole("option", { name: "Special Target" })).toBeTruthy();
-  });
 });
 
 it("shows X-style author profile header when filtering by author, connects reply chains, and supports J/K/Enter// keyboard navigation", async () => {

@@ -161,6 +161,8 @@ it("从账号卡片返回指定用户，直接按标签筛选并按发布时间�
   const { onFilterChange } = renderControlled();
   const user = userEvent.setup();
   const tags = await screen.findByRole("group", { name: "按标签浏览" });
+  expect(screen.queryByRole("combobox", { name: "按用户筛选..." })).toBeNull();
+  expect(screen.queryByRole("combobox", { name: "按标签筛选" })).toBeNull();
   await user.click(within(tags).getByRole("button", { name: "风景" }));
   expect(onFilterChange.mock.calls.at(-1)?.[0]).toMatchObject({ tagId: "7", page: 1 });
   const nav = within(screen.getByRole("complementary", { name: "媒体库用户导航" }));

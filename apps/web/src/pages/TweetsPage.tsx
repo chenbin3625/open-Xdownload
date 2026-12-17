@@ -26,7 +26,6 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import AutoComplete from "@douyinfe/semi-ui/lib/es/autoComplete";
 import Button from "@douyinfe/semi-ui/lib/es/button";
 import SemiCheckbox from "@douyinfe/semi-ui/lib/es/checkbox";
 import Input from "@douyinfe/semi-ui/lib/es/input";
@@ -83,8 +82,6 @@ const OrganizeManagerModal = lazy(() =>
 );
 
 const VALID_SORTS = new Set(["desc", "asc", "likes_desc", "retweets_desc", "views_desc"]);
-// 限制作者候选数量，避免数千归档作者一次性撑爆下拉列表 DOM。
-const MAX_AUTHOR_SUGGESTION_OPTIONS = 100;
 // 无限时间线：每页 30 条；最后一个已渲染项距末尾不足 8 条时预取下一页。
 const FEED_PAGE_SIZE = 30;
 const FEED_PREFETCH_THRESHOLD = 8;
@@ -230,8 +227,6 @@ export function TweetsPage({ realtimeConnected = true }: { realtimeConnected?: b
   const { i18n } = useTranslation(); const client = useQueryClient();
   const [filters, setFilters] = useState(readFilters);
   const [search, setSearch] = useState(filters.get("search") ?? "");
-  const [author, setAuthor] = useState(filters.get("author") ?? "");
-  const debouncedAuthor = useDebouncedValue(author, 300);
   const [detailId, setDetailId] = useState<string | null>(null);
   const [detailSnapshot, setDetailSnapshot] = useState<ArchivedTweet | null>(null);
   const [threadId, setThreadId] = useState<string | null>(null);
@@ -263,7 +258,7 @@ export function TweetsPage({ realtimeConnected = true }: { realtimeConnected?: b
   });
   const offlineThumbnails = configQuery.data ?? (configQuery.isLoading || configQuery.isError);
 
-  useEffect(() => { function restore() { const next = readFilters(); setFilters(next); setSearch(next.get("search") ?? ""); setAuthor(next.get("author") ?? ""); } window.addEventListener("popstate", restore); return () => window.removeEventListener("popstate", restore); }, []);
+  useEffect(() => { function restore() { const next = readFilters(); setFilters(next); setSearch(next.get("search") ?? ""); } window.addEventListener("popstate", restore); return () => window.removeEventListener("popstate", restore); }, []);
   const change = useCallback((patch: Record<string, string>, replace = false) => {
     const next = readFilters(); for (const [key, value] of Object.entries(patch)) { if (value) next.set(key, value); else next.delete(key); }
     // 时间线改为无限滚动后不再有页码；旧链接里的 page/pageSize 在下一次改动时清掉。
@@ -273,11 +268,9 @@ export function TweetsPage({ realtimeConnected = true }: { realtimeConnected?: b
   }, []);
   const clearAllFilters = useCallback(() => {
     setSearch("");
-    setAuthor("");
     change({ id: "", conversationId: "", jobId: "", author: "", from: "", to: "", mediaType: "", search: "", retweets: "", starred: "", tagId: "", collectionId: "" });
   }, [change]);
   useEffect(() => { if (debounced !== (readFilters().get("search") ?? "")) change({ search: debounced }, true); }, [debounced]);
-  useEffect(() => { if (debouncedAuthor !== (readFilters().get("author") ?? "")) change({ author: debouncedAuthor }, true); }, [debouncedAuthor]);
   useEffect(() => {
     if (!preview) return;
     const handleKeyDown = (event: KeyboardEvent) => {
@@ -405,10 +398,11 @@ export function TweetsPage({ realtimeConnected = true }: { realtimeConnected?: b
     staleTime: 5 * 60_000,
   });
   const authors = useMemo(() => authorPages.data?.pages.flatMap(page => page.slice(0, 100)) ?? [], [authorPages.data]);
+  const activeAuthorFilter = (filters.get("author") ?? "").trim().replace(/^@/, "");
   const authorMatches = useQuery({
-    queryKey: [...tweetAuthorsQueryKey, "search", { q: debouncedAuthor.trim().replace(/^@/, "") }],
-    queryFn: ({ signal }) => getTweetAuthors({ q: debouncedAuthor.trim().replace(/^@/, ""), limit: 100, signal }),
-    enabled: !feed.isPending && debouncedAuthor.trim().length > 0,
+    queryKey: [...tweetAuthorsQueryKey, "search", { q: activeAuthorFilter }],
+    queryFn: ({ signal }) => getTweetAuthors({ q: activeAuthorFilter, limit: 100, signal }),
+    enabled: !feed.isPending && activeAuthorFilter.length > 0,
     staleTime: 5 * 60_000,
     placeholderData: previous => previous,
   });
@@ -601,21 +595,6 @@ export function TweetsPage({ realtimeConnected = true }: { realtimeConnected?: b
     const totalDelta = Math.max(0, (head.data.pagination?.total ?? 0) - (feedFirstPage?.pagination?.total ?? 0));
     return Math.max(unknownHead, totalDelta);
   }, [feedReady, head.data, feedItems, feedFirstPage, anchoredMonth]);
-  const authorOptions = useMemo(() => {
-    const needle = author.trim().replace(/^@/, "").toLowerCase();
-    const options = (needle ? authorMatches.data : authors) ?? [];
-    const matched = needle
-      ? options.filter(option =>
-          option.value.toLowerCase().includes(needle) ||
-          option.label.toLowerCase().includes(needle),
-        )
-      : options;
-    const limited = matched.slice(0, MAX_AUTHOR_SUGGESTION_OPTIONS);
-    if (author && !limited.some(option => option.value.toLowerCase() === author.toLowerCase())) {
-      return [{ value: author, label: `@${author.replace(/^@/, "")}` }, ...limited];
-    }
-    return limited;
-  }, [author, authors, authorMatches.data]);
   const detail = detailId ? feedItems.find(tweet => tweet.id === detailId) ?? detailSnapshot : null;
   const detailDisplay = useMemo(() => (detail ? resolveTweetDisplay(detail) : null), [detail]);
   const detailShown = detailDisplay?.tweet ?? null;
@@ -625,7 +604,6 @@ export function TweetsPage({ realtimeConnected = true }: { realtimeConnected?: b
   );
   const detailReposted = detail?.related?.find(related => related.id === detail.retweetedTweetId && Boolean(related.text || related.media?.length || related.author?.screenName));
 
-  const activeAuthorFilter = (filters.get("author") ?? "").trim().replace(/^@/, "");
   const activeAuthorProfile = useMemo(() => {
     if (!activeAuthorFilter) return null;
     const lower = activeAuthorFilter.toLowerCase();
@@ -835,7 +813,6 @@ export function TweetsPage({ realtimeConnected = true }: { realtimeConnected?: b
     setDetailId(tweetId);
   }, []);
   const handleFilterAuthor = useCallback((screenName: string) => {
-    setAuthor(screenName);
     change({ author: screenName });
   }, [change]);
   const handleFilterTag = useCallback((tagId: number) => {
@@ -954,7 +931,7 @@ export function TweetsPage({ realtimeConnected = true }: { realtimeConnected?: b
   const allPageSelected = pageItems.length > 0 && (selectAllMatching || visibleSelectedIds.length === pageItems.length);
   const somePageSelected = !allPageSelected && visibleSelectedIds.length > 0;
   const selectionMode = selectAllMatching || visibleSelectedIds.length > 0;
-  const selectionDisabled = feed.isPlaceholderData || deleteMutation.isPending || search !== debounced || author !== debouncedAuthor;
+  const selectionDisabled = feed.isPlaceholderData || deleteMutation.isPending || search !== debounced;
   const canSelectAllMatching = allPageSelected && !selectAllMatching && totalMatching > pageItems.length;
 
   return <div ref={rootRef} className={`workspace-page tweet-archive${compact ? " tweet-archive-compact" : ""}`}>
@@ -1006,7 +983,7 @@ export function TweetsPage({ realtimeConnected = true }: { realtimeConnected?: b
           type={!activeAuthorFilter ? "primary" : "tertiary"}
           theme={!activeAuthorFilter ? "light" : "borderless"}
           className="tweet-author-nav-item"
-          onClick={() => { setAuthor(""); change({ author: "" }); }}
+          onClick={() => change({ author: "" })}
         >
           {t("全部用户")}
         </Button>
@@ -1047,7 +1024,6 @@ export function TweetsPage({ realtimeConnected = true }: { realtimeConnected?: b
             </div>
             <Button className="archive-filter-toggle" type="tertiary" icon={<SlidersHorizontal size={16} />} aria-controls="archive-filter-fields" aria-expanded={filtersOpen} onClick={() => setFiltersOpen(!filtersOpen)}>{t("筛选")}</Button>
             <div className="archive-filter-fields" id="archive-filter-fields">
-              <div className="toolbar-select"><AutoComplete aria-label={t("archive.author")} value={author} data={authorOptions} onChange={value => setAuthor(String(value))} onClear={() => setAuthor("")} placeholder={t("所有用户")} showClear /></div>
               <label className="sr-only" id="archive-media-label" htmlFor="archive-media">{t("archive.mediaType")}</label><Select className="toolbar-select" id="archive-media" aria-labelledby="archive-media-label" value={filters.get("mediaType") ?? ""} onChange={value => change({ mediaType: String(value) })} optionList={[{ value: "", label: t("全部") }, { value: "text", label: t("archive.textOnly") }, { value: "photo", label: t("图片") }, { value: "video", label: t("视频") }, { value: "animated_gif", label: "GIF" }]} />
               <label className="sr-only" id="archive-sort-label" htmlFor="archive-sort">{t("排序顺序")}</label><Select className="toolbar-select" id="archive-sort" aria-labelledby="archive-sort-label" value={sortValue} onChange={value => change({ sort: String(value) })} optionList={[{ value: "desc", label: t("最新发布优先"), showTick: false }, { value: "asc", label: t("最早发布优先"), showTick: false }, { value: "likes_desc", label: t("最多点赞优先"), showTick: false }, { value: "retweets_desc", label: t("最多转发优先"), showTick: false }, { value: "views_desc", label: t("最多浏览优先"), showTick: false }]} />
               <div className="archive-quick-toggles">
@@ -1101,7 +1077,7 @@ export function TweetsPage({ realtimeConnected = true }: { realtimeConnected?: b
           </div>
         </div>
 
-        {hasActiveFilters && <div className="archive-active-filters active-filter-tags">{(["id", "conversationId", "jobId", "author", "from", "to", "mediaType", "search", "retweets", "starred", "tagId", "collectionId"] as const).map(key => [key, key === "from" ? fromDate : key === "to" ? toDate : key === "retweets" ? retweets : key === "starred" ? (starredFilter === undefined ? "" : starredOnly ? t("已收藏") : t("未收藏")) : key === "tagId" ? (tagsList.find(item => String(item.id) === tagIdFilter)?.name ?? tagIdFilter) : key === "collectionId" ? (collectionsList.find(item => String(item.id) === collectionIdFilter)?.name ?? collectionIdFilter) : filters.get(key) ?? ""] as const).filter(([, value]) => Boolean(value)).map(([key, value]) => <Button size="small" type="tertiary" className="filter-chip" icon={<X size={12} />} iconPosition="right" key={key} aria-label={`${t("移除筛选")} ${value}`} onClick={() => { if (key === "search") setSearch(""); if (key === "author") setAuthor(""); change({ [key]: "" }); }}>{t(({ id: "推文 ID", conversationId: "对话 ID", jobId: "来源任务", author: "archive.author", from: "开始日期", to: "结束日期", mediaType: "archive.mediaType", search: "archive.search", retweets: "archive.retweetFilter", starred: "收藏状态", tagId: "标签", collectionId: "合集" } as Record<string, string>)[key])}: {value}</Button>)}<Button size="small" theme="borderless" type="tertiary" onClick={clearAllFilters}>{t("archive.clearFilters")}</Button></div>}
+        {hasActiveFilters && <div className="archive-active-filters active-filter-tags">{(["id", "conversationId", "jobId", "author", "from", "to", "mediaType", "search", "retweets", "starred", "tagId", "collectionId"] as const).map(key => [key, key === "from" ? fromDate : key === "to" ? toDate : key === "retweets" ? retweets : key === "starred" ? (starredFilter === undefined ? "" : starredOnly ? t("已收藏") : t("未收藏")) : key === "tagId" ? (tagsList.find(item => String(item.id) === tagIdFilter)?.name ?? tagIdFilter) : key === "collectionId" ? (collectionsList.find(item => String(item.id) === collectionIdFilter)?.name ?? collectionIdFilter) : filters.get(key) ?? ""] as const).filter(([, value]) => Boolean(value)).map(([key, value]) => <Button size="small" type="tertiary" className="filter-chip" icon={<X size={12} />} iconPosition="right" key={key} aria-label={`${t("移除筛选")} ${value}`} onClick={() => { if (key === "search") setSearch(""); change({ [key]: "" }); }}>{t(({ id: "推文 ID", conversationId: "对话 ID", jobId: "来源任务", author: "archive.author", from: "开始日期", to: "结束日期", mediaType: "archive.mediaType", search: "archive.search", retweets: "archive.retweetFilter", starred: "收藏状态", tagId: "标签", collectionId: "合集" } as Record<string, string>)[key])}: {value}</Button>)}<Button size="small" theme="borderless" type="tertiary" onClick={clearAllFilters}>{t("archive.clearFilters")}</Button></div>}
 
         <TweetMonthNav
           months={monthsQuery.data ?? []}
@@ -1134,7 +1110,7 @@ export function TweetsPage({ realtimeConnected = true }: { realtimeConnected?: b
                   type="tertiary"
                   icon={<ArrowLeft size={16} />}
                   aria-label={t("返回全部时间线")}
-                  onClick={() => { setAuthor(""); change({ author: "" }); }}
+                  onClick={() => change({ author: "" })}
                 />
                 <TweetAvatar name={activeAuthorProfile.name} screenName={activeAuthorProfile.screenName} avatarUrl={activeAuthorProfile.avatarUrl} />
                 <div className="tweet-author-banner-info">
@@ -1287,9 +1263,9 @@ export function TweetsPage({ realtimeConnected = true }: { realtimeConnected?: b
               </div>
             )}
           </div>
-          {mediaTableOpen && <div className="px-3 pb-3"><ArchivedMediaTable author={author} tweetId={filters.get("id") ?? ""} jobId={filters.get("jobId") ?? ""} /></div>}
+          {mediaTableOpen && <div className="px-3 pb-3"><ArchivedMediaTable author={activeAuthorFilter} tweetId={filters.get("id") ?? ""} jobId={filters.get("jobId") ?? ""} /></div>}
 
-          {(feed.isPlaceholderData || search !== debounced || author !== debouncedAuthor) && <div role="status" className="archive-query-status">{t("正在应用筛选...")}</div>}
+          {(feed.isPlaceholderData || search !== debounced) && <div role="status" className="archive-query-status">{t("正在应用筛选...")}</div>}
           {newRecords > 0 && (
             <Button
               theme="borderless"

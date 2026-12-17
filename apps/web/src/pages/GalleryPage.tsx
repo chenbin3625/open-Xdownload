@@ -71,7 +71,7 @@ import {
 import { Alert, Empty, Skeleton } from "../components/semi/feedback";
 import { MediaModal, Modal, SimplePopover, Tooltip } from "../components/semi/overlays";
 import { Pagination, Tag } from "../components/semi/data";
-import { Checkbox as ControlCheckbox, Field, SearchSelect, Select as ControlSelect } from "../components/semi/controls";
+import { Checkbox as ControlCheckbox, Field, Select as ControlSelect } from "../components/semi/controls";
 import { toast } from "../components/semi/toast";
 import { safeCollectionList, safeTagList } from "../components/organize/organizeUtils";
 import { ArchivedMediaTable } from "../components/archive/ArchivedMediaTable";
@@ -733,15 +733,6 @@ export function GalleryPage({ filter: controlledFilter, onFilterChange }: Galler
   const userOptions = (libraryQuery.data?.users?.length ?? 0) > 0 ? libraryQuery.data!.users : cachedUserOptions;
   const [userLimit, setUserLimit] = useState(100);
   const userNavOptions = userOptions.filter((option) => option.value && option.value !== "all");
-  const allUsersLabel = t("全部用户");
-  const userSelectOptions = useMemo(
-    () => [{ value: "all", label: allUsersLabel }, ...userOptions],
-    [allUsersLabel, userOptions],
-  );
-  const handleUserFilterChange = useCallback(
-    (val: string) => updateFilter({ user: val, page: 1 }),
-    [updateFilter],
-  );
   const totalEntries = libraryQuery.data?.pagination.total ?? 0;
   const totalPages = Math.max(
     1,
@@ -1144,14 +1135,6 @@ export function GalleryPage({ filter: controlledFilter, onFilterChange }: Galler
             className="toolbar-search"
           />
 
-          <SearchSelect
-            ariaLabel={t("按用户筛选...")}
-            value={filter.user}
-            onChange={handleUserFilterChange}
-            options={userSelectOptions}
-            placeholder={t("按用户筛选...")}
-            className="toolbar-user-select"
-          />
           <label id="gallery-sort-label" className="sr-only">{t("排序顺序")}</label>
           <Select
             aria-labelledby="gallery-sort-label"
@@ -1187,14 +1170,6 @@ export function GalleryPage({ filter: controlledFilter, onFilterChange }: Galler
           onClick={() => setOrganizeLoaded(true)}
         />}>
           <div className="space-y-3 min-w-56">
-            <Field label={t("按标签筛选")}>
-              <ControlSelect
-                ariaLabel={t("按标签筛选")}
-                value={filter.tagId ?? ""}
-                onChange={(val) => updateFilter({ tagId: val, page: 1 })}
-                options={[{ value: "", label: t("全部标签") }, ...tagsList.map((tg) => ({ value: String(tg.id), label: tg.name }))]}
-              />
-            </Field>
             <Field label={t("按合集筛选")}>
               <ControlSelect
                 ariaLabel={t("按合集筛选")}
