@@ -458,13 +458,18 @@ describe("TaskCenterPage", () => {
       />,
     );
 
-    // 点击失败/异常分类
-    const failedTab = screen.getByText(/失败\/异常/);
-    await user.click(failedTab);
-
-    // 此时应当只展示失败与部分失败任务（2个）
-    expect(screen.getByText("用户 failed_user")).not.toBeNull();
+    // 点击部分失败分类
+    const partialTab = screen.getByRole("radio", { name: /^部分失败/ });
+    await user.click(partialTab);
     expect(screen.getByText("推文 456")).not.toBeNull();
+    expect(screen.queryByText("用户 failed_user")).toBeNull();
+    expect(screen.queryByText("推文 123")).toBeNull();
+
+    // 切换失败分类只展示真正失败的任务
+    const failedTab = screen.getByRole("radio", { name: /^失败 \(/ });
+    await user.click(failedTab);
+    expect(screen.getByText("用户 failed_user")).not.toBeNull();
+    expect(screen.queryByText("推文 456")).toBeNull();
     expect(screen.queryByText("推文 123")).toBeNull();
 
     // 搜索特定错误关键词
@@ -492,8 +497,9 @@ describe("TaskCenterPage", () => {
       />,
     );
 
-    // 由 URL 还原的 "failed" 直接生效：只剩失败/部分失败两条
+    // 由 URL 还原的 "failed" 直接生效：只剩真正失败的一条
     expect(screen.getByText("用户 failed_user")).not.toBeNull();
+    expect(screen.queryByText("推文 456")).toBeNull();
     expect(screen.queryByText("推文 123")).toBeNull();
 
     const completedTabs = screen.getAllByText(/^已完成/);
@@ -511,7 +517,7 @@ describe("TaskCenterPage", () => {
         jobs={[mockJobs[1]]}
         failedTweetCount={0}
         pagination={{ page: 2, pageSize: 1, total: 15, totalPages: 15 }}
-        filterCounts={{ all: 20, active: 2, completed: 3, failed: 15 }}
+        filterCounts={{ all: 20, active: 2, completed: 3, failed: 15, withErrors: 0 }}
         statusFilter="failed"
         kindFilter="user"
         searchKeyword="failed"
@@ -525,7 +531,7 @@ describe("TaskCenterPage", () => {
       />,
     );
     expect(screen.getByText("匹配 15 条任务")).toBeTruthy();
-    expect(screen.getByRole("radio", { name: /失败\/异常.*15/ })).toBeTruthy();
+    expect(screen.getByRole("radio", { name: /失败 \(15\)/ })).toBeTruthy();
     await user.click(screen.getByRole("checkbox", { name: "选择任务 #2" }));
     await user.click(screen.getByRole("button", { name: "批量重试" }));
     await waitFor(() => expect(api.retryJob).toHaveBeenCalledWith(2));
@@ -546,7 +552,7 @@ describe("TaskCenterPage", () => {
         onPageSizeChange={vi.fn()}
         onOpenCreateModal={vi.fn()}
         onOpenFailedDrawer={vi.fn()}
-        filterCounts={{ all: 2, active: 0, completed: 0, failed: 2 }}
+        filterCounts={{ all: 2, active: 0, completed: 0, failed: 2, withErrors: 0 }}
       />,
     );
 
@@ -992,15 +998,16 @@ describe("TaskCenterPage 回归修复", () => {
       />,
     );
 
-    const failedCard = screen.getByRole("button", { name: /异常 \/ 失败/ });
+    const failedCard = screen.getByRole("button", { name: /^失败/ });
     expect(failedCard.getAttribute("aria-pressed")).toBe("false");
     await user.click(failedCard);
     expect(failedCard.getAttribute("aria-pressed")).toBe("true");
     expect(screen.queryByText("推文 123")).toBeNull();
+    expect(screen.queryByText("推文 456")).toBeNull();
     expect(screen.getByText("用户 failed_user")).not.toBeNull();
 
     // 移除筛选标签可恢复全部任务
-    await user.click(screen.getByRole("button", { name: "移除筛选 异常 / 失败" }));
+    await user.click(screen.getByRole("button", { name: "移除筛选 失败" }));
     expect(failedCard.getAttribute("aria-pressed")).toBe("false");
     expect(screen.getByText("推文 123")).not.toBeNull();
   });

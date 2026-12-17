@@ -8,7 +8,7 @@ import (
 )
 
 const dashboardCountersQuery = `
-SELECT total, active, completed, failed, failed_tweet_count
+SELECT total, active, completed, failed, with_errors, failed_tweet_count
 FROM dashboard_counters WHERE id = 1`
 
 // dashboardCounterTriggers 返回物化计数器触发器 DDL。状态集合来自 models/status.go 的
@@ -16,8 +16,9 @@ FROM dashboard_counters WHERE id = 1`
 // 触发器是 DDL，无法绑定参数，所以这里拼接的是本包固定的枚举值。
 func dashboardCounterTriggers() string {
 	active := activeJobStatusesSQL
-	completed := completedStatusesSQL
-	failed := failedJobStatusesSQL
+	completed := jobStatusesSQL([]JobStatus{JobCompleted})
+	failed := jobStatusesSQL([]JobStatus{JobFailed})
+	withErrors := jobStatusesSQL([]JobStatus{JobCompletedWithErrors})
 	return fmt.Sprintf(`
 CREATE TRIGGER trg_jobs_ai AFTER INSERT ON jobs
 WHEN NEW.history_cleared = 0
@@ -26,7 +27,8 @@ BEGIN
 		total = total + 1,
 		active = active + CASE WHEN NEW.status IN (%[1]s) THEN 1 ELSE 0 END,
 		completed = completed + CASE WHEN NEW.status IN (%[2]s) THEN 1 ELSE 0 END,
-		failed = failed + CASE WHEN NEW.status IN (%[3]s) THEN 1 ELSE 0 END
+		failed = failed + CASE WHEN NEW.status IN (%[3]s) THEN 1 ELSE 0 END,
+		with_errors = with_errors + CASE WHEN NEW.status IN (%[4]s) THEN 1 ELSE 0 END
 	WHERE id = 1;
 END;
 CREATE TRIGGER trg_jobs_au AFTER UPDATE OF status, history_cleared ON jobs
@@ -42,7 +44,10 @@ BEGIN
 			+ CASE WHEN NEW.history_cleared = 0 AND NEW.status IN (%[2]s) THEN 1 ELSE 0 END),
 		failed = MAX(0, failed
 			- CASE WHEN OLD.history_cleared = 0 AND OLD.status IN (%[3]s) THEN 1 ELSE 0 END
-			+ CASE WHEN NEW.history_cleared = 0 AND NEW.status IN (%[3]s) THEN 1 ELSE 0 END)
+			+ CASE WHEN NEW.history_cleared = 0 AND NEW.status IN (%[3]s) THEN 1 ELSE 0 END),
+		with_errors = MAX(0, with_errors
+			- CASE WHEN OLD.history_cleared = 0 AND OLD.status IN (%[4]s) THEN 1 ELSE 0 END
+			+ CASE WHEN NEW.history_cleared = 0 AND NEW.status IN (%[4]s) THEN 1 ELSE 0 END)
 	WHERE id = 1;
 END;
 CREATE TRIGGER trg_jobs_ad AFTER DELETE ON jobs
@@ -52,7 +57,8 @@ BEGIN
 		total = MAX(0, total - 1),
 		active = MAX(0, active - CASE WHEN OLD.status IN (%[1]s) THEN 1 ELSE 0 END),
 		completed = MAX(0, completed - CASE WHEN OLD.status IN (%[2]s) THEN 1 ELSE 0 END),
-		failed = MAX(0, failed - CASE WHEN OLD.status IN (%[3]s) THEN 1 ELSE 0 END)
+		failed = MAX(0, failed - CASE WHEN OLD.status IN (%[3]s) THEN 1 ELSE 0 END),
+		with_errors = MAX(0, with_errors - CASE WHEN OLD.status IN (%[4]s) THEN 1 ELSE 0 END)
 	WHERE id = 1;
 END;
 CREATE TRIGGER trg_failed_tweets_ai AFTER INSERT ON failed_tweets
@@ -63,7 +69,7 @@ CREATE TRIGGER trg_failed_tweets_ad AFTER DELETE ON failed_tweets
 BEGIN
 	UPDATE dashboard_counters SET failed_tweet_count = MAX(0, failed_tweet_count - 1) WHERE id = 1;
 END;
-`, active, completed, failed)
+`, active, completed, failed, withErrors)
 }
 
 // ensureDashboardCounters materializes job/failed-tweet totals so DashboardMeta
@@ -76,11 +82,22 @@ CREATE TABLE IF NOT EXISTS dashboard_counters (
 	active INTEGER NOT NULL DEFAULT 0,
 	completed INTEGER NOT NULL DEFAULT 0,
 	failed INTEGER NOT NULL DEFAULT 0,
+	with_errors INTEGER NOT NULL DEFAULT 0,
 	failed_tweet_count INTEGER NOT NULL DEFAULT 0
 );
 INSERT OR IGNORE INTO dashboard_counters (id) VALUES (1);
 `); err != nil {
 		return err
+	}
+	// 兼容旧库：dashboard_counters 可能已经存在但缺少 with_errors 列。
+	var hasWithErrors int
+	if err := s.db.Get(&hasWithErrors, `SELECT COUNT(*) FROM pragma_table_info('dashboard_counters') WHERE name = 'with_errors'`); err != nil {
+		return err
+	}
+	if hasWithErrors == 0 {
+		if _, err := s.db.Exec(`ALTER TABLE dashboard_counters ADD COLUMN with_errors INTEGER NOT NULL DEFAULT 0`); err != nil {
+			return err
+		}
 	}
 	// DROP + CREATE 必须原子：触发器每次 Open 都重建（以便同步定义变更），多个进程
 	// 同时启动时若交错执行，会有一方撞上 "trigger already exists" 而启动失败。
@@ -120,8 +137,9 @@ UPDATE dashboard_counters SET
 	active = (SELECT COUNT(*) FROM jobs WHERE history_cleared = 0 AND status IN (%s)),
 	completed = (SELECT COUNT(*) FROM jobs WHERE history_cleared = 0 AND status IN (%s)),
 	failed = (SELECT COUNT(*) FROM jobs WHERE history_cleared = 0 AND status IN (%s)),
+	with_errors = (SELECT COUNT(*) FROM jobs WHERE history_cleared = 0 AND status IN (%s)),
 	failed_tweet_count = (SELECT COUNT(*) FROM failed_tweets)
-WHERE id = 1`, activeJobStatusesSQL, completedStatusesSQL, failedJobStatusesSQL))
+WHERE id = 1`, activeJobStatusesSQL, jobStatusesSQL([]JobStatus{JobCompleted}), jobStatusesSQL([]JobStatus{JobFailed}), jobStatusesSQL([]JobStatus{JobCompletedWithErrors})))
 	return err
 }
 
@@ -131,6 +149,7 @@ func (s *Store) DashboardMeta(ctx context.Context) (JobStats, int, error) {
 		Active           int `db:"active"`
 		Completed        int `db:"completed"`
 		Failed           int `db:"failed"`
+		WithErrors       int `db:"with_errors"`
 		FailedTweetCount int `db:"failed_tweet_count"`
 	}
 	err := s.reader().GetContext(ctx, &row, dashboardCountersQuery)
@@ -140,5 +159,5 @@ func (s *Store) DashboardMeta(ctx context.Context) (JobStats, int, error) {
 	if err != nil {
 		return JobStats{}, 0, err
 	}
-	return JobStats{Total: row.Total, Active: row.Active, Completed: row.Completed, Failed: row.Failed}, row.FailedTweetCount, nil
+	return JobStats{Total: row.Total, Active: row.Active, Completed: row.Completed, Failed: row.Failed, WithErrors: row.WithErrors}, row.FailedTweetCount, nil
 }

@@ -110,9 +110,8 @@ func TestDashboardCountersMatchAllStatuses(t *testing.T) {
 	for range CompletedJobStatuses {
 		want.Completed++
 	}
-	for range FailedJobStatuses {
-		want.Failed++
-	}
+	want.Failed = 1     // JobFailed
+	want.WithErrors = 1 // JobCompletedWithErrors 单独计数
 	stats, failedTweets, err := store.DashboardMeta(ctx)
 	if err != nil {
 		t.Fatal(err)

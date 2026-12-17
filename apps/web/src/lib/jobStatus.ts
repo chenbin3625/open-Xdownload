@@ -6,7 +6,8 @@ export const retryableStatuses: Job["status"][] = ["failed", "canceled", "comple
 export function jobStatusBucket(status: Job["status"]) {
   if (cancelableStatuses.includes(status)) return "active";
   if (status === "completed") return "completed";
-  if (status === "failed" || status === "completed_with_errors") return "failed";
+  if (status === "failed") return "failed";
+  if (status === "completed_with_errors") return "with_errors";
   return "idle";
 }
 
@@ -27,9 +28,11 @@ export function dashboardStatsWithJobStatusChange(
   if (previousBucket === "active") nextStats.active = Math.max(0, nextStats.active - 1);
   if (previousBucket === "completed") nextStats.completed = Math.max(0, nextStats.completed - 1);
   if (previousBucket === "failed") nextStats.failed = Math.max(0, nextStats.failed - 1);
+  if (previousBucket === "with_errors") nextStats.withErrors = Math.max(0, nextStats.withErrors - 1);
   if (nextBucket === "active") nextStats.active += 1;
   if (nextBucket === "completed") nextStats.completed += 1;
   if (nextBucket === "failed") nextStats.failed += 1;
+  if (nextBucket === "with_errors") nextStats.withErrors += 1;
   return nextStats;
 }
 

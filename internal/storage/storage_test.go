@@ -253,8 +253,8 @@ func TestListJobsPageAndJobStats(t *testing.T) {
 	if err != nil {
 		t.Fatalf("job stats: %v", err)
 	}
-	if stats.Total != 5 || stats.Active != 2 || stats.Completed != 1 || stats.Failed != 2 {
-		t.Fatalf("stats = %+v, want total=5 active=2 completed=1 failed=2", stats)
+	if stats.Total != 5 || stats.Active != 2 || stats.Completed != 1 || stats.Failed != 1 || stats.WithErrors != 1 {
+		t.Fatalf("stats = %+v, want total=5 active=2 completed=1 failed=1 withErrors=1", stats)
 	}
 
 	meta, failedTweetCount, err := store.DashboardMeta(ctx)

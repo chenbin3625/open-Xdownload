@@ -192,10 +192,11 @@ type UnavailableMedia struct {
 }
 
 type JobStats struct {
-	Total     int `json:"total" db:"total"`
-	Active    int `json:"active" db:"active"`
-	Completed int `json:"completed" db:"completed"`
-	Failed    int `json:"failed" db:"failed"`
+	Total      int `json:"total" db:"total"`
+	Active     int `json:"active" db:"active"`
+	Completed  int `json:"completed" db:"completed"`
+	Failed     int `json:"failed" db:"failed"`
+	WithErrors int `json:"withErrors" db:"with_errors"`
 }
 
 // JobListFilter 是任务中心的服务端筛选条件。Status 为空表示不限制状态。
@@ -208,10 +209,11 @@ type JobListFilter struct {
 // JobListCounts 是在 Kind/Keyword 条件下、忽略 Status 的全量分组计数。
 // 这样前端切换状态标签时不需要只依赖当前页的数量。
 type JobListCounts struct {
-	All       int `json:"all"`
-	Active    int `json:"active"`
-	Completed int `json:"completed"`
-	Failed    int `json:"failed"`
+	All        int `json:"all"`
+	Active     int `json:"active"`
+	Completed  int `json:"completed"`
+	Failed     int `json:"failed"`
+	WithErrors int `json:"withErrors"`
 }
 
 type JobListPage struct {

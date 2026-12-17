@@ -12,9 +12,9 @@ export type SectionKey =
   | "settings";
 
 /** 任务中心的服务端筛选（全部进 URL，查询会返回全量计数）。 */
-export type StatusFilterType = "all" | "active" | "completed" | "failed";
+export type StatusFilterType = "all" | "active" | "completed" | "failed" | "with_errors";
 
-export const statusFilterValues: StatusFilterType[] = ["all", "active", "completed", "failed"];
+export const statusFilterValues: StatusFilterType[] = ["all", "active", "completed", "failed", "with_errors"];
 
 /** 媒体库筛选（服务端分页，全部进 URL）。 */
 export interface GalleryRouteState {

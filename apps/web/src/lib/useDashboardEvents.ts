@@ -360,9 +360,11 @@ export function patchDashboardJobCaches(queryClient: QueryClient, updatedJob: Jo
       if (prevBucket === "active") nextCounts.active = Math.max(0, nextCounts.active - 1);
       if (prevBucket === "completed") nextCounts.completed = Math.max(0, nextCounts.completed - 1);
       if (prevBucket === "failed") nextCounts.failed = Math.max(0, nextCounts.failed - 1);
+      if (prevBucket === "with_errors") nextCounts.withErrors = Math.max(0, nextCounts.withErrors - 1);
       if (nextBucket === "active") nextCounts.active += 1;
       if (nextBucket === "completed") nextCounts.completed += 1;
       if (nextBucket === "failed") nextCounts.failed += 1;
+      if (nextBucket === "with_errors") nextCounts.withErrors += 1;
       counts = nextCounts;
     }
     return { ...current, items, counts };
@@ -441,6 +443,7 @@ export function removeJobFromCaches(queryClient: QueryClient, jobId: number) {
       if (bucket === "active") nextCounts.active = Math.max(0, nextCounts.active - 1);
       if (bucket === "completed") nextCounts.completed = Math.max(0, nextCounts.completed - 1);
       if (bucket === "failed") nextCounts.failed = Math.max(0, nextCounts.failed - 1);
+      if (bucket === "with_errors") nextCounts.withErrors = Math.max(0, nextCounts.withErrors - 1);
       counts = nextCounts;
     }
     return {
@@ -463,6 +466,7 @@ export function removeJobFromCaches(queryClient: QueryClient, jobId: number) {
           active: bucket === "active" ? Math.max(0, current.stats.active - 1) : current.stats.active,
           completed: bucket === "completed" ? Math.max(0, current.stats.completed - 1) : current.stats.completed,
           failed: bucket === "failed" ? Math.max(0, current.stats.failed - 1) : current.stats.failed,
+          withErrors: bucket === "with_errors" ? Math.max(0, current.stats.withErrors - 1) : current.stats.withErrors,
         },
       };
     });
@@ -476,6 +480,7 @@ export function applyDashboardMeta(queryClient: QueryClient, meta: DashboardMeta
     active: meta.stats.active,
     completed: meta.stats.completed,
     failed: meta.stats.failed,
+    withErrors: meta.stats.withErrors,
   };
   queryClient.setQueriesData<JobsPage>(
     { queryKey: jobsQueryRoot, predicate: isUnfilteredJobsQuery },
@@ -486,7 +491,8 @@ export function applyDashboardMeta(queryClient: QueryClient, meta: DashboardMeta
         current.counts?.all === nextCounts.all &&
         current.counts?.active === nextCounts.active &&
         current.counts?.completed === nextCounts.completed &&
-        current.counts?.failed === nextCounts.failed
+        current.counts?.failed === nextCounts.failed &&
+        current.counts?.withErrors === nextCounts.withErrors
       ) {
         return current;
       }

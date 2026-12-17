@@ -651,6 +651,7 @@ export interface DashboardStats {
   active: number;
   completed: number;
   failed: number;
+  withErrors: number;
 }
 
 export interface Dashboard {
@@ -675,7 +676,7 @@ export interface JobsPage {
   page: number;
   pageSize: number;
   total?: number;
-  counts?: { all: number; active: number; completed: number; failed: number };
+  counts?: { all: number; active: number; completed: number; failed: number; withErrors: number };
 }
 
 export interface JobFiles {

@@ -73,7 +73,7 @@ import { Tabs } from "../components/semi/tabs";
 import { toast } from "../components/semi/toast";
 import { cn } from "../lib/cn";
 
-export type StatusFilterType = "all" | "active" | "completed" | "failed";
+export type StatusFilterType = "all" | "active" | "completed" | "failed" | "with_errors";
 
 const jobKindFilterValues = [
   "tweet_link",
@@ -129,7 +129,7 @@ export interface TaskCenterPageProps {
   searchKeyword?: string;
   onSearchKeywordChange?: (keyword: string) => void;
   onClearFilters?: () => void;
-  filterCounts?: { all: number; active: number; completed: number; failed: number };
+  filterCounts?: { all: number; active: number; completed: number; failed: number; withErrors: number };
 }
 
 function getJobStatusPresentation(status: Job["status"]) {
@@ -347,9 +347,7 @@ export const TaskCenterPage = React.memo(function TaskCenterPage({
     setRetryCreatedJobId(null);
   }, []);
 
-  const isJobFailed = (job: Job) =>
-    job.status === "failed" ||
-    job.status === "completed_with_errors";
+  const isJobFailed = (job: Job) => job.status === "failed";
 
   const filteredJobs = useMemo(() => {
     const keyword = filterKeyword.trim().toLowerCase();
@@ -363,6 +361,9 @@ export const TaskCenterPage = React.memo(function TaskCenterPage({
             return false;
           }
           if (statusFilter === "failed" && !isJobFailed(job)) {
+            return false;
+          }
+          if (statusFilter === "with_errors" && job.status !== "completed_with_errors") {
             return false;
           }
           if (kindFilter !== "all" && job.kind !== kindFilter) {
@@ -642,10 +643,12 @@ export const TaskCenterPage = React.memo(function TaskCenterPage({
     statusFilter !== "all" || kindFilter !== "all" || filterKeyword.trim() !== "";
 
   const bucketCounts = useMemo(() => {
-    const counts = { active: 0, completed: 0, failed: 0 };
+    const counts = { active: 0, completed: 0, failed: 0, withErrors: 0 };
     for (const job of jobs) {
       if (isJobFailed(job)) {
         counts.failed += 1;
+      } else if (job.status === "completed_with_errors") {
+        counts.withErrors += 1;
       } else if (jobStatusBucket(job.status) === "active") {
         counts.active += 1;
       } else if (job.status === "completed") {
@@ -660,6 +663,7 @@ export const TaskCenterPage = React.memo(function TaskCenterPage({
     active: bucketCounts.active,
     completed: bucketCounts.completed,
     failed: bucketCounts.failed,
+    withErrors: bucketCounts.withErrors,
   };
 
   const selectedJobs = filteredJobs.filter(job => selectedJobIds.has(job.id));
@@ -691,6 +695,7 @@ export const TaskCenterPage = React.memo(function TaskCenterPage({
     active: stats ? stats.active : bucketCounts.active,
     completed: stats ? stats.completed : bucketCounts.completed,
     failed: stats ? stats.failed : bucketCounts.failed,
+    withErrors: stats ? stats.withErrors : bucketCounts.withErrors,
     total: stats ? stats.total : pagination.total,
   };
 
@@ -879,12 +884,28 @@ export const TaskCenterPage = React.memo(function TaskCenterPage({
         <button
           type="button"
           className="task-stat-button"
+          aria-pressed={statusFilter === "with_errors"}
+          onClick={() => changeStatusFilter(statusFilter === "with_errors" ? "all" : "with_errors")}
+        >
+          <Card className={cn("task-stat", statusFilter === "with_errors" && "task-stat-selected")}>
+            <div className="task-stat-label">
+              <span>{t("部分失败")}</span>
+              <span className="task-stat-icon bg-warning-soft">
+                <AlertTriangle size={15} className="text-warning" />
+              </span>
+            </div>
+            <div className="task-stat-value">{displayStats.withErrors}</div>
+          </Card>
+        </button>
+        <button
+          type="button"
+          className="task-stat-button"
           aria-pressed={statusFilter === "failed"}
           onClick={() => changeStatusFilter(statusFilter === "failed" ? "all" : "failed")}
         >
           <Card className={cn("task-stat task-stat-failed", statusFilter === "failed" && "task-stat-selected")}>
             <div className="task-stat-label">
-              <span>{t("异常 / 失败")}</span>
+              <span>{t("失败")}</span>
               <span className="task-stat-icon bg-danger-soft">
                 <AlertCircle size={15} className="text-danger" />
               </span>
@@ -961,6 +982,21 @@ export const TaskCenterPage = React.memo(function TaskCenterPage({
                 {
                   label: isMobile ? (
                     <span className="flex items-center gap-1.5">
+                      {globalFilterCounts.withErrors > 0 && <span className="size-1.5 rounded-full bg-warning" />}
+                      <span>{t("部分失败")}</span>
+                      <span className="text-xs text-fg-muted tabular-nums">{globalFilterCounts.withErrors}</span>
+                    </span>
+                  ) : (
+                    <span className="flex items-center gap-1.5">
+                      {globalFilterCounts.withErrors > 0 && <span className="size-1.5 rounded-full bg-warning" />}
+                      <span>{t("部分失败 (")}{globalFilterCounts.withErrors})</span>
+                    </span>
+                  ),
+                  value: "with_errors",
+                },
+                {
+                  label: isMobile ? (
+                    <span className="flex items-center gap-1.5">
                       {globalFilterCounts.failed > 0 && <span className="size-1.5 rounded-full bg-danger" />}
                       <span>{t("失败")}</span>
                       <span className="text-xs text-fg-muted tabular-nums">{globalFilterCounts.failed}</span>
@@ -968,7 +1004,7 @@ export const TaskCenterPage = React.memo(function TaskCenterPage({
                   ) : (
                     <span className="flex items-center gap-1.5">
                       {globalFilterCounts.failed > 0 && <span className="size-1.5 rounded-full bg-danger" />}
-                      <span>{t("失败/异常 (")}{globalFilterCounts.failed})</span>
+                      <span>{t("失败 (")}{globalFilterCounts.failed})</span>
                     </span>
                   ),
                   value: "failed",
@@ -1024,10 +1060,10 @@ export const TaskCenterPage = React.memo(function TaskCenterPage({
               className="filter-chip"
               icon={<X size={12} />}
               iconPosition="right"
-              aria-label={`${t("移除筛选")} ${statusFilter === "active" ? t("下载中") : statusFilter === "completed" ? t("已完成") : t("异常 / 失败")}`}
+              aria-label={`${t("移除筛选")} ${statusFilter === "active" ? t("下载中") : statusFilter === "completed" ? t("已完成") : statusFilter === "with_errors" ? t("部分失败") : t("失败")}`}
               onClick={() => changeStatusFilter("all")}
             >
-              {t("当前状态")}: {statusFilter === "active" ? t("下载中") : statusFilter === "completed" ? t("已完成") : t("异常 / 失败")}
+              {t("当前状态")}: {statusFilter === "active" ? t("下载中") : statusFilter === "completed" ? t("已完成") : statusFilter === "with_errors" ? t("部分失败") : t("失败")}
             </Button>
           )}
           {kindFilter !== "all" && (

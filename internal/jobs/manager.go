@@ -2942,6 +2942,13 @@ func (m *Manager) archiveUserWithBudget(ctx context.Context, saveCtx context.Con
 			}
 			stats.Failed++
 			stats.addIssue(fmt.Sprintf("创建 @%s 的归档链接失败: %v", fallbackUserName(user), err))
+		} else if err := m.ensureUserKindLinks(saveCtx, target, *listEntity, user, document, dir); err != nil {
+			var databaseError interface{ Code() int }
+			if errors.As(err, &databaseError) {
+				return stats, err
+			}
+			stats.Failed++
+			stats.addIssue(fmt.Sprintf("创建 @%s 的归档目录链接失败: %v", fallbackUserName(user), err))
 		}
 	}
 	if waited {
@@ -4341,6 +4348,30 @@ func (m *Manager) ensureUserLink(ctx context.Context, cfg config.AppConfig, list
 		return err
 	}
 	return m.ensureUserLinkWithStore(ctx, target, listEntity, user, targetDir)
+}
+
+// ensureUserKindLinks 在列表目录中为同一用户的其它本地媒体目录（如视频）创建带类型后缀
+// 的链接（例如 alice.video），主链接保持目录原名指向图片目录，便于在关注/列表目录下
+// 同时看到图片与视频。
+func (m *Manager) ensureUserKindLinks(ctx context.Context, target filestore.Store, listEntity storage.ListEntity, user xapi.User, document config.StorageDocument, primaryDir string) error {
+	plans, err := m.userEntityPlansWithDocument(ctx, target, document, user)
+	if err != nil {
+		return err
+	}
+	listDir := target.Join(listEntity.ParentDir, listEntity.Name)
+	for _, plan := range plans {
+		if plan.remote || plan.kind == "" || plan.kind == config.AssetImage {
+			continue
+		}
+		targetDir := target.Join(plan.parent, plan.name)
+		if filepath.Clean(targetDir) == filepath.Clean(primaryDir) {
+			continue
+		}
+		if err := syncLink(target.Join(listDir, plan.name+"."+string(plan.kind)), targetDir); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (m *Manager) ensureUserLinkWithStore(ctx context.Context, target filestore.Store, listEntity storage.ListEntity, user xapi.User, targetDir string) error {

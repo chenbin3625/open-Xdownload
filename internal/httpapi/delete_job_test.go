@@ -127,7 +127,7 @@ func TestCleanupCompletedJobsAcrossPages(t *testing.T) {
 	for _, query := range []string{"?pageSize=1", "?q=cleanup&page=2&pageSize=1"} {
 		response := request(http.MethodGet, "/api/jobs"+query, http.StatusOK)
 		var page jobListPage
-		want := storage.JobListCounts{All: 5, Active: 2, Failed: 2}
+		want := storage.JobListCounts{All: 5, Active: 2, Failed: 1, WithErrors: 1}
 		if err := json.Unmarshal(response.Body.Bytes(), &page); err != nil || page.Total != 5 || page.Counts != want || len(page.Items) != 1 || page.Items[0].Status == storage.JobCompleted {
 			t.Fatalf("list %s = %+v, err=%v", query, page, err)
 		}

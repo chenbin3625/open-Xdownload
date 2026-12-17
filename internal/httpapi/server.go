@@ -1119,7 +1119,7 @@ func (s *Server) listJobs(w http.ResponseWriter, r *http.Request) {
 	page := parsePositiveInt(r, "page", 1, 1, 1000000)
 	pageSize := parsePositiveInt(r, "pageSize", 10, 1, 100)
 	status := r.URL.Query().Get("status")
-	if status != "" && status != "all" && status != "active" && status != "completed" && status != "failed" {
+	if status != "" && status != "all" && status != "active" && status != "completed" && status != "failed" && status != "with_errors" {
 		writeError(w, http.StatusBadRequest, storage.ErrValidation("无效的任务状态筛选"))
 		return
 	}

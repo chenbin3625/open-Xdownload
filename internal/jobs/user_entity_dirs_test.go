@@ -66,6 +66,65 @@ func TestEnsureUserEntityUsesStorageKindDirs(t *testing.T) {
 }
 
 // 关闭媒体存储（或目录模板无法只按用户确定）时保持旧的 users/ 布局。
+
+// 列表/关注目录应同时提供图片主链接和视频链接（<handle>.video），避免只看到图片。
+func TestEnsureUserKindLinksAddsVideoLink(t *testing.T) {
+	ctx := context.Background()
+	store, err := storage.Open(filepath.Join(t.TempDir(), "dirs.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	root := t.TempDir()
+	cfg, err := store.UpdateConfig(ctx, config.AppConfig{DownloadDir: root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.UpsertUser(ctx, storage.User{ID: "u1", ScreenName: "alice", Name: "Alice"}); err != nil {
+		t.Fatal(err)
+	}
+	manager := NewManager(store, parser.NewService(), NewEventBus())
+	target, err := filestore.New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	user := xclient.User{ID: "u1", ScreenName: "alice", Name: "Alice"}
+	entity, dir, err := manager.ensureUserEntityWithStore(ctx, target, user)
+	if err != nil {
+		t.Fatal(err)
+	}
+	listEntity, err := store.EnsureListEntity(ctx, "following:u1", filepath.Join(root, "following"), "owner 的关注")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := manager.ensureUserLinkWithStore(ctx, target, listEntity, user, dir); err != nil {
+		t.Fatal(err)
+	}
+	document, err := store.GetStorageDocument(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := manager.ensureUserKindLinks(ctx, target, listEntity, user, document, dir); err != nil {
+		t.Fatal(err)
+	}
+	linkPath := filepath.Join(listEntity.ParentDir, listEntity.Name, entity.Name+".video")
+	got, err := os.Readlink(linkPath)
+	if err != nil {
+		t.Fatalf("video link missing: %v", err)
+	}
+	want := filepath.Join(root, "video", "alice")
+	if filepath.Clean(got) != want {
+		t.Fatalf("video link target = %q, want %q", got, want)
+	}
+	primary, err := os.Readlink(filepath.Join(listEntity.ParentDir, listEntity.Name, entity.Name))
+	if err != nil {
+		t.Fatalf("primary link missing: %v", err)
+	}
+	if filepath.Clean(primary) != filepath.Join(root, "image", "alice") {
+		t.Fatalf("primary link target = %q", primary)
+	}
+}
+
 func TestEnsureUserEntityFallsBackToUsersDirWithoutStoragePolicy(t *testing.T) {
 	ctx := context.Background()
 	store, err := storage.Open(filepath.Join(t.TempDir(), "dirs.db"))

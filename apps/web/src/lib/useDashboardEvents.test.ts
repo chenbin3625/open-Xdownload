@@ -54,7 +54,7 @@ function makeJobsPage(jobs: Job[]): JobsPage {
 function makeMeta(jobs: Job[]): DashboardMeta {
   return {
     failedTweetCount: 0,
-    stats: { total: jobs.length, active: jobs.length, completed: 0, failed: 0 },
+    stats: { total: jobs.length, active: jobs.length, completed: 0, failed: 0, withErrors: 0 },
   };
 }
 
@@ -79,20 +79,20 @@ describe("applyDashboardMeta", () => {
       page: 1,
       pageSize: 20,
       total: 0,
-      counts: { all: 1, active: 1, completed: 0, failed: 0 },
+      counts: { all: 1, active: 1, completed: 0, failed: 0, withErrors: 0 },
     };
     queryClient.setQueryData([...jobsQueryRoot, 1, 20], unfiltered);
     queryClient.setQueryData([...jobsQueryRoot, 1, 20, "failed", "all", ""], filtered);
 
     applyDashboardMeta(queryClient, {
-      stats: { total: 9, active: 1, completed: 8, failed: 0 },
+      stats: { total: 9, active: 1, completed: 8, failed: 0, withErrors: 0 },
       failedTweetCount: 4,
     });
 
     const updated = queryClient.getQueryData<JobsPage>([...jobsQueryRoot, 1, 20]);
     expect(updated?.items).toBe(unfiltered.items);
     expect(updated?.total).toBe(9);
-    expect(updated?.counts).toEqual({ all: 9, active: 1, completed: 8, failed: 0 });
+    expect(updated?.counts).toEqual({ all: 9, active: 1, completed: 8, failed: 0, withErrors: 0 });
     expect(queryClient.getQueryData([...jobsQueryRoot, 1, 20, "failed", "all", ""])).toBe(filtered);
     expect(queryClient.getQueryData<DashboardMeta>(dashboardMetaQueryRoot)?.failedTweetCount).toBe(4);
   });
@@ -199,8 +199,8 @@ describe("prependJobsToCaches", () => {
 
   it("不把新任务插入服务端筛选页，并更新未筛选页的计数", () => {
     const queryClient = new QueryClient();
-    queryClient.setQueryData([...jobsQueryRoot, 1, 20, "all", "all", ""], { ...makeJobsPage([]), total: 2, counts: { all: 2, active: 1, completed: 1, failed: 0 } });
-    queryClient.setQueryData([...jobsQueryRoot, 1, 20, "failed", "all", ""], { ...makeJobsPage([]), total: 0, counts: { all: 2, active: 1, completed: 1, failed: 0 } });
+    queryClient.setQueryData([...jobsQueryRoot, 1, 20, "all", "all", ""], { ...makeJobsPage([]), total: 2, counts: { all: 2, active: 1, completed: 1, failed: 0, withErrors: 0 } });
+    queryClient.setQueryData([...jobsQueryRoot, 1, 20, "failed", "all", ""], { ...makeJobsPage([]), total: 0, counts: { all: 2, active: 1, completed: 1, failed: 0, withErrors: 0 } });
     prependJobsToCaches(queryClient, [makeJob({ id: 3, status: "pending" })]);
     expect(queryClient.getQueryData<JobsPage>([...jobsQueryRoot, 1, 20, "all", "all", ""])?.total).toBe(3);
     expect(queryClient.getQueryData<JobsPage>([...jobsQueryRoot, 1, 20, "all", "all", ""])?.counts?.active).toBe(2);
@@ -232,7 +232,7 @@ describe("applyDashboardEvent", () => {
     const result = applyDashboardEvent(queryClient, {
       type: "jobs.created",
       payload: created,
-      meta: { stats: { total: 3, active: 3, completed: 0, failed: 0 }, failedTweetCount: 0 },
+      meta: { stats: { total: 3, active: 3, completed: 0, failed: 0, withErrors: 0 }, failedTweetCount: 0 },
     });
 
     expect(result).toBe("handled");
@@ -240,7 +240,7 @@ describe("applyDashboardEvent", () => {
     const page = queryClient.getQueryData<JobsPage>([...jobsQueryRoot, 1, 20]);
     expect(page?.items.map((job) => job.id)).toEqual([2, 3, 1]);
     const meta = queryClient.getQueryData<DashboardMeta>(dashboardMetaQueryRoot);
-    expect(meta?.stats).toEqual({ total: 3, active: 3, completed: 0, failed: 0 });
+    expect(meta?.stats).toEqual({ total: 3, active: 3, completed: 0, failed: 0, withErrors: 0 });
   });
 
   it("skips meta refetch when a terminal update carries stats", () => {
@@ -254,7 +254,7 @@ describe("applyDashboardEvent", () => {
     const result = applyDashboardEvent(queryClient, {
       type: "job.updated",
       payload: makeJob({ id: 1, status: "completed", progress: 1 }),
-      meta: { stats: { total: 1, active: 0, completed: 1, failed: 0 }, failedTweetCount: 4 },
+      meta: { stats: { total: 1, active: 0, completed: 1, failed: 0, withErrors: 0 }, failedTweetCount: 4 },
     });
 
     expect(result).toBe("handled");
@@ -412,7 +412,7 @@ describe("patchDashboardJobCaches ordering guard", () => {
     queryClient.setQueryData(newerKey, makeJobsPage([newerJob]));
     queryClient.setQueryData(olderKey, makeJobsPage([olderJob]));
     queryClient.setQueryData(dashboardMetaQueryRoot, {
-      stats: { total: 1, active: 0, completed: 1, failed: 0 },
+      stats: { total: 1, active: 0, completed: 1, failed: 0, withErrors: 0 },
       failedTweetCount: 0,
     });
 
@@ -428,6 +428,7 @@ describe("patchDashboardJobCaches ordering guard", () => {
       active: 0,
       completed: 1,
       failed: 0,
+      withErrors: 0,
     });
     expect(isInvalidated(queryClient, olderKey)).toBe(true);
     expect(isInvalidated(queryClient, dashboardMetaQueryRoot)).toBe(true);
@@ -475,7 +476,7 @@ describe("terminal job.updated", () => {
     applyDashboardEvent(queryClient, {
       type: "job.updated",
       payload: makeJob({ id: 1, status: "completed", progress: 1, updatedAt: "2024-01-01T00:00:10Z" }),
-      meta: { stats: { total: 1, active: 0, completed: 1, failed: 0 }, failedTweetCount: 0 },
+      meta: { stats: { total: 1, active: 0, completed: 1, failed: 0, withErrors: 0 }, failedTweetCount: 0 },
     });
     expect(isInvalidated(queryClient, [...libraryDownloadsQueryRoot, "all"])).toBe(true);
   });
@@ -484,7 +485,7 @@ describe("terminal job.updated", () => {
     const queryClient = new QueryClient();
     const job = makeJob({ id: 1, status: "downloading" });
     queryClient.setQueryData(archiveScheduleQueryRoot, []);
-    queryClient.setQueryData([...jobsQueryRoot, 1, 20, "active", "all", ""], { ...makeJobsPage([job]), total: 1, counts: { all: 1, active: 1, completed: 0, failed: 0 } });
+    queryClient.setQueryData([...jobsQueryRoot, 1, 20, "active", "all", ""], { ...makeJobsPage([job]), total: 1, counts: { all: 1, active: 1, completed: 0, failed: 0, withErrors: 0 } });
     applyDashboardEvent(queryClient, { type: "job.updated", payload: makeJob({ id: 1, status: "completed", progress: 1, updatedAt: "2024-01-01T00:00:10Z" }) });
     expect(isInvalidated(queryClient, archiveScheduleQueryRoot)).toBe(true);
     expect(isInvalidated(queryClient, [...jobsQueryRoot, 1, 20, "active", "all", ""])).toBe(true);
@@ -587,18 +588,18 @@ describe("deleted jobs never resurrect on page 1", () => {
     queryClient.setQueryData([...jobsQueryRoot, 1, 20, "all", "all", ""], {
       ...makeJobsPage([job1]),
       total: 1,
-      counts: { all: 1, active: 0, completed: 1, failed: 0 },
+      counts: { all: 1, active: 0, completed: 1, failed: 0, withErrors: 0 },
     });
     queryClient.setQueryData(dashboardMetaQueryRoot, {
       failedTweetCount: 0,
-      stats: { total: 1, active: 0, completed: 1, failed: 0 },
+      stats: { total: 1, active: 0, completed: 1, failed: 0, withErrors: 0 },
     });
 
     prependJobsToCaches(queryClient, [job2]);
     const result = applyDashboardEvent(queryClient, {
       type: "job.deleted",
       payload: { id: 2 },
-      meta: { stats: { total: 1, active: 0, completed: 1, failed: 0 }, failedTweetCount: 0 },
+      meta: { stats: { total: 1, active: 0, completed: 1, failed: 0, withErrors: 0 }, failedTweetCount: 0 },
     });
 
     expect(result).toBe("handled");
@@ -626,7 +627,7 @@ describe("deleted jobs never resurrect on page 1", () => {
         applyDashboardEvent(queryClient, {
           type: "job.deleted",
           jobId: id,
-          meta: { stats: { total: 0, active: 0, completed: 0, failed: 0 }, failedTweetCount: 0 },
+          meta: { stats: { total: 0, active: 0, completed: 0, failed: 0, withErrors: 0 }, failedTweetCount: 0 },
         });
       }
 

@@ -369,7 +369,8 @@ func (s *Store) reader() *sqlx.DB {
 // v24: jobs.history_cleared 将任务历史与下载及归档引用的生命周期分开。
 // v25: X 账号每日请求预算及 HTTP 429 计数。
 // v26: library_hidden_files（从媒体库移除并保留在磁盘上的媒体路径）。
-const schemaVersion = 26
+// v27: dashboard_counters.with_errors（部分失败任务计数与真正失败分开）。
+const schemaVersion = 27
 
 // ErrSchemaTooNew 表示库由更新版本写入，当前二进制不认识。
 var ErrSchemaTooNew = errors.New("数据库结构版本高于当前程序")
@@ -2507,19 +2508,21 @@ func (s *Store) ListJobsPageFiltered(ctx context.Context, limit int, page int, f
 			return JobListPage{}, err
 		}
 		result.Counts = JobListCounts{
-			All:       stats.Total,
-			Active:    stats.Active,
-			Completed: stats.Completed,
-			Failed:    stats.Failed,
+			All:        stats.Total,
+			Active:     stats.Active,
+			Completed:  stats.Completed,
+			Failed:     stats.Failed,
+			WithErrors: stats.WithErrors,
 		}
 	} else {
 		countWhere, countArgs := jobListWhere(filter, true)
 		countSQL := fmt.Sprintf(`SELECT COUNT(*),
 	COALESCE(SUM(CASE WHEN status IN (%s) THEN 1 ELSE 0 END), 0),
 	COALESCE(SUM(CASE WHEN status = '%s' THEN 1 ELSE 0 END), 0),
-	COALESCE(SUM(CASE WHEN status IN (%s) THEN 1 ELSE 0 END), 0)
-	FROM %s WHERE %s`, activeJobStatusesSQL, JobCompleted, failedJobStatusesSQL, from, countWhere)
-		if err := s.reader().QueryRowContext(ctx, countSQL, append(fromArgs, countArgs...)...).Scan(&result.Counts.All, &result.Counts.Active, &result.Counts.Completed, &result.Counts.Failed); err != nil {
+	COALESCE(SUM(CASE WHEN status = '%s' THEN 1 ELSE 0 END), 0),
+	COALESCE(SUM(CASE WHEN status = '%s' THEN 1 ELSE 0 END), 0)
+	FROM %s WHERE %s`, activeJobStatusesSQL, JobCompleted, JobFailed, JobCompletedWithErrors, from, countWhere)
+		if err := s.reader().QueryRowContext(ctx, countSQL, append(fromArgs, countArgs...)...).Scan(&result.Counts.All, &result.Counts.Active, &result.Counts.Completed, &result.Counts.Failed, &result.Counts.WithErrors); err != nil {
 			return JobListPage{}, err
 		}
 	}
@@ -2530,6 +2533,8 @@ func (s *Store) ListJobsPageFiltered(ctx context.Context, limit int, page int, f
 		result.Total = result.Counts.Completed
 	case "failed":
 		result.Total = result.Counts.Failed
+	case "with_errors":
+		result.Total = result.Counts.WithErrors
 	default:
 		result.Total = result.Counts.All
 	}
@@ -2564,7 +2569,11 @@ func jobListWhere(filter JobListFilter, ignoreStatus bool) (string, []any) {
 			where = append(where, "status = ?")
 			args = append(args, string(JobCompleted))
 		case "failed":
-			where = append(where, "status IN ("+failedJobStatusesSQL+")")
+			where = append(where, "status = ?")
+			args = append(args, string(JobFailed))
+		case "with_errors":
+			where = append(where, "status = ?")
+			args = append(args, string(JobCompletedWithErrors))
 		}
 	}
 	if filter.Kind != "" {

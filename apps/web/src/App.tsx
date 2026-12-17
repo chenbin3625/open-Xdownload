@@ -298,6 +298,7 @@ function Workbench() {
     active: 0,
     completed: 0,
     failed: 0,
+    withErrors: 0,
   };
   const failedTweetCount = meta.data?.failedTweetCount ?? 0;
 

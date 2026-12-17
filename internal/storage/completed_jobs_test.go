@@ -109,7 +109,7 @@ func TestCleanupCompletedJobsPreservesArchivesAndScheduleState(t *testing.T) {
 	}
 	defer reopened.Close()
 	stats, _, err := reopened.DashboardMeta(ctx)
-	if err != nil || stats != (JobStats{Total: 1, Failed: 1}) {
+	if err != nil || stats != (JobStats{Total: 1, WithErrors: 1}) {
 		t.Fatalf("reopened task counts = %+v, err=%v", stats, err)
 	}
 	if data, err := os.ReadFile(filename); err != nil || string(data) != "image" {

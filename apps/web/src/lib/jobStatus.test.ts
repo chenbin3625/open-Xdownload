@@ -9,7 +9,7 @@ import {
 } from "./jobStatus";
 import type { Dashboard, Job } from "./api";
 
-const baseStats: Dashboard["stats"] = { total: 10, active: 3, completed: 4, failed: 2 };
+const baseStats: Dashboard["stats"] = { total: 10, active: 3, completed: 4, failed: 2, withErrors: 0 };
 
 function job(status: Job["status"]): Job {
   return {
@@ -33,7 +33,7 @@ describe("jobStatus buckets", () => {
     expect(jobStatusBucket("downloading")).toBe("active");
     expect(jobStatusBucket("completed")).toBe("completed");
     expect(jobStatusBucket("failed")).toBe("failed");
-    expect(jobStatusBucket("completed_with_errors")).toBe("failed");
+    expect(jobStatusBucket("completed_with_errors")).toBe("with_errors");
     expect(jobStatusBucket("canceled")).toBe("idle");
   });
 
@@ -49,12 +49,17 @@ describe("jobStatus buckets", () => {
 describe("dashboardStatsWithJobStatusChange", () => {
   it("moves a job between buckets", () => {
     const next = dashboardStatsWithJobStatusChange(baseStats, "downloading", "completed");
-    expect(next).toEqual({ total: 10, active: 2, completed: 5, failed: 2 });
+    expect(next).toEqual({ total: 10, active: 2, completed: 5, failed: 2, withErrors: 0 });
   });
 
   it("moves a job into failed", () => {
     const next = dashboardStatsWithJobStatusChange(baseStats, "resolving", "failed");
-    expect(next).toEqual({ total: 10, active: 2, completed: 4, failed: 3 });
+    expect(next).toEqual({ total: 10, active: 2, completed: 4, failed: 3, withErrors: 0 });
+  });
+
+  it("tracks completed_with_errors separately from failed", () => {
+    const next = dashboardStatsWithJobStatusChange(baseStats, "downloading", "completed_with_errors");
+    expect(next).toEqual({ total: 10, active: 2, completed: 4, failed: 2, withErrors: 1 });
   });
 
   it("returns the same stats object when bucket is unchanged", () => {
@@ -63,7 +68,7 @@ describe("dashboardStatsWithJobStatusChange", () => {
   });
 
   it("never goes below zero", () => {
-    const empty: Dashboard["stats"] = { total: 1, active: 0, completed: 0, failed: 0 };
+    const empty: Dashboard["stats"] = { total: 1, active: 0, completed: 0, failed: 0, withErrors: 0 };
     const next = dashboardStatsWithJobStatusChange(empty, "pending", "completed");
     expect(next.active).toBe(0);
   });

@@ -66,10 +66,16 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, job.ID, job.Kind, job.Status, job.Title,
 	if err != nil || !slices.Equal(jobSearchResultIDs(page), []int64{22345}) || page.Total != 3 {
 		t.Fatalf("second page: %+v, err=%v", page, err)
 	}
+	filter.Status = "with_errors"
+	page, err = store.ListJobsPageFiltered(t.Context(), 1, 1, filter)
+	if want := (JobListCounts{All: 3, Active: 1, Completed: 1, WithErrors: 1}); err != nil ||
+		!slices.Equal(jobSearchResultIDs(page), []int64{22345}) || page.Total != 1 || page.Counts != want {
+		t.Fatalf("with_errors filtered page: %+v, err=%v", page, err)
+	}
 	filter.Status = "failed"
 	page, err = store.ListJobsPageFiltered(t.Context(), 1, 1, filter)
-	if want := (JobListCounts{All: 3, Active: 1, Completed: 1, Failed: 1}); err != nil ||
-		!slices.Equal(jobSearchResultIDs(page), []int64{22345}) || page.Total != 1 || page.Counts != want {
+	if want := (JobListCounts{All: 3, Active: 1, Completed: 1, WithErrors: 1}); err != nil ||
+		len(jobSearchResultIDs(page)) != 0 || page.Total != 0 || page.Counts != want {
 		t.Fatalf("failed filtered page: %+v, err=%v", page, err)
 	}
 }

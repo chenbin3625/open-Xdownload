@@ -13,7 +13,7 @@ import { hydrateAppQueries, parseAppBootstrap } from "./bootstrap";
 
 const jobs: JobsPage = { items: [], page: 1, pageSize: 20 };
 const meta: DashboardMeta = {
-  stats: { total: 0, active: 0, completed: 0, failed: 0 },
+  stats: { total: 0, active: 0, completed: 0, failed: 0, withErrors: 0 },
   failedTweetCount: 0,
 };
 const config: AppConfig = {
