@@ -83,4 +83,3 @@ export function ArchivedMediaTable({ author = "", search: initialSearch = "", tw
     </section>
   );
 }
-
