@@ -189,6 +189,7 @@ func (s *Server) Routes() http.Handler {
 	r.Post("/api/parse/tweet-link", s.parseTweetLink)
 	r.Post("/api/jobs", s.createJob)
 	r.Post("/api/jobs/batch", s.createJobsBatch)
+	r.Post("/api/jobs/completed/cleanup", s.cleanupCompletedJobs)
 	read("/api/following/preview", s.previewFollowing)
 	read("/api/archive-schedules", s.listArchiveSchedules)
 	r.Post("/api/archive-schedules", s.createArchiveSchedule)
@@ -1169,7 +1170,7 @@ func (s *Server) getJob(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err)
 		return
 	}
-	job, err := s.store.GetJob(r.Context(), id)
+	job, err := s.store.GetVisibleJob(r.Context(), id)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			writeError(w, http.StatusNotFound, storage.ErrNotFound("任务不存在", err))
@@ -1215,6 +1216,18 @@ func (s *Server) cancelJob(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, job)
+}
+
+func (s *Server) cleanupCompletedJobs(w http.ResponseWriter, r *http.Request) {
+	result, err := s.store.CleanupCompletedJobs(r.Context())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	if result.DeletedJobs > 0 || result.DeletedRuns > 0 {
+		s.publish(jobs.Event{Type: "jobs.completed_cleared"})
+	}
+	writeJSON(w, http.StatusOK, result)
 }
 
 // deleteJob 删除一条已结束的任务及其关联记录。活动中的任务返回 409，

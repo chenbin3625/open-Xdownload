@@ -365,7 +365,8 @@ func (s *Store) reader() *sqlx.DB {
 // v22: 定时归档计划执行记录（archive_schedule_runs / archive_schedule_run_jobs）
 // 与独立保留的累计统计（archive_schedule_stats）。
 // v23: 非活动任务的关键词检索索引（jobs_fts）。
-const schemaVersion = 23
+// v24: jobs.history_cleared 将任务历史与下载及归档引用的生命周期分开。
+const schemaVersion = 24
 
 // ErrSchemaTooNew 表示库由更新版本写入，当前二进制不认识。
 var ErrSchemaTooNew = errors.New("数据库结构版本高于当前程序")
@@ -1015,6 +1016,7 @@ UPDATE media_dedup_groups SET status='pending',keep_path='' WHERE status='planne
 		{"jobs", "filter_json", `ALTER TABLE jobs ADD COLUMN filter_json TEXT NOT NULL DEFAULT ''`},
 		{"jobs", "sqlite_busy_seconds", `ALTER TABLE jobs ADD COLUMN sqlite_busy_seconds INTEGER NOT NULL DEFAULT 0`},
 		{"jobs", "target_status", `ALTER TABLE jobs ADD COLUMN target_status TEXT NOT NULL DEFAULT ''`},
+		{"jobs", "history_cleared", `ALTER TABLE jobs ADD COLUMN history_cleared BOOLEAN NOT NULL DEFAULT 0`},
 		{"archive_schedules", "cron_expr", `ALTER TABLE archive_schedules ADD COLUMN cron_expr TEXT NOT NULL DEFAULT ''`},
 		{"archive_schedules", "timezone", `ALTER TABLE archive_schedules ADD COLUMN timezone TEXT NOT NULL DEFAULT ''`},
 		{"downloads", "starred", `ALTER TABLE downloads ADD COLUMN starred BOOLEAN NOT NULL DEFAULT 0`},
@@ -2377,6 +2379,14 @@ func (s *Store) GetJob(ctx context.Context, id int64) (Job, error) {
 	return hydrateJob(job), err
 }
 
+// GetVisibleJob returns a task that still appears in task history. Internal
+// callers can use GetJob to resolve the source of an archived or retryable item.
+func (s *Store) GetVisibleJob(ctx context.Context, id int64) (Job, error) {
+	job := Job{}
+	err := s.reader().GetContext(ctx, &job, `SELECT * FROM jobs WHERE id = ? AND history_cleared = 0`, id)
+	return hydrateJob(job), err
+}
+
 // UserArchiveInputs 返回已排队、执行中或已完成的单用户归档输入。
 // 关注归档用它标识潜在重叠，默认只提示，不改变既有归档行为。
 func (s *Store) UserArchiveInputs(ctx context.Context) ([]string, error) {
@@ -2393,7 +2403,7 @@ func (s *Store) ListJobs(ctx context.Context, limit int) ([]Job, error) {
 		limit = 100
 	}
 	jobs := []Job{}
-	err := s.reader().SelectContext(ctx, &jobs, `SELECT * FROM jobs ORDER BY created_at DESC, id DESC LIMIT ?`, limit)
+	err := s.reader().SelectContext(ctx, &jobs, `SELECT * FROM jobs WHERE history_cleared = 0 ORDER BY created_at DESC, id DESC LIMIT ?`, limit)
 	return hydrateJobs(jobs), err
 }
 
@@ -2407,6 +2417,7 @@ func (s *Store) ListJobsPage(ctx context.Context, limit int, offset int) ([]Job,
 	jobs := []Job{}
 	err := s.reader().SelectContext(ctx, &jobs, `
 SELECT * FROM jobs
+WHERE history_cleared = 0
 ORDER BY created_at DESC, id DESC
 LIMIT ? OFFSET ?`, limit, offset)
 	return hydrateJobs(jobs), err
@@ -2418,7 +2429,7 @@ func indexJobSearch(exec migrationExecutor) error {
 	insert := `INSERT INTO jobs_fts(rowid, search_text)
 SELECT id, hex(lower(title)) || ' ' || hex(lower(input)) || ' ' ||
        hex(lower(message)) || ' ' || hex(lower(error)) || ' ' || hex(CAST(id AS TEXT))
-FROM jobs WHERE status NOT IN (` + activeJobStatusesSQL + `)`
+FROM jobs WHERE history_cleared = 0 AND status NOT IN (` + activeJobStatusesSQL + `)`
 	// 活动任务的消息随进度频繁改变，搜索时通过状态索引读取这些行。
 	_, err := exec.Exec(`
 CREATE VIRTUAL TABLE jobs_fts USING fts5(search_text, content='', contentless_delete=1, tokenize='trigram case_sensitive 1');
@@ -2537,7 +2548,7 @@ LIMIT ? OFFSET ?`, append(append(fromArgs, baseArgs...), limit, offset)...); err
 }
 
 func jobListWhere(filter JobListFilter, ignoreStatus bool) (string, []any) {
-	where := []string{"1=1"}
+	where := []string{"history_cleared = 0"}
 	args := []any{}
 	if !ignoreStatus {
 		switch filter.Status {
@@ -2675,7 +2686,7 @@ func (s *Store) UpdateJobAndGet(ctx context.Context, job Job) (*Job, error) {
 	err := getter.GetContext(ctx, &updated, `
 UPDATE jobs SET
 	status = ?, title = ?, progress = ?, message = ?, error = ?, target_status = ?, updated_at = ?
-WHERE id = ?
+WHERE id = ? AND history_cleared = 0
   AND (status NOT IN (`+terminalStatusesSQL+`) OR status = ?)
 RETURNING *`, job.Status, job.Title, job.Progress, job.Message, job.Error, job.TargetStatus, time.Now().UTC(), job.ID, job.Status)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
@@ -2729,7 +2740,7 @@ UPDATE jobs SET status = ?, message = ?, progress = 1, error = '', available_at 
 	}
 	_ = tx.Rollback()
 	// 已是终态或任务不存在时，返回当前状态以保留原有语义。
-	return s.GetJob(ctx, id)
+	return s.GetVisibleJob(ctx, id)
 }
 
 // ErrJobRetryBusy 表示原任务或同一目标的任务仍在运行或排队中。
@@ -2737,6 +2748,70 @@ var ErrJobRetryBusy = errors.New("任务仍在运行或排队中，不能重试"
 
 // ErrJobActive 表示任务仍在排队或运行中，不能直接删除。
 var ErrJobActive = errors.New("任务仍在排队或运行中，请先取消")
+
+type CompletedJobCleanupResult struct {
+	DeletedJobs int64 `json:"deletedJobs"`
+	DeletedRuns int64 `json:"deletedRuns"`
+}
+
+// CleanupCompletedJobs 清理成功任务的历史。保留 jobs 主键以维持下载、媒体、推文及重试数据的引用。
+func (s *Store) CleanupCompletedJobs(ctx context.Context) (CompletedJobCleanupResult, error) {
+	tx, err := s.db.BeginTxx(ctx, nil)
+	if err != nil {
+		return CompletedJobCleanupResult{}, err
+	}
+	defer tx.Rollback()
+
+	const completed = `SELECT id FROM jobs WHERE status = ? AND history_cleared = 0`
+	for _, stmt := range []string{
+		`DELETE FROM jobs_fts WHERE rowid IN (` + completed + `)`,
+		`DELETE FROM job_checkpoints WHERE job_id IN (` + completed + `)`,
+		`DELETE FROM job_checkpoint_tasks WHERE job_id IN (` + completed + `)`,
+		`DELETE FROM archive_user_runs WHERE job_id IN (` + completed + `)`,
+	} {
+		if _, err := tx.ExecContext(ctx, stmt, JobCompleted); err != nil {
+			return CompletedJobCleanupResult{}, err
+		}
+	}
+	// last_job_ids 也用于计划的防重检查。只移除本次清理的任务，保留同批其他任务的原顺序。
+	if _, err := tx.ExecContext(ctx, `
+UPDATE archive_schedules
+SET last_job_ids = (
+	SELECT json_group_array(item.value ORDER BY item.key)
+	FROM json_each(archive_schedules.last_job_ids) item
+	WHERE item.value NOT IN (`+completed+`)
+)
+WHERE json_valid(last_job_ids) AND EXISTS (
+	SELECT 1 FROM json_each(archive_schedules.last_job_ids) item
+	WHERE item.value IN (`+completed+`)
+)`, JobCompleted, JobCompleted); err != nil {
+		return CompletedJobCleanupResult{}, err
+	}
+	// 按整批清理成功的执行快照，保留混合结果与运行中的批次，以便继续汇总任务状态。
+	runs, err := tx.ExecContext(ctx, `
+DELETE FROM archive_schedule_runs
+WHERE status = 'success' AND finished_at IS NOT NULL AND NOT EXISTS (
+	SELECT 1 FROM archive_schedule_run_jobs rj LEFT JOIN jobs j ON j.id = rj.job_id
+	WHERE rj.run_id = archive_schedule_runs.id
+		AND (rj.status <> ? OR (j.id IS NOT NULL AND j.status <> ?))
+)`, JobCompleted, JobCompleted)
+	if err != nil {
+		return CompletedJobCleanupResult{}, err
+	}
+	jobs, err := tx.ExecContext(ctx, `UPDATE jobs SET history_cleared = 1 WHERE status = ? AND history_cleared = 0`, JobCompleted)
+	if err != nil {
+		return CompletedJobCleanupResult{}, err
+	}
+	deletedJobs, err := jobs.RowsAffected()
+	if err != nil {
+		return CompletedJobCleanupResult{}, err
+	}
+	deletedRuns, err := runs.RowsAffected()
+	if err != nil {
+		return CompletedJobCleanupResult{}, err
+	}
+	return CompletedJobCleanupResult{DeletedJobs: deletedJobs, DeletedRuns: deletedRuns}, tx.Commit()
+}
 
 // DeleteJob 删除一条已结束的任务及其关联记录（下载索引、失败媒体、失败推文、检查点、
 // 推文任务、存储策略与媒体资产）。磁盘上的文件不会被删除。
@@ -2752,7 +2827,7 @@ func (s *Store) DeleteJob(ctx context.Context, id int64) error {
 	defer tx.Rollback() // Commit 后为 no-op
 
 	var status JobStatus
-	if err := tx.GetContext(ctx, &status, `SELECT status FROM jobs WHERE id = ?`, id); err != nil {
+	if err := tx.GetContext(ctx, &status, `SELECT status FROM jobs WHERE id = ? AND history_cleared = 0`, id); err != nil {
 		return err
 	}
 	if !isTerminalJobStatus(status) {
@@ -2824,7 +2899,7 @@ func (s *Store) RetryJob(ctx context.Context, id int64) (Job, error) {
 	defer tx.Rollback() // Commit 后为 no-op
 
 	job := Job{}
-	if err := tx.GetContext(ctx, &job, `SELECT * FROM jobs WHERE id = ?`, id); err != nil {
+	if err := tx.GetContext(ctx, &job, `SELECT * FROM jobs WHERE id = ? AND history_cleared = 0`, id); err != nil {
 		return Job{}, err
 	}
 	if IsActiveJobStatus(job.Status) {
@@ -4227,7 +4302,8 @@ SELECT * FROM (
 	FROM jobs
 	WHERE id = ?
 )
-ORDER BY sort_order, COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ', created_at), created_at) DESC, created_at DESC, id DESC`, jobID, MaxJobFilesPerKind+1, jobID, MaxJobFilesPerKind+1, jobID)
+WHERE EXISTS (SELECT 1 FROM jobs WHERE id = ? AND history_cleared = 0)
+ORDER BY sort_order, COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ', created_at), created_at) DESC, created_at DESC, id DESC`, jobID, MaxJobFilesPerKind+1, jobID, MaxJobFilesPerKind+1, jobID, jobID)
 	if err != nil {
 		return nil, nil, false, err
 	}
@@ -5046,7 +5122,7 @@ SELECT COUNT(*) FROM jobs WHERE kind = ? AND status IN (`+activeJobStatusesSQL+`
 
 	current := Job{}
 	err = tx.GetContext(ctx, &current, `
-SELECT * FROM jobs WHERE kind = ? AND input = ? ORDER BY id DESC LIMIT 1`,
+SELECT * FROM jobs WHERE kind = ? AND input = ? AND history_cleared = 0 ORDER BY id DESC LIMIT 1`,
 		JobKindFailedRetry, AutomaticFailedRetryInput)
 	if errors.Is(err, sql.ErrNoRows) {
 		if err := checkJobQueueCapacity(ctx, tx, 1); err != nil {
@@ -5108,7 +5184,7 @@ RETURNING *`, JobPending, "排队中", now, now.UnixNano(), JobSourceAutoRetry, 
 func (s *Store) PruneAutomaticRetryJobs(ctx context.Context, olderThan time.Time) (int, error) {
 	result, err := s.db.ExecContext(ctx, `
 DELETE FROM jobs
-WHERE kind = ? AND input = ? AND updated_at < ? AND status NOT IN (`+activeJobStatusesSQL+`)
+WHERE kind = ? AND input = ? AND updated_at < ? AND history_cleared = 0 AND status NOT IN (`+activeJobStatusesSQL+`)
 AND NOT EXISTS (SELECT 1 FROM downloads WHERE downloads.job_id = jobs.id)
 AND NOT EXISTS (SELECT 1 FROM media_assets WHERE media_assets.job_id = jobs.id)`,
 		JobKindFailedRetry, AutomaticFailedRetryInput, olderThan.UTC())

@@ -94,7 +94,8 @@ type Job struct {
 	FilterJSON string                `json:"-" db:"filter_json"`
 	Filter     *config.ArchiveFilter `json:"filter,omitempty" db:"-"`
 	// TargetStatus 是本次查询到的目标账户状态，空值表示尚未确认。
-	TargetStatus string `json:"targetStatus,omitempty" db:"target_status"`
+	TargetStatus   string `json:"targetStatus,omitempty" db:"target_status"`
+	HistoryCleared bool   `json:"-" db:"history_cleared"`
 	// CollectedTweets / CollectedMedia 是任务完成时采集的推文与新媒体数量，仅用于
 	// 在同一个终态事务里快照进调度执行记录；不落 jobs 表，也不对外暴露。
 	CollectedTweets     int  `json:"-" db:"-"`

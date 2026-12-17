@@ -23,6 +23,7 @@ vi.mock("../lib/api", async (importOriginal) => {
     getJobArchiveUserHistory: vi.fn(async () => ({ items: [] })),
     retryFailedTweets: vi.fn(),
     cancelJob: vi.fn(),
+    cleanupCompletedJobs: vi.fn(),
     retryJob: vi.fn(),
   };
 });
@@ -528,6 +529,33 @@ describe("TaskCenterPage", () => {
     await user.click(screen.getByRole("checkbox", { name: "选择任务 #2" }));
     await user.click(screen.getByRole("button", { name: "批量重试" }));
     await waitFor(() => expect(api.retryJob).toHaveBeenCalledWith(2));
+  });
+
+  it("从其它分页和筛选状态确认后清理全部已完成任务", async () => {
+    const user = userEvent.setup();
+    vi.mocked(api.cleanupCompletedJobs).mockResolvedValue({ deletedJobs: 23, deletedRuns: 1 });
+    renderWithClient(
+      <TaskCenterPage
+        jobs={[mockJobs[1]]}
+        failedTweetCount={0}
+        pagination={{ page: 2, pageSize: 1, total: 2, totalPages: 2 }}
+        statusFilter="failed"
+        kindFilter="user"
+        searchKeyword="failed"
+        onPageChange={vi.fn()}
+        onPageSizeChange={vi.fn()}
+        onOpenCreateModal={vi.fn()}
+        onOpenFailedDrawer={vi.fn()}
+        filterCounts={{ all: 2, active: 0, completed: 0, failed: 2 }}
+      />,
+    );
+
+    await user.click(screen.getByRole("button", { name: "清理所有已完成任务" }));
+    expect(api.cleanupCompletedJobs).not.toHaveBeenCalled();
+    await user.click(screen.getByRole("button", { name: "清理" }));
+    expect(await screen.findByText("已清理 23 个任务、1 次调度执行记录")).toBeTruthy();
+    expect(api.cleanupCompletedJobs).toHaveBeenCalledExactlyOnceWith();
+    expect(screen.getByText("用户 failed_user")).toBeTruthy();
   });
 
   it("重试任务成功后提供新任务入口", async () => {

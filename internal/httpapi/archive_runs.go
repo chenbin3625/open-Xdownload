@@ -18,7 +18,7 @@ func (s *Server) listJobArchiveRuns(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err)
 		return
 	}
-	if _, err := s.store.GetJob(r.Context(), id); err != nil {
+	if _, err := s.store.GetVisibleJob(r.Context(), id); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			writeError(w, http.StatusNotFound, storage.ErrNotFound("任务不存在", err))
 		} else {

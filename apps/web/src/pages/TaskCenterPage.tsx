@@ -31,6 +31,7 @@ import Typography from "@douyinfe/semi-ui/lib/es/typography";
 import { getJobProgressDisplay, parseAggregatedErrors } from "../lib/jobErrors";
 import {
   cancelJob,
+  cleanupCompletedJobs,
   deleteJob,
   formatBytes,
   getJobFiles,
@@ -61,7 +62,7 @@ import {
   jobStatusBucket,
   retryableStatuses,
 } from "../lib/jobStatus";
-import { invalidateWorkbenchQueries, removeJobFromCaches } from "../lib/useDashboardEvents";
+import { invalidateWorkbenchQueries, refreshClearedJobHistory, removeJobFromCaches } from "../lib/useDashboardEvents";
 import { useBreakpointUp } from "../lib/useMediaQuery";
 import { useDebouncedValue } from "../lib/useDebouncedValue";
 import { Drawer, Tooltip, Popconfirm } from "../components/semi/overlays";
@@ -577,6 +578,21 @@ export const TaskCenterPage = React.memo(function TaskCenterPage({
     },
   });
 
+  const cleanupHistory = useMutation({
+    mutationFn: () => cleanupCompletedJobs(),
+    onSuccess: async ({ deletedJobs, deletedRuns }) => {
+      const currentDetail = jobsRef.current.find(job => job.id === detailIdRef.current) ?? detailSnapshot;
+      if (deletedJobs > 0 && currentDetail?.status === "completed") closeJobDetails();
+      toast.success({
+        message: deletedJobs > 0 || deletedRuns > 0
+          ? t("已清理 {{value0}} 个任务、{{value1}} 次调度执行记录", { value0: deletedJobs, value1: deletedRuns })
+          : t("没有可清理的已完成记录"),
+      });
+      await refreshClearedJobHistory(queryClient);
+    },
+    onError: notifyError(t("清理失败")),
+  });
+
   const retryAllFailed = useMutation({
     mutationFn: retryFailedTweets,
     onSuccess: (newJob) => {
@@ -774,6 +790,26 @@ export const TaskCenterPage = React.memo(function TaskCenterPage({
       <div className="page-heading">
         <h1 className="page-title">{t("任务调度中心")}</h1>
         <div className="page-actions">
+          <Popconfirm
+            title={t("清理所有已完成任务")}
+            description={t("清理整个任务中心的已完成任务历史，保留计划配置、已下载文件及推文和媒体归档。")}
+            okText={t("清理")}
+            cancelText={t("取消")}
+            danger
+            disabled={cleanupHistory.isPending}
+            onConfirm={() => {
+              if (!cleanupHistory.isPending) cleanupHistory.mutate();
+            }}
+          >
+            <Button
+              type="tertiary"
+              icon={<Trash2 className="size-4" />}
+              loading={cleanupHistory.isPending}
+              disabled={cleanupHistory.isPending}
+            >
+              {t("清理所有已完成任务")}
+            </Button>
+          </Popconfirm>
           {failedTweetCount > 0 && (
             <Button
               type="danger"

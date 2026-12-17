@@ -127,6 +127,17 @@ function sseInsertedIdsFor(queryClient: QueryClient): Set<number> {
   return ids;
 }
 
+export async function refreshClearedJobHistory(queryClient: QueryClient) {
+  // 清理事件不携带逐条 ID。让后续分页响应重新确定哪些任务仍在列表中。
+  sseInsertedJobs.get(queryClient)?.clear();
+  await queryClient.cancelQueries({ queryKey: jobsQueryRoot });
+  return Promise.all([
+    queryClient.invalidateQueries({ queryKey: jobsQueryRoot }),
+    queryClient.invalidateQueries({ queryKey: dashboardMetaQueryRoot }),
+    queryClient.invalidateQueries({ queryKey: archiveScheduleQueryRoot }),
+  ]);
+}
+
 export function mergeNewerJobs(
   cached: JobsPage | undefined,
   fetched: JobsPage,
@@ -537,6 +548,10 @@ export function applyDashboardEvent(
     const metaApplied = applyEventMeta();
     scheduleDeleteDataRefresh(queryClient);
     return metaApplied ? "handled" : "refresh-meta";
+  }
+  if (event.type === "jobs.completed_cleared") {
+    void refreshClearedJobHistory(queryClient);
+    return "handled";
   }
   if (event.type === "job.updated" && isDashboardJobPayload(event.payload)) {
     const patched = patchDashboardJobCaches(queryClient, event.payload);

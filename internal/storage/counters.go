@@ -20,6 +20,7 @@ func dashboardCounterTriggers() string {
 	failed := failedJobStatusesSQL
 	return fmt.Sprintf(`
 CREATE TRIGGER trg_jobs_ai AFTER INSERT ON jobs
+WHEN NEW.history_cleared = 0
 BEGIN
 	UPDATE dashboard_counters SET
 		total = total + 1,
@@ -28,21 +29,24 @@ BEGIN
 		failed = failed + CASE WHEN NEW.status IN (%[3]s) THEN 1 ELSE 0 END
 	WHERE id = 1;
 END;
-CREATE TRIGGER trg_jobs_au AFTER UPDATE OF status ON jobs
+CREATE TRIGGER trg_jobs_au AFTER UPDATE OF status, history_cleared ON jobs
+WHEN OLD.status != NEW.status OR OLD.history_cleared != NEW.history_cleared
 BEGIN
 	UPDATE dashboard_counters SET
+		total = MAX(0, total + OLD.history_cleared - NEW.history_cleared),
 		active = MAX(0, active
-			- CASE WHEN OLD.status IN (%[1]s) THEN 1 ELSE 0 END
-			+ CASE WHEN NEW.status IN (%[1]s) THEN 1 ELSE 0 END),
+			- CASE WHEN OLD.history_cleared = 0 AND OLD.status IN (%[1]s) THEN 1 ELSE 0 END
+			+ CASE WHEN NEW.history_cleared = 0 AND NEW.status IN (%[1]s) THEN 1 ELSE 0 END),
 		completed = MAX(0, completed
-			- CASE WHEN OLD.status IN (%[2]s) THEN 1 ELSE 0 END
-			+ CASE WHEN NEW.status IN (%[2]s) THEN 1 ELSE 0 END),
+			- CASE WHEN OLD.history_cleared = 0 AND OLD.status IN (%[2]s) THEN 1 ELSE 0 END
+			+ CASE WHEN NEW.history_cleared = 0 AND NEW.status IN (%[2]s) THEN 1 ELSE 0 END),
 		failed = MAX(0, failed
-			- CASE WHEN OLD.status IN (%[3]s) THEN 1 ELSE 0 END
-			+ CASE WHEN NEW.status IN (%[3]s) THEN 1 ELSE 0 END)
-	WHERE id = 1 AND OLD.status != NEW.status;
+			- CASE WHEN OLD.history_cleared = 0 AND OLD.status IN (%[3]s) THEN 1 ELSE 0 END
+			+ CASE WHEN NEW.history_cleared = 0 AND NEW.status IN (%[3]s) THEN 1 ELSE 0 END)
+	WHERE id = 1;
 END;
 CREATE TRIGGER trg_jobs_ad AFTER DELETE ON jobs
+WHEN OLD.history_cleared = 0
 BEGIN
 	UPDATE dashboard_counters SET
 		total = MAX(0, total - 1),
@@ -112,10 +116,10 @@ DROP TRIGGER IF EXISTS trg_failed_tweets_ad;
 func (s *Store) RecountDashboardCounters(ctx context.Context) error {
 	_, err := s.db.ExecContext(ctx, fmt.Sprintf(`
 UPDATE dashboard_counters SET
-	total = (SELECT COUNT(*) FROM jobs),
-	active = (SELECT COUNT(*) FROM jobs WHERE status IN (%s)),
-	completed = (SELECT COUNT(*) FROM jobs WHERE status IN (%s)),
-	failed = (SELECT COUNT(*) FROM jobs WHERE status IN (%s)),
+	total = (SELECT COUNT(*) FROM jobs WHERE history_cleared = 0),
+	active = (SELECT COUNT(*) FROM jobs WHERE history_cleared = 0 AND status IN (%s)),
+	completed = (SELECT COUNT(*) FROM jobs WHERE history_cleared = 0 AND status IN (%s)),
+	failed = (SELECT COUNT(*) FROM jobs WHERE history_cleared = 0 AND status IN (%s)),
 	failed_tweet_count = (SELECT COUNT(*) FROM failed_tweets)
 WHERE id = 1`, activeJobStatusesSQL, completedStatusesSQL, failedJobStatusesSQL))
 	return err

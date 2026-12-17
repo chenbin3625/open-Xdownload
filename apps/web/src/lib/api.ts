@@ -1197,6 +1197,9 @@ export const retryJob = (id: number) =>
 export const deleteJob = (id: number) =>
   api<{ ok: boolean }>(`/api/jobs/${id}`, { method: "DELETE" });
 
+export const cleanupCompletedJobs = () =>
+  api<{ deletedJobs: number; deletedRuns: number }>("/api/jobs/completed/cleanup", { method: "POST" });
+
 export const cancelJob = (id: number) =>
   api<Job>(`/api/jobs/${id}/cancel`, { method: "POST" });
 
