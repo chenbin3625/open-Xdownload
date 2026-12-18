@@ -38,7 +38,7 @@ func (s *Server) exportMediaZIP(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err)
 		return
 	}
-	records := []storage.DownloadRecord{}
+	var records []storage.DownloadRecord
 	if len(req.IDs) > 0 {
 		limit := min(len(req.IDs), maxExportZIPFiles)
 		fetched, err := s.store.GetDownloadsByIDs(r.Context(), req.IDs[:limit])

@@ -29,12 +29,6 @@ func UserMediaNeedsPrimaryClient(user User) bool {
 	return user.Protected && user.Following
 }
 
-// GetUserTimeline 保留旧的两返回值形状。
-func GetUserTimeline(ctx context.Context, requester Requester, user User, options parser.ParseOptions) ([]parser.TweetData, error) {
-	tweets, _, err := GetUserTimelineWithStats(ctx, requester, user, options)
-	return tweets, err
-}
-
 func GetUserTimelineWithStats(ctx context.Context, requester Requester, user User, options parser.ParseOptions) ([]parser.TweetData, MediaFetchStats, error) {
 	if !user.Visible() {
 		return nil, MediaFetchStats{}, nil

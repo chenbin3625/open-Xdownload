@@ -1,5 +1,4 @@
 // @vitest-environment jsdom
-import React from "react";
 import { expect, it, vi } from "vitest";
 import i18n from "../../lib/i18n";
 import type { ArchivedTweet } from "../../lib/archive";

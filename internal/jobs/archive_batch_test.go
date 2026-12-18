@@ -34,7 +34,7 @@ func TestSelectArchiveBatchOrdersByLeastRecentSync(t *testing.T) {
 		"u2": now.Add(-2 * time.Hour),
 	}
 
-	got := selectArchiveBatch(users, synced, 3)
+	got := selectArchiveBatchWithPrimary(users, synced, 3, false)
 	want := []string{"u3", "u6", "u2"}
 	if len(got) != len(want) {
 		t.Fatalf("selected %d users, want %d", len(got), len(want))

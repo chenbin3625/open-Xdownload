@@ -1,7 +1,6 @@
 // @vitest-environment jsdom
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import userEvent from "@testing-library/user-event";
-import React from "react";
 import { beforeEach, expect, it, vi } from "vitest";
 import * as api from "../../lib/api";
 import { renderWithProviders, screen, waitFor } from "../../test/render";

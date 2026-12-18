@@ -38,23 +38,6 @@ func TestV15FeaturesStorageEndToEnd(t *testing.T) {
 		t.Fatalf("GetConfig mismatch: %+v err=%v", cfg, err)
 	}
 
-	// API Tokens
-	tok, plaintext, err := store.CreateAPIToken(ctx, "Userscript", "all", nil)
-	if err != nil || plaintext == "" || tok.ID <= 0 {
-		t.Fatalf("CreateAPIToken: %v %+v", err, tok)
-	}
-	ok, err := store.ValidateAPIToken(ctx, plaintext, time.Now(), true)
-	if err != nil || !ok {
-		t.Fatalf("ValidateAPIToken failed: ok=%v err=%v", ok, err)
-	}
-	if err := store.DeleteAPIToken(ctx, tok.ID); err != nil {
-		t.Fatalf("DeleteAPIToken: %v", err)
-	}
-	ok, _ = store.ValidateAPIToken(ctx, plaintext, time.Now(), false)
-	if ok {
-		t.Fatal("deleted token still valid")
-	}
-
 	// Webhooks
 	wh, err := store.CreateWebhook(ctx, Webhook{
 		Name: "Telegram", Kind: "telegram", URL: "https://api.telegram.org/bot123/sendMessage?chat_id=1",

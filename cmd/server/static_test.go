@@ -30,6 +30,15 @@ func testWebFS() http.FileSystem {
 	})
 }
 
+// webAppHandler 与 newAssetCache 是仅测试使用的默认模式包装，生产入口直接选择带模式版本。
+func webAppHandler(api http.Handler, fsys http.FileSystem, inject htmlInjector) http.Handler {
+	return webAppHandlerWithMode(api, fsys, inject, false)
+}
+
+func newAssetCache(fsys http.FileSystem) *assetCache {
+	return newAssetCacheWithMode(fsys, false)
+}
+
 func TestWebAppHandlerReturns404ForMissingStaticAssets(t *testing.T) {
 	handler := webAppHandler(http.NotFoundHandler(), testWebFS(), nil)
 
@@ -700,7 +709,6 @@ type countingFS struct {
 	base  http.FileSystem
 	opens atomic.Int64
 	gate  chan struct{}
-	once  sync.Once
 }
 
 func (f *countingFS) Open(name string) (http.File, error) {

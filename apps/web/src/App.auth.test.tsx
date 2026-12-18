@@ -2,7 +2,6 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import React from "react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import App from "./App";
 import { TooltipProvider } from "./components/semi";
@@ -57,7 +56,7 @@ it("checks password confirmation before creating the single account", async () =
 
 it("keeps login across reloads and clears it after a password change", async () => {
   let token = "";
-  const fetchMock = vi.fn(async (path: string, init?: RequestInit) => {
+  const fetchMock = vi.fn(async (path: string, _init?: RequestInit) => {
     if (path === "/api/auth/session") return json({ configured: true, authenticated: token !== "", username: "owner" });
     if (path === "/api/auth/login") { token = "permanent-token"; return json({ username: "owner", token }); }
     if (path === "/api/auth/password") { token = ""; return json({ ok: true }); }

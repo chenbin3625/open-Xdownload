@@ -18,6 +18,7 @@ import (
 	"github.com/chenbin3625/open-Xdownload/internal/httpx"
 	"github.com/chenbin3625/open-Xdownload/internal/parser"
 	"github.com/chenbin3625/open-Xdownload/internal/storage"
+	"github.com/chenbin3625/open-Xdownload/internal/xapi"
 	"github.com/chenbin3625/open-Xdownload/internal/xclient"
 )
 
@@ -41,9 +42,13 @@ func archiveSingleClientPool(t *testing.T, cfg *config.AppConfig, handler http.H
 	transport.TLSClientConfig = server.Client().Transport.(*http.Transport).TLSClientConfig.Clone()
 	transport.TLSClientConfig.ServerName = "127.0.0.1"
 	t.Cleanup(transport.CloseIdleConnections)
-	pool, err := xclient.NewPool(*cfg)
+	source, err := xclient.NewSourceFromAccounts(*cfg, testXClientAccounts(*cfg), xclient.Options{})
 	if err != nil {
 		t.Fatal(err)
+	}
+	pool, ok := source.(*xclient.Pool)
+	if !ok {
+		t.Fatalf("expected legacy account pool, got %T", source)
 	}
 	return pool
 }
@@ -128,7 +133,7 @@ func TestMediaTimelineResumesFromSavedPageAfterRateLimit(t *testing.T) {
 	}
 	manager := NewManager(store, parser.NewService(), NewEventBus())
 	user := xclient.User{ID: "u1", ScreenName: "alice", Name: "Alice"}
-	yieldCtx := xclient.WithYieldToScheduler(ctx)
+	yieldCtx := xapi.WithYieldToScheduler(ctx)
 
 	stats, err := manager.archiveUserWithBudget(yieldCtx, ctx, job, cfg, pool, user, nil, nil, nil)
 	retryAt, limited := xclient.RateLimitRetryAt(err)

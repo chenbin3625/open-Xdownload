@@ -209,7 +209,7 @@ func TestWalkUserMediaSavesPageAndResumes(t *testing.T) {
 
 func TestWalkUserMediaStopsAtIncrementalBoundary(t *testing.T) {
 	requester := &fakeRequester{pages: []string{mediaPage([]string{"300", "250", "200", "150"}, "cursor-2")}}
-	tweets, err := GetUserTimeline(context.Background(), requester, User{ID: "u1", ScreenName: "u"}, parser.ParseOptions{StopAtTweetID: "200"})
+	tweets, _, err := GetUserTimelineWithStats(context.Background(), requester, User{ID: "u1", ScreenName: "u"}, parser.ParseOptions{StopAtTweetID: "200"})
 	if err != nil {
 		t.Fatalf("GetUserTimeline: %v", err)
 	}
@@ -240,7 +240,7 @@ func TestWalkUserMediaClassifiesStaleCursor(t *testing.T) {
 func TestWalkUserMediaRejectsUnknownTimelineShape(t *testing.T) {
 	page := `{"data":{"user":{"result":{"timeline_v2":{"timeline":{"instructions":[{"type":"TimelineSomethingNew","entries":[]}]}}}}}}`
 	requester := &fakeRequester{pages: []string{page}}
-	_, err := GetUserTimeline(context.Background(), requester, User{ID: "u", ScreenName: "user"}, parser.ParseOptions{})
+	_, _, err := GetUserTimelineWithStats(context.Background(), requester, User{ID: "u", ScreenName: "user"}, parser.ParseOptions{})
 	if err == nil || !strings.Contains(err.Error(), "无法识别 timeline 结构") {
 		t.Fatalf("error = %v, want unknown timeline shape error", err)
 	}
@@ -614,7 +614,7 @@ func TestWalkUserMediaPinnedStopIDContinuesToNextPage(t *testing.T) {
 		mediaPageWithPin("200", []string{"400", "350"}, "cursor-2"),
 		mediaPage([]string{"300", "250", "200", "150"}, "cursor-3"),
 	}}
-	tweets, err := GetUserTimeline(context.Background(), requester, User{ID: "u1", ScreenName: "u"}, parser.ParseOptions{StopAtTweetID: "200"})
+	tweets, _, err := GetUserTimelineWithStats(context.Background(), requester, User{ID: "u1", ScreenName: "u"}, parser.ParseOptions{StopAtTweetID: "200"})
 	if err != nil {
 		t.Fatalf("GetUserTimeline: %v", err)
 	}
@@ -636,7 +636,7 @@ func TestWalkUserMediaPinnedStopIDDoesNotMaskPage1Stop(t *testing.T) {
 		mediaPage([]string{"300", "200"}, "cursor-3"),
 		mediaPage([]string{"150"}, ""),
 	}}
-	tweets, err := GetUserTimeline(context.Background(), requester, User{ID: "u1", ScreenName: "u"}, parser.ParseOptions{StopAtTweetID: "200"})
+	tweets, _, err := GetUserTimelineWithStats(context.Background(), requester, User{ID: "u1", ScreenName: "u"}, parser.ParseOptions{StopAtTweetID: "200"})
 	if err != nil {
 		t.Fatalf("GetUserTimeline: %v", err)
 	}

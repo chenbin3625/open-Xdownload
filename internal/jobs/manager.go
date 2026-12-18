@@ -2136,13 +2136,9 @@ func (m *Manager) refreshForbiddenMediaURL(ctx context.Context, cfg config.AppCo
 	return ""
 }
 
-// runWithMediaProxyFailover 为单次媒体下载选择代理；若选中的代理在并发请求期间刚触达上限、
+// runWithMediaProxyFailoverContext 为单次媒体下载选择代理；若选中的代理在并发请求期间刚触达上限、
 // 被停用，或下载遭遇超时等非封禁类异常，自动向代理池重新选路切换其他未失败的代理重试，
 // 直到成功或代理池无其他可用代理。
-func (m *Manager) runWithMediaProxyFailover(cfg config.AppConfig, fn func(proxyURL string) (downloader.Result, error)) (downloader.Result, error) {
-	return m.runWithMediaProxyFailoverContext(context.Background(), cfg, fn)
-}
-
 func (m *Manager) runWithMediaProxyFailoverContext(ctx context.Context, cfg config.AppConfig, fn func(proxyURL string) (downloader.Result, error)) (downloader.Result, error) {
 	const maxProxyAttempts = 8
 	var tried map[string]struct{}
@@ -2190,23 +2186,6 @@ func (m *Manager) resolveAPIProxy(cfg config.AppConfig) (config.AppConfig, error
 	}
 	cfg.ProxyURL = proxyURL
 	return cfg, nil
-}
-
-// NewXSource 用当前工厂构建一个不进入缓存的新 source，供 /api/auth/check 等
-// 非破坏性探测使用（探测会 disable 账号，不能打在生产池上）。
-func (m *Manager) NewXSource(ctx context.Context, cfg config.AppConfig) (xapi.Source, error) {
-	resolved, err := m.resolveAPIProxy(cfg)
-	if err != nil {
-		return nil, err
-	}
-	cfg = resolved
-	m.xSourceMu.Lock()
-	factory := m.xSourceFactory
-	m.xSourceMu.Unlock()
-	if factory == nil {
-		return nil, errors.New("X 数据源还没有初始化")
-	}
-	return factory(ctx, cfg)
 }
 
 // XSource shares credential cooldowns and successful checks with running jobs.
@@ -3060,12 +3039,8 @@ func singleArchiveCount(mode storage.ArchiveMode, stats archiveStats) string {
 	}
 }
 
-// archiveUserTasks 过滤/去重待归档用户，返回任务列表、被跳过的用户数以及跳过的原因
+// archiveUserTasksWithPrimary 过滤/去重待归档用户，返回任务列表、被跳过的用户数以及跳过的原因
 // 条目（blocked/muted 以前被静默丢弃，现在计入 SkippedUsers + Issues，便于排障）。
-func (m *Manager) archiveUserTasks(ctx context.Context, cfg config.AppConfig, users []xapi.User) ([]archiveUserTask, int, []string, error) {
-	return m.archiveUserTasksWithPrimary(ctx, cfg, users, false)
-}
-
 func (m *Manager) archiveUserTasksWithPrimary(ctx context.Context, cfg config.AppConfig, users []xapi.User, hasPrimary bool) ([]archiveUserTask, int, []string, error) {
 	seen := map[string]struct{}{}
 	tasks := make([]archiveUserTask, 0, len(users))
@@ -3123,11 +3098,7 @@ func (m *Manager) archiveUserTasksWithPrimary(ctx context.Context, cfg config.Ap
 	return tasks, skipped, issues, nil
 }
 
-func (m *Manager) archiveUser(ctx context.Context, saveCtx context.Context, job storage.Job, cfg config.AppConfig, pool xapi.Source, user xapi.User, listEntity *storage.ListEntity, progress *archiveProgress) (archiveStats, error) {
-	return m.archiveUserWithBudget(ctx, saveCtx, job, cfg, pool, user, listEntity, progress, nil)
-}
-
-// archiveUserWithBudget 是 archiveUser 的带时间预算版本。shouldYield 非空时，媒体
+// archiveUserWithBudget 归档单个用户。shouldYield 非空时，媒体
 // 时间线每处理完一页就检查一次；到预算后在页边界保存游标并返回 errYieldExecution，
 // 让大账号不必一次占满唯一执行槽。
 func (m *Manager) archiveUserWithBudget(ctx context.Context, saveCtx context.Context, job storage.Job, cfg config.AppConfig, pool xapi.Source, user xapi.User, listEntity *storage.ListEntity, progress *archiveProgress, shouldYield func() bool) (archiveStats, error) {
@@ -3460,19 +3431,15 @@ func (m *Manager) archiveMediaTimeline(ctx context.Context, saveCtx context.Cont
 	return stats, errors.New("媒体时间线游标连续失效")
 }
 
-// archiveTweets 下载一批时间线推文的媒体，并推进该用户的增量游标。
+// archiveTweetsWithSeen 下载一批时间线推文的媒体，并推进该用户的增量游标。
+// 相比只处理已解析推文的批次，它额外接收"本轮 timeline 见到的最新推文 ID"
+// （含被 xclient 跳过的解析失败推文）。游标取它与成功解析推文 ID 的较大者，保证毒丸不会
+// 让增量归档退化为全量重扫。
 //
 // 游标只要求"本轮的失败都已交给失败队列"：可重试的失败由 retryFailedTweets 补齐，
 // 永久失效的媒体再怎么重扫也拿不回来。若要求零失败，一条长期失败的推文会让游标永远
 // 停在旧位置，开了增量归档也等于每次全量扫描。只有失败未能入队时才不推进游标，
 // 让下次归档重新扫到它。
-func (m *Manager) archiveTweets(ctx context.Context, saveCtx context.Context, job storage.Job, cfg config.AppConfig, user xapi.User, entity storage.UserEntity, dir string, tweets []parser.TweetData, updateDownloading func(message string)) (archiveStats, error) {
-	return m.archiveTweetsWithSeen(ctx, saveCtx, job, cfg, user, entity, dir, tweets, updateDownloading, "")
-}
-
-// archiveTweetsWithSeen 与 archiveTweets 相同，但额外接收"本轮 timeline 见到的最新推文 ID"
-// （含被 xclient 跳过的解析失败推文）。游标取它与成功解析推文 ID 的较大者，保证毒丸不会
-// 让增量归档退化为全量重扫。
 func (m *Manager) archiveTweetsWithSeen(ctx context.Context, saveCtx context.Context, job storage.Job, cfg config.AppConfig, user xapi.User, entity storage.UserEntity, dir string, tweets []parser.TweetData, updateDownloading func(message string), seenLastID string) (archiveStats, error) {
 	stats, err := m.archiveTweetsBatch(ctx, saveCtx, job, cfg, user, entity, dir, tweets, updateDownloading)
 	if err != nil {
@@ -3981,14 +3948,6 @@ func isDiskFatalError(err error) bool {
 	return errors.Is(err, os.ErrPermission)
 }
 
-func (m *Manager) ensureUserEntity(ctx context.Context, cfg config.AppConfig, user xapi.User) (storage.UserEntity, string, error) {
-	target, err := filestore.New(cfg)
-	if err != nil {
-		return storage.UserEntity{}, "", err
-	}
-	return m.ensureUserEntityWithStore(ctx, target, user)
-}
-
 // userEntityPlan 是一个需要登记的用户实体目录：parent 为父目录绝对路径，name 为目录名，
 // kind 是该目录对应的媒体类型，primary 标记承载增量游标与统计的那一行，managed 表示
 // 目录由媒体存储规则决定（而非归档功能自建的 users 目录）。
@@ -4109,17 +4068,9 @@ func retryEntityDir(target filestore.Store, entity storage.UserEntity, tweet par
 
 var errUserDirectoryConflict = errors.New("归档目录冲突")
 
-// ensureUserEntityWithStore 复用调用方已创建的 Store：列表归档会为每个成员依次
-// 调用，Store 的构造（filepath.Abs + 代理校验）不必重复执行。
+// ensureUserEntityWithDocument 复用调用方已创建的 Store 与存储文档：列表归档会为每个成员
+// 依次调用，Store 的构造（filepath.Abs + 代理校验）不必重复执行。
 // 返回主实体（承载增量游标）与主目录。
-func (m *Manager) ensureUserEntityWithStore(ctx context.Context, target filestore.Store, user xapi.User) (storage.UserEntity, string, error) {
-	document, err := m.store.GetStorageDocument(ctx)
-	if err != nil {
-		return storage.UserEntity{}, "", err
-	}
-	return m.ensureUserEntityWithDocument(ctx, target, document, user)
-}
-
 func (m *Manager) ensureUserEntityWithDocument(ctx context.Context, target filestore.Store, document config.StorageDocument, user xapi.User) (storage.UserEntity, string, error) {
 	plans, err := m.userEntityPlansWithDocument(ctx, target, document, user)
 	if err != nil {
@@ -4260,14 +4211,6 @@ func (m *Manager) ensureListEntity(ctx context.Context, cfg config.AppConfig, gr
 		return storage.ListEntity{}, err
 	}
 	return entity, target.MkdirAll(ctx, target.Join(entity.ParentDir, entity.Name))
-}
-
-func (m *Manager) ensureUserLink(ctx context.Context, cfg config.AppConfig, listEntity storage.ListEntity, user xapi.User, targetDir string) error {
-	target, err := filestore.New(cfg)
-	if err != nil {
-		return err
-	}
-	return m.ensureUserLinkWithStore(ctx, target, listEntity, user, targetDir)
 }
 
 // ensureUserKindLinks 在列表目录中为同一用户的其它本地媒体目录（如视频）创建带类型后缀

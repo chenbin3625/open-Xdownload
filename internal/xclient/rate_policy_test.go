@@ -9,6 +9,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/chenbin3625/open-Xdownload/internal/xapi"
 )
 
 func TestRetryAfterPreservesServerCooldown(t *testing.T) {
@@ -29,7 +31,7 @@ func TestQuotaPacingSpreadsRemainingRequestsAcrossWindow(t *testing.T) {
 	})
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel()
-	err := limiter.before(WithYieldToScheduler(ctx), "/media")
+	err := limiter.before(xapi.WithYieldToScheduler(ctx), "/media")
 	retryAt, ok := RateLimitRetryAt(err)
 	if !ok || time.Until(retryAt) < 12*time.Second || time.Until(retryAt) > 13*time.Second {
 		t.Fatalf("quota pacing error=%v retryAt=%s, want about 12.5s", err, retryAt)
@@ -52,7 +54,7 @@ func TestPoolSelectAbsorbsShortQuotaPacing(t *testing.T) {
 		nextRequest: now.Add(25 * time.Millisecond),
 	}
 	pool := &Pool{clients: []*Client{{limiter: limiter}}}
-	ctx, cancel := context.WithTimeout(WithYieldToScheduler(context.Background()), time.Second)
+	ctx, cancel := context.WithTimeout(xapi.WithYieldToScheduler(context.Background()), time.Second)
 	defer cancel()
 	client, err := pool.Select(ctx, "/media")
 	if err != nil || client == nil {
@@ -73,14 +75,14 @@ func TestPoolSelectLongQuotaPacingIsNotPoolExhaustion(t *testing.T) {
 		nextRequest: now.Add(30 * time.Second),
 	}
 	pool := &Pool{clients: []*Client{{limiter: limiter}}}
-	_, err := pool.Select(WithYieldToScheduler(context.Background()), "/media")
+	_, err := pool.Select(xapi.WithYieldToScheduler(context.Background()), "/media")
 	if err == nil {
 		t.Fatal("expected pacing yield error")
 	}
-	if IsAllClientsRateLimited(err) {
+	if xapi.IsAllClientsRateLimited(err) {
 		t.Fatalf("pacing error classified as pool exhaustion: %v", err)
 	}
-	if !IsPacingRateLimit(err) {
+	if !xapi.IsPacingRateLimit(err) {
 		t.Fatalf("error = %v, want Pacing marker", err)
 	}
 	var limited *RateLimitedError
@@ -108,8 +110,8 @@ func TestPoolGraphQLPreservesPacingAfterAnotherAccountRateLimit(t *testing.T) {
 		reset: time.Now().Add(15 * time.Minute), nextRequest: time.Now().Add(30 * time.Second),
 	}
 	pool := &Pool{clients: []*Client{newHeaderTestClient(primary), second}}
-	_, err := pool.GraphQL(WithYieldToScheduler(context.Background()), userByScreenNamePath, nil)
-	if !IsPacingRateLimit(err) {
+	_, err := pool.GraphQL(xapi.WithYieldToScheduler(context.Background()), userByScreenNamePath, nil)
+	if !xapi.IsPacingRateLimit(err) {
 		t.Fatalf("error = %v, want the backup account's pacing yield", err)
 	}
 	retryAt, ok := RateLimitRetryAt(err)
@@ -138,7 +140,7 @@ func TestPoolCooldownUsesRequestedEndpoint(t *testing.T) {
 	limiter.limits["/slow"] = rateLimitState{remaining: 0, limit: 100, reset: now.Add(time.Hour), ready: true}
 	limiter.limits["/other"] = rateLimitState{remaining: 0, limit: 100, reset: now.Add(time.Minute), ready: true}
 	pool := &Pool{clients: []*Client{{limiter: limiter}}}
-	_, err := pool.Select(WithYieldToScheduler(context.Background()), "/slow")
+	_, err := pool.Select(xapi.WithYieldToScheduler(context.Background()), "/slow")
 	retryAt, ok := RateLimitRetryAt(err)
 	if !ok || retryAt.Before(now.Add(time.Hour)) {
 		t.Fatalf("error=%v retryAt=%s, want requested endpoint's cooldown", err, retryAt)
@@ -155,7 +157,7 @@ func TestWAFChallengeCoolsAllAccountEndpoints(t *testing.T) {
 	}))
 	defer server.Close()
 	client := newHeaderTestClient(server)
-	ctx := WithYieldToScheduler(context.Background())
+	ctx := xapi.WithYieldToScheduler(context.Background())
 	_, _ = client.graphQL(ctx, "/media", nil)
 	_, _ = client.graphQL(ctx, "/lookup", nil)
 	if requests.Load() != 1 {
@@ -188,11 +190,11 @@ func TestNewClientsShareAccountPacingAcrossEndpoints(t *testing.T) {
 		_, _ = w.Write([]byte(`{"data":{},"screen_name":"owner"}`))
 	}))
 	defer server.Close()
-	first, err := NewClient(Credentials{AuthToken: t.Name(), CSRFToken: "csrf-a"}, "")
+	first, err := newAccountClient(Account{AuthToken: t.Name(), CSRFToken: "csrf-a"}, "", Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	second, err := NewClient(Credentials{AuthToken: t.Name(), CSRFToken: "csrf-b"}, "")
+	second, err := newAccountClient(Account{AuthToken: t.Name(), CSRFToken: "csrf-b"}, "", Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -224,7 +226,7 @@ func TestNewClientsShareProcessRequestPacing(t *testing.T) {
 	}))
 	defer server.Close()
 	for i := range 2 {
-		client, err := NewClient(Credentials{AuthToken: fmt.Sprintf("%s-%d", t.Name(), i), CSRFToken: "csrf"}, "")
+		client, err := newAccountClient(Account{AuthToken: fmt.Sprintf("%s-%d", t.Name(), i), CSRFToken: "csrf"}, "", Options{})
 		if err != nil {
 			t.Fatal(err)
 		}

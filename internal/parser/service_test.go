@@ -14,6 +14,14 @@ import (
 	"github.com/tidwall/gjson"
 )
 
+func TweetFromGraphQLResult(rawURL string, fallbackUsername string, fallbackID string, result gjson.Result) (TweetData, error) {
+	return TweetFromGraphQLResultWithOptions(rawURL, fallbackUsername, fallbackID, result, ParseOptions{})
+}
+
+func parseSyndicationMedia(result gjson.Result, options ParseOptions) []Media {
+	return parseSyndicationMediaWithArticle(result, nil, false, options)
+}
+
 func TestExtractTweetURL(t *testing.T) {
 	username, id, err := ExtractTweetURL("https://x.com/openai/status/1234567890?s=20")
 	if err != nil {
@@ -85,7 +93,7 @@ func TestParseTweetLinkUsesSyndicationMedia(t *testing.T) {
 	service.client = server.Client()
 	service.syndicationURL = server.URL
 
-	tweet, err := service.ParseTweetLink(context.Background(), "https://x.com/elonmusk/status/1349129669258448897")
+	tweet, err := service.ParseTweetLinkWithClient(context.Background(), "https://x.com/elonmusk/status/1349129669258448897", nil, ParseOptions{})
 	if err != nil {
 		t.Fatalf("ParseTweetLink returned error: %v", err)
 	}
@@ -569,7 +577,7 @@ func TestSyndicationTombstoneIsReportedAsUnavailable(t *testing.T) {
 	service := NewService()
 	service.syndicationURL = server.URL
 	// 已删除推文不能被当成"一条没有媒体的推文"：用户需要看到推文不可用。
-	_, err := service.ParseTweetLink(context.Background(), "https://x.com/openai/status/1349129669258448897")
+	_, err := service.ParseTweetLinkWithClient(context.Background(), "https://x.com/openai/status/1349129669258448897", nil, ParseOptions{})
 	if err == nil || !strings.Contains(err.Error(), "不可用") {
 		t.Fatalf("err = %v, want an unavailable-tweet error", err)
 	}

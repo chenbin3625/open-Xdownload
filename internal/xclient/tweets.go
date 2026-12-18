@@ -9,8 +9,6 @@ import (
 	"github.com/chenbin3625/open-Xdownload/internal/xapi"
 )
 
-func tweetResultPath(queryID string) string { return xapi.GraphQLPath(queryID, "TweetResultByRestId") }
-
 // fetchGuestTweet 是 legacy 的 guest/public 回退：新建一个不带 Cookie 的一次性客户端，
 // 以未登录身份（loggedIn=false）直接请求，不经过 Pool。只有没有可用账号、
 // NewSourceFromAccounts 退化为 guestSource 时才会走到这里；正常账号池路径使用
@@ -35,9 +33,4 @@ func (p *Pool) WalkUserTweets(ctx context.Context, user User, options TweetTimel
 		requester = client
 	}
 	return xapi.WalkUserTweets(ctx, requester, user, options, save)
-}
-
-// walkUserTweets 是 xapi.WalkUserTweets 的包内适配版本，供既有测试使用。
-func walkUserTweets(ctx context.Context, requester timelineRequester, user User, options TweetTimelineOptions, save func(TweetTimelinePage) error) error {
-	return xapi.WalkUserTweets(ctx, requesterAdapter{requester}, user, options, save)
 }

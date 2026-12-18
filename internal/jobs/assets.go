@@ -428,10 +428,6 @@ func (m *Manager) recordReusedPath(ctx, saveCtx context.Context, job storage.Job
 	return mediaDownloadResult{skipped: skipped}, nil
 }
 
-func (m *Manager) downloadAssetMedia(ctx, saveCtx context.Context, job storage.Job, cfg config.AppConfig, document config.StorageDocument, mediaURL, tweetID string, photo bool, published time.Time, previewURLs ...string) (mediaDownloadResult, error) {
-	return m.downloadMediaWithContext(ctx, saveCtx, job, cfg, mediaDownloadOptions{document: &document}, mediaURL, tweetID, "", "", photo, published, previewURLs...)
-}
-
 func (m *Manager) downloadAssetMediaWithTweet(ctx, saveCtx context.Context, job storage.Job, cfg config.AppConfig, document config.StorageDocument, tweetHint *parser.TweetData, existing *storage.DownloadRecord, skipRemote mediaDownloadResult, key, mediaURL, tweetID string, photo bool, published time.Time, previewURLs ...string) (mediaDownloadResult, error) {
 	kind := config.AssetVideo
 	mediaType := parser.MediaVideo

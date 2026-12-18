@@ -269,21 +269,6 @@ export interface DeleteResult {
   deletedTweetId?: string;
 }
 
-export interface APIToken {
-  id: number;
-  name: string;
-  tokenPrefix: string;
-  scopes: string;
-  lastUsedAt?: string;
-  expiresAt?: string;
-  createdAt: string;
-}
-
-export interface APITokenCreateResponse {
-  token: APIToken;
-  plaintext: string;
-}
-
 export type WebhookKind = "generic" | "telegram" | "discord" | "bark" | "feishu" | "wecom" | "dingtalk";
 
 export interface Webhook {
@@ -797,7 +782,6 @@ export const libraryDownloadsQueryRoot = ["library-downloads"] as const;
 export const xAccountsQueryRoot = ["x-accounts"] as const;
 export const webhooksQueryRoot = ["webhooks"] as const;
 export const proxiesQueryRoot = ["proxies"] as const;
-export const apiTokensQueryRoot = ["api-tokens"] as const;
 export const maintenanceStatsQueryRoot = ["maintenance-stats"] as const;
 export const cleanupOptionsQueryRoot = ["maintenance", "cleanup", "options"] as const;
 
@@ -1227,12 +1211,6 @@ export const checkAllXAccounts = () =>
     method: "POST",
     timeoutMs: LONG_TIMEOUT_MS,
   });
-
-// Personal API Tokens
-export const getApiTokens = (signal?: AbortSignal) => api<APIToken[]>("/api/tokens", { signal });
-export const createApiToken = (req: { name: string; scopes?: string; expiresInDays?: number }) =>
-  api<APITokenCreateResponse>("/api/tokens", { method: "POST", body: JSON.stringify(req) });
-export const deleteApiToken = (id: number) => api<void>(`/api/tokens/${id}`, { method: "DELETE" });
 
 // Webhooks & push notifications
 export const getWebhooks = (signal?: AbortSignal) => api<Webhook[]>("/api/webhooks", { signal });

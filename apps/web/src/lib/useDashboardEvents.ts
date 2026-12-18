@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { notifyManager, type QueryClient, type QueryKey } from "@tanstack/react-query";
-import type { DashboardMeta, Job, JobsPage } from "./api";
 import {
   archiveScheduleQueryRoot,
   dashboardMetaQueryRoot,
@@ -10,6 +9,9 @@ import {
   libraryDownloadsQueryRoot,
   libraryUsersQueryRoot,
   jobsQueryRoot,
+  type DashboardMeta,
+  type Job,
+  type JobsPage,
 } from "./api";
 import { isDashboardMeta } from "./bootstrap";
 import { tweetAuthorsQueryKey, tweetsQueryKey } from "./archive";

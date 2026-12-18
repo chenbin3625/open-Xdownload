@@ -76,27 +76,6 @@ func TestV15HTTPAPIEndToEnd(t *testing.T) {
 		return res
 	}
 
-	// 1. Create Personal API Token and authenticate with Bearer
-	resTok := doReq(http.MethodPost, "/api/tokens", `{"name":"Userscript"}`, "")
-	if resTok.StatusCode != http.StatusCreated {
-		t.Fatalf("create token status = %d", resTok.StatusCode)
-	}
-	var tokResp struct {
-		Plaintext string `json:"plaintext"`
-	}
-	_ = json.NewDecoder(resTok.Body).Decode(&tokResp)
-	resTok.Body.Close()
-	if !strings.HasPrefix(tokResp.Plaintext, storage.APITokenPrefix) {
-		t.Fatalf("unexpected token: %q", tokResp.Plaintext)
-	}
-
-	// 2. Userscript endpoint works with API Token
-	resUS := doReq(http.MethodGet, "/api/extensions/userscript.user.js", "", tokResp.Plaintext)
-	if resUS.StatusCode != http.StatusOK {
-		t.Fatalf("userscript status = %d", resUS.StatusCode)
-	}
-	resUS.Body.Close()
-
 	// 3. Create new job kinds (bookmarks, likes, thread, search) + batch tweet_link
 	resBatch := doReq(http.MethodPost, "/api/jobs/batch", `{"items":[
 		{"kind":"bookmarks","input":"all","archiveMode":"both"},
@@ -105,20 +84,20 @@ func TestV15HTTPAPIEndToEnd(t *testing.T) {
 		{"kind":"search","input":"#golang filter:media","archiveMode":"both"},
 		{"kind":"tweet_link","input":"https://x.com/alice/status/1002","archiveMode":"both"},
 		{"kind":"tweet_link","input":"https://x.com/alice/status/1003","archiveMode":"both"}
-	]}`, tokResp.Plaintext)
+	]}`, "")
 	if resBatch.StatusCode != http.StatusCreated {
 		t.Fatalf("batch create status = %d", resBatch.StatusCode)
 	}
 	resBatch.Body.Close()
 
 	// 4. Create Cron Archive Schedule
-	resSched := doReq(http.MethodPost, "/api/archive-schedules", `{"name":"Daily Bookmarks","enabled":true,"cronExpr":"0 3 * * *","timezone":"Asia/Shanghai","items":[{"kind":"bookmarks","input":"all","archiveMode":"both"}]}`, tokResp.Plaintext)
+	resSched := doReq(http.MethodPost, "/api/archive-schedules", `{"name":"Daily Bookmarks","enabled":true,"cronExpr":"0 3 * * *","timezone":"Asia/Shanghai","items":[{"kind":"bookmarks","input":"all","archiveMode":"both"}]}`, "")
 	if resSched.StatusCode != http.StatusCreated {
 		t.Fatalf("create cron schedule status = %d", resSched.StatusCode)
 	}
 	resSched.Body.Close()
 
-	// 5. Seed tweet & local JPEG download for star, thread, export ZIP/Markdown/HTML, RSS, thumbnail, backup
+	// 4. Seed tweet & local JPEG download for star, thread, export ZIP/Markdown/HTML, RSS, thumbnail, backup
 	imgPath := filepath.Join(downloadDir, "photo.jpg")
 	f, _ := os.Create(imgPath)
 	_ = jpeg.Encode(f, image.NewRGBA(image.Rect(0, 0, 800, 600)), nil)
@@ -136,14 +115,14 @@ func TestV15HTTPAPIEndToEnd(t *testing.T) {
 	})
 
 	// Star
-	resStar := doReq(http.MethodPost, "/api/archive/tweets/9001/star", `{"starred":true}`, tokResp.Plaintext)
+	resStar := doReq(http.MethodPost, "/api/archive/tweets/9001/star", `{"starred":true}`, "")
 	if resStar.StatusCode != http.StatusOK {
 		t.Fatalf("star tweet status = %d", resStar.StatusCode)
 	}
 	resStar.Body.Close()
 
 	// Thread endpoint
-	resThread := doReq(http.MethodGet, "/api/archive/tweets/9001/thread", "", tokResp.Plaintext)
+	resThread := doReq(http.MethodGet, "/api/archive/tweets/9001/thread", "", "")
 	if resThread.StatusCode != http.StatusOK {
 		t.Fatalf("thread status = %d", resThread.StatusCode)
 	}
@@ -151,14 +130,14 @@ func TestV15HTTPAPIEndToEnd(t *testing.T) {
 
 	// Export Markdown, HTML, JSON, ZIP
 	for _, format := range []string{"markdown", "html", "json"} {
-		resExp := doReq(http.MethodGet, "/api/export/tweets?format="+format, "", tokResp.Plaintext)
+		resExp := doReq(http.MethodGet, "/api/export/tweets?format="+format, "", "")
 		if resExp.StatusCode != http.StatusOK {
 			t.Fatalf("export %s status = %d", format, resExp.StatusCode)
 		}
 		resExp.Body.Close()
 	}
 	zipBody, _ := json.Marshal(map[string]any{"ids": []int64{dl.ID}})
-	resZIP := doReq(http.MethodPost, "/api/export/media-zip", string(zipBody), tokResp.Plaintext)
+	resZIP := doReq(http.MethodPost, "/api/export/media-zip", string(zipBody), "")
 	if resZIP.StatusCode != http.StatusOK {
 		t.Fatalf("export zip status = %d", resZIP.StatusCode)
 	}
@@ -170,15 +149,15 @@ func TestV15HTTPAPIEndToEnd(t *testing.T) {
 		t.Fatalf("invalid exported zip: err=%v files=%d", err, len(zr.File))
 	}
 
-	// RSS with query token
-	resRSS, err := http.Get(ts.URL + "/api/rss/tweets?token=" + tokResp.Plaintext)
-	if err != nil || resRSS.StatusCode != http.StatusOK {
-		t.Fatalf("rss status = %v err=%v", resRSS, err)
+	// RSS with session auth
+	resRSS := doReq(http.MethodGet, "/api/rss/tweets", "", "")
+	if resRSS.StatusCode != http.StatusOK {
+		t.Fatalf("rss status = %d", resRSS.StatusCode)
 	}
 	resRSS.Body.Close()
 
 	// Local thumbnail generation
-	resThumb := doReq(http.MethodGet, "/api/library/downloads/1/thumbnail", "", tokResp.Plaintext)
+	resThumb := doReq(http.MethodGet, "/api/library/downloads/1/thumbnail", "", "")
 	if resThumb.StatusCode != http.StatusOK || resThumb.Header.Get("Content-Type") != "image/jpeg" {
 		t.Fatalf("thumbnail status = %d ct=%s", resThumb.StatusCode, resThumb.Header.Get("Content-Type"))
 	}
@@ -186,7 +165,7 @@ func TestV15HTTPAPIEndToEnd(t *testing.T) {
 
 	// Maintenance stats, scan, backup, config export
 	for _, ep := range []string{"/api/maintenance/stats", "/api/maintenance/backup", "/api/maintenance/export-config"} {
-		res := doReq(http.MethodGet, ep, "", tokResp.Plaintext)
+		res := doReq(http.MethodGet, ep, "", "")
 		if res.StatusCode != http.StatusOK {
 			t.Fatalf("%s status = %d", ep, res.StatusCode)
 		}
@@ -194,7 +173,7 @@ func TestV15HTTPAPIEndToEnd(t *testing.T) {
 	}
 
 	// Webhook CRUD
-	resWH := doReq(http.MethodPost, "/api/webhooks", `{"name":"Hook","kind":"generic","url":"https://example.com/hook","events":["job.failed"],"enabled":true}`, tokResp.Plaintext)
+	resWH := doReq(http.MethodPost, "/api/webhooks", `{"name":"Hook","kind":"generic","url":"https://example.com/hook","events":["job.failed"],"enabled":true}`, "")
 	if resWH.StatusCode != http.StatusCreated {
 		t.Fatalf("create webhook status = %d", resWH.StatusCode)
 	}

@@ -14,12 +14,8 @@ func shouldSkipArchiveUser(user xapi.User, hasPrimary bool) bool {
 	return (user.Blocking || user.Muting) && !(user.Protected && hasPrimary)
 }
 
-// selectArchiveBatch 按“最久未做全文归档”优先挑选最多 limit 个用户。
+// selectArchiveBatchWithPrimary 按“最久未做全文归档”优先挑选最多 limit 个用户。
 // 没有 tweet_sync 行的用户视为从未归档，排在最前；时间相同保持入参顺序。
-func selectArchiveBatch(users []xapi.User, syncedAt map[string]time.Time, limit int) []xapi.User {
-	return selectArchiveBatchWithPrimary(users, syncedAt, limit, false)
-}
-
 func selectArchiveBatchWithPrimary(users []xapi.User, syncedAt map[string]time.Time, limit int, hasPrimary bool) []xapi.User {
 	if limit <= 0 || len(users) == 0 {
 		return users

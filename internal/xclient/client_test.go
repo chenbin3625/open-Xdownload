@@ -26,19 +26,19 @@ func TestTweetResultIDUnwrapsVisibilityResultForStopAt(t *testing.T) {
 			"legacy": {}
 		}
 	}`)
-	if got := tweetResultID(result); got != "12345" {
-		t.Fatalf("tweetResultID() = %q, want 12345", got)
+	if got := xapi.TweetResultID(result); got != "12345" {
+		t.Fatalf("xapi.TweetResultID() = %q, want 12345", got)
 	}
-	if !shouldStopAt(tweetResultID(result), "12345", 0) {
+	if !xapi.ShouldStopAt(xapi.TweetResultID(result), "12345", 0) {
 		t.Fatal("wrapped stop tweet did not trigger exact-match early stop")
 	}
 }
 
 func TestFirstBoolSkipsNullAndKeepsExplicitFalse(t *testing.T) {
-	if !firstBool(gjson.Parse(`null`), gjson.Parse(`true`)) {
+	if !xapi.FirstBool(gjson.Parse(`null`), gjson.Parse(`true`)) {
 		t.Fatal("null suppressed the legacy true value")
 	}
-	if firstBool(gjson.Parse(`false`), gjson.Parse(`true`)) {
+	if xapi.FirstBool(gjson.Parse(`false`), gjson.Parse(`true`)) {
 		t.Fatal("explicit false should override legacy true")
 	}
 }
@@ -153,53 +153,6 @@ func TestRequestRetryDelayUsesCappedExponentialBackoffWithJitter(t *testing.T) {
 	}
 }
 
-func TestParseAdditionalCookiesAcceptsCommonFormats(t *testing.T) {
-	cases := []struct {
-		name string
-		raw  string
-		want []Credentials
-	}{
-		{
-			name: "json",
-			raw:  `[{"auth_token":"auth-a","ct0":"csrf-a"},{"authToken":"auth-b","csrfToken":"csrf-b"}]`,
-			want: []Credentials{
-				{AuthToken: "auth-a", CSRFToken: "csrf-a"},
-				{AuthToken: "auth-b", CSRFToken: "csrf-b"},
-			},
-		},
-		{
-			name: "cookie header",
-			raw:  "auth_token=auth-a; ct0=csrf-a\nauth_token=auth-b; ct0=csrf-b",
-			want: []Credentials{
-				{AuthToken: "auth-a", CSRFToken: "csrf-a"},
-				{AuthToken: "auth-b", CSRFToken: "csrf-b"},
-			},
-		},
-		{
-			name: "yaml",
-			raw:  "- auth_token: auth-a\n  ct0: csrf-a\n- auth_token: auth-b\n  ct0: csrf-b",
-			want: []Credentials{
-				{AuthToken: "auth-a", CSRFToken: "csrf-a"},
-				{AuthToken: "auth-b", CSRFToken: "csrf-b"},
-			},
-		},
-	}
-
-	for _, tt := range cases {
-		t.Run(tt.name, func(t *testing.T) {
-			got := ParseAdditionalCookies(tt.raw)
-			if len(got) != len(tt.want) {
-				t.Fatalf("len = %d, want %d: %#v", len(got), len(tt.want), got)
-			}
-			for index := range tt.want {
-				if got[index] != tt.want[index] {
-					t.Fatalf("credential %d = %#v, want %#v", index, got[index], tt.want[index])
-				}
-			}
-		})
-	}
-}
-
 func TestLimitedErrorPayloadTruncatesLargeResponses(t *testing.T) {
 	payload := []byte(strings.Repeat("a", maxErrorPayloadBytes+100))
 	got := limitedErrorPayload(payload)
@@ -247,20 +200,6 @@ func TestRateLimiterBlockedResetReflectsSoonest(t *testing.T) {
 	}
 }
 
-func TestPoolEarliestBlockedWaitUsesSoonestClient(t *testing.T) {
-	now := time.Now()
-	mk := func(offset time.Duration) *Client {
-		limiter := newRateLimiter()
-		limiter.limits["/x"] = rateLimitState{remaining: 0, limit: 20, reset: now.Add(offset), ready: true}
-		return &Client{limiter: limiter, retryBackoff: func(int) time.Duration { return 0 }}
-	}
-	pool := &Pool{clients: []*Client{mk(20 * time.Second), mk(5 * time.Second)}}
-	wait := pool.earliestBlockedWait()
-	if wait <= 0 || wait > 11*time.Second {
-		t.Fatalf("earliestBlockedWait = %s, want ~5s(+5s margin)", wait)
-	}
-}
-
 func TestPoolSelectAllRateLimitedErrorIsClassified(t *testing.T) {
 	oldWait := maxPoolSelectWait
 	oldStep := maxPoolSelectWaitStep
@@ -276,7 +215,7 @@ func TestPoolSelectAllRateLimitedErrorIsClassified(t *testing.T) {
 	pool := &Pool{clients: []*Client{{limiter: limiter, retryBackoff: func(int) time.Duration { return 0 }}}}
 
 	_, err := pool.Select(context.Background(), "/x")
-	if !IsAllClientsRateLimited(err) {
+	if !xapi.IsAllClientsRateLimited(err) {
 		t.Fatalf("Select error = %v, want classified all-clients rate limit", err)
 	}
 }
@@ -355,7 +294,7 @@ func TestWalkUserMediaClassifiesStaleCursor(t *testing.T) {
 	_, err := walkUserMediaPages(context.Background(), requester, User{ID: "u1"}, UserMediaTimelineOptions{Cursor: "stale"}, func(UserMediaTimelinePage) error {
 		return nil
 	})
-	if !IsInvalidTimelineCursor(err) {
+	if !xapi.IsInvalidTimelineCursor(err) {
 		t.Fatalf("error = %v, want ErrInvalidTimelineCursor", err)
 	}
 	if requester.calls != 1 {
@@ -643,7 +582,7 @@ func TestPoolGraphQLKeepsAllClientsRateLimitedClassification(t *testing.T) {
 	_, err := pool.graphQL(context.Background(), "/i/api/graphql/x/UserMedia", nil)
 	// 第一个客户端 429 后，Select 发现全部受限并返回 ErrAllClientsRateLimited。这个分类
 	// 必须保留：manager 靠它中止批量归档，否则会继续对后面每个用户撞限流。
-	if !IsAllClientsRateLimited(err) {
+	if !xapi.IsAllClientsRateLimited(err) {
 		t.Fatalf("err = %v, want ErrAllClientsRateLimited", err)
 	}
 	var httpErr *HTTPError
@@ -748,7 +687,7 @@ func TestParseUserReadsRelocatedFields(t *testing.T) {
 		"relationship_perspectives": {"following": true},
 		"legacy": {"media_count": 7, "friends_count": 3}
 	}}`)
-	user, err := parseUser(raw)
+	user, err := xapi.ParseUser(raw)
 	if err != nil {
 		t.Fatalf("parseUser: %v", err)
 	}
@@ -757,7 +696,7 @@ func TestParseUserReadsRelocatedFields(t *testing.T) {
 	}
 
 	legacy := gjson.Parse(`{"result": {"rest_id": "u2", "legacy": {"screen_name": "old", "name": "Old", "protected": true, "following": true}}}`)
-	user, err = parseUser(legacy)
+	user, err = xapi.ParseUser(legacy)
 	if err != nil || user.ScreenName != "old" || !user.Protected || !user.Following {
 		t.Fatalf("legacy user = %+v, err %v", user, err)
 	}
@@ -808,9 +747,9 @@ func TestParseUserUnavailableKeepsReason(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := parseUser(gjson.Parse(tc.payload))
+			_, err := xapi.ParseUser(gjson.Parse(tc.payload))
 			if err == nil {
-				t.Fatal("parseUser() = nil error, want unavailable error")
+				t.Fatal("xapi.ParseUser() = nil error, want unavailable error")
 			}
 			for _, want := range tc.want {
 				if !strings.Contains(err.Error(), want) {
@@ -1024,7 +963,7 @@ func TestClientRateLimitErrorsAreNotRetried(t *testing.T) {
 			if requests.Load() != 1 {
 				t.Fatalf("requests = %d, want 1 (no retry on rate limit)", requests.Load())
 			}
-			if !isRateLimitError(err) {
+			if !xapi.IsRateLimitError(err) {
 				t.Fatalf("error %v not classified as rate limit", err)
 			}
 			retryAt, ok := RateLimitRetryAt(err)
@@ -1045,7 +984,7 @@ func TestBodyTooLargeAndBusyWaitAreNotTransient(t *testing.T) {
 	if isTransientError(errRateLimitBusyWait) {
 		t.Fatal("errRateLimitBusyWait must not be retried")
 	}
-	if !isRateLimitError(&APIError{Code: apiErrRateLimit}) || isTransientError(&APIError{Code: apiErrRateLimit}) {
+	if !xapi.IsRateLimitError(&APIError{Code: apiErrRateLimit}) || isTransientError(&APIError{Code: apiErrRateLimit}) {
 		t.Fatal("API code 88 must be rate-limit and non-transient")
 	}
 }
@@ -1059,7 +998,7 @@ func TestForbiddenWAFChallengeDoesNotDisableClient(t *testing.T) {
 	defer server.Close()
 	client := newHeaderTestClient(server)
 	_, err := getUserByInput(context.Background(), client, "alice")
-	if err == nil || !errors.Is(err, ErrWAFChallenge) || !isWAFChallengeError(err) {
+	if err == nil || !errors.Is(err, ErrWAFChallenge) || !xapi.IsWAFChallengeError(err) {
 		t.Fatalf("error = %v, want WAF challenge", err)
 	}
 	if client.isDisabled() {
@@ -1391,7 +1330,7 @@ func TestPoolSelectYieldsToSchedulerWithRetryAt(t *testing.T) {
 	}}
 
 	start := time.Now()
-	_, err := pool.Select(WithYieldToScheduler(context.Background()), "/x")
+	_, err := pool.Select(xapi.WithYieldToScheduler(context.Background()), "/x")
 	if elapsed := time.Since(start); elapsed > time.Second {
 		t.Fatalf("Select blocked for %s; scheduler mode must yield immediately", elapsed)
 	}
@@ -1399,7 +1338,7 @@ func TestPoolSelectYieldsToSchedulerWithRetryAt(t *testing.T) {
 	if !errors.As(err, &limited) {
 		t.Fatalf("err = %v, want *RateLimitedError", err)
 	}
-	if !IsAllClientsRateLimited(err) {
+	if !xapi.IsAllClientsRateLimited(err) {
 		t.Fatalf("err = %v, want classified as all clients rate limited", err)
 	}
 	retryAt, ok := RateLimitRetryAt(err)
@@ -1489,7 +1428,7 @@ func TestPoolSelectSkipsExcludedClientInEarliestBlockedWait(t *testing.T) {
 	cSelectable := &Client{limiter: limSelectable}
 	pool := &Pool{clients: []*Client{cExcluded, cSelectable}}
 
-	ctx := WithYieldToScheduler(withExcludedClients(context.Background(), map[*Client]bool{cExcluded: true}))
+	ctx := xapi.WithYieldToScheduler(withExcludedClients(context.Background(), map[*Client]bool{cExcluded: true}))
 	_, err := pool.Select(ctx, "/p")
 	retryAt, ok := RateLimitRetryAt(err)
 	if !ok {

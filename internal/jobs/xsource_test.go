@@ -132,7 +132,7 @@ func TestDefaultFactoryBuildsLegacyPoolFromXAccounts(t *testing.T) {
 	manager := NewManager(store, nil, NewEventBus())
 	cfg := config.AppConfig{AuthToken: "deprecated-auth", CSRFToken: "deprecated-ct0"}
 
-	empty, err := manager.NewXSource(ctx, cfg)
+	empty, err := manager.XSource(ctx, cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -150,7 +150,8 @@ func TestDefaultFactoryBuildsLegacyPoolFromXAccounts(t *testing.T) {
 	if _, err := store.CreateXAccount(ctx, storage.XAccount{AuthToken: "backup-token", CSRFToken: "backup-ct0"}); err != nil {
 		t.Fatal(err)
 	}
-	source, err := manager.NewXSource(ctx, cfg)
+	manager.InvalidateXSource()
+	source, err := manager.XSource(ctx, cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -163,7 +164,8 @@ func TestDefaultFactoryBuildsLegacyPoolFromXAccounts(t *testing.T) {
 	if _, err := store.UpdateXAccount(ctx, primary.ID, storage.XAccountPatch{Active: &inactive}); err != nil {
 		t.Fatal(err)
 	}
-	source, err = manager.NewXSource(ctx, cfg)
+	manager.InvalidateXSource()
+	source, err = manager.XSource(ctx, cfg)
 	if err != nil {
 		t.Fatal(err)
 	}

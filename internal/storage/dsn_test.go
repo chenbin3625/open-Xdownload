@@ -144,9 +144,6 @@ func TestIsWindowsStylePath(t *testing.T) {
 			t.Fatalf("isWindowsStylePathForOS(%q, linux) = true, want false", path)
 		}
 	}
-	if runtime.GOOS != "windows" && isWindowsStylePath("C:/data.db") {
-		t.Fatal("isWindowsStylePath must return false on non-Windows")
-	}
 }
 
 func TestSQLiteReadDSN(t *testing.T) {

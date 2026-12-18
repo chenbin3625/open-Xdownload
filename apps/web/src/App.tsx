@@ -22,7 +22,7 @@ import {
   useDashboardEvents,
 } from "./lib/useDashboardEvents";
 import { useBreakpointUp } from "./lib/useMediaQuery";
-import { useRouteState, type SectionKey } from "./lib/useRouteState";
+import { isTaskCenterSection, useRouteState, type SectionKey } from "./lib/useRouteState";
 
 import { Alert, ListSkeleton } from "./components/semi/feedback";
 import { Drawer } from "./components/semi/overlays";
@@ -42,9 +42,6 @@ const TweetsPage = React.lazy(() => import("./pages/TweetsPage").then(module => 
 const CreateJobModal = React.lazy(() => import("./components/modals/CreateJobModal").then(module => ({ default: module.CreateJobModal })));
 const FailedTweetDrawer = React.lazy(() => import("./components/drawers/FailedTweetDrawer").then(module => ({ default: module.FailedTweetDrawer })));
 import { AuthGate } from "./components/auth/AuthGate";
-
-// 侧边栏的 overview / workbench / tasks 都指向任务调度中心这一个页面。
-const taskCenterSections = ["overview", "workbench", "tasks"];
 
 export class AppErrorBoundary extends React.Component<
   { children: React.ReactNode; fullScreen?: boolean },
@@ -152,7 +149,7 @@ function Workbench() {
 
   // overview / workbench / tasks 三个入口都渲染任务调度中心，
   // 判定条件此前在 JSX 里又抄了两遍。
-  const isTaskCenterActive = taskCenterSections.includes(activeSection);
+  const isTaskCenterActive = isTaskCenterSection(activeSection);
   const isWorkbenchActive =
     isTaskCenterActive ||
     activeSection === "schedules" ||

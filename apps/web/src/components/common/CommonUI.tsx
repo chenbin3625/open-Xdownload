@@ -6,19 +6,10 @@ import { cn } from "../../lib/cn";
 import Button from "@douyinfe/semi-ui/lib/es/button";
 import Empty from "@douyinfe/semi-ui/lib/es/empty";
 import List from "@douyinfe/semi-ui/lib/es/list";
-import { ListSkeleton as UiListSkeleton, LoadingOverlay } from "../semi/feedback";
+import { ListSkeleton, LoadingOverlay } from "../semi/feedback";
 import { Tooltip } from "../semi/overlays";
 import { Pagination as UiPagination } from "../semi/data";
 import { toast } from "../semi/toast";
-
-export const defaultListPageSizeOptions = [5, 10, 20, 50];
-export const tablePageSizeOptions = [10, 20, 50, 100];
-export const failedTweetPageSizeOptions = [10, 20, 50];
-
-export function ListSkeleton({ rows = 4, avatar = true }: { rows?: number; avatar?: boolean }) {
-  useTranslation();
-  return <UiListSkeleton rows={rows} avatar={avatar} />;
-}
 
 export function LoadingSurface({
   children,

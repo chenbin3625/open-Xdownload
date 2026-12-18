@@ -276,28 +276,6 @@ func (rl *rateLimiter) succeeded(path string) {
 	}
 }
 
-// markRateLimitedFor 以指定冷却时长把 path 标记为不可用；block<=0 时默认 1 分钟。
-// WAF 挑战页用固定短退避（60s），不采信挑战页可能携带的 Retry-After。
-func (rl *rateLimiter) markRateLimitedFor(path string, block time.Duration) {
-	if block <= 0 {
-		block = time.Minute
-	}
-	reset := time.Now().Add(block)
-	rl.mu.Lock()
-	defer rl.mu.Unlock()
-	state := rl.limits[path]
-	if state.limit <= 0 {
-		state.limit = 1
-	}
-	if state.reset.After(reset) {
-		reset = state.reset
-	}
-	state.remaining = 0
-	state.reset = reset
-	state.ready = true
-	rl.limits[path] = state
-}
-
 // refund 归还 before() 预扣的 1 个配额，用于请求在收到响应头前就失败（连接重置/超时等）
 // 的情况——此时 after() 不会被调用，预扣若不归还会永久消耗本地速率预算，累积后触发
 // 不必要的长阻塞。并发场景下与 after() 的覆盖竞态可接受：after() 用响应头（权威值）

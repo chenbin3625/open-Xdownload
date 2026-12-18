@@ -1,6 +1,5 @@
 // @vitest-environment jsdom
 import { act, render, screen } from "@testing-library/react";
-import React from "react";
 import { Notification } from "@douyinfe/semi-ui";
 import { afterEach, describe, expect, it } from "vitest";
 import { Toaster, toast } from "../semi";

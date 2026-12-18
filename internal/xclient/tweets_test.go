@@ -69,8 +69,8 @@ func TestUserTweetsUsesAPIGraphQLPath(t *testing.T) {
 }
 
 func TestFetchTweetUsesAPIGraphQLPath(t *testing.T) {
-	if !strings.HasPrefix(tweetResultPath("abc"), "/i/api/graphql/abc/") {
-		t.Fatalf("TweetResultByRestId path = %q", tweetResultPath("abc"))
+	if !strings.HasPrefix(xapi.GraphQLPath("abc", "TweetResultByRestId"), "/i/api/graphql/abc/") {
+		t.Fatalf("TweetResultByRestId path = %q", xapi.GraphQLPath("abc", "TweetResultByRestId"))
 	}
 }
 

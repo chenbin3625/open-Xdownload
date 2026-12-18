@@ -5183,11 +5183,6 @@ func (s *Store) ListFailedTweetViews(ctx context.Context, limit int) ([]FailedTw
 	return items, err
 }
 
-type failedTweetViewPageRow struct {
-	FailedTweetView
-	Total int `db:"total_count"`
-}
-
 func (s *Store) ListFailedTweetViewsPage(ctx context.Context, limit int, offset int) ([]FailedTweetView, int, error) {
 	if limit <= 0 || limit > 500 {
 		limit = 200

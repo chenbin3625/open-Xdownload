@@ -120,7 +120,7 @@ func TestPoolSelectReturnsUntruncatedRetryAt(t *testing.T) {
 	if !ok {
 		t.Fatalf("err = %v, want RateLimitedError", err)
 	}
-	if !IsAllClientsRateLimited(err) {
+	if !xapi.IsAllClientsRateLimited(err) {
 		t.Fatalf("err = %v, want ErrAllClientsRateLimited", err)
 	}
 	if wait := time.Until(retryAt); wait < 9*time.Minute || wait > 11*time.Minute {

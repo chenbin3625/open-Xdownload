@@ -4,7 +4,6 @@ import {
   Database,
   Download,
   HardDrive,
-  KeyRound,
   Network,
   RefreshCw,
   Save,
@@ -32,7 +31,6 @@ import { LanguageSettings } from "./LanguageSettings";
 import { AccountSecurity } from "./AccountSecurity";
 import { ProxySettings } from "./ProxySettings";
 import { WebhookSettings } from "./WebhookSettings";
-import { ApiTokensSettings } from "./ApiTokensSettings";
 import { MaintenanceSettings } from "./MaintenanceSettings";
 
 const JUMP_SECTIONS = [
@@ -41,7 +39,6 @@ const JUMP_SECTIONS = [
   { id: "settings-storage", icon: <HardDrive size={14} />, labelKey: "存储设置" },
   { id: "settings-x-accounts", icon: <Users size={14} />, labelKey: "X 账号池" },
   { id: "settings-webhooks", icon: <BellRing size={14} />, labelKey: "通知推送" },
-  { id: "settings-integrations", icon: <KeyRound size={14} />, labelKey: "API 与扩展" },
   { id: "settings-maintenance", icon: <Database size={14} />, labelKey: "统计与维护" },
 ] as const;
 
@@ -277,8 +274,6 @@ export function ConfigForm({
       <XAccountsSettings />
 
       <WebhookSettings />
-
-      <ApiTokensSettings />
 
       <MaintenanceSettings />
     </div>

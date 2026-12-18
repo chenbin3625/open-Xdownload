@@ -101,10 +101,6 @@ func setWebAppSecurityHeaders(w http.ResponseWriter) {
 	header.Set("X-Frame-Options", "DENY")
 }
 
-func webAppHandler(api http.Handler, fsys http.FileSystem, inject htmlInjector) http.Handler {
-	return webAppHandlerWithMode(api, fsys, inject, false)
-}
-
 func webAppHandlerWithMode(api http.Handler, fsys http.FileSystem, inject htmlInjector, immutable bool) http.Handler {
 	cache := newAssetCacheWithMode(fsys, immutable)
 	fileServer := http.FileServer(fsys)
@@ -366,10 +362,6 @@ type assetCache struct {
 	items     map[string]*cachedAsset
 	inflight  map[string]*assetLoadCall
 	bytes     int64
-}
-
-func newAssetCache(fsys http.FileSystem) *assetCache {
-	return newAssetCacheWithMode(fsys, false)
 }
 
 func newAssetCacheWithMode(fsys http.FileSystem, immutable bool) *assetCache {

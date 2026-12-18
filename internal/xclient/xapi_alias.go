@@ -6,7 +6,6 @@ import (
 	"time"
 
 	"github.com/chenbin3625/open-Xdownload/internal/xapi"
-	"github.com/tidwall/gjson"
 )
 
 // —— 共享类型别名 ——
@@ -64,9 +63,7 @@ const (
 
 var (
 	userMediaPath        = xapi.UserMediaPath
-	userByRestIDPath     = xapi.UserByRestIDPath
 	userByScreenNamePath = xapi.UserByScreenNamePath
-	listByRestIDPath     = xapi.ListByRestIDPath
 	listMembersPath      = xapi.ListMembersPath
 	followingPath        = xapi.FollowingPath
 )
@@ -83,36 +80,18 @@ func (a requesterAdapter) GraphQL(ctx context.Context, path string, values url.V
 
 // —— 错误分类转发 ——
 
-func IsUnauthorized(err error) bool          { return xapi.IsUnauthorized(err) }
-func IsAllClientsRateLimited(err error) bool { return xapi.IsAllClientsRateLimited(err) }
-func IsPacingRateLimit(err error) bool       { return xapi.IsPacingRateLimit(err) }
+func IsUnauthorized(err error) bool { return xapi.IsUnauthorized(err) }
 func RateLimitRetryAt(err error) (time.Time, bool) {
 	return xapi.RateLimitRetryAt(err)
-}
-func IsInvalidTimelineCursor(err error) bool { return xapi.IsInvalidTimelineCursor(err) }
-
-// WithYieldToScheduler 让当前请求在账号池全部限流时立即交还给调度器。
-func WithYieldToScheduler(ctx context.Context) context.Context {
-	return xapi.WithYieldToScheduler(ctx)
 }
 
 func yieldsToScheduler(ctx context.Context) bool { return xapi.YieldsToScheduler(ctx) }
 
-func isRateLimitError(err error) bool       { return xapi.IsRateLimitError(err) }
-func isWAFChallengeError(err error) bool    { return xapi.IsWAFChallengeError(err) }
 func isYieldableError(err error) bool       { return xapi.IsYieldableError(err) }
 func isPermanentClientError(err error) bool { return xapi.IsPermanentClientError(err) }
 func isTransientError(err error) bool       { return xapi.IsTransientError(err) }
 
-// —— 纯解析函数转发（主要供既有测试与包内残留调用使用）——
-
-func parseUser(raw gjson.Result) (User, error) { return xapi.ParseUser(raw) }
-func apiError(payload []byte) error            { return xapi.ParseAPIError(payload) }
-func firstBool(values ...gjson.Result) bool    { return xapi.FirstBool(values...) }
-func tweetResultID(result gjson.Result) string { return xapi.TweetResultID(result) }
-func shouldStopAt(tweetID, stopID string, page int) bool {
-	return xapi.ShouldStopAt(tweetID, stopID, page)
-}
+func apiError(payload []byte) error             { return xapi.ParseAPIError(payload) }
 func limitedErrorPayload(payload []byte) string { return xapi.LimitedErrorPayload(payload) }
 func looksLikeWAFChallenge(contentType string, payload []byte) bool {
 	return xapi.LooksLikeWAFChallenge(contentType, payload)

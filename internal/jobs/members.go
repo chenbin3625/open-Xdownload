@@ -28,10 +28,6 @@ var memberPageDelay = xapi.PaginationPageDelay
 // 终态/让出/出错/取消时必刷），避免每页重复序列化整份成员列表导致 O(P²) 写放大。
 const memberCheckpointFlushInterval = 10
 
-func (m *Manager) collectArchiveMembers(ctx, saveCtx context.Context, job storage.Job, fetch func(string, string) (xapi.UserPage, error)) ([]xapi.User, error) {
-	return m.collectArchiveMembersWithRecheck(ctx, saveCtx, job, nil, fetch)
-}
-
 func (m *Manager) collectArchiveMembersWithRecheck(ctx, saveCtx context.Context, job storage.Job, recheck func(context.Context) bool, fetch func(string, string) (xapi.UserPage, error)) ([]xapi.User, error) {
 	cp, _, err := m.loadArchiveCheckpointProgress(saveCtx, job.ID)
 	if err != nil {

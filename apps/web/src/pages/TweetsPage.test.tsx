@@ -1,5 +1,4 @@
 // @vitest-environment jsdom
-import React from "react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, fireEvent, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
@@ -791,7 +790,7 @@ it("searches the author navigation without changing the timeline filter until a 
 
   const searchInput = nav.getByRole("textbox", { name: "搜索用户..." });
   await user.type(searchInput, "@target");
-  const targetButton = await nav.findByRole("button", { name: "Target User" });
+  await nav.findByRole("button", { name: "Target User" });
   await waitFor(() => {
     expect(vi.mocked(getTweetAuthors).mock.calls.some(([arg]) => (arg as { q?: string } | undefined)?.q === "target")).toBe(true);
   });

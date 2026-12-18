@@ -86,13 +86,6 @@ func isMemorySQLitePath(path string) bool {
 	return trimmed == ":memory:" || strings.HasPrefix(strings.ToLower(trimmed), "file::memory:")
 }
 
-// isWindowsStylePath 判断路径是否走 Windows 分支。仅在 Windows 运行时生效，
-// 避免 POSIX 下的相对路径（如 `C:foo?#.db` 或 `//foo?#.db`）跳过 POSIX file: URI 编码。
-// 跨平台测试通过 isWindowsStylePathForOS / sqliteDSNForOS 传入目标 GOOS 覆盖。
-func isWindowsStylePath(path string) bool {
-	return isWindowsStylePathForOS(path, runtime.GOOS)
-}
-
 func isWindowsStylePathForOS(path, goos string) bool {
 	if goos != "windows" {
 		return false

@@ -228,12 +228,6 @@ func (s *Server) Routes() http.Handler {
 	read("/api/dashboard", s.dashboard)
 	read("/api/dashboard/meta", s.dashboardMeta)
 
-	// Personal API Tokens & Browser Userscript
-	read("/api/tokens", s.listAPITokens)
-	r.Post("/api/tokens", s.createAPIToken)
-	r.Delete("/api/tokens/{id}", s.deleteAPIToken)
-	read("/api/extensions/userscript.user.js", s.serveUserscript)
-
 	// Webhooks & Notifications
 	read("/api/webhooks", s.listWebhooks)
 	r.Post("/api/webhooks", s.createWebhook)
@@ -1884,40 +1878,9 @@ func smallPreviewURL(raw string) string {
 	return parsed.String()
 }
 
-// resolveLocalLibraryPath resolves requested against the download directory,
-// rejecting traversal and symlink escapes. Missing files return an error that
-// satisfies errors.Is(err, os.ErrNotExist) so callers can map it to 404.
-func resolveLocalLibraryPath(root, requested string) (string, string, error) {
-	rootAbs, err := filepath.Abs(root)
-	if err != nil {
-		return "", "", err
-	}
-	filePath, err := filepath.Abs(requested)
-	if err != nil {
-		return "", "", fmt.Errorf("文件路径无效")
-	}
-	rel, err := filepath.Rel(rootAbs, filePath)
-	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
-		return "", "", errFileOutsideDownloadDir
-	}
-	resolvedRoot, err := filepath.EvalSymlinks(rootAbs)
-	if err != nil {
-		return "", "", fmt.Errorf("下载目录不存在: %w", os.ErrNotExist)
-	}
-	resolvedFile, err := filepath.EvalSymlinks(filePath)
-	if err != nil {
-		return "", "", fmt.Errorf("文件不存在: %w", os.ErrNotExist)
-	}
-	resolvedRel, err := filepath.Rel(resolvedRoot, resolvedFile)
-	if err != nil || resolvedRel == ".." || strings.HasPrefix(resolvedRel, ".."+string(filepath.Separator)) || filepath.IsAbs(resolvedRel) {
-		return "", "", errFileOutsideDownloadDir
-	}
-	return resolvedFile, resolvedRoot, nil
-}
-
 var errFileOutsideDownloadDir = errors.New("文件不在下载目录内")
 
-// writeResolveError maps resolveLocalLibraryPath failures to HTTP errors.
+// writeResolveError maps media path resolution failures to HTTP errors.
 // Both missing files and "outside download dir" yield 404 — the latter case
 // usually means the download directory was changed and the path rewrite
 // did not cover this record (e.g. the old directory was empty).
@@ -2068,11 +2031,6 @@ func (s *Server) resolveDownloadPath(ctx context.Context, currentRoot, requested
 		}
 	}
 	return "", "", lastErr
-}
-
-func (s *Server) openDownloadFile(ctx context.Context, currentRoot, requested string) (*os.Root, *os.File, string, error) {
-	archive, file, _, relative, err := s.openDownloadFileInfo(ctx, currentRoot, requested)
-	return archive, file, relative, err
 }
 
 func (s *Server) openDownloadFileInfo(ctx context.Context, currentRoot, requested string) (*os.Root, *os.File, os.FileInfo, string, error) {
@@ -2384,6 +2342,32 @@ func decodeJSONObject(w http.ResponseWriter, r *http.Request) (map[string]json.R
 		return nil, storage.ErrValidation("请求体必须是一个 JSON 对象")
 	}
 	return fields, nil
+}
+
+func writeStorageError(w http.ResponseWriter, err error) {
+	var uf *storage.UserFacingError
+	if err != nil {
+		if ok := asUserFacingError(err, &uf); ok {
+			writeError(w, uf.Status, err)
+			return
+		}
+	}
+	writeError(w, http.StatusInternalServerError, err)
+}
+
+func asUserFacingError(err error, target **storage.UserFacingError) bool {
+	for err != nil {
+		if uf, ok := err.(*storage.UserFacingError); ok {
+			*target = uf
+			return true
+		}
+		u, ok := err.(interface{ Unwrap() error })
+		if !ok {
+			break
+		}
+		err = u.Unwrap()
+	}
+	return false
 }
 
 func writeJSON(w http.ResponseWriter, status int, payload any) {

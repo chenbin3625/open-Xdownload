@@ -85,21 +85,6 @@ func (s *Service) isAllowedSyndicationRedirectHost(host string) bool {
 	return false
 }
 
-func (s *Service) ParseTweetLink(ctx context.Context, rawURL string) (TweetData, error) {
-	return s.ParseTweetLinkWithOptions(ctx, rawURL, ParseOptions{})
-}
-
-func (s *Service) ParseTweetLinkWithOptions(ctx context.Context, rawURL string, options ParseOptions) (TweetData, error) {
-	if err := ctx.Err(); err != nil {
-		return TweetData{}, err
-	}
-	username, tweetID, err := ExtractTweetURL(rawURL)
-	if err != nil {
-		return TweetData{}, err
-	}
-	return s.parseSyndicationTweet(ctx, rawURL, username, tweetID, options)
-}
-
 // ParseTweetLinkWithClient 使用调用方提供的 http.Client 解析推文。httpapi 用它把配置的
 // 代理注入本次请求（M1），使单推解析链路与 timeline/下载一致地走代理。
 func (s *Service) ParseTweetLinkWithClient(ctx context.Context, rawURL string, client *http.Client, options ParseOptions) (TweetData, error) {
@@ -111,10 +96,6 @@ func (s *Service) ParseTweetLinkWithClient(ctx context.Context, rawURL string, c
 		return TweetData{}, err
 	}
 	return s.parseSyndicationTweetWithClient(ctx, rawURL, username, tweetID, options, client)
-}
-
-func TweetFromGraphQLResult(rawURL string, fallbackUsername string, fallbackID string, result gjson.Result) (TweetData, error) {
-	return TweetFromGraphQLResultWithOptions(rawURL, fallbackUsername, fallbackID, result, ParseOptions{})
 }
 
 func TweetFromGraphQLResultWithOptions(rawURL string, fallbackUsername string, fallbackID string, result gjson.Result, options ParseOptions) (TweetData, error) {
@@ -385,17 +366,13 @@ func unwrapTweetResult(result gjson.Result) gjson.Result {
 			result = result.Get("tweet")
 			continue
 		}
-		if result.Get("result").Exists() && result.Get("legacy").Exists() == false {
+		if result.Get("result").Exists() && !result.Get("legacy").Exists() {
 			result = result.Get("result")
 			continue
 		}
 		return result
 	}
 	return result
-}
-
-func (s *Service) parseSyndicationTweet(ctx context.Context, rawURL string, fallbackUsername string, fallbackID string, options ParseOptions) (TweetData, error) {
-	return s.parseSyndicationTweetWithClient(ctx, rawURL, fallbackUsername, fallbackID, options, s.client)
 }
 
 func (s *Service) parseSyndicationTweetWithClient(ctx context.Context, rawURL string, fallbackUsername string, fallbackID string, options ParseOptions, client *http.Client) (TweetData, error) {
@@ -582,10 +559,6 @@ func tweetCreatedAt(raw, layout, id string) (time.Time, error) {
 		return time.Time{}, fmt.Errorf("推文 %s 缺少有效创建时间", id)
 	}
 	return time.UnixMilli(int64(snowflake>>22) + 1288834974657).UTC(), nil
-}
-
-func parseSyndicationMedia(result gjson.Result, options ParseOptions) []Media {
-	return parseSyndicationMediaWithArticle(result, nil, false, options)
 }
 
 func parseSyndicationMediaWithArticle(result gjson.Result, article *TweetArticle, hasArticle bool, options ParseOptions) []Media {

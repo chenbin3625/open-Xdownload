@@ -6,16 +6,19 @@ import {
   deleteFailedTweet,
   getFailedTweets,
   retryFailedTweets,
+  dashboardMetaQueryRoot,
+  failedTweetQueryRoot,
+  jobsQueryRoot,
   type Dashboard,
 } from "../../lib/api";
 import {
   AppPagination,
   CopyButton,
   LoadingSurface,
-  failedTweetPageSizeOptions,
   formatDateTime,
   notifyError,
 } from "../common/CommonUI";
+import { failedTweetPageSizeOptions } from "../../lib/pagination";
 import Button from "@douyinfe/semi-ui/lib/es/button";
 import Typography from "@douyinfe/semi-ui/lib/es/typography";
 import { IconButton } from "../semi/button";
@@ -23,7 +26,6 @@ import { Popconfirm } from "../semi/overlays";
 import { Tag } from "../semi/data";
 import { Alert, Empty, ListSkeleton } from "../semi/feedback";
 import { toast } from "../semi/toast";
-import { dashboardMetaQueryRoot, failedTweetQueryRoot, jobsQueryRoot } from "../../lib/api";
 
 export function FailedTweetQueue({ total }: { total: number }) {
   useTranslation();

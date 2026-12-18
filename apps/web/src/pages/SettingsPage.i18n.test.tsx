@@ -1,7 +1,6 @@
 // @vitest-environment jsdom
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import userEvent from "@testing-library/user-event";
-import React from "react";
 import { expect, it, vi } from "vitest";
 import { renderWithProviders, screen } from "../test/render";
 import { SettingsPage } from "./SettingsPage";
@@ -53,7 +52,6 @@ it("switches settings to English without losing the unsaved configuration draft"
 });
 
 it("translates the X account pool section when the language changes", async () => {
-  const user = userEvent.setup();
   renderWithProviders(<QueryClientProvider client={new QueryClient()}>
     <SettingsPage config={config} />
   </QueryClientProvider>);

@@ -9,15 +9,12 @@ import {
 import React, { useLayoutEffect, useRef } from "react";
 import Button from "@douyinfe/semi-ui/lib/es/button";
 import Nav from "@douyinfe/semi-ui/lib/es/navigation";
-import type { SectionKey } from "../../lib/useRouteState";
+import { isTaskCenterSection, type SectionKey } from "../../lib/useRouteState";
 
 export interface AppSidebarProps {
   activeSection: SectionKey;
   onSectionChange: (section: SectionKey) => void;
 }
-
-// overview / workbench / tasks 三个 section 都落到「任务中心」这一项上。
-const taskCenterSections: SectionKey[] = ["overview", "workbench", "tasks"];
 
 const navigationGroups = [
   {
@@ -46,7 +43,7 @@ export const AppSidebar = React.memo(function AppSidebar({
   onSectionChange,
 }: AppSidebarProps) {
   useTranslation();
-  const currentKey = taskCenterSections.includes(activeSection) ? "tasks" : activeSection;
+  const currentKey = isTaskCenterSection(activeSection) ? "tasks" : activeSection;
   const sidebar = useRef<HTMLElement>(null);
 
   useLayoutEffect(() => {
@@ -96,7 +93,7 @@ export const AppSidebar = React.memo(function AppSidebar({
 
 export const AppMobileNavigation = React.memo(function AppMobileNavigation({ activeSection, onSectionChange }: AppSidebarProps) {
   useTranslation();
-  const currentKey = taskCenterSections.includes(activeSection) ? "tasks" : activeSection;
+  const currentKey = isTaskCenterSection(activeSection) ? "tasks" : activeSection;
 
   return (
     <nav className="app-mobile-nav md:hidden" aria-label={t("主导航")}>

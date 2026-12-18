@@ -1186,9 +1186,9 @@ func TestServeDownloadPreviewRejectsPosterSymlinkOutsideDownloadRoot(t *testing.
 	}
 }
 
-// TestResolveLocalLibraryPath 覆盖媒体库路径解析的边界：目录内文件、目录外拒绝、
+// TestResolveLocalLibraryPathWithResolvedRoot 覆盖媒体库路径解析的边界：目录内文件、目录外拒绝、
 // 缺失文件以 os.ErrNotExist 语义返回（供 HTTP 层映射 404）。
-func TestResolveLocalLibraryPath(t *testing.T) {
+func TestResolveLocalLibraryPathWithResolvedRoot(t *testing.T) {
 	root := t.TempDir()
 	inside := filepath.Join(root, "a.jpg")
 	if err := os.WriteFile(inside, []byte("x"), 0o600); err != nil {
@@ -1204,13 +1204,17 @@ func TestResolveLocalLibraryPath(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got, gotRoot, err := resolveLocalLibraryPath(root, inside); err != nil || got != expected || gotRoot != expectedRoot {
+	rootAbs, err := filepath.Abs(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, gotRoot, err := resolveLocalLibraryPathWithResolvedRoot(rootAbs, expectedRoot, inside); err != nil || got != expected || gotRoot != expectedRoot {
 		t.Fatalf("inside = (%q, %q, %v); want (%q, %q, nil)", got, gotRoot, err, expected, expectedRoot)
 	}
-	if _, _, err := resolveLocalLibraryPath(root, filepath.Join(t.TempDir(), "b.jpg")); err == nil || errors.Is(err, os.ErrNotExist) {
+	if _, _, err := resolveLocalLibraryPathWithResolvedRoot(rootAbs, expectedRoot, filepath.Join(t.TempDir(), "b.jpg")); err == nil || errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("outside err = %v, want non-ErrNotExist rejection", err)
 	}
-	if _, _, err := resolveLocalLibraryPath(root, filepath.Join(root, "missing.jpg")); !errors.Is(err, os.ErrNotExist) {
+	if _, _, err := resolveLocalLibraryPathWithResolvedRoot(rootAbs, expectedRoot, filepath.Join(root, "missing.jpg")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("missing err = %v, want os.ErrNotExist", err)
 	}
 }

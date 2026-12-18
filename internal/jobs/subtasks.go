@@ -371,8 +371,7 @@ func (m *Manager) archiveUsersBoth(ctx, saveCtx context.Context, job storage.Job
 		}
 	}
 
-	var submitNextTweet func()
-	submitNextTweet = func() {
+	submitNextTweet := func() {
 		if tweetOutstanding || abortSubmitting || noMoreSubmits || nextSubmit >= total {
 			return
 		}

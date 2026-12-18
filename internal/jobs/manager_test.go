@@ -1186,7 +1186,7 @@ func TestArchiveUserTasksPrioritizesPrimaryOnlyAndMissingMedia(t *testing.T) {
 		{ID: "public-large", Name: "Large", ScreenName: "large", MediaCount: 100},
 	}
 
-	tasks, skipped, skippedIssues, err := manager.archiveUserTasks(ctx, cfg, users)
+	tasks, skipped, skippedIssues, err := manager.archiveUserTasksWithPrimary(ctx, cfg, users, false)
 	if err != nil {
 		t.Fatalf("archive user tasks: %v", err)
 	}

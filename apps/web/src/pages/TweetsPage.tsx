@@ -66,6 +66,7 @@ import { ArticleCard, MediaGrid, PollCard, QuoteCard, TweetAvatar, TweetCard, Tw
 import { TweetMonthNav } from "../components/tweets/TweetMonthNav";
 import { anchorMonthOf, anchorPageParam, findMonthIndex, formatTweetMonth, tweetMonthOf } from "../lib/tweetMonths";
 import { mediaOfRecord, resolveTweetDisplay, splitRelatedDownloads } from "../lib/tweetDisplay";
+import { isKeyboardOwnedTarget } from "../lib/keyboard";
 
 const ArchiveDatePicker = lazy(() => import("../components/tweets/ArchiveDatePicker"));
 
@@ -158,16 +159,6 @@ function sanitizeDateParam(value: string | null) {
   if (!value || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return "";
   const date = new Date(`${value}T00:00:00Z`);
   return Number.isFinite(date.getTime()) && date.toISOString().slice(0, 10) === value ? value : "";
-}
-
-function isKeyboardOwnedTarget(target: EventTarget | null) {
-  if (!(target instanceof Element)) return false;
-  if (target instanceof HTMLMediaElement) return true;
-  if (target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement || target instanceof HTMLSelectElement) {
-    return true;
-  }
-  const editable = target.closest("[contenteditable]");
-  return editable !== null && editable.getAttribute("contenteditable") !== "false";
 }
 
 const MAX_RELATED_NORMALIZE_DEPTH = 4;

@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { fireEvent, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import React, { useState } from "react";
+import { createRef, useState } from "react";
 import { describe, expect, it, vi } from "vitest";
 import { Field, Input, NumberInput, PasswordInput, Textarea } from "../semi";
 
@@ -55,8 +55,8 @@ describe("Input", () => {
   });
 
   it("Input 与 Textarea 支持 forwardRef 并透传 readOnly", () => {
-    const inputRef = React.createRef<HTMLInputElement>();
-    const textareaRef = React.createRef<HTMLTextAreaElement>();
+    const inputRef = createRef<HTMLInputElement>();
+    const textareaRef = createRef<HTMLTextAreaElement>();
     render(
       <>
         <Input ref={inputRef} aria-label="只读输入" value="locked" readOnly allowClear onChange={() => {}} />
@@ -121,7 +121,6 @@ describe("NumberInput", () => {
   });
 
   it("方向键按 step 增减", async () => {
-    const user = userEvent.setup();
     function Harness() {
       const [value, setValue] = useState<number | null>(4);
       return <NumberInput aria-label="并发数" min={0} max={10} step={2} value={value} onChange={setValue} />;

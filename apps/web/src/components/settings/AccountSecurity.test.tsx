@@ -1,6 +1,5 @@
 // @vitest-environment jsdom
 import userEvent from "@testing-library/user-event";
-import React from "react";
 import { beforeEach, expect, it, vi } from "vitest";
 import * as api from "../../lib/api";
 import { act, renderWithProviders, screen, waitFor } from "../../test/render";

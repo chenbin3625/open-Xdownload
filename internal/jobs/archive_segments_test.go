@@ -112,7 +112,7 @@ func TestArchiveUsersResumesFromCommittedCheckpoint(t *testing.T) {
 		{ID: "u1", ScreenName: "a", Name: "A"},
 		{ID: "u2", ScreenName: "b", Name: "B"},
 	}
-	tasks, _, _, err := manager.archiveUserTasks(ctx, cfg, users)
+	tasks, _, _, err := manager.archiveUserTasksWithPrimary(ctx, cfg, users, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -168,7 +168,7 @@ func TestListResumeUsesCheckpointWithoutFetchingMembers(t *testing.T) {
 	}
 	manager := NewManager(store, parser.NewService(), NewEventBus())
 	users := []xclient.User{{ID: "u1", ScreenName: "alice", Name: "Alice"}}
-	tasks, _, _, err := manager.archiveUserTasks(ctx, cfg, users)
+	tasks, _, _, err := manager.archiveUserTasksWithPrimary(ctx, cfg, users, false)
 	if err != nil {
 		t.Fatal(err)
 	}

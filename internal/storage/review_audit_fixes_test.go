@@ -153,7 +153,7 @@ func TestPruneDownloadRootsProtectsActiveStorageAndCapsUnreferencedOnly(t *testi
 
 	storageRoot := filepath.Join(t.TempDir(), "storage-target-root")
 	doc := config.DefaultStorage(storageRoot)
-	if doc, err = store.SaveStorageDocument(ctx, doc); err != nil {
+	if _, err = store.SaveStorageDocument(ctx, doc); err != nil {
 		t.Fatal(err)
 	}
 

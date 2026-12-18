@@ -156,9 +156,6 @@ func TestXSourceResolvesAPIProxyThroughPool(t *testing.T) {
 	if _, err := m.XSource(context.Background(), config.AppConfig{}); !errors.Is(err, httpx.ErrProxyQuotaExceeded) {
 		t.Fatalf("XSource pool error = %v", err)
 	}
-	if _, err := m.NewXSource(context.Background(), config.AppConfig{}); !errors.Is(err, httpx.ErrProxyQuotaExceeded) {
-		t.Fatalf("NewXSource pool error = %v", err)
-	}
 }
 
 func TestIsProxyFatalError(t *testing.T) {
@@ -207,7 +204,7 @@ func TestRunWithMediaProxyFailoverSwitchesOnQuotaExceeded(t *testing.T) {
 	m.SetProxyPool(pool)
 
 	var seen []string
-	res, err := m.runWithMediaProxyFailover(config.AppConfig{}, func(proxyURL string) (downloader.Result, error) {
+	res, err := m.runWithMediaProxyFailoverContext(context.Background(), config.AppConfig{}, func(proxyURL string) (downloader.Result, error) {
 		seen = append(seen, proxyURL)
 		if proxyURL == "http://proxy-a:1" {
 			return downloader.Result{}, &proxy.UnavailableError{ProxyID: 1, ProxyName: "A", Quota: true}
@@ -226,7 +223,7 @@ func TestRunWithMediaProxyFailoverSwitchesOnQuotaExceeded(t *testing.T) {
 
 	// 所有代理都超限时，返回明确错误且不无限循环。
 	seen = nil
-	_, err = m.runWithMediaProxyFailover(config.AppConfig{}, func(proxyURL string) (downloader.Result, error) {
+	_, err = m.runWithMediaProxyFailoverContext(context.Background(), config.AppConfig{}, func(proxyURL string) (downloader.Result, error) {
 		seen = append(seen, proxyURL)
 		return downloader.Result{}, &proxy.UnavailableError{ProxyID: 1, ProxyName: proxyURL, Quota: true}
 	})
@@ -283,7 +280,7 @@ func TestRunWithMediaProxyFailoverSwitchesOnNonBanErrors(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			m := newProxyRotationTestManager(t, proxyA, proxyB)
 			var seen []string
-			result, err := m.runWithMediaProxyFailover(config.AppConfig{}, func(proxyURL string) (downloader.Result, error) {
+			result, err := m.runWithMediaProxyFailoverContext(context.Background(), config.AppConfig{}, func(proxyURL string) (downloader.Result, error) {
 				seen = append(seen, proxyURL)
 				if len(seen) == 1 {
 					return downloader.Result{}, tc.failure
@@ -324,7 +321,7 @@ func TestRunWithMediaProxyFailoverKeepsBanAndPermanentErrors(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			m := newProxyRotationTestManager(t, proxyA, proxyB)
 			var seen []string
-			_, err := m.runWithMediaProxyFailover(config.AppConfig{}, func(proxyURL string) (downloader.Result, error) {
+			_, err := m.runWithMediaProxyFailoverContext(context.Background(), config.AppConfig{}, func(proxyURL string) (downloader.Result, error) {
 				seen = append(seen, proxyURL)
 				return downloader.Result{}, tc.failure
 			})
@@ -345,7 +342,7 @@ func TestRunWithMediaProxyFailoverTriesEachProxyOnceOnTimeout(t *testing.T) {
 	m := newProxyRotationTestManager(t, proxyA, proxyB)
 	timeoutErr := &url.Error{Op: "Get", URL: "https://video.twimg.com/v.mp4", Err: testTimeoutError{}}
 	var seen []string
-	_, err := m.runWithMediaProxyFailover(config.AppConfig{}, func(proxyURL string) (downloader.Result, error) {
+	_, err := m.runWithMediaProxyFailoverContext(context.Background(), config.AppConfig{}, func(proxyURL string) (downloader.Result, error) {
 		seen = append(seen, proxyURL)
 		return downloader.Result{}, timeoutErr
 	})

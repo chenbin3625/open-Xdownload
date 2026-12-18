@@ -13,7 +13,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/chenbin3625/open-Xdownload/internal/config"
 	"github.com/chenbin3625/open-Xdownload/internal/httpx"
 	"github.com/chenbin3625/open-Xdownload/internal/parser"
 	"github.com/chenbin3625/open-Xdownload/internal/storage"
@@ -94,11 +93,6 @@ const wafBackoffDuration = 60 * time.Second
 // homeCheckPath 是登录自检端点及其本地限流器 path key，与 xapi/probe.go 及 xscrape 对齐。
 const homeCheckPath = "/i/api/1.1/account/multi/list.json"
 
-type Credentials struct {
-	AuthToken string
-	CSRFToken string
-}
-
 type Client struct {
 	http         *http.Client
 	baseURL      string
@@ -133,27 +127,6 @@ type Pool struct {
 	hasPrimary bool
 	next       int
 	mu         sync.Mutex
-}
-
-// NewPool 用 cfg 里已废弃的旧 Cookie 字段（AuthToken/CSRFToken/AdditionalCookies）构建
-// 账号池，第一组 Cookie 是主账号。只保留给既有测试使用；运行时的账号来自 x_accounts，
-// 见 NewSourceFromAccounts。
-func NewPool(cfg config.AppConfig) (*Pool, error) {
-	if strings.TrimSpace(cfg.AuthToken) == "" || strings.TrimSpace(cfg.CSRFToken) == "" {
-		return nil, errors.New("需要先配置 auth_token 和 ct0 才能调用 X GraphQL")
-	}
-	accounts := []Account{{AuthToken: cfg.AuthToken, CSRFToken: cfg.CSRFToken, Primary: true}}
-	for _, cred := range ParseAdditionalCookies(cfg.AdditionalCookies) {
-		accounts = append(accounts, Account{AuthToken: cred.AuthToken, CSRFToken: cred.CSRFToken})
-	}
-	pool, err := newPool(cfg, accounts, Options{})
-	if err != nil {
-		return nil, err
-	}
-	if pool == nil {
-		return nil, errors.New("没有可用 Cookie")
-	}
-	return pool, nil
 }
 
 // sameOrigin checks the scheme, hostname and effective port before forwarding credentials.
@@ -200,10 +173,6 @@ func newHTTPClient(transport http.RoundTripper) *http.Client {
 		Timeout:       90 * time.Second,
 		CheckRedirect: checkRedirect,
 	}
-}
-
-func NewClient(cred Credentials, proxyURL string) (*Client, error) {
-	return newAccountClient(Account{AuthToken: cred.AuthToken, CSRFToken: cred.CSRFToken}, proxyURL, Options{})
 }
 
 // Primary 返回主账号客户端；池里没有主账号（主账号停用或不存在）时返回 nil。
@@ -373,36 +342,6 @@ func (p *Pool) Select(ctx context.Context, path string) (*Client, error) {
 	}
 }
 
-// earliestBlockedWait 返回当前所有客户端中最快结束限流的时间距离；无人限流返回 0。
-func (p *Pool) earliestBlockedWait(paths ...string) time.Duration {
-	return p.earliestBlockedWaitExcluding(nil, paths...)
-}
-
-func (p *Pool) earliestBlockedWaitExcluding(excluded map[*Client]bool, paths ...string) time.Duration {
-	earliest, found := p.earliestBlockedResetExcluding(excluded, paths...)
-	if !found {
-		return 0
-	}
-	return time.Until(earliest)
-}
-
-func (p *Pool) earliestBlockedResetExcluding(excluded map[*Client]bool, paths ...string) (time.Time, bool) {
-	var earliest time.Time
-	found := false
-	for _, client := range p.clients {
-		if excluded[client] || client.isDisabled() || client.limiter == nil {
-			continue
-		}
-		if reset, ok := client.limiter.blockedReset(paths...); ok {
-			if !found || reset.Before(earliest) {
-				earliest = reset
-				found = true
-			}
-		}
-	}
-	return earliest, found
-}
-
 func (p *Pool) Diagnostics() PoolDiagnostics {
 	if p == nil {
 		return PoolDiagnostics{}
@@ -458,20 +397,6 @@ func (p *Pool) CheckAll(ctx context.Context) PoolDiagnostics {
 	}
 	wg.Wait()
 	return p.Diagnostics()
-}
-
-// ParseAdditionalCookies 解析备用 Cookie（JSON 数组或文本/每行一个账号），收敛到
-// config.ParseCookiePairs 统一实现（M2），仅保留成对完整的凭据。
-func ParseAdditionalCookies(raw string) []Credentials {
-	pairs := config.ParseCookiePairs(raw)
-	creds := make([]Credentials, 0, len(pairs))
-	for _, pair := range pairs {
-		if pair.AuthToken == "" || pair.CSRFToken == "" {
-			continue
-		}
-		creds = append(creds, Credentials{AuthToken: pair.AuthToken, CSRFToken: pair.CSRFToken})
-	}
-	return creds
 }
 
 func (c *Client) GetSelfScreenName(ctx context.Context) (string, error) {
@@ -844,19 +769,8 @@ type timelineRequester interface {
 	graphQL(ctx context.Context, path string, values url.Values) ([]byte, error)
 }
 
-// getUserTimeline 保留旧的两返回值形状，供既有测试/包内调用使用。
-func getUserTimeline(ctx context.Context, requester timelineRequester, user User, options parser.ParseOptions) ([]parser.TweetData, error) {
-	return xapi.GetUserTimeline(ctx, requesterAdapter{requester}, user, options)
-}
-
 func getUserTimelineWithStats(ctx context.Context, requester timelineRequester, user User, options parser.ParseOptions) ([]parser.TweetData, MediaFetchStats, error) {
 	return xapi.GetUserTimelineWithStats(ctx, requesterAdapter{requester}, user, options)
-}
-
-// walkUserMediaPages 是 xapi.WalkUserMediaPages 的包内适配版本（保留未导出的
-// timelineRequester 参数，供既有测试直接驱动）。
-func walkUserMediaPages(ctx context.Context, requester timelineRequester, user User, options UserMediaTimelineOptions, save func(UserMediaTimelinePage) error) (MediaFetchStats, error) {
-	return xapi.WalkUserMediaPages(ctx, requesterAdapter{requester}, user, options, save)
 }
 
 func (c *Client) GetListMembers(ctx context.Context, list List) ([]User, error) {

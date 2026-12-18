@@ -1,7 +1,6 @@
 // @vitest-environment jsdom
 import { renderWithProviders as render, screen } from "../../test/render";
 import userEvent from "@testing-library/user-event";
-import React from "react";
 import { describe, expect, it, vi } from "vitest";
 import { AppHeader } from "./AppHeader";
 import { TooltipProvider } from "../semi";

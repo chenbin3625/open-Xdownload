@@ -76,7 +76,7 @@ func TestOpenedMediaSurvivesDirectoryReplacement(t *testing.T) {
 	if err := os.WriteFile(path, []byte("safe media"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	archive, file, _, err := NewServer(db, nil, nil, nil).openDownloadFile(context.Background(), root, path)
+	archive, file, _, _, err := NewServer(db, nil, nil, nil).openDownloadFileInfo(context.Background(), root, path)
 	if err != nil {
 		t.Fatal(err)
 	}

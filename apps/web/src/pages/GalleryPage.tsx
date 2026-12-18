@@ -54,6 +54,7 @@ import {
 import { tweetAuthorsQueryKey, tweetsFeedQueryRoot, tweetsQueryKey } from "../lib/archive";
 import { copyToClipboard, formatDateTime, getErrorMessage, notifyError } from "../components/common/CommonUI";
 import { smallTwimgUrl } from "../lib/tweetDisplay";
+import { isKeyboardOwnedTarget } from "../lib/keyboard";
 import { useDebouncedValue } from "../lib/useDebouncedValue";
 import {
   defaultGalleryFilter,
@@ -91,18 +92,6 @@ function entryKey(item: DownloadRecord) {
 
 function sourceTweetURL(item: DownloadRecord) {
   return item.tweetId ? `https://x.com/i/status/${encodeURIComponent(item.tweetId)}` : "";
-}
-
-// 焦点在 <video controls> 或可编辑元素上时，方向键属于该元素（视频拖动进度、文本移动光标），灯箱不应截获。
-function isKeyboardOwnedTarget(target: EventTarget | null) {
-  if (!(target instanceof Element)) return false;
-  if (target instanceof HTMLMediaElement) return true;
-  if (target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement || target instanceof HTMLSelectElement) {
-    return true;
-  }
-  if (target.getAttribute("role") === "slider") return true;
-  const editable = target.closest("[contenteditable]");
-  return editable !== null && editable.getAttribute("contenteditable") !== "false";
 }
 
 export interface GalleryPageProps {

@@ -295,20 +295,6 @@ func TestApplyEnvOverrides(t *testing.T) {
 	}
 }
 
-func TestRevertEnvOnlyEcho(t *testing.T) {
-	t.Setenv(EnvProxyURL, "http://env-proxy:8080")
-	if got := RevertEnvOnlyEcho("http://env-proxy:8080", "http://db-proxy:3128", EnvProxyURL); got != "http://db-proxy:3128" {
-		t.Fatalf("env echo = %q, want db value", got)
-	}
-	if got := RevertEnvOnlyEcho("http://user-set:9090", "http://db-proxy:3128", EnvProxyURL); got != "http://user-set:9090" {
-		t.Fatalf("user value = %q", got)
-	}
-	t.Setenv(EnvProxyURL, "")
-	if got := RevertEnvOnlyEcho("http://env-proxy:8080", "", EnvProxyURL); got != "http://env-proxy:8080" {
-		t.Fatalf("no env = %q, want submitted", got)
-	}
-}
-
 // 逐字段脱敏：有值字段才变占位符，空字段保持空串。
 func TestRedactAdditionalCookiesKeepsEmptyFields(t *testing.T) {
 	raw := "auth_token=only-auth\n\nauth_token=a2; ct0=c2"

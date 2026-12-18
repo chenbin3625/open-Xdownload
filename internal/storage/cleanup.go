@@ -1019,13 +1019,11 @@ func buildMediaPlan(ds *cleanupDataset, candidates []*cleanupDownload, filter cl
 			}
 		}
 	}
-	unreferencedAssets := []*cleanupAsset{}
 	for _, assetID := range order {
 		asset := candidateAssets[assetID]
 		if referencedAssets[assetID] {
 			continue
 		}
-		unreferencedAssets = append(unreferencedAssets, asset)
 		plan.deleteAssetIDs = append(plan.deleteAssetIDs, asset.ID)
 		localPath := asset.localPath()
 		if localPath != "" {
@@ -1779,7 +1777,7 @@ func scanOrphanCandidates(ctx context.Context, roots []string, rootTarget map[st
 			if err != nil || !info.Mode().IsRegular() {
 				return nil
 			}
-			if filter.kinds != nil && len(filter.kinds) > 0 {
+			if len(filter.kinds) > 0 {
 				kind := classifyLibraryKind(cleaned)
 				if !filter.kinds[kind] {
 					return nil

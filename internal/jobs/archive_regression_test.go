@@ -37,11 +37,26 @@ func archiveTestPool(t *testing.T, cfg *config.AppConfig, handler http.HandlerFu
 	transport.TLSClientConfig = server.Client().Transport.(*http.Transport).TLSClientConfig.Clone()
 	transport.TLSClientConfig.ServerName = "127.0.0.1"
 	t.Cleanup(transport.CloseIdleConnections)
-	pool, err := xclient.NewPool(*cfg)
+	pool, err := xclient.NewSourceFromAccounts(*cfg, testXClientAccounts(*cfg), xclient.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	return pool
+	legacyPool, ok := pool.(*xclient.Pool)
+	if !ok {
+		t.Fatalf("expected legacy account pool, got %T", pool)
+	}
+	return legacyPool
+}
+
+func testXClientAccounts(cfg config.AppConfig) []xclient.Account {
+	accounts := []xclient.Account{{AuthToken: cfg.AuthToken, CSRFToken: cfg.CSRFToken, Primary: true}}
+	for _, pair := range config.ParseCookiePairs(cfg.AdditionalCookies) {
+		if pair.AuthToken == "" || pair.CSRFToken == "" {
+			continue
+		}
+		accounts = append(accounts, xclient.Account{AuthToken: pair.AuthToken, CSRFToken: pair.CSRFToken})
+	}
+	return accounts
 }
 
 // seedXAccountsFromTestConfig 把 archiveTestPool 写进 cfg 的测试 Cookie 导入账号表。
@@ -150,7 +165,7 @@ func TestArchiveUserPreservesUnresolvableMediaIssue(t *testing.T) {
 		t.Fatal(err)
 	}
 	manager := NewManager(store, parser.NewService(), NewEventBus())
-	stats, err := manager.archiveUser(ctx, ctx, job, cfg, pool, xclient.User{ID: "u1", ScreenName: "alice", Name: "Alice"}, nil, nil)
+	stats, err := manager.archiveUserWithBudget(ctx, ctx, job, cfg, pool, xclient.User{ID: "u1", ScreenName: "alice", Name: "Alice"}, nil, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

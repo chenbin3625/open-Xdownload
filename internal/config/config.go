@@ -177,16 +177,6 @@ func ValidateDownloadRoot(root string) error {
 	return nil
 }
 
-// RevertEnvOnlyEcho 阻止 UI 把仅由环境变量注入、未落库的值原样 POST 回写进 SQLite。
-// 提交值与 env 完全一致且库内另有存值（含空串）时，保留库内值。
-func RevertEnvOnlyEcho(submitted, stored, envKey string) string {
-	envValue := strings.TrimSpace(os.Getenv(envKey))
-	if envValue == "" || submitted != envValue {
-		return submitted
-	}
-	return stored
-}
-
 // SecretPlaceholder is the sentinel substituted for secret values when
 // redacting a config for display. Callers that round-trip a redacted config
 // back through the API (mergeSecretPlaceholders / RestoreURLUserinfo) restore
