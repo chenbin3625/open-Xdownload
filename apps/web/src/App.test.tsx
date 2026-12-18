@@ -121,13 +121,13 @@ describe("App 的 URL 状态", () => {
     expect(within(navigation).getByRole("button", { name: "任务中心" }).getAttribute("aria-current")).toBe("page");
 
     await user.click(within(navigation).getByRole("button", { name: "媒体归档" }));
-    await screen.findByText("媒体归档库");
+    await screen.findByText("媒体完整性");
     expect(window.location.pathname).toBe("/gallery");
     expect(within(navigation).getByRole("button", { name: "媒体归档" }).getAttribute("aria-current")).toBe("page");
     expect(within(navigation).getByRole("button", { name: "任务中心" }).hasAttribute("aria-current")).toBe(false);
 
     await user.click(within(navigation).getByRole("button", { name: "归档计划" }));
-    await screen.findByRole("heading", { name: "自动归档计划" });
+    await screen.findByPlaceholderText("搜索计划名称或目标...");
     expect(window.location.pathname).toBe("/schedules");
   });
 
@@ -186,7 +186,7 @@ describe("App 的 URL 状态", () => {
     renderApp();
     goTo("/gallery");
 
-    await waitFor(() => expect(screen.getByText("媒体归档库")).toBeTruthy());
+    await waitFor(() => expect(screen.getByText("媒体完整性")).toBeTruthy());
     await userEvent.click(screen.getByText(/^视频 \(/));
 
     await waitFor(() => expect(window.location.search).toContain("kind=videos"));
@@ -359,7 +359,7 @@ describe("App 的 URL 状态", () => {
   it("gates jobs and schedules queries by active section", async () => {
     window.history.replaceState(null, "", "/gallery");
     renderApp();
-    await screen.findByText("媒体归档库");
+    await screen.findByText("媒体完整性");
 
     const galleryPaths = vi.mocked(fetch).mock.calls.map(([input]) => new URL(String(input), "http://localhost").pathname);
     expect(galleryPaths).not.toContain("/api/jobs");
@@ -367,7 +367,7 @@ describe("App 的 URL 状态", () => {
     expect(galleryPaths).toContain("/api/dashboard/meta");
 
     goTo("/schedules");
-    await screen.findByRole("heading", { name: "自动归档计划" });
+    await screen.findByPlaceholderText("搜索计划名称或目标...");
     await waitFor(() => {
       const paths = vi.mocked(fetch).mock.calls.map(([input]) => new URL(String(input), "http://localhost").pathname);
       expect(paths).toContain("/api/archive-schedules");

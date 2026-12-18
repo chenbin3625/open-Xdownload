@@ -463,35 +463,34 @@ export function SchedulesPage({
 
   return (
     <div className="workspace-page schedules-page">
-      <div className="page-heading">
-        <h1 className="page-title">{t("自动归档计划")}</h1>
-        <Button
-          theme="solid"
-          icon={<Plus size={16} />}
-          onClick={onOpenCreateModal}
-        >
-          {t("新建归档计划")}
-        </Button>
-      </div>
-      <div className="schedule-summary flex flex-wrap items-center gap-3">
-        <RadioGroup
-          type="button"
-          buttonSize="middle"
-          value={status}
-          aria-label={t("计划状态")}
-          onChange={(event) => setStatus(String(event.target.value))}
-          options={[
-            { label: `${t("全部计划")} (${schedules.length})`, value: "all" },
-            { label: `${t("已启用")} (${enabledCount})`, value: "enabled" },
-            { label: `${t("已暂停")} (${pausedCount})`, value: "paused" },
-          ]}
-        />
-        <span className="schedule-summary-tz ml-auto inline-flex items-center gap-1.5 text-xs text-fg-muted">
-          <Globe size={14} aria-hidden="true" />
-          {t("时区")}: {timeZone}
-        </span>
-      </div>
-      <div className="page-toolbar">
+      <div className="page-toolbar schedules-toolbar">
+        <div className="toolbar-row">
+          <div className="schedule-summary flex flex-wrap items-center gap-3">
+            <RadioGroup
+              type="button"
+              buttonSize="middle"
+              value={status}
+              aria-label={t("计划状态")}
+              onChange={(event) => setStatus(String(event.target.value))}
+              options={[
+                { label: `${t("全部计划")} (${schedules.length})`, value: "all" },
+                { label: `${t("已启用")} (${enabledCount})`, value: "enabled" },
+                { label: `${t("已暂停")} (${pausedCount})`, value: "paused" },
+              ]}
+            />
+            <span className="schedule-summary-tz inline-flex items-center gap-1.5 text-xs text-fg-muted">
+              <Globe size={14} aria-hidden="true" />
+              {t("时区")}: {timeZone}
+            </span>
+          </div>
+          <Button
+            theme="solid"
+            icon={<Plus size={16} />}
+            onClick={onOpenCreateModal}
+          >
+            {t("新建归档计划")}
+          </Button>
+        </div>
         <div className="toolbar-row">
           <div className="toolbar-filters">
             <Input

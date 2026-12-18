@@ -66,9 +66,13 @@ export const AppSidebar = React.memo(function AppSidebar({
           limitIndent
           selectedKeys={[currentKey]}
           defaultOpenKeys={navigationGroups.map(({ key }) => key)}
-          renderWrapper={({ itemElement, props }) => props.itemKey === currentKey
-            ? React.cloneElement(itemElement, { "aria-current": "page" })
-            : itemElement}
+          renderWrapper={({ itemElement, props }) => {
+            const title = typeof props.text === "string" ? props.text : undefined;
+            const extra: { "aria-current"?: string; title?: string } = {};
+            if (props.itemKey === currentKey) extra["aria-current"] = "page";
+            if (title) extra.title = title;
+            return Object.keys(extra).length ? React.cloneElement(itemElement, extra) : itemElement;
+          }}
           onSelect={data => onSectionChange(data.itemKey as SectionKey)}
           items={[
             ...navigationGroups.map(({ key, label, items }) => ({
@@ -103,6 +107,7 @@ export const AppMobileNavigation = React.memo(function AppMobileNavigation({ act
           theme="borderless"
           type={currentKey === key ? "primary" : "tertiary"}
           className="app-mobile-nav-item"
+          title={t(label)}
           aria-label={t(label)}
           aria-current={currentKey === key ? "page" : undefined}
           onClick={() => onSectionChange(key)}

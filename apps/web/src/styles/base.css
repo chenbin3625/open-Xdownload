@@ -93,18 +93,9 @@ body {
   min-width: 0;
   min-height: 40px;
   align-items: center;
-  justify-content: space-between;
+  justify-content: flex-end;
   flex-wrap: wrap;
   gap: 12px;
-}
-
-.page-title {
-  margin: 0;
-  color: var(--fg);
-  font-size: 20px;
-  font-weight: 600;
-  line-height: 28px;
-  overflow-wrap: anywhere;
 }
 
 .page-actions {

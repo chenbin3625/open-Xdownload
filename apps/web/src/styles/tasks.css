@@ -7,18 +7,17 @@
   gap: 18px;
 }
 
-.task-center .page-heading {
-  min-height: 44px;
-}
-
-.task-center .page-title {
-  font-size: 22px;
-  font-weight: 600;
-  letter-spacing: -0.01em;
-  line-height: 30px;
-}
-
 .task-center .page-actions {
+  gap: 8px;
+  margin-left: auto;
+}
+
+.task-center .task-toolbar-status {
+  display: flex;
+  min-width: 0;
+  flex: 1 1 auto;
+  flex-wrap: wrap;
+  align-items: center;
   gap: 8px;
 }
 

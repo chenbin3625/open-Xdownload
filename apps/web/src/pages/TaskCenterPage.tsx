@@ -766,47 +766,12 @@ export const TaskCenterPage = React.memo(function TaskCenterPage({
 
   return (
     <div className="workspace-page task-center">
-      <div className="page-heading">
-        <h1 className="page-title">{t("任务调度中心")}</h1>
-        <div className="page-actions">
-          {failedTweetCount > 0 && (
-            <Button
-              type="danger"
-              icon={<AlertCircle className="size-4" />}
-              aria-label={`${t("待重试推文")} (${failedTweetCount})`}
-              title={`${t("待重试推文")} (${failedTweetCount})`}
-              onClick={onOpenFailedDrawer}
-            >
-              <span className="task-failure-label">{t("待重试推文")} ({failedTweetCount})</span>
-              <span className="task-failure-count" aria-hidden="true">{failedTweetCount}</span>
-            </Button>
-          )}
-          {failedTweetCount > 0 && (
-            <Button
-              type="tertiary"
-              icon={<RotateCcw className="size-4" />}
-              loading={retryAllFailed.isPending}
-              disabled={retryAllFailed.isPending}
-              aria-busy={retryAllFailed.isPending}
-              onClick={() => retryAllFailed.mutate()}
-            >
-              {t("重试失败推文")}
-            </Button>
-          )}
-          <Button
-            theme="solid"
-            icon={<Plus className="size-4" />}
-            onClick={onOpenCreateModal}
-          >
-            {t("新建任务")}</Button>
-        </div>
-      </div>
-
       {/* 过滤筛选工具栏 */}
       <div className="page-toolbar">
         <div className="toolbar-row">
-        <Tooltip title={serverFiltering ? t("计数来自全部任务，分页只影响当前列表") : t("括号内为当前页的任务计数")}>
-          <div className="toolbar-status" role="radiogroup" aria-label={t("当前状态")}>
+          <div className="task-toolbar-status">
+            <Tooltip title={serverFiltering ? t("计数来自全部任务，分页只影响当前列表") : t("括号内为当前页的任务计数")}>
+              <div className="toolbar-status" role="radiogroup" aria-label={t("当前状态")}>
             <RadioGroup
               type="button"
               buttonSize="middle"
@@ -883,8 +848,42 @@ export const TaskCenterPage = React.memo(function TaskCenterPage({
               ]}
             />
           </div>
-        </Tooltip>
-          <span className="toolbar-summary">{serverFiltering ? t("全量筛选") : t("本页筛选")}</span>
+            </Tooltip>
+            <span className="toolbar-summary">{serverFiltering ? t("全量筛选") : t("本页筛选")}</span>
+          </div>
+          <div className="page-actions">
+            {failedTweetCount > 0 && (
+              <Button
+                type="danger"
+                icon={<AlertCircle className="size-4" />}
+                aria-label={`${t("待重试推文")} (${failedTweetCount})`}
+                title={`${t("待重试推文")} (${failedTweetCount})`}
+                onClick={onOpenFailedDrawer}
+              >
+                <span className="task-failure-label">{t("待重试推文")} ({failedTweetCount})</span>
+                <span className="task-failure-count" aria-hidden="true">{failedTweetCount}</span>
+              </Button>
+            )}
+            {failedTweetCount > 0 && (
+              <Button
+                type="tertiary"
+                icon={<RotateCcw className="size-4" />}
+                loading={retryAllFailed.isPending}
+                disabled={retryAllFailed.isPending}
+                aria-busy={retryAllFailed.isPending}
+                onClick={() => retryAllFailed.mutate()}
+              >
+                {t("重试失败推文")}
+              </Button>
+            )}
+            <Button
+              theme="solid"
+              icon={<Plus className="size-4" />}
+              onClick={onOpenCreateModal}
+            >
+              {t("新建任务")}
+            </Button>
+          </div>
         </div>
 
         <div className="toolbar-filters">

@@ -140,7 +140,7 @@ export function LargeFollowingDialog({
         <ul className="space-y-1.5" aria-label={t("关注数较多的目标")}>
           {targets.map(target => (
             <li key={target.input} className="flex items-center justify-between gap-3 text-xs">
-              <span className="min-w-0 truncate font-mono text-fg">@{target.screenName || target.input}</span>
+              <span className="min-w-0 truncate font-mono text-fg" title={`@${target.screenName || target.input}`}>@{target.screenName || target.input}</span>
               <span className="shrink-0 tabular-nums text-fg-muted">
                 {t("关注 {{value0}} 人", { value0: target.followingCount })}
                 {splitEnabled && (scheduleMode

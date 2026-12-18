@@ -58,7 +58,7 @@ export const TweetMonthNav = memo(function TweetMonthNav({ months, activeMonth, 
                   theme="borderless"
                   type="tertiary"
                   className="tweet-month-nav-year-button"
-                  title={t("archive.total", { count: group.count })}
+                  title={`${group.year} · ${t("archive.total", { count: group.count })}`}
                   aria-expanded={expanded}
                   aria-current={yearActive ? "true" : undefined}
                   onClick={() => onJump(group.months[0].month)}
@@ -70,13 +70,15 @@ export const TweetMonthNav = memo(function TweetMonthNav({ months, activeMonth, 
                     {group.months.map(item => {
                       const active = item.month === activeMonth;
                       const label = formatTweetMonth(item.month, i18n.language, "short");
+                      const monthTitle = `${formatTweetMonth(item.month, i18n.language, "long")} · ${t("archive.total", { count: item.count })}`;
                       return (
                         <li key={item.month}>
                           <Button
                             theme="borderless"
                             type="tertiary"
                             className={`tweet-month-nav-month${active ? " tweet-month-nav-month-active" : ""}`}
-                            aria-label={`${formatTweetMonth(item.month, i18n.language, "long")} · ${t("archive.total", { count: item.count })}`}
+                            title={monthTitle}
+                            aria-label={monthTitle}
                             aria-current={active ? "true" : undefined}
                             onClick={() => onJump(item.month)}
                           >

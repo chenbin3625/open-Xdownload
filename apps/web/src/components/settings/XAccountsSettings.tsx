@@ -524,9 +524,9 @@ export function XAccountsSettings() {
       render: (account) => (
         <div className="flex min-w-0 flex-col gap-0.5">
           {account.screenName ? (
-            <span className="truncate text-sm font-semibold text-fg">@{account.screenName}</span>
+            <span className="truncate text-sm font-semibold text-fg" title={`@${account.screenName}`}>@{account.screenName}</span>
           ) : (
-            <code className="truncate font-mono text-xs text-fg">{account.authToken}</code>
+            <code className="truncate font-mono text-xs text-fg" title={account.authToken}>{account.authToken}</code>
           )}
           <span className="text-xs text-fg-subtle">#{account.id}</span>
         </div>

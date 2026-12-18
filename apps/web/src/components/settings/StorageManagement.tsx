@@ -276,7 +276,7 @@ export function StorageManagement() {
                       <code className="text-xs text-fg-subtle">{item.id}</code>
                       {inUse && <Tag tone="brand" size="sm">{t("使用中")}</Tag>}
                     </div>
-                    <div className="truncate font-mono text-xs text-fg-muted">
+                    <div className="truncate font-mono text-xs text-fg-muted" title={item.type === "s3" ? `s3://${item.bucket ?? ""} (${item.endpoint || item.region || "default"})` : item.root || "—"}>
                       {item.type === "s3" ? `s3://${item.bucket ?? ""} (${item.endpoint || item.region || "default"})` : item.root || "—"}
                     </div>
                   </div>

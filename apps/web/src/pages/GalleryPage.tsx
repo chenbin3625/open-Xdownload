@@ -327,7 +327,10 @@ const GalleryCard = React.memo(function GalleryCard({
           )}
         </div>
 
-        <div className="gallery-card-user flex items-center gap-1 truncate text-xs text-fg-muted">
+        <div
+          className="gallery-card-user flex items-center gap-1 truncate text-xs text-fg-muted"
+          title={[item.userName || (!item.userScreenName ? t("未识别用户") : ""), item.userScreenName ? `@${item.userScreenName}` : ""].filter(Boolean).join(" ") || undefined}
+        >
           {(item.userName || !item.userScreenName) && (
             <span className="min-w-0 truncate">{item.userName || t("未识别用户")}</span>
           )}
@@ -442,8 +445,8 @@ const UserCard = React.memo(function UserCard({
           </span>
         )}
         <span className="min-w-0 flex-1">
-          <span className="gallery-user-card-name block truncate text-sm font-semibold text-fg">{summary.displayName || summary.screenName}</span>
-          <span className="block truncate text-xs text-fg-muted">@{summary.screenName}</span>
+          <span className="gallery-user-card-name block truncate text-sm font-semibold text-fg" title={summary.displayName || summary.screenName}>{summary.displayName || summary.screenName}</span>
+          <span className="block truncate text-xs text-fg-muted" title={`@${summary.screenName}`}>@{summary.screenName}</span>
         </span>
       </Button>
       <div className="gallery-card-meta gallery-user-card-meta mt-3">
@@ -462,6 +465,8 @@ export function GalleryPage({ filter: controlledFilter, onFilterChange }: Galler
   const [viewMode, setViewMode] = useState<"media" | "users" | "archive">("media");
   const [usersPage, setUsersPage] = useState(1);
   const [usersSearch, setUsersSearch] = useState("");
+  const [archiveSearch, setArchiveSearch] = useState("");
+  const [archiveStatus, setArchiveStatus] = useState<"" | "missing" | "downloaded">("");
   const debouncedUsersSearch = useDebouncedValue(usersSearch, GALLERY_SEARCH_DEBOUNCE_MS);
   const [userNavSearch, setUserNavSearch] = useState("");
   const debouncedUserNavSearch = useDebouncedValue(userNavSearch, GALLERY_SEARCH_DEBOUNCE_MS);
@@ -1034,8 +1039,8 @@ export function GalleryPage({ filter: controlledFilter, onFilterChange }: Galler
 
   return (
     <div className="workspace-page gallery-page">
-      <div className="page-heading gallery-heading">
-        <h1 className="page-title">{t("媒体归档库")}</h1>
+      <div className="page-toolbar gallery-toolbar gallery-top-toolbar">
+        <div className="toolbar-row gallery-heading">
         <div className="page-actions gallery-heading-actions">
           <RadioGroup
             type="button"
@@ -1087,78 +1092,8 @@ export function GalleryPage({ filter: controlledFilter, onFilterChange }: Galler
             {(view === "grid" || view === "masonry") && <><label id="gallery-fit-label" className="sr-only">{t("缩略图显示方式")}</label><Select className="gallery-fit-select" value={thumbnailFit} aria-labelledby="gallery-fit-label" onChange={value => setThumbnailFit(value as "contain" | "cover")} optionList={[{ value: "contain", label: t("完整显示") }, { value: "cover", label: t("填充裁剪") }]} /></>}
           </>}
         </div>
-      </div>
-      <div className="gallery-workspace">
-        <aside className="gallery-user-nav" aria-label={t("媒体库用户导航")}>
-          <div className="gallery-user-nav-heading">
-            <span className="gallery-user-nav-title text-sm font-semibold text-fg">{t("按用户浏览")}</span>
-            <span className="gallery-user-nav-count text-xs text-fg-muted">{userNavCount}</span>
-          </div>
-          <div className="gallery-user-nav-search">
-            <Input
-              size="small"
-              prefix={<Search size={14} />}
-              aria-label={t("搜索用户...")}
-              placeholder={t("搜索用户...")}
-              value={userNavSearch}
-              onChange={setUserNavSearch}
-              showClear
-              clearIcon={<ClearIcon />}
-            />
-          </div>
-          <div
-            className={`gallery-user-nav-scroll${userNavSearchPending ? " opacity-60 transition-opacity" : ""}`}
-            aria-busy={userNavSearchPending}
-          >
-            <Button
-              type={filter.user === "all" ? "primary" : "tertiary"}
-              theme={filter.user === "all" ? "light" : "borderless"}
-              className={`gallery-user-nav-item gallery-user-nav-all${filter.user === "all" ? " gallery-user-nav-item-active" : ""}`}
-              onClick={() => openUserMedia("all")}
-            >
-              {t("全部用户")}
-            </Button>
-            <div className="gallery-user-nav-list">
-              {(normalizedUserNavSearch ? userNavDisplayOptions : userNavDisplayOptions.slice(0, userLimit)).map((option) => {
-                const screenName = option.value;
-                const label = option.label.replace(/\s*\(@[^)]*\)$/, "");
-                const active = filter.user.toLowerCase() === screenName.toLowerCase();
-                return (
-                  <Button
-                    key={option.value}
-                    type={active ? "primary" : "tertiary"}
-                    theme={active ? "light" : "borderless"}
-                    className={`gallery-user-nav-item${active ? " gallery-user-nav-item-active" : ""}`}
-                    onClick={() => openUserMedia(screenName)}
-                    title={option.label}
-                  >
-                    <span className="truncate">{label || `@${screenName}`}</span>
-                  </Button>
-                );
-              })}
-              {normalizedUserNavSearch && !userNavSearchPending && userNavQuery.isError && userNavDisplayOptions.length === 0 && (
-                <div className="gallery-user-nav-empty">{t("加载账号列表失败")}</div>
-              )}
-              {normalizedUserNavSearch && !userNavSearchPending && !userNavQuery.isError && userNavDisplayOptions.length === 0 && (
-                <div className="gallery-user-nav-empty">{t("没有匹配的用户")}</div>
-              )}
-            </div>
-          </div>
-          {!normalizedUserNavSearch && userNavOptions.length > userLimit && <Button type="tertiary" theme="borderless" className="gallery-user-nav-more" onClick={() => setUserLimit(limit => limit + 100)}>{t("更多用户")}</Button>}
-          <Button
-            type="tertiary"
-            className="gallery-user-nav-more gallery-user-nav-accounts"
-            onClick={() => {
-              if (normalizedUserNavSearch) setUsersSearch(normalizedUserNavSearch);
-              setViewMode("users");
-            }}
-          >
-            {t("查看账号卡片")}
-          </Button>
-        </aside>
-        <div className="gallery-main">
-      {viewMode === "media" && <>
-      <div className="page-toolbar gallery-toolbar">
+        </div>
+        {viewMode === "media" && <>
         <div className="toolbar-status" role="radiogroup" aria-label={t("类型")}>
           <RadioGroup
             type="button"
@@ -1269,7 +1204,125 @@ export function GalleryPage({ filter: controlledFilter, onFilterChange }: Galler
         }} /></Tooltip>}
         </div>
         </div>
+        </>}
+        {viewMode === "users" && (
+          <div className="gallery-users-toolbar">
+            <div className="toolbar-filters">
+              <Input
+                  prefix={<Search size={16} />}
+                  aria-label={t("搜索账号或昵称...")}
+                  placeholder={t("搜索账号或昵称...")}
+                  value={usersSearch}
+                  onChange={(value) => {
+                    setUsersSearch(value);
+                    setUsersPage(1);
+                  }}
+                  showClear
+                  clearIcon={<ClearIcon />}
+                  className="toolbar-search"
+                />
+              <span className="gallery-users-count text-xs text-fg-muted" aria-live="polite">
+                {t("共 {{value0}} 个账号", { value0: usersTotal })}
+              </span>
+            </div>
+          </div>
+        )}
+        {viewMode === "archive" && (
+          <div className="toolbar-filters">
+            <Input
+              prefix={<Search size={16} />}
+              aria-label={t("搜索推文 ID、作者或媒体地址")}
+              placeholder={t("搜索推文 ID、作者或媒体地址")}
+              value={archiveSearch}
+              onChange={value => setArchiveSearch(String(value))}
+              showClear
+              clearIcon={<ClearIcon />}
+              className="toolbar-search"
+            />
+            <Select
+              aria-label={t("状态")}
+              className="toolbar-select"
+              value={archiveStatus}
+              onChange={value => setArchiveStatus(String(value) as "" | "missing" | "downloaded")}
+              optionList={[
+                { value: "", label: t("全部媒体") },
+                { value: "missing", label: t("未下载") },
+                { value: "downloaded", label: t("已下载") },
+              ]}
+            />
+          </div>
+        )}
       </div>
+      <div className="gallery-workspace">
+        <aside className="gallery-user-nav" aria-label={t("媒体库用户导航")}>
+          <div className="gallery-user-nav-heading">
+            <span className="gallery-user-nav-title text-sm font-semibold text-fg">{t("按用户浏览")}</span>
+            <span className="gallery-user-nav-count text-xs text-fg-muted">{userNavCount}</span>
+          </div>
+          <div className="gallery-user-nav-search">
+            <Input
+              size="small"
+              prefix={<Search size={14} />}
+              aria-label={t("搜索用户...")}
+              placeholder={t("搜索用户...")}
+              value={userNavSearch}
+              onChange={setUserNavSearch}
+              showClear
+              clearIcon={<ClearIcon />}
+            />
+          </div>
+          <div
+            className={`gallery-user-nav-scroll${userNavSearchPending ? " opacity-60 transition-opacity" : ""}`}
+            aria-busy={userNavSearchPending}
+          >
+            <Button
+              type={filter.user === "all" ? "primary" : "tertiary"}
+              theme={filter.user === "all" ? "light" : "borderless"}
+              className={`gallery-user-nav-item gallery-user-nav-all${filter.user === "all" ? " gallery-user-nav-item-active" : ""}`}
+              onClick={() => openUserMedia("all")}
+            >
+              {t("全部用户")}
+            </Button>
+            <div className="gallery-user-nav-list">
+              {(normalizedUserNavSearch ? userNavDisplayOptions : userNavDisplayOptions.slice(0, userLimit)).map((option) => {
+                const screenName = option.value;
+                const label = option.label.replace(/\s*\(@[^)]*\)$/, "");
+                const active = filter.user.toLowerCase() === screenName.toLowerCase();
+                return (
+                  <Button
+                    key={option.value}
+                    type={active ? "primary" : "tertiary"}
+                    theme={active ? "light" : "borderless"}
+                    className={`gallery-user-nav-item${active ? " gallery-user-nav-item-active" : ""}`}
+                    onClick={() => openUserMedia(screenName)}
+                    title={option.label}
+                  >
+                    <span className="truncate">{label || `@${screenName}`}</span>
+                  </Button>
+                );
+              })}
+              {normalizedUserNavSearch && !userNavSearchPending && userNavQuery.isError && userNavDisplayOptions.length === 0 && (
+                <div className="gallery-user-nav-empty">{t("加载账号列表失败")}</div>
+              )}
+              {normalizedUserNavSearch && !userNavSearchPending && !userNavQuery.isError && userNavDisplayOptions.length === 0 && (
+                <div className="gallery-user-nav-empty">{t("没有匹配的用户")}</div>
+              )}
+            </div>
+          </div>
+          {!normalizedUserNavSearch && userNavOptions.length > userLimit && <Button type="tertiary" theme="borderless" className="gallery-user-nav-more" onClick={() => setUserLimit(limit => limit + 100)}>{t("更多用户")}</Button>}
+          <Button
+            type="tertiary"
+            className="gallery-user-nav-more gallery-user-nav-accounts"
+            onClick={() => {
+              if (normalizedUserNavSearch) setUsersSearch(normalizedUserNavSearch);
+              setViewMode("users");
+            }}
+          >
+            {t("查看账号卡片")}
+          </Button>
+        </aside>
+        <div className="gallery-main">
+      {viewMode === "media" && <>
       {hasActiveFilter && <div className="active-filter-tags">
         {[
           { key: "search", label: searchInput, patch: { search: "" } },
@@ -1303,29 +1356,9 @@ export function GalleryPage({ filter: controlledFilter, onFilterChange }: Galler
 
       {/* 按账号浏览：头像 + 名字的分页卡片网格，点卡片回到该账号的媒体列表 */}
       {viewMode === "archive" ? (
-        <ArchivedMediaTable />
+        <ArchivedMediaTable searchValue={archiveSearch} onSearchChange={setArchiveSearch} status={archiveStatus} onStatusChange={setArchiveStatus} hideToolbar />
       ) : viewMode === "users" ? (
         <>
-          <div className="page-toolbar gallery-toolbar gallery-users-toolbar">
-            <div className="toolbar-filters">
-              <Input
-                prefix={<Search size={16} />}
-                aria-label={t("搜索账号或昵称...")}
-                placeholder={t("搜索账号或昵称...")}
-                value={usersSearch}
-                onChange={(value) => {
-                  setUsersSearch(value);
-                  setUsersPage(1);
-                }}
-                showClear
-                clearIcon={<ClearIcon />}
-                className="toolbar-search"
-              />
-              <span className="gallery-users-count text-xs text-fg-muted" aria-live="polite">
-                {t("共 {{value0}} 个账号", { value0: usersTotal })}
-              </span>
-            </div>
-          </div>
           {usersQuery.isLoading ? (
             <div className="gallery-grid">
               {Array.from({ length: 8 }, (_, index) => (
@@ -1584,7 +1617,7 @@ export function GalleryPage({ filter: controlledFilter, onFilterChange }: Galler
                   <div className="font-semibold text-fg truncate" title={fileName}>
                     {fileName}
                   </div>
-                  <div className="text-xs text-fg-muted tabular-nums truncate">
+                  <div className="text-xs text-fg-muted tabular-nums truncate" title={`${formatBytes(item.bytes)} · ${formatDateTime(item.createdAt)}`}>
                     {formatBytes(item.bytes)} · {formatDateTime(item.createdAt)}
                   </div>
                 </div>

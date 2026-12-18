@@ -185,7 +185,6 @@ export function ConfigForm({
     <div className="workspace-page settings-form">
       <div className={`settings-sticky-header${draftDirty ? " is-dirty" : ""}`}>
         <div className="page-heading">
-          <h1 className="page-title">{t("系统配置")}</h1>
           <div className="page-actions">
             {draftDirty && <Tag tone="warning" className="shrink-0">{t("未保存")}</Tag>}
             {draftDirty ? (

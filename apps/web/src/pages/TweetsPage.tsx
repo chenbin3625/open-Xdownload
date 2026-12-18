@@ -870,7 +870,6 @@ export function TweetsPage({ realtimeConnected = true }: { realtimeConnected?: b
 
   return <div ref={rootRef} className={`workspace-page tweet-archive${compact ? " tweet-archive-compact" : ""}`}>
     <div className="page-heading">
-      <h1 className="page-title">{t("archive.title")}</h1>
       <div className="page-actions">
         <div className="archive-layout" role="radiogroup" aria-label={t("archive.layout")}><RadioGroup name="archive-layout" type="button" buttonSize="middle" value={compact ? "compact" : "comfortable"} onChange={event => change({ view: event.target.value === "comfortable" ? "comfortable" : "" })} options={[{ value: "compact", label: <span className="archive-layout-option"><AlignJustify size={14} />{t("archive.compact")}</span> }, { value: "comfortable", label: <span className="archive-layout-option"><Rows3 size={14} />{t("archive.comfortable")}</span> }]} /></div>
         <Button type="tertiary" icon={<RefreshCw size={16} />} loading={feedRefreshing} disabled={feedRefreshing} aria-busy={feedRefreshing} onClick={refreshFeed}>{t("刷新数据")}</Button>
@@ -1240,7 +1239,7 @@ export function TweetsPage({ realtimeConnected = true }: { realtimeConnected?: b
           <div className="tweet-detail-author-row">
             <TweetAvatar name={detailShown.author?.name} screenName={detailShown.author?.screenName} avatarUrl={detailShown.author?.avatarUrl} />
             <div className="min-w-0 flex-1">
-              <div className="font-semibold text-fg truncate">{detailShown.author?.name || detailShown.author?.screenName}</div>
+              <div className="font-semibold text-fg truncate" title={detailShown.author?.name || detailShown.author?.screenName}>{detailShown.author?.name || detailShown.author?.screenName}</div>
               <Button
                 theme="borderless"
                 type="tertiary"

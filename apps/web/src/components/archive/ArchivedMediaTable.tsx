@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import Button from "@douyinfe/semi-ui/lib/es/button";
 import Checkbox from "@douyinfe/semi-ui/lib/es/checkbox";
 import Input from "@douyinfe/semi-ui/lib/es/input";
@@ -21,13 +21,17 @@ export interface ArchivedMediaTableProps {
   jobId?: string;
   status?: "" | "missing" | "downloaded";
   onStatusChange?: (status: "" | "missing" | "downloaded") => void;
+  searchValue?: string;
+  onSearchChange?: (search: string) => void;
+  hideToolbar?: boolean;
 }
 
-export function ArchivedMediaTable({ author = "", search: initialSearch = "", tweetId = "", jobId = "", status: controlledStatus, onStatusChange }: ArchivedMediaTableProps) {
+export function ArchivedMediaTable({ author = "", search: initialSearch = "", tweetId = "", jobId = "", status: controlledStatus, onStatusChange, searchValue, onSearchChange, hideToolbar = false }: ArchivedMediaTableProps) {
   useTranslation();
   const client = useQueryClient();
   const [localStatus, setLocalStatus] = useState<"" | "missing" | "downloaded">(controlledStatus ?? "");
-  const [search, setSearch] = useState(initialSearch);
+  const [localSearch, setLocalSearch] = useState(initialSearch);
+  const search = searchValue ?? localSearch;
   const [page, setPage] = useState(1);
   const [selected, setSelected] = useState<Set<string>>(() => new Set());
   const [selectAllMatching, setSelectAllMatching] = useState(false);
@@ -41,6 +45,17 @@ export function ArchivedMediaTable({ author = "", search: initialSearch = "", tw
     setSelected(new Set());
     setSelectAllMatching(false);
   };
+  const updateSearch = (value: string) => {
+    setPage(1);
+    clearSelection();
+    if (onSearchChange) onSearchChange(value);
+    else setLocalSearch(value);
+  };
+  useEffect(() => {
+    setPage(1);
+    clearSelection();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [status, search]);
   const download = useMutation({
     mutationFn: (input: { items: Array<{ tweetId: string; mediaId: string }> } | { filter: ArchivedMediaFilter }) =>
       "items" in input ? downloadArchivedMedia(input.items) : downloadArchivedMediaByFilter(input.filter),
@@ -132,13 +147,17 @@ export function ArchivedMediaTable({ author = "", search: initialSearch = "", tw
   ];
   return (
     <section className="space-y-3" aria-label={t("媒体完整性")}>
-      <div className="page-toolbar gallery-toolbar">
-        <div className="toolbar-filters">
-          <Input prefix={<Search size={16} />} value={search} placeholder={t("搜索推文 ID、作者或媒体地址")} onChange={value => { setSearch(String(value)); setPage(1); clearSelection(); }} />
-          <Select value={status} onChange={value => setFilterStatus(String(value) as "" | "missing" | "downloaded")} optionList={[{ value: "", label: t("全部媒体") }, { value: "missing", label: t("未下载") }, { value: "downloaded", label: t("已下载") }]} />
+      {!hideToolbar ? (
+        <div className="page-toolbar gallery-toolbar">
+          <div className="toolbar-filters">
+            <Input prefix={<Search size={16} />} value={search} placeholder={t("搜索推文 ID、作者或媒体地址")} onChange={value => updateSearch(String(value))} />
+            <Select value={status} onChange={value => setFilterStatus(String(value) as "" | "missing" | "downloaded")} optionList={[{ value: "", label: t("全部媒体") }, { value: "missing", label: t("未下载") }, { value: "downloaded", label: t("已下载") }]} />
+          </div>
+          <span className="text-xs text-fg-muted tabular-nums">{t("媒体 {{value0}} · 已下载 {{value1}} · 未下载 {{value2}}", { value0: query.data?.counts.total ?? 0, value1: query.data?.counts.downloaded ?? 0, value2: query.data?.counts.missing ?? 0 })}</span>
         </div>
+      ) : (
         <span className="text-xs text-fg-muted tabular-nums">{t("媒体 {{value0}} · 已下载 {{value1}} · 未下载 {{value2}}", { value0: query.data?.counts.total ?? 0, value1: query.data?.counts.downloaded ?? 0, value2: query.data?.counts.missing ?? 0 })}</span>
-      </div>
+      )}
       <div className={`gallery-result-bar${selectionMode ? " gallery-result-bar-active" : ""}`}>
         <Checkbox
           checked={allPageSelected}

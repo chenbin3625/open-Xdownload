@@ -19,11 +19,6 @@
     gap: 12px 20px;
   }
 
-  .task-center .page-title {
-    font-size: 20px;
-    line-height: 28px;
-  }
-
   .task-center .page-toolbar {
     gap: 10px;
     padding: 10px 12px;
@@ -31,6 +26,10 @@
 
   .task-center .toolbar-row {
     gap: 8px;
+  }
+
+  .task-center .task-toolbar-status {
+    flex: 1 1 100%;
   }
 
   .task-center .toolbar-row .toolbar-summary {

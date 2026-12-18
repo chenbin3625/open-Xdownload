@@ -204,7 +204,7 @@ export function MaintenanceSettings() {
                 renderItem={(u) => (
                   <List.Item key={u.userId || u.screenName}>
                     <div className="flex w-full items-center justify-between gap-3 text-sm">
-                      <span className="truncate text-fg">@{u.screenName} {u.displayName ? `(${u.displayName})` : ""}</span>
+                      <span className="truncate text-fg" title={`@${u.screenName}${u.displayName ? ` (${u.displayName})` : ""}`}>@{u.screenName} {u.displayName ? `(${u.displayName})` : ""}</span>
                       <span className="flex shrink-0 items-center gap-2">
                         <span className="font-mono text-xs text-fg-muted tabular-nums">
                           {u.mediaCount} · {formatBytes(u.totalBytes)}

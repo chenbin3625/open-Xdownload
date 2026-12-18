@@ -361,7 +361,7 @@ function MediaTile({ tweet, owner, record, overflow = 0, offlineThumbnails = fal
       {type === "animated_gif" && <span className="tweet-media-badge" aria-hidden="true">GIF</span>}
       {overflow > 0 && !onMore && <span className="tweet-media-count" aria-hidden="true">+{overflow}</span>}
     </Button>
-    {overflow > 0 && onMore && <Button theme="borderless" type="tertiary" className="tweet-media-count" aria-label={t("archive.moreMedia", { count: overflow })} onClick={onMore}>+{overflow}</Button>}
+    {overflow > 0 && onMore && <Button theme="borderless" type="tertiary" className="tweet-media-count" title={t("archive.moreMedia", { count: overflow })} aria-label={t("archive.moreMedia", { count: overflow })} onClick={onMore}>+{overflow}</Button>}
     {altText && (
       <Popover
         trigger="click"
