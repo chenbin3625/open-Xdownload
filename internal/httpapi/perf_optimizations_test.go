@@ -285,8 +285,8 @@ func TestBootstrapSessionAndRouteScopedLoading(t *testing.T) {
 	}
 }
 
-func TestCompressJSONAllowsLibraryDuplicatesAndStreamsMedia(t *testing.T) {
-	for _, jsonPath := range []string{"/api/library/duplicates", "/api/library/downloads", "/api/library/users"} {
+func TestCompressJSONAllowsLibraryJSONAndStreamsMedia(t *testing.T) {
+	for _, jsonPath := range []string{"/api/library/downloads", "/api/library/users"} {
 		if isStreamingPath(jsonPath) {
 			t.Fatalf("%s must NOT be treated as a streaming path", jsonPath)
 		}
@@ -306,12 +306,12 @@ func TestCompressJSONAllowsLibraryDuplicatesAndStreamsMedia(t *testing.T) {
 	}
 
 	handler := compressJSON(http.HandlerFunc(jsonHandler))
-	req := httptest.NewRequest(http.MethodGet, "/api/library/duplicates", nil)
+	req := httptest.NewRequest(http.MethodGet, "/api/library/downloads", nil)
 	req.Header.Set("Accept-Encoding", "br")
 	rec := httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)
 	if got := rec.Header().Get("Content-Encoding"); got != "br" {
-		t.Fatalf("/api/library/duplicates Content-Encoding = %q, want br", got)
+		t.Fatalf("/api/library/downloads Content-Encoding = %q, want br", got)
 	}
 	if decoded := decodeCompressed(t, rec.Body.Bytes(), "br"); !strings.Contains(decoded, `"payload"`) {
 		t.Fatalf("unexpected decoded payload: %q", decoded[:min(80, len(decoded))])

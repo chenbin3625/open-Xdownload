@@ -801,8 +801,6 @@ func (m *Manager) process(ctx context.Context, saveCtx context.Context, job stor
 		m.processFailedRetry(ctx, saveCtx, job)
 	case storage.JobKindAssetMigration:
 		m.processAssetMigration(ctx, saveCtx, job)
-	case storage.JobKindMediaDedup:
-		m.processMediaDedup(ctx, saveCtx, job)
 	default:
 		job.Status = storage.JobFailed
 		job.Progress = 1
@@ -4475,8 +4473,6 @@ func failureMessage(job storage.Job, err error) string {
 		return "失败重试任务失败"
 	case storage.JobKindAssetMigration:
 		return "归档迁移失败"
-	case storage.JobKindMediaDedup:
-		return "媒体库去重失败"
 	default:
 		return "任务失败"
 	}

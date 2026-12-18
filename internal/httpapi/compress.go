@@ -69,9 +69,9 @@ const minCompressJSON = 1024
 //     (/api/library/file, .../file, .../preview, .../thumbnail) serve binary media
 //     that can be hundreds of MB and should stream immediately.
 //
-// JSON endpoints under /api/library/ (such as /api/library/downloads,
-// /api/library/users, and /api/library/duplicates) are deliberately NOT excluded
-// so they benefit from compression.
+// JSON endpoints under /api/library/ (such as /api/library/downloads and
+// /api/library/users) are deliberately NOT excluded so they benefit from
+// compression.
 func isStreamingPath(path string) bool {
 	if strings.HasPrefix(path, "/api/events") ||
 		strings.HasPrefix(path, "/api/assets/") ||

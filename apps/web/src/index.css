@@ -1,7 +1,7 @@
 @import "tailwindcss";
 
 /* Semi 提供组件外观，业务样式只补充布局和响应式约束。
-   路由专属样式（gallery / dedup / tweets / settings）随对应懒加载页面按需引入。 */
+   路由专属样式（gallery / tweets / settings）随对应懒加载页面按需引入。 */
 @import "./styles/tokens.css";
 @import "./styles/base.css";
 @import "./styles/semi.css";

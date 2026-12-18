@@ -11,18 +11,15 @@ import {
   ChevronLeft,
   ChevronRight,
   Copy,
-  Download,
   ExternalLink,
   FileText,
   FolderPlus,
   MessageCircle,
   RefreshCw,
   Rows3,
-  Rss,
   Search,
   SlidersHorizontal,
   Star,
-  Tag as TagIcon,
   Trash2,
   X,
 } from "lucide-react";
@@ -32,14 +29,10 @@ import Input from "@douyinfe/semi-ui/lib/es/input";
 import RadioGroup from "@douyinfe/semi-ui/lib/es/radio/radioGroup";
 import Select from "@douyinfe/semi-ui/lib/es/select";
 import {
-  addCollectionItems,
   collectionsQueryRoot,
   configQueryRoot,
-  getCollections,
   getConfig,
-  getTags,
   libraryDownloadsQueryRoot,
-  tagsQueryRoot,
   type AppConfig,
   type TweetData,
 } from "../lib/api";
@@ -53,7 +46,6 @@ import {
   getTweetThread,
   retryTweetMedia,
   setTweetStar,
-  setTweetTags,
   tweetAuthorsQueryKey,
   tweetsFeedQueryRoot,
   tweetsQueryKey,
@@ -62,25 +54,21 @@ import {
   type TweetPage,
 } from "../lib/archive";
 import { t, useTranslation } from "../lib/i18n";
+import { ClearIcon } from "../components/semi/clearIcon";
 import { useDebouncedValue } from "../lib/useDebouncedValue";
 import { copyToClipboard, formatDateTime, getErrorMessage, notifyError } from "../components/common/CommonUI";
-import { Checkbox, Field, Select as ControlSelect } from "../components/semi/controls";
+import { IconButton } from "../components/semi/button";
+import { Checkbox } from "../components/semi/controls";
 import { Alert, Empty, ListSkeleton } from "../components/semi/feedback";
-import { Drawer, MediaModal, Modal, SimplePopover } from "../components/semi/overlays";
+import { Drawer, MediaModal, Modal } from "../components/semi/overlays";
 import { Tag } from "../components/semi/data";
 import { toast } from "../components/semi/toast";
 import { ArticleCard, MediaGrid, PollCard, QuoteCard, TweetAvatar, TweetCard, TweetStatsBar, TweetText } from "../components/tweets/TweetCard";
 import { TweetMonthNav } from "../components/tweets/TweetMonthNav";
 import { anchorMonthOf, anchorPageParam, findMonthIndex, formatTweetMonth, tweetMonthOf } from "../lib/tweetMonths";
 import { mediaOfRecord, resolveTweetDisplay, splitRelatedDownloads } from "../lib/tweetDisplay";
-import { safeCollectionList, safeTagList } from "../components/organize/organizeUtils";
-import { ArchivedMediaTable } from "../components/archive/ArchivedMediaTable";
-import { UserCleanupModal, type UserCleanupTarget } from "../components/modals/UserCleanupModal";
 
 const ArchiveDatePicker = lazy(() => import("../components/tweets/ArchiveDatePicker"));
-const OrganizeManagerModal = lazy(() =>
-  import("../components/organize/OrganizeManagerModal").then((module) => ({ default: module.OrganizeManagerModal })),
-);
 
 const VALID_SORTS = new Set(["desc", "asc", "likes_desc", "retweets_desc", "views_desc"]);
 // 无限时间线：每页 30 条；最后一个已渲染项距末尾不足 8 条时预取下一页。
@@ -234,12 +222,6 @@ export function TweetsPage({ realtimeConnected = true }: { realtimeConnected?: b
   const [detailSnapshot, setDetailSnapshot] = useState<ArchivedTweet | null>(null);
   const [threadId, setThreadId] = useState<string | null>(null);
   const [filtersOpen, setFiltersOpen] = useState(true);
-  const [mediaTableOpen, setMediaTableOpen] = useState(false);
-  const [organizeOpen, setOrganizeOpen] = useState(false);
-  const [organizeLoaded, setOrganizeLoaded] = useState(false);
-  const [organizingTweet, setOrganizingTweet] = useState<ArchivedTweet | null>(null);
-  const [selectedTagIds, setSelectedTagIds] = useState<number[]>([]);
-  const [selectedCollectionId, setSelectedCollectionId] = useState("");
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
   const [selectAllMatching, setSelectAllMatching] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<
@@ -249,7 +231,6 @@ export function TweetsPage({ realtimeConnected = true }: { realtimeConnected?: b
     | null
   >(null);
   const [deleteLocalFiles, setDeleteLocalFiles] = useState(false);
-  const [cleanupTarget, setCleanupTarget] = useState<UserCleanupTarget | null>(null);
   const [preview, setPreview] = useState<{ tweet: ArchivedTweet; index: number } | null>(null);
   const [activeTweetId, setActiveTweetId] = useState<string | null>(null);
   const debounced = useDebouncedValue(search, 300);
@@ -267,12 +248,13 @@ export function TweetsPage({ realtimeConnected = true }: { realtimeConnected?: b
     const next = readFilters(); for (const [key, value] of Object.entries(patch)) { if (value) next.set(key, value); else next.delete(key); }
     // 时间线改为无限滚动后不再有页码；旧链接里的 page/pageSize 在下一次改动时清掉。
     next.delete("page"); next.delete("pageSize");
+    next.delete("tagId"); next.delete("collectionId");
     const qs = next.toString();
     window.history[replace ? "replaceState" : "pushState"](null, "", `/tweets${qs ? `?${qs}` : ""}`); setFilters(next);
   }, []);
   const clearAllFilters = useCallback(() => {
     setSearch("");
-    change({ id: "", conversationId: "", jobId: "", author: "", from: "", to: "", mediaType: "", search: "", retweets: "", starred: "", tagId: "", collectionId: "" });
+    change({ id: "", conversationId: "", jobId: "", author: "", from: "", to: "", mediaType: "", search: "", retweets: "", starred: "" });
   }, [change]);
   useEffect(() => { if (debounced !== (readFilters().get("search") ?? "")) change({ search: debounced }, true); }, [debounced]);
   useEffect(() => {
@@ -297,8 +279,6 @@ export function TweetsPage({ realtimeConnected = true }: { realtimeConnected?: b
   const toDate = sanitizeDateParam(filters.get("to"));
   const starredFilter = parseStarred(filters);
   const starredOnly = starredFilter === true;
-  const tagIdFilter = filters.get("tagId") ?? "";
-  const collectionIdFilter = filters.get("collectionId") ?? "";
   const sortValue = VALID_SORTS.has(filters.get("sort") ?? "") ? filters.get("sort")! : "desc";
   const hasActiveFilters = Boolean(
     filters.get("id") ||
@@ -310,9 +290,7 @@ export function TweetsPage({ realtimeConnected = true }: { realtimeConnected?: b
     filters.get("mediaType") ||
     filters.get("search") ||
     retweets ||
-    starredFilter !== undefined ||
-    tagIdFilter ||
-    collectionIdFilter
+    starredFilter !== undefined
   );
   const query = useMemo(() => {
     const q = new URLSearchParams(filters);
@@ -320,6 +298,8 @@ export function TweetsPage({ realtimeConnected = true }: { realtimeConnected?: b
     q.delete("page");
     q.delete("pageSize");
     q.delete("cursor");
+    q.delete("tagId");
+    q.delete("collectionId");
     if (retweets) q.set("retweets", retweets); else q.delete("retweets");
     if (fromDate) q.set("from", fromDate); else q.delete("from");
     if (toDate) q.set("to", toDate); else q.delete("to");
@@ -333,19 +313,11 @@ export function TweetsPage({ realtimeConnected = true }: { realtimeConnected?: b
       const value = query.get(key)?.trim();
       if (value) filter[key] = value;
     }
-    for (const key of ["jobId", "tagId", "collectionId"] as const) {
-      const raw = query.get(key);
-      if (raw && /^\+?\d+$/.test(raw) && Number(raw) > 0) filter[key] = Number(raw);
-    }
+    const jobId = query.get("jobId");
+    if (jobId && /^\+?\d+$/.test(jobId) && Number(jobId) > 0) filter.jobId = Number(jobId);
     if (starredFilter !== undefined) filter.starred = starredFilter;
     return filter;
   }, [query, starredFilter]);
-
-  const shouldLoadOrganize = organizeLoaded || organizeOpen || Boolean(organizingTweet) || Boolean(tagIdFilter) || Boolean(collectionIdFilter);
-  const tagsQuery = useQuery({ queryKey: tagsQueryRoot, queryFn: ({ signal }) => getTags(signal), enabled: shouldLoadOrganize, staleTime: 60_000 });
-  const collectionsQuery = useQuery({ queryKey: collectionsQueryRoot, queryFn: ({ signal }) => getCollections(signal), enabled: shouldLoadOrganize, staleTime: 60_000 });
-  const tagsList = safeTagList(tagsQuery.data);
-  const collectionsList = safeCollectionList(collectionsQuery.data);
 
   // 筛选身份：不含 page/pageSize/view/cursor，决定时间线缓存与头部查询的键。
   const queryIdentity = query.toString();
@@ -441,7 +413,7 @@ export function TweetsPage({ realtimeConnected = true }: { realtimeConnected?: b
     enabled: Boolean(threadId),
   });
 
-  // 收藏/标签/删除成功后原地改写所有已缓存的时间线与头部页，不触发整条时间线重拉。
+  // 收藏/删除成功后原地改写所有已缓存的时间线与头部页，不触发整条时间线重拉。
   const patchTweetCaches = useCallback((patch: (item: ArchivedTweet) => ArchivedTweet | null, predicate?: (query: { queryKey: QueryKey }) => boolean) => {
     client.setQueriesData<FeedData>({ queryKey: tweetsFeedQueryRoot, predicate }, data => patchFeedItems(data, patch));
     client.setQueriesData<TweetPage>({ queryKey: [...tweetsQueryKey, "head"], predicate }, page => {
@@ -461,31 +433,6 @@ export function TweetsPage({ realtimeConnected = true }: { realtimeConnected?: b
       void client.invalidateQueries({ queryKey: tweetsQueryKey, refetchType: isStarredFilter ? "active" : "none" });
     },
     onError: notifyError(t("操作失败")),
-  });
-  const saveOrganizeMutation = useMutation({
-    mutationFn: async () => {
-      if (!organizingTweet) return null;
-      const saved = await setTweetTags(organizingTweet.id, selectedTagIds);
-      if (selectedCollectionId) {
-        await addCollectionItems(Number(selectedCollectionId), "tweet", [organizingTweet.id]);
-      }
-      return { id: organizingTweet.id, tags: Array.isArray(saved?.tags) ? saved.tags : null };
-    },
-    onSuccess: result => {
-      if (result?.tags) {
-        const { id, tags } = result;
-        patchTweetCaches(item => (item.id === id ? { ...item, tags } : item));
-        setDetailSnapshot(current => current?.id === id ? { ...current, tags } : current);
-      }
-      setOrganizingTweet(null);
-      setSelectedCollectionId("");
-      const activeFilters = readFilters();
-      const organizeFiltered = Boolean(activeFilters.get("tagId") || activeFilters.get("collectionId"));
-      void client.invalidateQueries({ queryKey: tweetsQueryKey, refetchType: organizeFiltered ? "active" : "none" });
-      void client.invalidateQueries({ queryKey: collectionsQueryRoot });
-      toast.success({ message: t("已更新标签与合集") });
-    },
-    onError: notifyError(t("保存失败")),
   });
   const deleteMutation = useMutation({
     mutationFn: async ({ target, removeFiles }: {
@@ -844,20 +791,8 @@ export function TweetsPage({ realtimeConnected = true }: { realtimeConnected?: b
   const handleFilterAuthor = useCallback((screenName: string) => {
     change({ author: screenName });
   }, [change]);
-  const handleFilterTag = useCallback((tagId: number) => {
-    setOrganizeLoaded(true);
-    change({ tagId: String(tagId) });
-  }, [change]);
   const handleRetryTweet = useCallback((id: string) => retry.mutate(id), [retry.mutate]);
   const handleToggleStar = useCallback((id: string, starred: boolean) => toggleStarMutation.mutate({ id, starred }), [toggleStarMutation.mutate]);
-  const handleOpenOrganize = useCallback((tweetId: string) => {
-    const tweet = pageItemsRef.current.find(item => item.id === tweetId);
-    if (!tweet) return;
-    setOrganizeLoaded(true);
-    setOrganizingTweet(tweet);
-    setSelectedTagIds((tweet.tags ?? []).map(tg => tg.id));
-    setSelectedCollectionId("");
-  }, []);
   const handleOpenThread = useCallback((tweetId: string) => setThreadId(tweetId), []);
   const handleRequestDelete = useCallback((tweetId: string) => {
     setDeleteLocalFiles(false);
@@ -880,7 +815,7 @@ export function TweetsPage({ realtimeConnected = true }: { realtimeConnected?: b
   }, []);
 
   // X 风格时间线快捷键：J/K 切换、Enter/O 打开详情、S 收藏、T 查看对话、/ 聚焦搜索
-  const hasOpenOverlay = Boolean(preview || detailId || threadId || organizeOpen || organizingTweet || deleteTarget || cleanupTarget);
+  const hasOpenOverlay = Boolean(preview || detailId || threadId || deleteTarget);
   useEffect(() => {
     if (hasOpenOverlay) return;
     const handleTimelineKeyDown = (event: KeyboardEvent) => {
@@ -931,23 +866,6 @@ export function TweetsPage({ realtimeConnected = true }: { realtimeConnected?: b
     return () => window.removeEventListener("keydown", handleTimelineKeyDown);
   }, [hasOpenOverlay, activeTweetId, openTweetDetail, handleToggleStar, handleOpenThread]);
 
-  const exportUrlFor = (format: "markdown" | "html" | "json") => {
-    const params = new URLSearchParams(query);
-    params.delete("page");
-    params.delete("pageSize");
-    params.set("format", format);
-    return `/api/export/tweets?${params.toString()}`;
-  };
-  const rssUrl = useMemo(() => {
-    const params = new URLSearchParams();
-    if (filters.get("author")) params.set("author", filters.get("author")!);
-    if (starredFilter !== undefined) params.set("starred", starredFilter ? "1" : "0");
-    if (tagIdFilter) params.set("tagId", tagIdFilter);
-    if (collectionIdFilter) params.set("collectionId", collectionIdFilter);
-    const qs = params.toString();
-    return `${window.location.origin}/api/rss/tweets${qs ? `?${qs}` : ""}`;
-  }, [filters, starredFilter, tagIdFilter, collectionIdFilter]);
-
   const previewRecord = preview?.tweet.downloads[preview.index];
   const previewVideo = previewRecord ? /\.(mp4|webm|mov|m4v|ogv)$/i.test(previewRecord.filePath) : false;
   const previewAltText = preview && previewRecord ? mediaOfRecord(preview.tweet, previewRecord)?.altText?.trim() || "" : "";
@@ -968,36 +886,6 @@ export function TweetsPage({ realtimeConnected = true }: { realtimeConnected?: b
       <h1 className="page-title">{t("archive.title")}</h1>
       <div className="page-actions">
         <div className="archive-layout" role="radiogroup" aria-label={t("archive.layout")}><RadioGroup name="archive-layout" type="button" buttonSize="middle" value={compact ? "compact" : "comfortable"} onChange={event => change({ view: event.target.value === "comfortable" ? "comfortable" : "" })} options={[{ value: "compact", label: <span className="archive-layout-option"><AlignJustify size={14} />{t("archive.compact")}</span> }, { value: "comfortable", label: <span className="archive-layout-option"><Rows3 size={14} />{t("archive.comfortable")}</span> }]} /></div>
-        <Button type="tertiary" icon={<FolderPlus size={16} />} onClick={() => { setOrganizeLoaded(true); setOrganizeOpen(true); }}>{t("标签与合集")}</Button>
-        <SimplePopover
-          trigger={<Button type="tertiary" icon={<Download size={16} />}>{t("导出与订阅")}</Button>}
-        >
-          <div className="flex min-w-48 flex-col gap-1.5 text-xs">
-            {(["markdown", "html", "json"] as const).map((format) => (
-              <Button
-                key={format}
-                theme="borderless"
-                type="tertiary"
-                icon={<FileText size={14} />}
-                className="justify-start"
-                onClick={() => {
-                  const anchor = document.createElement("a");
-                  anchor.href = exportUrlFor(format);
-                  anchor.download = "";
-                  document.body.appendChild(anchor);
-                  anchor.click();
-                  anchor.remove();
-                }}
-              >
-                {format === "markdown" ? t("导出 Markdown (.md)") : format === "html" ? t("导出离线 HTML (.html)") : t("导出 JSON (.json)")}
-              </Button>
-            ))}
-            <div className="my-1 border-t border-line" />
-            <Button theme="borderless" type="tertiary" icon={<Rss size={14} />} className="justify-start" onClick={() => void copyToClipboard(rssUrl, t("RSS 订阅地址"))}>
-              {t("复制 RSS 订阅地址")}
-            </Button>
-          </div>
-        </SimplePopover>
         <Button type="tertiary" icon={<RefreshCw size={16} />} loading={feedRefreshing} disabled={feedRefreshing} aria-busy={feedRefreshing} onClick={refreshFeed}>{t("刷新数据")}</Button>
       </div>
     </div>
@@ -1020,6 +908,7 @@ export function TweetsPage({ realtimeConnected = true }: { realtimeConnected?: b
             value={authorNavSearch}
             onChange={setAuthorNavSearch}
             showClear
+            clearIcon={<ClearIcon />}
           />
         </div>
         <div className="tweet-author-nav-controls">
@@ -1075,6 +964,7 @@ export function TweetsPage({ realtimeConnected = true }: { realtimeConnected?: b
                 value={search}
                 onChange={setSearch}
                 showClear
+                clearIcon={<ClearIcon />}
               />
             </div>
             <Button className="archive-filter-toggle" type="tertiary" icon={<SlidersHorizontal size={16} />} aria-controls="archive-filter-fields" aria-expanded={filtersOpen} onClick={() => setFiltersOpen(!filtersOpen)}>{t("筛选")}</Button>
@@ -1090,49 +980,20 @@ export function TweetsPage({ realtimeConnected = true }: { realtimeConnected?: b
                 >
                   {t("仅收藏")}
                 </Button>
-                <SimplePopover
-                  trigger={
-                    <Button
-                      type={tagIdFilter || collectionIdFilter ? "primary" : "tertiary"}
-                      icon={<TagIcon size={16} />}
-                      onClick={() => setOrganizeLoaded(true)}
-                    >
-                      {t("标签/合集")}
-                    </Button>
-                  }
-                >
-                  <div className="space-y-3 min-w-56">
-                    <Field label={t("按标签筛选")}>
-                      <ControlSelect
-                        ariaLabel={t("按标签筛选")}
-                        value={tagIdFilter}
-                        onChange={(val) => change({ tagId: val })}
-                        options={[{ value: "", label: t("全部标签") }, ...tagsList.map((item) => ({ value: String(item.id), label: item.name }))]}
-                      />
-                    </Field>
-                    <Field label={t("按合集筛选")}>
-                      <ControlSelect
-                        ariaLabel={t("按合集筛选")}
-                        value={collectionIdFilter}
-                        onChange={(val) => change({ collectionId: val })}
-                        options={[{ value: "", label: t("全部合集") }, ...collectionsList.map((item) => ({ value: String(item.id), label: item.name }))]}
-                      />
-                    </Field>
-                  </div>
-                </SimplePopover>
               </div>
               <div className="archive-date">
                 <Suspense fallback={<Button type="tertiary" aria-label={t("发布时间")} icon={<CalendarDays size={16} />}>{t("全部时间")}</Button>}><ArchiveDatePicker type="dateRange" format="yyyy-MM-dd" onChangeWithDateFirst={false} dropdownClassName="archive-date-picker"
                   value={fromDate && toDate ? [fromDate, toDate] : []}
                   onChange={value => { const dates = Array.isArray(value) ? value : []; change({ from: String(dates[0] ?? ""), to: String(dates[1] ?? "") }); }}
                   triggerRender={() => <Button id="archive-date" type={fromDate || toDate ? "primary" : "tertiary"} aria-label={t("发布时间")} aria-pressed={Boolean(fromDate || toDate)} icon={<CalendarDays size={16} />}>{fromDate || toDate ? `${fromDate || t("不限")} ~ ${toDate || t("不限")}` : t("全部时间")}</Button>}
-                  showClear /></Suspense>
+                  showClear
+                  clearIcon={<ClearIcon label={t("清空日期范围")} />} /></Suspense>
               </div>
             </div>
           </div>
         </div>
 
-        {hasActiveFilters && <div className="archive-active-filters active-filter-tags">{(["id", "conversationId", "jobId", "author", "from", "to", "mediaType", "search", "retweets", "starred", "tagId", "collectionId"] as const).map(key => [key, key === "from" ? fromDate : key === "to" ? toDate : key === "retweets" ? retweets : key === "starred" ? (starredFilter === undefined ? "" : starredOnly ? t("已收藏") : t("未收藏")) : key === "tagId" ? (tagsList.find(item => String(item.id) === tagIdFilter)?.name ?? tagIdFilter) : key === "collectionId" ? (collectionsList.find(item => String(item.id) === collectionIdFilter)?.name ?? collectionIdFilter) : filters.get(key) ?? ""] as const).filter(([, value]) => Boolean(value)).map(([key, value]) => <Button size="small" type="tertiary" className="filter-chip" icon={<X size={12} />} iconPosition="right" key={key} aria-label={`${t("移除筛选")} ${value}`} onClick={() => { if (key === "search") setSearch(""); change({ [key]: "" }); }}>{t(({ id: "推文 ID", conversationId: "对话 ID", jobId: "来源任务", author: "archive.author", from: "开始日期", to: "结束日期", mediaType: "archive.mediaType", search: "archive.search", retweets: "archive.retweetFilter", starred: "收藏状态", tagId: "标签", collectionId: "合集" } as Record<string, string>)[key])}: {value}</Button>)}<Button size="small" theme="borderless" type="tertiary" onClick={clearAllFilters}>{t("archive.clearFilters")}</Button></div>}
+        {hasActiveFilters && <div className="archive-active-filters active-filter-tags">{(["id", "conversationId", "jobId", "author", "from", "to", "mediaType", "search", "retweets", "starred"] as const).map(key => [key, key === "from" ? fromDate : key === "to" ? toDate : key === "retweets" ? retweets : key === "starred" ? (starredFilter === undefined ? "" : starredOnly ? t("已收藏") : t("未收藏")) : filters.get(key) ?? ""] as const).filter(([, value]) => Boolean(value)).map(([key, value]) => <Button size="small" type="tertiary" className="filter-chip" icon={<X size={12} />} iconPosition="right" key={key} aria-label={`${t("移除筛选")} ${value}`} onClick={() => { if (key === "search") setSearch(""); change({ [key]: "" }); }}>{t(({ id: "推文 ID", conversationId: "对话 ID", jobId: "来源任务", author: "archive.author", from: "开始日期", to: "结束日期", mediaType: "archive.mediaType", search: "archive.search", retweets: "archive.retweetFilter", starred: "收藏状态" } as Record<string, string>)[key])}: {value}</Button>)}<Button size="small" theme="borderless" type="tertiary" onClick={clearAllFilters}>{t("archive.clearFilters")}</Button></div>}
 
         <TweetMonthNav
           months={monthsQuery.data ?? []}
@@ -1160,7 +1021,7 @@ export function TweetsPage({ realtimeConnected = true }: { realtimeConnected?: b
           <div ref={headerRef} className="tweet-timeline-header">
             {activeAuthorProfile && (
               <div className="tweet-author-banner">
-                <Button
+                <IconButton
                   theme="borderless"
                   type="tertiary"
                   icon={<ArrowLeft size={16} />}
@@ -1173,20 +1034,6 @@ export function TweetsPage({ realtimeConnected = true }: { realtimeConnected?: b
                   <div className="tweet-author-banner-handle">@{activeAuthorProfile.screenName}{feedFirstPage ? ` · ${t("archive.total", { count: totalMatching })}` : ""}</div>
                 </div>
                 <div className="tweet-author-banner-actions">
-                  <Button
-                    size="small"
-                    type="danger"
-                    icon={<Trash2 size={13} />}
-                    onClick={() => {
-                      setCleanupTarget({
-                        screenName: activeAuthorProfile.screenName,
-                        displayName: activeAuthorProfile.name,
-                        userId: activeAuthorProfile.id || undefined,
-                      });
-                    }}
-                  >
-                    {t("清理该用户")}
-                  </Button>
                   <a
                     className="semi-button semi-button-size-small semi-button-light semi-button-tertiary"
                     href={`https://x.com/${encodeURIComponent(activeAuthorProfile.screenName)}`}
@@ -1202,7 +1049,6 @@ export function TweetsPage({ realtimeConnected = true }: { realtimeConnected?: b
             <div className="tweet-timeline-tabs">
               <div className="toolbar-status archive-retweets" role="radiogroup" aria-label={t("archive.retweetFilter")}><RadioGroup name="archive-retweets" type="button" buttonSize="middle" value={retweets} onChange={event => change({ retweets: String(event.target.value) })} options={[{ value: "", label: t("archive.allTweets") }, { value: "exclude", label: t("archive.hideRetweets") }, { value: "only", label: t("archive.onlyRetweets") }]} /></div>
               {feedFirstPage && <span className="archive-result-count" aria-live="polite">{t("archive.total", { count: totalMatching })}</span>}
-              <Button size="small" type={mediaTableOpen ? "primary" : "tertiary"} onClick={() => setMediaTableOpen(current => !current)} aria-expanded={mediaTableOpen}>{t("媒体状态表格")}</Button>
             </div>
             {anchoredMonth && (
               <div className="tweet-month-anchor-bar" role="status">
@@ -1272,7 +1118,7 @@ export function TweetsPage({ realtimeConnected = true }: { realtimeConnected?: b
                     >
                       {t("批量删除")}
                     </Button>
-                    <Button
+                    <IconButton
                       size="small"
                       theme="borderless"
                       type="tertiary"
@@ -1312,7 +1158,6 @@ export function TweetsPage({ realtimeConnected = true }: { realtimeConnected?: b
               </div>
             )}
           </div>
-          {mediaTableOpen && <div className="px-3 pb-3"><ArchivedMediaTable author={activeAuthorFilter} tweetId={filters.get("id") ?? ""} jobId={filters.get("jobId") ?? ""} /></div>}
 
           {(feed.isPlaceholderData || search !== debounced) && <div role="status" className="archive-query-status">{t("正在应用筛选...")}</div>}
           {newRecords > 0 && (
@@ -1357,13 +1202,11 @@ export function TweetsPage({ realtimeConnected = true }: { realtimeConnected?: b
                   connectTop={connectTop}
                   connectBottom={connectBottom}
                   onFilterAuthor={handleFilterAuthor}
-                  onFilterTag={handleFilterTag}
                   onOpenDetail={openTweetDetail}
                   onOpenMedia={openTweetMedia}
                   onMoreMedia={openTweetDetail}
                   onRetry={handleRetryTweet}
                   onToggleStar={handleToggleStar}
-                  onOpenOrganize={handleOpenOrganize}
                   onOpenThread={handleOpenThread}
                   onRequestDelete={handleRequestDelete}
                   onToggleSelect={handleToggleSelect}
@@ -1423,7 +1266,7 @@ export function TweetsPage({ realtimeConnected = true }: { realtimeConnected?: b
                 @{detailShown.author?.screenName ?? ""}
               </Button>
             </div>
-            <Button
+            <IconButton
               theme="borderless"
               type={detail.starred ? "warning" : "tertiary"}
               icon={<Star size={16} fill={detail.starred ? "currentColor" : "none"} />}
@@ -1470,25 +1313,6 @@ export function TweetsPage({ realtimeConnected = true }: { realtimeConnected?: b
           </div>
 
           {detailShown.metrics && <TweetStatsBar metrics={detailShown.metrics} />}
-
-          {detail.tags && detail.tags.length > 0 && (
-            <div className="flex flex-wrap gap-1.5">
-              {detail.tags.map(tg => (
-                <Button
-                  key={tg.id}
-                  theme="borderless"
-                  type="tertiary"
-                  className="tweet-tag-btn"
-                  onClick={() => {
-                    handleFilterTag(tg.id);
-                    setDetailId(null);
-                  }}
-                >
-                  <Tag size="sm">{tg.name}</Tag>
-                </Button>
-              ))}
-            </div>
-          )}
 
           <div className="tweet-archive-meta">
             {t("归档于")} {formatDateTime(detail.archivedAt)}
@@ -1596,51 +1420,6 @@ export function TweetsPage({ realtimeConnected = true }: { realtimeConnected?: b
       )}
     </Drawer>
 
-    {/* 单条推文打标签与加入合集 */}
-    <Modal
-      open={Boolean(organizingTweet)}
-      onClose={() => setOrganizingTweet(null)}
-      title={t("设置标签与合集")}
-      footer={
-        <div className="flex justify-end gap-2">
-          <Button type="tertiary" onClick={() => setOrganizingTweet(null)}>{t("取消")}</Button>
-          <Button theme="solid" loading={saveOrganizeMutation.isPending} onClick={() => saveOrganizeMutation.mutate()}>{t("保存设置")}</Button>
-        </div>
-      }
-    >
-      <div className="space-y-4">
-        <div>
-          <div className="mb-2 text-xs font-semibold text-fg-muted">{t("选择标签")}</div>
-          {tagsList.length === 0 ? (
-            <p className="text-xs text-fg-subtle">{t("暂无自定义标签，请先点击“标签与合集”创建。")}</p>
-          ) : (
-            <div className="flex flex-wrap gap-3">
-              {tagsList.map((tg) => (
-                <Checkbox
-                  key={tg.id}
-                  checked={selectedTagIds.includes(tg.id)}
-                  onChange={(checked) =>
-                    setSelectedTagIds((current) =>
-                      checked ? Array.from(new Set([...current, tg.id])) : current.filter((id) => id !== tg.id),
-                    )
-                  }
-                  label={tg.name}
-                />
-              ))}
-            </div>
-          )}
-        </div>
-        <Field label={t("加入合集 (可选)")}>
-          <ControlSelect
-            ariaLabel={t("加入合集")}
-            value={selectedCollectionId}
-            onChange={setSelectedCollectionId}
-            options={[{ value: "", label: t("不加入合集") }, ...collectionsList.map((col) => ({ value: String(col.id), label: col.name }))]}
-          />
-        </Field>
-      </div>
-    </Modal>
-
     {/* 删除推文确认弹窗（支持单条、批量多选、按筛选条件删除） */}
     <Modal
       open={Boolean(deleteTarget)}
@@ -1694,35 +1473,17 @@ export function TweetsPage({ realtimeConnected = true }: { realtimeConnected?: b
       </div>
     </Modal>
 
-    <UserCleanupModal
-      open={Boolean(cleanupTarget)}
-      target={cleanupTarget}
-      onClose={() => setCleanupTarget(null)}
-      onCleaned={(result) => {
-        const activeAuthor = (filters.get("author") ?? "").trim().replace(/^@/, "").toLowerCase();
-        if (activeAuthor && activeAuthor === result.screenName.toLowerCase()) {
-          change({ author: "" });
-        }
-      }}
-    />
-
-    {organizeOpen && (
-      <Suspense fallback={null}>
-        <OrganizeManagerModal open={organizeOpen} onClose={() => setOrganizeOpen(false)} />
-      </Suspense>
-    )}
-
     <MediaModal open={preview !== null} onClose={() => setPreview(null)} title={preview ? `@${preview.tweet.author?.screenName ?? ""} · ${preview.tweet.id}` : ""}>
       {preview && previewRecord && (
         <div className="space-y-3">
           <div className="relative flex min-h-[18rem] items-center justify-center bg-black/95 p-2">
-            <Button theme="borderless" type="tertiary" icon={<ChevronLeft size={20} />} aria-label={t("上一个媒体")} disabled={preview.index <= 0} onClick={() => setPreview(current => current && current.index > 0 ? { ...current, index: current.index - 1 } : current)} className="gallery-preview-nav absolute left-2 z-10 text-white disabled:opacity-30" />
+            <IconButton theme="borderless" type="tertiary" icon={<ChevronLeft size={20} />} aria-label={t("上一个媒体")} disabled={preview.index <= 0} onClick={() => setPreview(current => current && current.index > 0 ? { ...current, index: current.index - 1 } : current)} className="gallery-preview-nav absolute left-2 z-10 text-white disabled:opacity-30" />
             {previewVideo ? (
               <video key={previewRecord.id} className="max-h-[75dvh] max-w-full mx-auto" src={previewRecord.fileUrl ?? `/api/library/downloads/${previewRecord.id}/file`} poster={`/api/library/downloads/${previewRecord.id}/preview`} controls autoPlay playsInline />
             ) : (
               <img className="max-h-[75dvh] max-w-full mx-auto object-contain" src={previewRecord.fileUrl ?? `/api/library/downloads/${previewRecord.id}/file`} alt={`@${preview.tweet.author?.screenName ?? ""} · ${preview.tweet.id}`} />
             )}
-            <Button theme="borderless" type="tertiary" icon={<ChevronRight size={20} />} aria-label={t("下一个媒体")} disabled={preview.index >= preview.tweet.downloads.length - 1} onClick={() => setPreview(current => current && current.index < current.tweet.downloads.length - 1 ? { ...current, index: current.index + 1 } : current)} className="gallery-preview-nav absolute right-2 z-10 text-white disabled:opacity-30" />
+            <IconButton theme="borderless" type="tertiary" icon={<ChevronRight size={20} />} aria-label={t("下一个媒体")} disabled={preview.index >= preview.tweet.downloads.length - 1} onClick={() => setPreview(current => current && current.index < current.tweet.downloads.length - 1 ? { ...current, index: current.index + 1 } : current)} className="gallery-preview-nav absolute right-2 z-10 text-white disabled:opacity-30" />
           </div>
           {previewAltText && (
             <div className="rounded-sm bg-surface-muted px-3 py-2 text-xs text-fg-body">

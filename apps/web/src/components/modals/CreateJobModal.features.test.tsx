@@ -91,7 +91,7 @@ describe("v15 frontend features", () => {
     })));
   });
 
-  it("renders X Article, Poll, Metrics, ALT text badge, and organize actions on TweetCard", async () => {
+  it("renders X Article, Poll, Metrics, ALT text badge, and star/thread actions on TweetCard", async () => {
     const user = userEvent.setup();
     const onToggleStar = vi.fn();
     const onOpenThread = vi.fn();
@@ -152,7 +152,7 @@ describe("v15 frontend features", () => {
     expect(screen.getByText("Go")).toBeTruthy();
     expect(screen.getByText("70% (70)")).toBeTruthy();
     expect(screen.getByText("ALT")).toBeTruthy();
-    expect(screen.getByText("精选")).toBeTruthy();
+    expect(screen.queryByText("精选")).toBeNull();
     expect(screen.getByText("1,200")).toBeTruthy();
     expect(screen.getByText("25.0K")).toBeTruthy();
 

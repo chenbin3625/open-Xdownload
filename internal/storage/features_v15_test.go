@@ -174,10 +174,6 @@ func TestV15FeaturesStorageEndToEnd(t *testing.T) {
 	if err != nil || stats.TotalTweets != 2 || stats.DuplicateGroups != 1 {
 		t.Fatalf("GetStorageStats: %+v err=%v", stats, err)
 	}
-	dedupRes, err := store.RunMaintenanceCleanup(ctx, "dedup_hardlink")
-	if err != nil || dedupRes.Affected != 1 {
-		t.Fatalf("dedup_hardlink: %+v err=%v", dedupRes, err)
-	}
 	backupPath := filepath.Join(dir, "backup.db")
 	if err := store.CreateOnlineBackup(ctx, backupPath); err != nil {
 		t.Fatalf("CreateOnlineBackup: %v", err)

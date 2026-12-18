@@ -28,10 +28,13 @@ export function Pagination({ page, pageSize, total, onPageChange, onPageSizeChan
     const rootNode = root.current;
     const labelControls = () => {
     for (const item of root.current?.querySelectorAll<HTMLElement>(".semi-page-item") ?? []) {
-    const label = item.classList.contains("semi-page-prev") ? t("上一页") : item.classList.contains("semi-page-next") ? t("下一页") : /^\d+$/.test(item.textContent?.trim() ?? "") ? t("第 {{value0}} 页", { value0: Number(item.textContent) }) : undefined;
+      const isPrev = item.classList.contains("semi-page-prev");
+      const isNext = item.classList.contains("semi-page-next");
+      const label = isPrev ? t("上一页") : isNext ? t("下一页") : /^\d+$/.test(item.textContent?.trim() ?? "") ? t("第 {{value0}} 页", { value0: Number(item.textContent) }) : undefined;
       if (!label) continue;
       if (item.getAttribute("role") !== "button") item.setAttribute("role", "button");
       if (item.getAttribute("aria-label") !== label) item.setAttribute("aria-label", label);
+      if ((isPrev || isNext) && item.getAttribute("title") !== label) item.setAttribute("title", label);
       const tabIndex = item.getAttribute("aria-disabled") === "true" ? -1 : 0;
       if (item.tabIndex !== tabIndex) item.tabIndex = tabIndex;
       if (item.classList.contains("semi-page-item-active")) { if (item.getAttribute("aria-current") !== "page") item.setAttribute("aria-current", "page"); } else item.removeAttribute("aria-current");

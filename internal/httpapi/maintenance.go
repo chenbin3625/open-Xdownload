@@ -23,31 +23,6 @@ func (s *Server) getMaintenanceStats(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, stats)
 }
 
-func (s *Server) scanMaintenance(w http.ResponseWriter, r *http.Request) {
-	res, err := s.store.ScanMaintenance(r.Context())
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, res)
-}
-
-func (s *Server) cleanupMaintenance(w http.ResponseWriter, r *http.Request) {
-	var req struct {
-		Action string `json:"action"`
-	}
-	if err := decodeJSON(w, r, &req); err != nil {
-		writeError(w, http.StatusBadRequest, err)
-		return
-	}
-	res, err := s.store.RunMaintenanceCleanup(r.Context(), req.Action)
-	if err != nil {
-		writeStorageError(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, res)
-}
-
 func (s *Server) downloadBackup(w http.ResponseWriter, r *http.Request) {
 	if !s.backupRunning.CompareAndSwap(false, true) {
 		writeError(w, http.StatusConflict, &storage.UserFacingError{

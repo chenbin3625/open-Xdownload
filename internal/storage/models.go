@@ -33,7 +33,6 @@ const (
 	JobKindSearch         JobKind = "search"
 	JobKindFailedRetry    JobKind = "failed_retry"
 	JobKindAssetMigration JobKind = "asset_migration"
-	JobKindMediaDedup     JobKind = "media_dedup"
 )
 
 // JobSource 标记任务的来源，用于排队公平性：手动任务更快响应，后台任务仍通过
@@ -147,7 +146,7 @@ type ArchiveSchedule struct {
 	LastRunMessage  string                `json:"lastRunMessage,omitempty" db:"-"`
 	LastJobIDsJSON  string                `json:"-" db:"last_job_ids"`
 	// Stats 是该计划累计的执行统计（历史执行次数、成功/失败、采集量汇总），
-	// 清理执行明细后仍保留。
+	// 独立于执行明细保存。
 	Stats     ArchiveScheduleStats `json:"stats" db:"-"`
 	CreatedAt time.Time            `json:"createdAt" db:"created_at"`
 	UpdatedAt time.Time            `json:"updatedAt" db:"updated_at"`

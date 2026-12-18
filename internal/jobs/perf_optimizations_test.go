@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -103,51 +102,6 @@ func TestCollectArchiveMembersBatchedCheckpointFlushesOnErrorAndResume(t *testin
 	}
 	if len(users) != 15 {
 		t.Fatalf("len(users) = %d, want 15", len(users))
-	}
-}
-
-func TestCollapseDedupAliasesWithCachedStatAndSymlinks(t *testing.T) {
-	dir := t.TempDir()
-	realDir := filepath.Join(dir, "real")
-	if err := os.MkdirAll(realDir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	linkDir := filepath.Join(dir, "link")
-	if err := os.Symlink(realDir, linkDir); err != nil {
-		t.Skipf("symlink unsupported: %v", err)
-	}
-
-	f1 := filepath.Join(realDir, "a.jpg")
-	f1Hard := filepath.Join(realDir, "a-hard.jpg")
-	f1Spell := filepath.Join(linkDir, "a.jpg")
-	f2 := filepath.Join(realDir, "b.jpg")
-	if err := os.WriteFile(f1, []byte("hello"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Link(f1, f1Hard); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(f2, []byte("hello"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-
-	members := collapseDedupAliases([]storage.DedupCandidate{
-		{Path: f1, Size: 5, ModNS: 100},
-		{Path: f1Hard, Size: 5, ModNS: 90},
-		{Path: f1Spell, Size: 5, ModNS: 110},
-		{Path: f2, Size: 5, ModNS: 120},
-	})
-	if len(members) != 2 {
-		t.Fatalf("len(members) = %d, want 2: %+v", len(members), members)
-	}
-	if len(members[0].aliases) != 1 || members[0].aliases[0] != f1Hard {
-		t.Fatalf("aliases = %v, want [%s]", members[0].aliases, f1Hard)
-	}
-	if len(members[0].spellings) != 1 || members[0].spellings[0] != f1Spell {
-		t.Fatalf("spellings = %v, want [%s]", members[0].spellings, f1Spell)
-	}
-	if members[0].modNS != 90 {
-		t.Fatalf("modNS = %d, want 90", members[0].modNS)
 	}
 }
 

@@ -3,7 +3,6 @@ package storage
 import (
 	"context"
 	"fmt"
-	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -392,75 +391,5 @@ func TestDownloadRootsCacheAndInvalidation(t *testing.T) {
 	roots3, err := store.DownloadRoots(ctx)
 	if err != nil || !containsString(roots3, filepath.Clean(dir3)) {
 		t.Fatalf("roots3 after SaveStorageDocument = %v err=%v", roots3, err)
-	}
-}
-
-func TestGetDedupFileHashesBatchAndRewritePathPrefixRange(t *testing.T) {
-	ctx := context.Background()
-	store, err := Open(filepath.Join(t.TempDir(), "dedup-prefix.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer store.Close()
-
-	// Batched hash cache lookup
-	items := []DedupCandidate{
-		{Path: "/a/1.jpg", Size: 100, ModNS: 111, Hash: "h1"},
-		{Path: "/a/2.jpg", Size: 200, ModNS: 222, Hash: "h2"},
-	}
-	if err := store.PutDedupFileHashes(ctx, items); err != nil {
-		t.Fatal(err)
-	}
-	got, err := store.GetDedupFileHashes(ctx, []string{"/a/1.jpg", "/a/2.jpg", "/a/missing.jpg"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(got) != 2 || got["/a/1.jpg"].Hash != "h1" || got["/a/2.jpg"].Hash != "h2" {
-		t.Fatalf("GetDedupFileHashes = %+v", got)
-	}
-
-	// RewriteDownloadPathPrefix must handle special chars (% and _) and NOT touch sibling directories (/dir vs /dir2).
-	base := t.TempDir()
-	oldDir := filepath.Join(base, "user_100%_中文")
-	siblingDir := filepath.Join(base, "user_100%_中文2")
-	newDir := filepath.Join(base, "user_renamed")
-	job, err := store.CreateJob(ctx, JobKindUser, "u", "u")
-	if err != nil {
-		t.Fatal(err)
-	}
-	r1, err := store.CreateDownload(ctx, DownloadRecord{JobID: job.ID, TweetID: "1", MediaURL: "https://pbs.twimg.com/1.jpg", FilePath: filepath.Join(oldDir, "a.jpg"), Bytes: 10})
-	if err != nil {
-		t.Fatal(err)
-	}
-	r2, err := store.CreateDownload(ctx, DownloadRecord{JobID: job.ID, TweetID: "2", MediaURL: "https://pbs.twimg.com/2.jpg", FilePath: filepath.Join(siblingDir, "b.jpg"), Bytes: 20})
-	if err != nil {
-		t.Fatal(err)
-	}
-	affected, err := store.RewriteDownloadPathPrefix(ctx, oldDir, newDir)
-	if err != nil || affected != 1 {
-		t.Fatalf("RewriteDownloadPathPrefix affected=%d err=%v, want 1", affected, err)
-	}
-	got1, _ := store.GetDownload(ctx, r1.ID)
-	got2, _ := store.GetDownload(ctx, r2.ID)
-	if got1.FilePath != filepath.Join(newDir, "a.jpg") {
-		t.Fatalf("r1 path = %q, want %q", got1.FilePath, filepath.Join(newDir, "a.jpg"))
-	}
-	if got2.FilePath != filepath.Join(siblingDir, "b.jpg") {
-		t.Fatalf("sibling r2 path mutated to %q", got2.FilePath)
-	}
-
-	// Verify RunMaintenanceCleanup import_orphans batches in one transaction.
-	dlRoot := t.TempDir()
-	if _, err := store.UpdateConfig(ctx, config.AppConfig{DownloadDir: dlRoot}); err != nil {
-		t.Fatal(err)
-	}
-	for i := 0; i < 5; i++ {
-		if err := os.WriteFile(filepath.Join(dlRoot, fmt.Sprintf("orphan-%d.jpg", i)), []byte(fmt.Sprintf("data-%d", i)), 0o600); err != nil {
-			t.Fatal(err)
-		}
-	}
-	cleanRes, err := store.RunMaintenanceCleanup(ctx, "import_orphans")
-	if err != nil || cleanRes.Affected != 5 {
-		t.Fatalf("import_orphans = %+v err=%v, want affected=5", cleanRes, err)
 	}
 }

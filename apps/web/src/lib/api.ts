@@ -21,8 +21,7 @@ export type JobKind =
   | "thread"
   | "search"
   | "failed_retry"
-  | "asset_migration"
-  | "media_dedup";
+  | "asset_migration";
 
 export type ArchiveMode = "tweets" | "media" | "both";
 export type AssetKind = "image" | "video" | "thumbnail" | "video_cover";
@@ -162,13 +161,6 @@ export interface ArchiveScheduleRunPage {
   page: number;
   pageSize: number;
   total: number;
-  stats: ArchiveScheduleStats;
-}
-
-export interface ArchiveScheduleCleanupResult {
-  ok: boolean;
-  deletedRuns: number;
-  deletedJobs: number;
   stats: ArchiveScheduleStats;
 }
 
@@ -393,43 +385,6 @@ export interface StorageStats {
   duplicateGroups: number;
   duplicateBytes: number;
   databaseBytes: number;
-}
-
-export interface BrokenDownloadItem {
-  id: number;
-  tweetId: string;
-  filePath: string;
-  bytes: number;
-}
-
-export interface OrphanFileItem {
-  filePath: string;
-  bytes: number;
-  modTime: string;
-}
-
-export interface DuplicateHashGroup {
-  contentHash: string;
-  filePaths: string[];
-  bytes: number;
-}
-
-export interface MaintenanceScanResult {
-  brokenRecords: BrokenDownloadItem[];
-  orphanFiles: OrphanFileItem[];
-  duplicateGroups: DuplicateHashGroup[];
-  brokenCount: number;
-  orphanCount: number;
-  duplicateCount: number;
-  reclaimableBytes: number;
-}
-
-export interface MaintenanceCleanupResult {
-  action: string;
-  affected: number;
-  reclaimedBytes: number;
-  skipped: number;
-  createdJobId?: number;
 }
 
 export interface ConfigImportResult {
@@ -803,73 +758,6 @@ export const downloadArchivedMedia = (items: Array<{ tweetId: string; mediaId: s
 export const downloadArchivedMediaByFilter = (filter: ArchivedMediaFilter) =>
   api<ArchivedMediaDownloadResult>("/api/archive/media/download", { method: "POST", body: JSON.stringify({ filter }), timeoutMs: LONG_TIMEOUT_MS });
 
-export type DedupStrategy = "referenced" | "oldest" | "newest" | "shortest" | "manual";
-export type DedupGroupStatus = "pending" | "planned" | "resolved" | "skipped" | "failed";
-export type DedupFileStatus = "present" | "kept" | "deleted" | "skipped" | "delete_failed";
-
-export interface DuplicateFile {
-  id: number;
-  path: string;
-  size: number;
-  modNs: number;
-  downloadRefs: number;
-  assetRefs: number;
-  sampleDownloadId?: number;
-  sampleTweetId?: string;
-  sampleUsername?: string;
-  status: DedupFileStatus;
-  fileUrl: string;
-  previewUrl: string;
-}
-
-export interface DuplicateGroup {
-  id: number;
-  scanId: number;
-  hash: string;
-  size: number;
-  kind: "image" | "video" | "gif";
-  fileCount: number;
-  reclaimableBytes: number;
-  status: DedupGroupStatus;
-  keepPath: string;
-  keepByStrategy: Record<Exclude<DedupStrategy, "manual">, string>;
-  freedBytes: number;
-  error: string;
-  files: DuplicateFile[];
-}
-
-export interface DedupScan {
-  jobId: number;
-  status: "running" | "completed" | "failed" | "canceled";
-  phase: "listing" | "hashing" | "grouping" | "done";
-  roots: string[];
-  files: number;
-  candidates: number;
-  groups: number;
-  duplicateFiles: number;
-  reclaimableBytes: number;
-  freedBytes: number;
-  startedAt: string;
-  finishedAt?: string;
-  error: string;
-}
-
-export interface DuplicateList {
-  scan: DedupScan | null;
-  groups: DuplicateGroup[];
-  total: number;
-  page: number;
-  pageSize: number;
-  counts: Partial<Record<DedupGroupStatus, number>>;
-}
-
-export interface DedupCleanupResult {
-  job: Job;
-  groups: number;
-  reclaimableBytes: number;
-}
-
-export const duplicateListQueryRoot = ["library-duplicates"] as const;
 export const jobFilesQueryRoot = ["job-files"] as const;
 export const jobsQueryRoot = ["jobs"] as const;
 export const dashboardMetaQueryRoot = ["dashboard-meta"] as const;
@@ -1156,34 +1044,6 @@ export const getLibraryDownloadsPage = (
 };
 
 
-export const getDuplicates = (
-  options: { page: number; pageSize: number; scanId?: number; status?: "open" | "all" },
-  signal?: AbortSignal,
-) => {
-  const params = new URLSearchParams({
-    page: String(options.page),
-    pageSize: String(options.pageSize),
-  });
-  if (options.scanId) params.set("scanId", String(options.scanId));
-  if (options.status === "all") params.set("status", "all");
-  return api<DuplicateList>(`/api/library/duplicates?${params}`, { signal, timeoutMs: LONG_TIMEOUT_MS });
-};
-
-export const startDuplicateScan = () =>
-  api<Job>("/api/library/duplicates/scan", { method: "POST", body: "{}", timeoutMs: LONG_TIMEOUT_MS });
-
-export const cleanDuplicates = (payload: {
-  scanId: number;
-  strategy: DedupStrategy;
-  groupIds: number[];
-  keep?: Record<string, string>;
-}) =>
-  api<DedupCleanupResult>("/api/library/duplicates/clean", {
-    method: "POST",
-    body: JSON.stringify(payload),
-    timeoutMs: LONG_TIMEOUT_MS,
-  });
-
 export const getDashboardMeta = (signal?: AbortSignal) => api<DashboardMeta>("/api/dashboard/meta", { signal });
 
 export const getArchiveSchedules = (signal?: AbortSignal) => api<ArchiveSchedule[]>("/api/archive-schedules", { signal });
@@ -1244,12 +1104,6 @@ export const getArchiveScheduleRuns = (
   );
 };
 
-export const cleanupArchiveScheduleRuns = (id: number) =>
-  api<ArchiveScheduleCleanupResult>(`/api/archive-schedules/${id}/runs/cleanup`, {
-    method: "POST",
-    timeoutMs: LONG_TIMEOUT_MS,
-  });
-
 export interface FollowingPreview {
   input: string;
   id: string;
@@ -1270,9 +1124,6 @@ export const retryJob = (id: number) =>
 export const deleteJob = (id: number) =>
   api<{ ok: boolean }>(`/api/jobs/${id}`, { method: "DELETE" });
 
-export const cleanupCompletedJobs = () =>
-  api<{ deletedJobs: number; deletedRuns: number }>("/api/jobs/completed/cleanup", { method: "POST" });
-
 export const cancelJob = (id: number) =>
   api<Job>(`/api/jobs/${id}/cancel`, { method: "POST" });
 
@@ -1281,9 +1132,6 @@ export const retryFailedTweets = () =>
 
 export const deleteFailedTweet = (id: number) =>
   api<{ ok: boolean }>(`/api/failed-tweets/${id}`, { method: "DELETE" });
-
-export const clearFailedTweets = () =>
-  api<{ ok: boolean }>("/api/failed-tweets", { method: "DELETE" });
 
 export const updateConfig = (config: Partial<AppConfig>) =>
   api<AppConfig>("/api/config", {
@@ -1458,14 +1306,6 @@ export async function exportMediaZip(payload: {
 // Maintenance & Storage analytics
 export const getMaintenanceStats = (signal?: AbortSignal) =>
   api<StorageStats>("/api/maintenance/stats", { signal, timeoutMs: LONG_TIMEOUT_MS });
-export const scanMaintenance = () =>
-  api<MaintenanceScanResult>("/api/maintenance/scan", { method: "POST", timeoutMs: LONG_TIMEOUT_MS });
-export const cleanupMaintenance = (action: "prune_broken" | "delete_orphans" | "import_orphans" | "dedup_hardlink") =>
-  api<MaintenanceCleanupResult>("/api/maintenance/cleanup", {
-    method: "POST",
-    body: JSON.stringify({ action }),
-    timeoutMs: LONG_TIMEOUT_MS,
-  });
 export const importConfigBundle = (bundle: unknown) =>
   api<ConfigImportResult>("/api/maintenance/import-config", {
     method: "POST",

@@ -190,7 +190,6 @@ func (s *Server) Routes() http.Handler {
 	r.Post("/api/parse/tweet-link", s.parseTweetLink)
 	r.Post("/api/jobs", s.createJob)
 	r.Post("/api/jobs/batch", s.createJobsBatch)
-	r.Post("/api/jobs/completed/cleanup", s.cleanupCompletedJobs)
 	read("/api/following/preview", s.previewFollowing)
 	read("/api/archive-schedules", s.listArchiveSchedules)
 	r.Post("/api/archive-schedules", s.createArchiveSchedule)
@@ -198,7 +197,6 @@ func (s *Server) Routes() http.Handler {
 	r.Delete("/api/archive-schedules/{id}", s.deleteArchiveSchedule)
 	r.Post("/api/archive-schedules/{id}/run", s.runArchiveSchedule)
 	read("/api/archive-schedules/{id}/runs", s.listArchiveScheduleRuns)
-	r.Post("/api/archive-schedules/{id}/runs/cleanup", s.cleanupArchiveScheduleRuns)
 	read("/api/jobs", s.listJobs)
 	read("/api/jobs/{id}", s.getJob)
 	read("/api/jobs/{id}/files", s.getJobFiles)
@@ -215,23 +213,16 @@ func (s *Server) Routes() http.Handler {
 	r.Post("/api/archive/media/download", s.downloadArchivedMedia)
 	read("/api/archive/tweets/months", s.listTweetMonths)
 	read("/api/archive/authors", s.listTweetAuthors)
-	read("/api/archive/users", s.listArchivedUsers)
-	read("/api/archive/users/cleanup-preview", s.previewUserCleanup)
-	r.Post("/api/archive/users/cleanup", s.cleanupUserData)
 	read("/api/archive/tweets/{tweetID}", s.getTweet)
 	read("/api/archive/progress", s.tweetProgress)
 	r.Post("/api/archive/tweets/{tweetID}/retry-media", s.retryTweetMedia)
 	read("/api/library/downloads/{id}/file", s.serveDownloadFile)
 	read("/api/library/downloads/{id}/preview", s.serveDownloadPreview)
 	read("/api/library/file", s.serveLibraryFile)
-	read("/api/library/duplicates", s.listDuplicates)
-	r.Post("/api/library/duplicates/scan", s.scanDuplicates)
-	r.Post("/api/library/duplicates/clean", s.cleanDuplicates)
 	read("/api/logs", s.listFailedMedia)
 	read("/api/failed-tweets", s.listFailedTweets)
 	r.Post("/api/failed-tweets/retry", s.retryFailedTweets)
 	r.Delete("/api/failed-tweets/{id}", s.deleteFailedTweet)
-	r.Delete("/api/failed-tweets", s.clearFailedTweets)
 	read("/api/dashboard", s.dashboard)
 	read("/api/dashboard/meta", s.dashboardMeta)
 
@@ -280,8 +271,6 @@ func (s *Server) Routes() http.Handler {
 	read("/api/avatars/{screenName}", s.serveAvatar)
 
 	read("/api/maintenance/stats", s.getMaintenanceStats)
-	r.Post("/api/maintenance/scan", s.scanMaintenance)
-	r.Post("/api/maintenance/cleanup", s.cleanupMaintenance)
 	read("/api/maintenance/backup", s.downloadBackup)
 	read("/api/maintenance/export-config", s.exportConfigBundle)
 	r.Post("/api/maintenance/import-config", s.importConfigBundle)
@@ -1137,7 +1126,7 @@ func (s *Server) listJobs(w http.ResponseWriter, r *http.Request) {
 		switch storage.JobKind(kindValue) {
 		case storage.JobKindTweetLink, storage.JobKindMediaURL, storage.JobKindUser, storage.JobKindList, storage.JobKindFollowing,
 			storage.JobKindBookmarks, storage.JobKindLikes, storage.JobKindThread, storage.JobKindSearch,
-			storage.JobKindFailedRetry, storage.JobKindAssetMigration, storage.JobKindMediaDedup:
+			storage.JobKindFailedRetry, storage.JobKindAssetMigration:
 		default:
 			writeError(w, http.StatusBadRequest, storage.ErrValidation("无效的任务类型筛选"))
 			return
@@ -1238,18 +1227,6 @@ func (s *Server) cancelJob(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, job)
-}
-
-func (s *Server) cleanupCompletedJobs(w http.ResponseWriter, r *http.Request) {
-	result, err := s.store.CleanupCompletedJobs(r.Context())
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, err)
-		return
-	}
-	if result.DeletedJobs > 0 || result.DeletedRuns > 0 {
-		s.publish(jobs.Event{Type: "jobs.completed_cleared"})
-	}
-	writeJSON(w, http.StatusOK, result)
 }
 
 // deleteJob 删除一条已结束的任务及其关联记录。活动中的任务返回 409，
@@ -2313,15 +2290,6 @@ func (s *Server) deleteFailedTweet(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.publish(s.withMeta(r.Context(), jobs.Event{Type: "failed_tweet.deleted", Payload: map[string]any{"id": id}}))
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
-}
-
-func (s *Server) clearFailedTweets(w http.ResponseWriter, r *http.Request) {
-	if err := s.store.DeleteAllFailedTweets(r.Context()); err != nil {
-		writeError(w, http.StatusInternalServerError, err)
-		return
-	}
-	s.publish(s.withMeta(r.Context(), jobs.Event{Type: "failed_tweets.cleared"}))
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 

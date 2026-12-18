@@ -3,7 +3,6 @@ import { AlertCircle, RotateCcw, Trash2 } from "lucide-react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import React, { useEffect, useState } from "react";
 import {
-  clearFailedTweets,
   deleteFailedTweet,
   getFailedTweets,
   retryFailedTweets,
@@ -19,6 +18,7 @@ import {
 } from "../common/CommonUI";
 import Button from "@douyinfe/semi-ui/lib/es/button";
 import Typography from "@douyinfe/semi-ui/lib/es/typography";
+import { IconButton } from "../semi/button";
 import { Popconfirm } from "../semi/overlays";
 import { Tag } from "../semi/data";
 import { Alert, Empty, ListSkeleton } from "../semi/feedback";
@@ -101,16 +101,6 @@ export function FailedTweetQueue({ total }: { total: number }) {
     onError: notifyError(t("删除失败")),
   });
 
-  const clearAll = useMutation({
-    mutationFn: clearFailedTweets,
-    onSuccess: () => {
-      setPage(1);
-      refreshFailedTweets();
-      toast.success({ message: t("失败队列已清空") });
-    },
-    onError: notifyError(t("清空失败")),
-  });
-
   return (
     <div className="failed-tweet-queue flex w-full flex-col gap-3">
       <div className="failed-tweet-toolbar flex w-full flex-wrap items-center justify-between gap-2">
@@ -127,23 +117,6 @@ export function FailedTweetQueue({ total }: { total: number }) {
             onClick={() => retryAll.mutate()}
           >
             {t("全部重试")}</Button>
-          <Popconfirm
-            title={t("清空失败队列")}
-            description={t("确认删除全部失败推文记录？")}
-            okText={t("清空")}
-            cancelText={t("取消")}
-            disabled={pagination.total === 0 || clearAll.isPending}
-            onConfirm={() => clearAll.mutate()}
-          >
-            <Button
-              type="danger"
-              icon={<Trash2 className="size-4" />}
-              loading={clearAll.isPending}
-              disabled={pagination.total === 0 || clearAll.isPending}
-              aria-busy={clearAll.isPending}
-            >
-              {t("清空")}</Button>
-          </Popconfirm>
         </div>
       </div>
 
@@ -213,7 +186,7 @@ export function FailedTweetQueue({ total }: { total: number }) {
                       if (!deletingIds.has(item.id)) removeOne.mutate(item.id);
                     }}
                   >
-                    <Button
+                    <IconButton
                       theme="borderless"
                       type="danger"
                       icon={<Trash2 className="size-4 text-danger" />}

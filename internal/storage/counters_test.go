@@ -52,7 +52,8 @@ func TestDashboardCountersTrackJobAndFailedTweetMutations(t *testing.T) {
 		t.Fatalf("ensure entity: %v", err)
 	}
 	failedTweet := FailedTweet{JobID: job.ID, EntityID: entity.ID, TweetID: "t1", Payload: "{}", Error: "boom"}
-	if _, err := store.CreateFailedTweet(ctx, failedTweet); err != nil {
+	created, err := store.CreateFailedTweet(ctx, failedTweet)
+	if err != nil {
 		t.Fatalf("create failed tweet: %v", err)
 	}
 	assertMeta(JobStats{Total: 2, Active: 1, Completed: 1}, 1)
@@ -62,8 +63,8 @@ func TestDashboardCountersTrackJobAndFailedTweetMutations(t *testing.T) {
 	}
 	assertMeta(JobStats{Total: 2, Active: 1, Completed: 1}, 1)
 
-	if err := store.DeleteAllFailedTweets(ctx); err != nil {
-		t.Fatalf("clear failed tweets: %v", err)
+	if err := store.DeleteFailedTweet(ctx, created.ID); err != nil {
+		t.Fatalf("delete failed tweet: %v", err)
 	}
 	assertMeta(JobStats{Total: 2, Active: 1, Completed: 1}, 0)
 }

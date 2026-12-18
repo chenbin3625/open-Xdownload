@@ -16,7 +16,6 @@ import {
   RefreshCw,
   Repeat2,
   Star,
-  Tag as TagIcon,
   Trash2,
 } from "lucide-react";
 import type { DownloadRecord, Media, TweetArticle, TweetData, TweetMetrics, TweetPoll } from "../../lib/api";
@@ -338,7 +337,7 @@ function MediaTile({ tweet, owner, record, overflow = 0, offlineThumbnails = fal
   const label = `${video ? t("播放视频") : t("archive.openImage")} · @${owner.screenName} · ${owner.id} · ${record.id}`;
   const tileStyle = naturalRatio ? ({ aspectRatio: String(naturalRatio) } as React.CSSProperties) : undefined;
   return <div className="tweet-media-item" style={tileStyle}>
-    <Button theme="borderless" type="tertiary" className="tweet-media-open" aria-label={label} onClick={() => onOpen(record)}>
+    <Button theme="borderless" type="tertiary" className="tweet-media-open" title={label} aria-label={label} onClick={() => onOpen(record)}>
       {video ? (
         currentPoster ? (
           <img
@@ -466,13 +465,11 @@ export const TweetCard = React.memo(function TweetCard({
   connectTop = false,
   connectBottom = false,
   onFilterAuthor,
-  onFilterTag,
   onOpenDetail,
   onOpenMedia,
   onMoreMedia,
   onRetry,
   onToggleStar,
-  onOpenOrganize,
   onOpenThread,
   onRequestDelete,
   onToggleSelect,
@@ -488,13 +485,11 @@ export const TweetCard = React.memo(function TweetCard({
   connectTop?: boolean;
   connectBottom?: boolean;
   onFilterAuthor: (screenName: string) => void;
-  onFilterTag?: (tagId: number) => void;
   onOpenDetail: (tweetId: string) => void;
   onOpenMedia: (tweetId: string, record: DownloadRecord) => void;
   onMoreMedia: (tweetId: string) => void;
   onRetry: (id: string) => void;
   onToggleStar?: (tweetId: string, nextStarred: boolean) => void;
-  onOpenOrganize?: (tweetId: string) => void;
   onOpenThread?: (tweetId: string) => void;
   onRequestDelete?: (tweetId: string) => void;
   onToggleSelect?: (tweetId: string) => void;
@@ -601,26 +596,6 @@ export const TweetCard = React.memo(function TweetCard({
             {display.missingQuoteId && <a className="tweet-note" href={`/tweets?id=${encodeURIComponent(display.missingQuoteId)}`}>{t("archive.quoteUnavailable", { id: display.missingQuoteId })}</a>}
             {shown.media.length > 0 && main.length === 0 && tweet.mediaStatus !== "not_requested" && <Tag tone="warning">{t("archive.mediaMissing")}</Tag>}
             {tweet.mediaError && <p className="tweet-media-error">{tweet.mediaError}</p>}
-            {tweet.tags && tweet.tags.length > 0 && (
-              <div className="tweet-tag-list">
-                {tweet.tags.map((tg) => (
-                  onFilterTag ? (
-                    <Button
-                      key={tg.id}
-                      theme="borderless"
-                      type="tertiary"
-                      className="tweet-tag-btn"
-                      title={t("按标签 {{value0}} 筛选", { value0: tg.name })}
-                      onClick={() => onFilterTag(tg.id)}
-                    >
-                      <Tag size="sm">{tg.name}</Tag>
-                    </Button>
-                  ) : (
-                    <Tag key={tg.id} size="sm">{tg.name}</Tag>
-                  )
-                ))}
-              </div>
-            )}
           </div>
           {main.length > 0 && <MediaGrid tweet={shown} owner={owner} records={main} compact={compact} offlineThumbnails={offlineThumbnails} onOpen={record => onOpenMedia(tweet.id, record)} onMore={() => onMoreMedia(tweet.id)} />}
         </div>
@@ -691,18 +666,6 @@ export const TweetCard = React.memo(function TweetCard({
           <div className="tweet-toolbar-actions">
             {retryable && <Button className="tweet-retry" size="small" theme="borderless" type="tertiary" icon={<RefreshCw size={13} />} loading={retryPending} disabled={retryPending} aria-busy={retryPending} onClick={() => onRetry(tweet.id)}>{t("archive.retryMedia")}</Button>}
             <div className="tweet-utility-actions">
-              {onOpenOrganize && (
-                <Button
-                  className="tweet-action"
-                  size="small"
-                  theme="borderless"
-                  type="tertiary"
-                  icon={<TagIcon size={15} />}
-                  title={t("标签与合集")}
-                  aria-label={t("设置标签与合集")}
-                  onClick={() => onOpenOrganize(tweet.id)}
-                />
-              )}
               <Button className="tweet-action" size="small" theme="borderless" type="tertiary" icon={<FileText size={15} />} title={t("查看归档详情")} aria-label={t("查看归档详情")} onClick={() => onOpenDetail(tweet.id)} />
               <Button className="tweet-action" size="small" theme="borderless" type="tertiary" icon={copiedText ? <Check size={15} className="text-success" /> : <Copy size={15} />} title={t("复制正文")} aria-label={t("复制正文")} onClick={handleCopyText} />
               <Button className="tweet-action tweet-original" size="small" theme="borderless" type="tertiary" icon={<ExternalLink size={15} />} title={t("archive.original")} aria-label={t("archive.original")} disabled={!safeOriginalUrl} onClick={() => { if (safeOriginalUrl) window.open(safeOriginalUrl, "_blank", "noopener,noreferrer"); }} />

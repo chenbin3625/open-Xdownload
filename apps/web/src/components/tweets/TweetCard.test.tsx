@@ -222,10 +222,9 @@ it("blocks unsafe media src protocols, sets no-referrer on remote thumbnails/ima
   expect(quoteBox?.querySelector(".tweet-media-count")?.textContent).toBe("+1");
 });
 
-it("supports X-style card click to open detail, clickable tag filtering, ALT popover, and thread connector lines", async () => {
+it("supports X-style card click to open detail, ALT popover, and thread connector lines without rendering tags", async () => {
   const onOpenDetail = vi.fn();
   const onOpenMedia = vi.fn();
-  const onFilterTag = vi.fn();
   const tweet = makeTweet({
     id: "x-1",
     text: "Timeline post with alt text",
@@ -259,7 +258,6 @@ it("supports X-style card click to open detail, clickable tag filtering, ALT pop
       connectTop
       connectBottom
       onFilterAuthor={vi.fn()}
-      onFilterTag={onFilterTag}
       onOpenDetail={onOpenDetail}
       onOpenMedia={onOpenMedia}
       onMoreMedia={vi.fn()}
@@ -272,10 +270,7 @@ it("supports X-style card click to open detail, clickable tag filtering, ALT pop
   expect(container.querySelector(".tweet-thread-line-top")).not.toBeNull();
   expect(container.querySelector(".tweet-thread-line-bottom")).not.toBeNull();
 
-  // Clicking tag filters by tagId without opening detail
-  screen.getByText("精选").click();
-  expect(onFilterTag).toHaveBeenCalledWith(7);
-  expect(onOpenDetail).not.toHaveBeenCalled();
+  expect(screen.queryByText("精选")).toBeNull();
 
   // Clicking ALT button does not open media or detail
   const altBtn = screen.getByRole("button", { name: "图片描述" });

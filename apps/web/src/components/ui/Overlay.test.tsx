@@ -96,9 +96,29 @@ describe("Modal", () => {
     );
     expect(screen.queryByRole("dialog")).toBeNull();
   });
+
+  it("关闭按钮提供本地化悬浮说明", async () => {
+    render(
+      <Modal open onClose={() => {}} title="标题">
+        内容
+      </Modal>,
+    );
+    const close = await screen.findByRole("button", { name: "close" });
+    expect(close.getAttribute("title")).toBe("关闭");
+  });
 });
 
 describe("Drawer", () => {
+  it("关闭按钮提供本地化悬浮说明", async () => {
+    render(
+      <Drawer open onClose={() => {}} title="菜单">
+        内容
+      </Drawer>,
+    );
+    const close = await screen.findByRole("button", { name: "关闭" });
+    expect(close.getAttribute("title")).toBe("关闭");
+  });
+
   it("无可见标题时提供 sr-only 标题供读屏定位", () => {
     render(
       <Drawer open onClose={() => {}}>

@@ -95,8 +95,6 @@ type Store struct {
 	// libraryCacheGen 每次失效递增；回填缓存前校验代数未变，避免查询期间新写入触发
 	// 的失效被随后到期的旧数据覆盖（脏缓存最长持续一个 TTL）。
 	libraryCacheGen atomic.Uint64
-	// userCleanupMu 串行化按用户清理，避免同一进程内并发重入与物理文件删除交错。
-	userCleanupMu sync.Mutex
 	// librarySnap 是分页接口使用的快照（孤儿/归属/facet/计数），与 libraryCacheGen
 	// 同步失效，见 library_page.go。
 	librarySnapMu sync.RWMutex
@@ -2768,70 +2766,6 @@ var ErrJobRetryBusy = errors.New("任务仍在运行或排队中，不能重试"
 // ErrJobActive 表示任务仍在排队或运行中，不能直接删除。
 var ErrJobActive = errors.New("任务仍在排队或运行中，请先取消")
 
-type CompletedJobCleanupResult struct {
-	DeletedJobs int64 `json:"deletedJobs"`
-	DeletedRuns int64 `json:"deletedRuns"`
-}
-
-// CleanupCompletedJobs 清理成功任务的历史。保留 jobs 主键以维持下载、媒体、推文及重试数据的引用。
-func (s *Store) CleanupCompletedJobs(ctx context.Context) (CompletedJobCleanupResult, error) {
-	tx, err := s.db.BeginTxx(ctx, nil)
-	if err != nil {
-		return CompletedJobCleanupResult{}, err
-	}
-	defer tx.Rollback()
-
-	const completed = `SELECT id FROM jobs WHERE status = ? AND history_cleared = 0`
-	for _, stmt := range []string{
-		`DELETE FROM jobs_fts WHERE rowid IN (` + completed + `)`,
-		`DELETE FROM job_checkpoints WHERE job_id IN (` + completed + `)`,
-		`DELETE FROM job_checkpoint_tasks WHERE job_id IN (` + completed + `)`,
-		`DELETE FROM archive_user_runs WHERE job_id IN (` + completed + `)`,
-	} {
-		if _, err := tx.ExecContext(ctx, stmt, JobCompleted); err != nil {
-			return CompletedJobCleanupResult{}, err
-		}
-	}
-	// last_job_ids 也用于计划的防重检查。只移除本次清理的任务，保留同批其他任务的原顺序。
-	if _, err := tx.ExecContext(ctx, `
-UPDATE archive_schedules
-SET last_job_ids = (
-	SELECT json_group_array(item.value ORDER BY item.key)
-	FROM json_each(archive_schedules.last_job_ids) item
-	WHERE item.value NOT IN (`+completed+`)
-)
-WHERE json_valid(last_job_ids) AND EXISTS (
-	SELECT 1 FROM json_each(archive_schedules.last_job_ids) item
-	WHERE item.value IN (`+completed+`)
-)`, JobCompleted, JobCompleted); err != nil {
-		return CompletedJobCleanupResult{}, err
-	}
-	// 按整批清理成功的执行快照，保留混合结果与运行中的批次，以便继续汇总任务状态。
-	runs, err := tx.ExecContext(ctx, `
-DELETE FROM archive_schedule_runs
-WHERE status = 'success' AND finished_at IS NOT NULL AND NOT EXISTS (
-	SELECT 1 FROM archive_schedule_run_jobs rj LEFT JOIN jobs j ON j.id = rj.job_id
-	WHERE rj.run_id = archive_schedule_runs.id
-		AND (rj.status <> ? OR (j.id IS NOT NULL AND j.status <> ?))
-)`, JobCompleted, JobCompleted)
-	if err != nil {
-		return CompletedJobCleanupResult{}, err
-	}
-	jobs, err := tx.ExecContext(ctx, `UPDATE jobs SET history_cleared = 1 WHERE status = ? AND history_cleared = 0`, JobCompleted)
-	if err != nil {
-		return CompletedJobCleanupResult{}, err
-	}
-	deletedJobs, err := jobs.RowsAffected()
-	if err != nil {
-		return CompletedJobCleanupResult{}, err
-	}
-	deletedRuns, err := runs.RowsAffected()
-	if err != nil {
-		return CompletedJobCleanupResult{}, err
-	}
-	return CompletedJobCleanupResult{DeletedJobs: deletedJobs, DeletedRuns: deletedRuns}, tx.Commit()
-}
-
 // DeleteJob 删除一条已结束的任务及其关联记录（下载索引、失败媒体、失败推文、检查点、
 // 推文任务、存储策略与媒体资产）。磁盘上的文件不会被删除。
 //
@@ -3095,12 +3029,6 @@ func (s *Store) createJobs(ctx context.Context, drafts []JobDraft, dedupe bool) 
 	jobs, err := s.insertJobs(ctx, tx, drafts, "排队中", now, dedupe)
 	if err != nil {
 		return nil, err
-	}
-	// 兼容显式 PlanDedupCleanup 后通过 CreateJob 创建的单个清理任务。
-	if !dedupe && len(jobs) == 1 && jobs[0].Kind == JobKindMediaDedup && strings.HasPrefix(jobs[0].Input, "clean:") {
-		if _, err := tx.ExecContext(ctx, `UPDATE media_dedup_groups SET cleanup_job_id=? WHERE job_id=? AND status='planned' AND cleanup_job_id=0`, jobs[0].ID, strings.TrimPrefix(jobs[0].Input, "clean:")); err != nil {
-			return nil, err
-		}
 	}
 	if err := tx.Commit(); err != nil {
 		return nil, err
@@ -5320,11 +5248,6 @@ func (s *Store) DeleteFailedTweet(ctx context.Context, id int64) error {
 
 func (s *Store) DeleteFailedTweetsByTweetID(ctx context.Context, tweetID string) error {
 	_, err := s.db.ExecContext(ctx, `DELETE FROM failed_tweets WHERE tweet_id = ?`, tweetID)
-	return err
-}
-
-func (s *Store) DeleteAllFailedTweets(ctx context.Context) error {
-	_, err := s.db.ExecContext(ctx, `DELETE FROM failed_tweets`)
 	return err
 }
 

@@ -3,7 +3,6 @@ package storage
 import (
 	"context"
 	"path/filepath"
-	"reflect"
 	"strconv"
 	"testing"
 	"time"
@@ -140,112 +139,6 @@ func TestArchiveScheduleRunHistoryAndStats(t *testing.T) {
 	}
 	if page.Stats.CanceledRuns != 1 || page.Stats.CanceledJobs != 2 || page.Stats.FailedRuns != 1 || page.Stats.Tweets != 4 {
 		t.Fatalf("stats after cancel = %+v", page.Stats)
-	}
-
-	// 再触发第三次执行并保持运行中，用于验证清理只删除已完成记录。
-	schedule, err = store.GetArchiveSchedule(ctx, schedule.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	thirdJobs, err := store.CreateJobsForArchiveSchedule(ctx, schedule, runAt.Add(2*time.Hour))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(thirdJobs) != 2 {
-		t.Fatalf("third jobs = %d", len(thirdJobs))
-	}
-
-	// 准备与已完成任务关联的归档数据，清理后必须保留。
-	if _, err := store.CreateDownload(ctx, DownloadRecord{JobID: jobs[0].ID, TweetID: "tweet-1", MediaURL: "https://example.com/a.jpg", FilePath: "/tmp/a.jpg", Bytes: 10}); err != nil {
-		t.Fatal(err)
-	}
-	now := time.Now().UTC()
-	if _, err := store.db.ExecContext(ctx, `INSERT INTO tweets (id, author_id, screen_name, author_name, body, published_at, payload, archived_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		"tweet-1", "1", "alice", "Alice", "hello", now, "{}", now, now); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := store.db.ExecContext(ctx, `INSERT INTO tweet_jobs (tweet_id, job_id, body_status, media_status) VALUES (?, ?, 'archived', 'completed')`, "tweet-1", jobs[0].ID); err != nil {
-		t.Fatal(err)
-	}
-
-	statsBefore, err := store.GetArchiveSchedule(ctx, schedule.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	result, err := store.CleanupArchiveScheduleRuns(ctx, schedule.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !result.OK || result.DeletedRuns != 2 || result.DeletedJobs != 4 {
-		t.Fatalf("cleanup result = %+v", result)
-	}
-	if !reflect.DeepEqual(result.Stats, statsBefore.Stats) {
-		t.Fatalf("cleanup changed stats: before=%+v after=%+v", statsBefore.Stats, result.Stats)
-	}
-	if result.Stats.Runs != 3 || result.Stats.Jobs != 6 || result.Stats.Tweets != 4 || result.Stats.Media != 2 || result.Stats.SuccessRuns != 0 || result.Stats.FailedRuns != 1 || result.Stats.CanceledRuns != 1 {
-		t.Fatalf("stats after cleanup = %+v", result.Stats)
-	}
-	page, err = store.ListArchiveScheduleRuns(ctx, schedule.ID, 1, 10)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if page.Total != 1 || len(page.Items) != 1 || page.Items[0].Status != "running" || page.Items[0].JobCount != 2 {
-		t.Fatalf("runs after cleanup = %+v", page)
-	}
-	if !reflect.DeepEqual(page.Stats, result.Stats) {
-		t.Fatalf("list stats = %+v, want %+v", page.Stats, result.Stats)
-	}
-
-	// 清理绝不删除任务、下载记录、推文或任务关联。
-	if _, err := store.GetJob(ctx, jobs[0].ID); err != nil {
-		t.Fatalf("completed job was deleted: %v", err)
-	}
-	downloads, err := store.ListDownloads(ctx, 10)
-	if err != nil || len(downloads) != 1 || downloads[0].JobID != jobs[0].ID {
-		t.Fatalf("downloads after cleanup = %+v, %v", downloads, err)
-	}
-	var tweetCount, tweetJobCount int
-	if err := store.db.GetContext(ctx, &tweetCount, `SELECT COUNT(*) FROM tweets WHERE id = 'tweet-1'`); err != nil || tweetCount != 1 {
-		t.Fatalf("tweets after cleanup = %d, %v", tweetCount, err)
-	}
-	if err := store.db.GetContext(ctx, &tweetJobCount, `SELECT COUNT(*) FROM tweet_jobs WHERE job_id = ?`, jobs[0].ID); err != nil || tweetJobCount != 1 {
-		t.Fatalf("tweet_jobs after cleanup = %d, %v", tweetJobCount, err)
-	}
-
-	// 第三次执行仍在运行，取消完成后可被清理；统计继续保留。
-	if _, err := store.CancelJob(ctx, thirdJobs[0].ID); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := store.CancelJob(ctx, thirdJobs[1].ID); err != nil {
-		t.Fatal(err)
-	}
-	result, err = store.CleanupArchiveScheduleRuns(ctx, schedule.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if result.DeletedRuns != 1 || result.DeletedJobs != 2 {
-		t.Fatalf("final cleanup result = %+v", result)
-	}
-	if result.Stats.Runs != 3 || result.Stats.CanceledRuns != 2 || result.Stats.Tweets != 4 || result.Stats.Media != 2 {
-		t.Fatalf("final stats = %+v", result.Stats)
-	}
-	page, err = store.ListArchiveScheduleRuns(ctx, schedule.ID, 1, 10)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if page.Total != 0 || len(page.Items) != 0 {
-		t.Fatalf("runs after final cleanup = %+v", page)
-	}
-}
-
-func TestCleanupArchiveScheduleRunsUnknownSchedule(t *testing.T) {
-	store, err := Open(filepath.Join(t.TempDir(), "test.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer store.Close()
-	if _, err := store.CleanupArchiveScheduleRuns(context.Background(), 9999); err == nil {
-		t.Fatal("expected error for unknown schedule")
 	}
 	if _, err := store.ListArchiveScheduleRuns(context.Background(), 9999, 1, 10); err == nil {
 		t.Fatal("expected error for unknown schedule")

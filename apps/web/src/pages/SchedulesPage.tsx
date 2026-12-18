@@ -1,4 +1,5 @@
 import { t, useTranslation } from "../lib/i18n";
+import { ClearIcon } from "../components/semi/clearIcon";
 import {
   AlertCircle,
   CalendarClock,
@@ -22,7 +23,6 @@ import RadioGroup from "@douyinfe/semi-ui/lib/es/radio/radioGroup";
 import Switch from "@douyinfe/semi-ui/lib/es/switch";
 import {
   archiveScheduleQueryRoot,
-  cleanupArchiveScheduleRuns,
   deleteArchiveSchedule,
   getArchiveScheduleRuns,
   runArchiveSchedule,
@@ -238,23 +238,6 @@ export function SchedulesPage({
     staleTime: 10_000,
     refetchInterval: (query) =>
       query.state.data?.items.some((run) => run.status === "running") ? 5_000 : false,
-  });
-  const cleanupRuns = useMutation({
-    mutationFn: (id: number) => cleanupArchiveScheduleRuns(id),
-    onSuccess: (result) => {
-      setRunPage(1);
-      void invalidateWorkbenchQueries(queryClient);
-      void queryClient.invalidateQueries({ queryKey: [...archiveScheduleQueryRoot, detailId, "runs"] });
-      toast.success({
-        message: result.deletedRuns > 0
-          ? t("已清理 {{value0}} 次执行记录、{{value1}} 条任务明细", {
-            value0: result.deletedRuns,
-            value1: result.deletedJobs,
-          })
-          : t("没有可清理的已完成记录"),
-      });
-    },
-    onError: notifyError(t("清理失败")),
   });
   const editingInterval = editing ? parseIntervalMinutes(editing.intervalMinutes) : Number.NaN;
   const editingHasCron = Boolean(editing?.cronExpr?.trim());
@@ -520,6 +503,7 @@ export function SchedulesPage({
               placeholder={t("搜索计划名称或目标...")}
               aria-label={t("搜索计划")}
               showClear
+              clearIcon={<ClearIcon />}
             />
           </div>
           <span className="toolbar-summary" aria-live="polite">
@@ -612,29 +596,6 @@ export function SchedulesPage({
             <section className="schedule-runs-section">
               <div className="schedule-section-head flex items-center justify-between gap-2">
                 <h2 className="schedule-detail-heading text-sm font-semibold text-fg">{t("历史统计")}</h2>
-                <Popconfirm
-                  title={t("清理已完成记录")}
-                  description={t("确定清理该计划的已完成执行记录？将删除执行明细与日志，保留统计汇总；已归档的推文和媒体不受影响。")}
-                  okText={t("清理")}
-                  cancelText={t("取消")}
-                  danger
-                  disabled={cleanupRuns.isPending}
-                  onConfirm={() => {
-                    if (!cleanupRuns.isPending) cleanupRuns.mutate(detail.id);
-                  }}
-                >
-                  <Button
-                    className="schedule-cleanup-btn"
-                    type="tertiary"
-                    size="small"
-                    icon={<Trash2 size={14} />}
-                    loading={cleanupRuns.isPending && cleanupRuns.variables === detail.id}
-                    disabled={cleanupRuns.isPending}
-                    aria-label={t("清理已完成记录")}
-                  >
-                    {t("清理已完成记录")}
-                  </Button>
-                </Popconfirm>
               </div>
               <ScheduleStatsSummary stats={runsQuery.data?.stats ?? detail.stats} />
               <h3 className="schedule-detail-heading schedule-runs-heading mt-4 text-sm font-semibold text-fg">{t("执行记录")}</h3>

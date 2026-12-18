@@ -4,6 +4,7 @@ import SPopconfirm from "@douyinfe/semi-ui/lib/es/popconfirm";
 import Popover from "@douyinfe/semi-ui/lib/es/popover";
 import SideSheet from "@douyinfe/semi-ui/lib/es/sideSheet";
 import STooltip from "@douyinfe/semi-ui/lib/es/tooltip";
+import { X } from "lucide-react";
 import { cn } from "../../lib/cn";
 import { t } from "../../lib/i18n";
 
@@ -46,9 +47,20 @@ function stopEscPropagation(event?: KeyboardEvent | React.KeyboardEvent) {
   }
 }
 
+function OverlayCloseIcon({ label }: { label: string }) {
+  const ref = useRef<HTMLSpanElement>(null);
+  useEffect(() => {
+    const button = ref.current?.closest<HTMLButtonElement>("button");
+    if (!button) return;
+    if (!button.hasAttribute("aria-label")) button.setAttribute("aria-label", label);
+    button.setAttribute("title", label);
+  }, [label]);
+  return <span ref={ref} aria-hidden="true" className="inline-flex"><X size={16} /></span>;
+}
+
 interface OverlayProps { open: boolean; onClose: () => void; title?: React.ReactNode; children?: React.ReactNode; className?: string }
 export function Modal({ open, onClose, description, footer, bodyClassName, width = "min(94vw, 672px)", children, ...props }: OverlayProps & { description?: React.ReactNode; footer?: React.ReactNode; bodyClassName?: string; width?: string | number }) {
-  return <SModal {...props} visible={open} onCancel={onClose} footer={footer ?? null} width={width} closeOnEsc motion={false} keepDOM={false} maskClosable={false}><div className={bodyClassName} onKeyDownCapture={event => {
+  return <SModal {...props} visible={open} onCancel={onClose} footer={footer ?? null} width={width} closeIcon={<OverlayCloseIcon label={t("关闭")} />} closeOnEsc motion={false} keepDOM={false} maskClosable={false}><div className={bodyClassName} onKeyDownCapture={event => {
     const target = event.target as HTMLElement;
     if (event.key === "Escape" && !event.nativeEvent.isComposing && target.closest(CLOSED_POPUP_TRIGGER_SELECTOR) && target.closest('[role="dialog"]') === event.currentTarget.closest('[role="dialog"]')) {
       stopEscPropagation(event);
@@ -56,7 +68,7 @@ export function Modal({ open, onClose, description, footer, bodyClassName, width
     }
   }}>{description && <p className="mb-4 text-fg-muted">{description}</p>}{children}</div></SModal>;
 }
-export function MediaModal({ open, onClose, ...props }: OverlayProps) { return <SModal {...props} visible={open} onCancel={onClose} footer={null} width="min(96vw, 1088px)" closeOnEsc motion={false} keepDOM={false} />; }
+export function MediaModal({ open, onClose, ...props }: OverlayProps) { return <SModal {...props} visible={open} onCancel={onClose} footer={null} width="min(96vw, 1088px)" closeIcon={<OverlayCloseIcon label={t("关闭")} />} closeOnEsc motion={false} keepDOM={false} />; }
 export function Drawer({ open, onClose, side = "right", width = "28rem", title, ...props }: OverlayProps & { side?: "left" | "right"; width?: string }) {
   const id = useId(); const heading = useRef<HTMLSpanElement>(null);
   const onCloseRef = useRef(onClose);
@@ -109,7 +121,7 @@ export function Drawer({ open, onClose, side = "right", width = "28rem", title, 
       if (previous?.isConnected) previous.focus();
     };
   }, [open, id]);
-  return <SideSheet {...props} title={<span ref={heading} id={id} className={title ? undefined : "sr-only"}>{title ?? t("详情")}</span>} visible={open} onCancel={onClose} placement={side} width={`min(100vw, ${width})`} closeOnEsc motion={false} disableScroll keepDOM={false} />;
+  return <SideSheet {...props} title={<span ref={heading} id={id} className={title ? undefined : "sr-only"}>{title ?? t("详情")}</span>} visible={open} onCancel={onClose} closeIcon={<OverlayCloseIcon label={t("关闭")} />} placement={side} width={`min(100vw, ${width})`} closeOnEsc motion={false} disableScroll keepDOM={false} />;
 }
 export function Tooltip({ title, content, children, side = "top" }: { title?: React.ReactNode; content?: React.ReactNode; children: React.ReactNode; side?: "top" | "right" | "bottom" | "left" }) { return <STooltip content={title ?? content} position={side} zIndex={1400}>{children}</STooltip>; }
 export function Popconfirm({ title, description, okText, cancelText, danger, disabled, children, onConfirm }: { title: React.ReactNode; description?: React.ReactNode; okText?: string; cancelText?: string; danger?: boolean; disabled?: boolean; children: React.ReactNode; onConfirm: () => void }) {

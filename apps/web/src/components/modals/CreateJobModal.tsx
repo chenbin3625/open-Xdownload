@@ -3,7 +3,6 @@ import {
   Bookmark,
   Clock,
   Download,
-  Eraser,
   Filter,
   Heart,
   Link as LinkIcon,
@@ -270,13 +269,12 @@ export function parseBatchInput(raw: string, kind: JobKind): BatchInputSummary {
 
 type BatchTabMeta = ReturnType<typeof getBatchTabs>[number];
 
-function BatchTabContent({ tab, summary, value, onValueChange, onRemoveLine, onCleanLines }: {
+function BatchTabContent({ tab, summary, value, onValueChange, onRemoveLine }: {
   tab: BatchTabMeta;
   summary: ReturnType<typeof parseBatchInput>;
   value: string;
   onValueChange: (value: string) => void;
   onRemoveLine: (kind: BatchKind, lineNumber: number, tokenIndex?: number) => void;
-  onCleanLines: (kind: BatchKind) => void;
 }) {
   useTranslation();
   const hasProblems = summary.duplicates > 0 || summary.invalid > 0;
@@ -288,23 +286,11 @@ function BatchTabContent({ tab, summary, value, onValueChange, onRemoveLine, onC
           {t("待校验目标")} {summary.items.length} {t(" 个")}</span>
       </div>
       {(summary.recognized > 0 || summary.pendingValidation > 0 || hasProblems) && (
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex flex-wrap gap-x-3 gap-y-1 text-xs text-fg-subtle tabular-nums" aria-live="polite">
-            {summary.recognized > 0 && <span>{t("格式有效")} {summary.recognized}</span>}
-            {summary.pendingValidation > 0 && <span>{t("待后端校验")} {summary.pendingValidation}</span>}
-            {summary.duplicates > 0 && <span className="text-warning-strong">{t("重复目标")} {summary.duplicates}</span>}
-            {summary.invalid > 0 && <span className="text-danger">{t("无效格式")} {summary.invalid}</span>}
-          </div>
-          {hasProblems && (
-            <Button
-              size="small"
-              type="tertiary"
-              icon={<Eraser className="size-3.5" />}
-              onClick={() => onCleanLines(tab.kind)}
-            >
-              {t("清理无效与重复行")}
-            </Button>
-          )}
+        <div className="flex flex-wrap gap-x-3 gap-y-1 text-xs text-fg-subtle tabular-nums" aria-live="polite">
+          {summary.recognized > 0 && <span>{t("格式有效")} {summary.recognized}</span>}
+          {summary.pendingValidation > 0 && <span>{t("待后端校验")} {summary.pendingValidation}</span>}
+          {summary.duplicates > 0 && <span className="text-warning-strong">{t("重复目标")} {summary.duplicates}</span>}
+          {summary.invalid > 0 && <span className="text-danger">{t("无效格式")} {summary.invalid}</span>}
         </div>
       )}
       <Textarea
@@ -605,22 +591,6 @@ export const CreateJobModal = React.memo(function CreateJobModal({
     });
   }
 
-  function cleanBatchLines(kind: BatchKind) {
-    const raw = batchInputs[kind] ?? "";
-    const parsed = parseBatchInput(raw, kind);
-    const removedCount = parsed.lines.filter(
-      line => line.status === "invalid" || line.status === "duplicate",
-    ).length;
-    if (removedCount === 0) return;
-    const kept = parsed.lines
-      .filter(line => line.status === "valid" || line.status === "pending")
-      .map(line => line.raw);
-    setBatchInputs(current => ({ ...current, [kind]: kept.join("\n") }));
-    toast.success({
-      message: t("已清理 {{value0}} 行无效或重复目标", { value0: removedCount }),
-    });
-  }
-
   const parseMutation = useMutation({
     mutationFn: ({ url }: { url: string; sequence: number }) => parseTweetLink(url),
     onSuccess: (data, request) => {
@@ -802,7 +772,6 @@ export const CreateJobModal = React.memo(function CreateJobModal({
           value={batchInputs[tab.kind] ?? ""}
           onValueChange={value => setBatchInputs(current => ({ ...current, [tab.kind]: value }))}
           onRemoveLine={removeBatchLine}
-          onCleanLines={cleanBatchLines}
         />
       ) : null,
     })),

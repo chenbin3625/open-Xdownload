@@ -973,7 +973,7 @@ func TestMigrationFromV17ResetsUnownedCleanupPlans(t *testing.T) {
 		t.Fatal(err)
 	}
 	ctx := t.Context()
-	job, err := store.CreateJob(ctx, JobKindMediaDedup, "scan", "scan")
+	job, err := store.CreateJob(ctx, JobKind("media_dedup"), "scan", "scan")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -989,9 +989,20 @@ PRAGMA user_version = 17;`, job.ID); err != nil {
 		t.Fatal(err)
 	}
 	defer store.Close()
-	groups, _, err := store.ListDedupGroups(ctx, job.ID, true, 10, 0)
-	if err != nil || len(groups) != 1 || groups[0].Status != DedupGroupPending || groups[0].KeepPath != "" || groups[0].CleanupJobID != 0 {
-		t.Fatalf("migrated plan: %+v, %v", groups, err)
+	var hasCleanupJobID int
+	if err := store.db.Get(&hasCleanupJobID, `SELECT COUNT(*) FROM pragma_table_info('media_dedup_groups') WHERE name = 'cleanup_job_id'`); err != nil || hasCleanupJobID != 1 {
+		t.Fatalf("cleanup_job_id column missing: %d, %v", hasCleanupJobID, err)
+	}
+	var group struct {
+		Status       string `db:"status"`
+		KeepPath     string `db:"keep_path"`
+		CleanupJobID int64  `db:"cleanup_job_id"`
+	}
+	if err := store.db.Get(&group, `SELECT status, keep_path, cleanup_job_id FROM media_dedup_groups WHERE job_id = ?`, job.ID); err != nil {
+		t.Fatalf("migrated plan: %v", err)
+	}
+	if group.Status != "pending" || group.KeepPath != "" || group.CleanupJobID != 0 {
+		t.Fatalf("migrated plan: %+v", group)
 	}
 }
 

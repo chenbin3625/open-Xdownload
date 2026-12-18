@@ -1,4 +1,5 @@
 import { t, useTranslation } from "../lib/i18n";
+import { ClearIcon } from "../components/semi/clearIcon";
 import "../styles/gallery.css";
 import {
   Archive,
@@ -17,7 +18,6 @@ import {
   List,
   Image as ImageIcon,
   PictureInPicture,
-  ScanSearch,
   Search,
   Star,
   Rows3,
@@ -69,19 +69,16 @@ import {
   type GallerySort,
 } from "../lib/useRouteState";
 import { Alert, Empty, Skeleton } from "../components/semi/feedback";
+import { IconButton } from "../components/semi/button";
 import { MediaModal, Modal, SimplePopover, Tooltip } from "../components/semi/overlays";
 import { Pagination, Tag } from "../components/semi/data";
 import { Checkbox as ControlCheckbox, Field, Select as ControlSelect } from "../components/semi/controls";
 import { toast } from "../components/semi/toast";
 import { safeCollectionList, safeTagList } from "../components/organize/organizeUtils";
 import { ArchivedMediaTable } from "../components/archive/ArchivedMediaTable";
-import { UserCleanupModal, type UserCleanupTarget } from "../components/modals/UserCleanupModal";
 
 const OrganizeManagerModal = React.lazy(() =>
   import("../components/organize/OrganizeManagerModal").then((module) => ({ default: module.OrganizeManagerModal })),
-);
-const DuplicatesDrawer = React.lazy(() =>
-  import("../components/drawers/DuplicatesDrawer").then((module) => ({ default: module.DuplicatesDrawer })),
 );
 
 const VIDEO_EXTENSIONS = [".mp4", ".mov", ".m4v", ".webm", ".ogv"];
@@ -170,6 +167,7 @@ function VideoPoster({
       className="gallery-video-poster group relative h-full w-full cursor-pointer border-0 bg-media-bg p-0 overflow-hidden"
       onClick={onOpen}
       aria-label={t("预览视频 {{value0}}", { value0: fileName })}
+      title={t("预览视频 {{value0}}", { value0: fileName })}
     >
       <div className="absolute inset-0 flex flex-col items-center justify-center gap-1.5 text-media-fg">
         <Video className="size-8 text-brand-400" />
@@ -271,6 +269,7 @@ const GalleryCard = React.memo(function GalleryCard({
                   className="group/img gallery-card-open relative block h-full w-full cursor-pointer border-0 bg-transparent p-0 overflow-hidden"
                   onClick={() => onOpen(entryKey(item))}
                   aria-label={t("查看图片 {{value0}}", { value0: fileName })}
+                  title={t("查看图片 {{value0}}", { value0: fileName })}
                 >
                   <div className="absolute inset-0 flex flex-col items-center justify-center gap-1 text-fg-subtle">
                     <ImageIcon className="size-8" />
@@ -403,11 +402,9 @@ const GalleryCard = React.memo(function GalleryCard({
 const UserCard = React.memo(function UserCard({
   summary,
   onOpen,
-  onCleanup,
 }: {
   summary: LibraryUserSummary;
   onOpen: (screenName: string) => void;
-  onCleanup: (summary: LibraryUserSummary) => void;
 }) {
   useTranslation();
   const initial = (summary.displayName || summary.screenName).trim().charAt(0).toUpperCase();
@@ -454,29 +451,13 @@ const UserCard = React.memo(function UserCard({
       </Button>
       <div className="gallery-card-meta gallery-user-card-meta mt-3">
         <span>{t("{{value0}} 个媒体 · {{value1}}", { value0: summary.mediaCount, value1: formatBytes(summary.totalBytes) })}</span>
-        <span className="flex items-center gap-1">
-          <time>{formatDateTime(summary.latestAt)}</time>
-          <Tooltip title={t("清理该用户全部推文和媒体")}>
-            <Button
-              size="small"
-              theme="borderless"
-              type="danger"
-              icon={<Trash2 size={14} />}
-              aria-label={t("清理该用户")}
-              onClick={(event) => {
-                event.stopPropagation();
-                onCleanup(summary);
-              }}
-            />
-          </Tooltip>
-        </span>
+        <time>{formatDateTime(summary.latestAt)}</time>
       </div>
     </Card>
   );
 });
 
 export function GalleryPage({ filter: controlledFilter, onFilterChange }: GalleryPageProps) {
-  const [duplicatesOpen, setDuplicatesOpen] = useState(false);
   const { i18n } = useTranslation();
   const queryClient = useQueryClient();
   const [localFilter, setLocalFilter] = useState<GalleryRouteState>(defaultGalleryFilter);
@@ -500,7 +481,6 @@ export function GalleryPage({ filter: controlledFilter, onFilterChange }: Galler
   const [organizeLoaded, setOrganizeLoaded] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<{ item: DownloadRecord } | { items: DownloadRecord[] } | null>(null);
   const [deleteLocalFiles, setDeleteLocalFiles] = useState(false);
-  const [cleanupTarget, setCleanupTarget] = useState<UserCleanupTarget | null>(null);
   const [deleteTweetChoice, setDeleteTweetChoice] = useState("");
   const singleDeleteItem = deleteTarget && "item" in deleteTarget ? deleteTarget.item : null;
   const canDeleteSourceTweet = Boolean(singleDeleteItem && singleDeleteItem.id > 0 && singleDeleteItem.tweetId);
@@ -836,7 +816,6 @@ export function GalleryPage({ filter: controlledFilter, onFilterChange }: Galler
     filter.kind !== "all" || filter.user !== "all" || searchInput.trim() !== "" ||
     filter.from !== "" || filter.to !== "" || minBytesInput !== "" || maxBytesInput !== "" ||
     Boolean(filter.starred) || Boolean(filter.tagId) || Boolean(filter.collectionId);
-  const cleanupFilterUser = filter.user && !["all", "unknown"].includes(filter.user.toLowerCase()) ? filter.user : "";
 
   const starMutation = useMutation({
     mutationFn: ({ id, starred }: { id: number; starred: boolean }) => setDownloadStar(id, starred),
@@ -1128,7 +1107,6 @@ export function GalleryPage({ filter: controlledFilter, onFilterChange }: Galler
           />
           {viewMode === "media" && <>
             <Button type="tertiary" icon={<FolderPlus size={16} />} onClick={() => { setOrganizeLoaded(true); setOrganizeOpen(true); }}>{t("标签与合集")}</Button>
-            <Button type="tertiary" icon={<ScanSearch size={16} />} onClick={() => setDuplicatesOpen(true)}>{t("重复媒体")}</Button>
             <RadioGroup type="button" buttonSize="middle" className="gallery-view-switch" aria-label={t("媒体视图")} value={view} onChange={event => setView(event.target.value as typeof view)} options={[{ value: "grid", label: <span title={t("网格视图")} aria-label={t("网格视图")}><LayoutGrid size={16} /></span> }, { value: "masonry", label: <span title={t("瀑布流视图")} aria-label={t("瀑布流视图")}><Columns3 size={16} /></span> }, { value: "timeline", label: <span title={t("时间线视图")} aria-label={t("时间线视图")}><Rows3 size={16} /></span> }, { value: "list", label: <span title={t("列表视图")} aria-label={t("列表视图")}><List size={16} /></span> }]} />
             {(view === "grid" || view === "masonry") && <><label id="gallery-density-label" className="sr-only">{t("缩略图大小")}</label><Select className="gallery-density-select" value={density} aria-labelledby="gallery-density-label" onChange={value => setDensity(String(value))} optionList={[{ value: "standard", label: t("标准缩略图") }, { value: "compact", label: t("紧凑缩略图") }]} /><label id="gallery-fit-label" className="sr-only">{t("缩略图显示方式")}</label><Select className="gallery-fit-select" value={thumbnailFit} aria-labelledby="gallery-fit-label" onChange={value => setThumbnailFit(value as "contain" | "cover")} optionList={[{ value: "contain", label: t("完整显示") }, { value: "cover", label: t("填充裁剪") }]} /></>}
           </>}
@@ -1149,6 +1127,7 @@ export function GalleryPage({ filter: controlledFilter, onFilterChange }: Galler
               value={userNavSearch}
               onChange={setUserNavSearch}
               showClear
+              clearIcon={<ClearIcon />}
             />
           </div>
           <div
@@ -1227,6 +1206,7 @@ export function GalleryPage({ filter: controlledFilter, onFilterChange }: Galler
             value={searchInput}
             onChange={setSearchInput}
             showClear
+            clearIcon={<ClearIcon />}
             className="toolbar-search"
           />
 
@@ -1256,7 +1236,7 @@ export function GalleryPage({ filter: controlledFilter, onFilterChange }: Galler
             onClick={() => updateFilter({ starred: filter.starred === "1" ? "" : "1", page: 1 })}
           />
         </Tooltip>
-        <SimplePopover trigger={<Button
+        <SimplePopover trigger={<IconButton
           icon={<TagIcon size={16} />}
           theme="light"
           type={filter.tagId || filter.collectionId ? "primary" : "tertiary"}
@@ -1286,9 +1266,9 @@ export function GalleryPage({ filter: controlledFilter, onFilterChange }: Galler
         <div className="toolbar-field gallery-range-panel">
           <label id="gallery-date-label">{t("归档日期（UTC）")}</label>
           <div className="gallery-range-inputs" role="group" aria-labelledby="gallery-date-label">
-            <Input type="date" aria-label={t("开始日期")} value={filter.from} max={filter.to || undefined} onChange={value => updateFilter({ from: value, page: 1 })} showClear />
+            <Input type="date" aria-label={t("开始日期")} value={filter.from} max={filter.to || undefined} onChange={value => updateFilter({ from: value, page: 1 })} showClear clearIcon={<ClearIcon label={t("清空开始日期")} />} />
             <span className="text-fg-subtle">~</span>
-            <Input type="date" aria-label={t("结束日期")} value={filter.to} min={filter.from || undefined} onChange={value => updateFilter({ to: value, page: 1 })} showClear />
+            <Input type="date" aria-label={t("结束日期")} value={filter.to} min={filter.from || undefined} onChange={value => updateFilter({ to: value, page: 1 })} showClear clearIcon={<ClearIcon label={t("清空结束日期")} />} />
           </div>
         </div>
         </SimplePopover>
@@ -1359,22 +1339,11 @@ export function GalleryPage({ filter: controlledFilter, onFilterChange }: Galler
       <div className={`gallery-result-bar${selectedEntries.length > 0 ? " gallery-result-bar-active" : ""}`}>
         <Checkbox checked={Boolean(visibleEntries.length) && selectedEntries.length === visibleEntries.length} indeterminate={selectedEntries.length > 0 && selectedEntries.length < visibleEntries.length} disabled={selectionDisabled || !visibleEntries.length} onChange={event => setSelected(event.target.checked ? new Set(visibleEntries.map(({ item }) => entryKey(item))) : new Set())}>{t("选择本页")}</Checkbox>
         <span className="gallery-result-count text-xs text-fg-muted" aria-live="polite">{rangeError ? `${t("筛选结果")} —` : showingInitialPage ? t("加载中...") : libraryQuery.isPlaceholderData && libraryQuery.isFetching ? t("正在应用筛选...") : `${t("筛选结果")} ${totalEntries} ${t("项")}`}</span>
-        {cleanupFilterUser && (
-          <Button
-            className="gallery-cleanup-user"
-            size="small"
-            type="danger"
-            icon={<Trash2 size={14} />}
-            onClick={() => setCleanupTarget({ screenName: cleanupFilterUser })}
-          >
-            {t("清理 @{{value0}}", { value0: cleanupFilterUser })}
-          </Button>
-        )}
         {selectedEntries.length > 0 && <div className="gallery-batch-actions"><span className="gallery-selected-label text-xs">{t("已选")} <span className="gallery-selected-count">{selectedEntries.length}</span></span><Button size="small" type="tertiary" icon={<Copy size={14} />} disabled={selectionDisabled} onClick={() => void copyToClipboard(selectedEntries.map(({ item }) => item.filePath).join("\n"), t("所选文件路径"))}>{t("复制路径")}</Button><Button size="small" type="tertiary" icon={<Download size={14} />} disabled={selectionDisabled} onClick={downloadSelected}>{t("批量下载")}</Button><Button size="small" type="tertiary" icon={<Archive size={14} />} disabled={selectionDisabled || zipExportMutation.isPending} loading={zipExportMutation.isPending} onClick={() => zipExportMutation.mutate()}>{t("打包 ZIP")}</Button><Button size="small" type="tertiary" icon={<FolderPlus size={14} />} disabled={selectionDisabled} onClick={() => { setOrganizeLoaded(true); setSelectedCollectionId(""); setBatchCollectionOpen(true); }}>{t("加入合集")}</Button><Button size="small" type="tertiary" icon={<ExternalLink size={14} />} disabled={selectionDisabled} onClick={exportSelected}>{t("导出清单")}</Button>
           <Button size="small" type="danger" icon={<Trash2 size={14} />} disabled={selectionDisabled} onClick={() => {
             setDeleteLocalFiles(false);
             setDeleteTarget({ items: selectedEntries.map(({ item }) => item) });
-          }}>{t("批量删除")}</Button><Button size="small" theme="borderless" type="tertiary" icon={<X size={14} />} aria-label={t("取消选择")} onClick={() => setSelected(new Set())} /></div>}
+          }}>{t("批量删除")}</Button><IconButton size="small" theme="borderless" type="tertiary" icon={<X size={14} />} aria-label={t("取消选择")} onClick={() => setSelected(new Set())} /></div>}
       </div>
       {rangeError && <Alert type="warning" message={rangeError} />}
       {libraryQuery.isError && libraryQuery.data && <Alert type="error" message={getErrorMessage(libraryQuery.error)} />}
@@ -1401,6 +1370,7 @@ export function GalleryPage({ filter: controlledFilter, onFilterChange }: Galler
                   setUsersPage(1);
                 }}
                 showClear
+                clearIcon={<ClearIcon />}
                 className="toolbar-search"
               />
               <span className="gallery-users-count text-xs text-fg-muted" aria-live="polite">
@@ -1452,16 +1422,7 @@ export function GalleryPage({ filter: controlledFilter, onFilterChange }: Galler
                 aria-busy={usersQuery.isFetching}
               >
                 {usersItems.map((summary) => (
-                  <UserCard
-                    key={summary.screenName}
-                    summary={summary}
-                    onOpen={openUserMedia}
-                    onCleanup={(user) => setCleanupTarget({
-                      screenName: user.screenName,
-                      displayName: user.displayName,
-                      userId: user.userId,
-                    })}
-                  />
+                  <UserCard key={summary.screenName} summary={summary} onOpen={openUserMedia} />
                 ))}
               </div>
               {usersTotalPages > 1 && (
@@ -1644,26 +1605,24 @@ export function GalleryPage({ filter: controlledFilter, onFilterChange }: Galler
                 )}
 
                 {/* 左右切图浮动按钮（当前服务端分页内循环） */}
-                <Button
+                <IconButton
                   theme="borderless"
                   type="tertiary"
+                  icon={<ChevronLeft className="size-5" />}
                   aria-label={t("上一个媒体文件")}
                   disabled={filter.page === 1 && previewIndex === 0 || Boolean(pendingPreviewEdge)}
                   onClick={() => stepPreview(-1)}
                   className="gallery-preview-nav absolute left-3 top-1/2 -translate-y-1/2 flex size-10 items-center justify-center rounded-full bg-black/60 text-white hover:bg-black/90 transition-colors cursor-pointer"
-                >
-                  <ChevronLeft className="size-5" />
-                </Button>
-                <Button
+                />
+                <IconButton
                   theme="borderless"
                   type="tertiary"
+                  icon={<ChevronRight className="size-5" />}
                   aria-label={t("下一个媒体文件")}
                   disabled={filter.page === totalPages && previewIndex === visibleEntries.length - 1 || Boolean(pendingPreviewEdge)}
                   onClick={() => stepPreview(1)}
                   className="gallery-preview-nav absolute right-3 top-1/2 -translate-y-1/2 flex size-10 items-center justify-center rounded-full bg-black/60 text-white hover:bg-black/90 transition-colors cursor-pointer"
-                >
-                  <ChevronRight className="size-5" />
-                </Button>
+                />
               </div>
               <div className="gallery-preview-details"><span className="tabular-nums">{showingInitialPage || pendingPreviewEdge || libraryQuery.isPlaceholderData ? t("加载中...") : `${((libraryQuery.data?.pagination.page ?? filter.page) - 1) * pageSize + previewIndex + 1} / ${totalEntries}`}</span><span className="text-fg-subtle">{isVideo ? t("按 ← / → 切换") : t("按 ← / → 切换，点击图片缩放")}</span>{item.jobId > 0 && <a href="/tasks">{t("来源任务")} #{item.jobId}</a>}{item.tweetId && <a href={`/tweets?id=${encodeURIComponent(item.tweetId)}`}>{t("archive.title")} <ExternalLink size={12} /></a>}<code title={item.filePath}>{item.filePath}</code></div>
 
@@ -1884,25 +1843,9 @@ export function GalleryPage({ filter: controlledFilter, onFilterChange }: Galler
         </Field>
       </Modal>
 
-      <UserCleanupModal
-        open={Boolean(cleanupTarget)}
-        target={cleanupTarget}
-        onClose={() => setCleanupTarget(null)}
-        onCleaned={(result) => {
-          if (filter.user.toLowerCase() === result.screenName.toLowerCase()) {
-            updateFilter({ user: "all", page: 1 });
-          }
-        }}
-      />
-
       {organizeOpen && (
         <React.Suspense fallback={null}>
           <OrganizeManagerModal open={organizeOpen} onClose={() => setOrganizeOpen(false)} />
-        </React.Suspense>
-      )}
-      {duplicatesOpen && (
-        <React.Suspense fallback={null}>
-          <DuplicatesDrawer open={duplicatesOpen} onClose={() => setDuplicatesOpen(false)} />
         </React.Suspense>
       )}
     </div>

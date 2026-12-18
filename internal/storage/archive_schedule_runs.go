@@ -12,7 +12,7 @@ import (
 )
 
 // ArchiveScheduleStats 是某个定时归档计划的历史累计统计。它独立于执行明细表保存，
-// 因此清理已完成的执行记录（明细/日志）不会影响统计汇总。
+// 因此执行明细和日志的保留策略不会影响统计汇总。
 type ArchiveScheduleStats struct {
 	ScheduleID     int64      `json:"-" db:"schedule_id"`
 	Runs           int        `json:"runs" db:"runs"`
@@ -54,8 +54,8 @@ type ArchiveScheduleRun struct {
 }
 
 // ArchiveScheduleRunJob 是调度执行创建的一个任务明细快照。job_id 不设外键：
-// 任务在任务中心被删除后，执行记录仍保留当时的统计与日志；清理执行记录也不会
-// 反向删除 jobs / downloads / tweets。
+// 任务在任务中心被删除后，执行记录仍保留当时的统计与日志，也不会反向删除
+// jobs / downloads / tweets。
 type ArchiveScheduleRunJob struct {
 	ID          int64       `json:"id" db:"id"`
 	RunID       int64       `json:"runId" db:"run_id"`
@@ -82,15 +82,6 @@ type ArchiveScheduleRunPage struct {
 	PageSize int                  `json:"pageSize"`
 	Total    int                  `json:"total"`
 	Stats    ArchiveScheduleStats `json:"stats"`
-}
-
-// ArchiveScheduleCleanupResult 是清理已完成执行记录的结果。DeletedJobs 是删除的
-// 任务明细条数（archive_schedule_run_jobs），不是 jobs 表中的任务。
-type ArchiveScheduleCleanupResult struct {
-	OK          bool                 `json:"ok"`
-	DeletedRuns int                  `json:"deletedRuns"`
-	DeletedJobs int                  `json:"deletedJobs"`
-	Stats       ArchiveScheduleStats `json:"stats"`
 }
 
 func (s *Store) migrateArchiveScheduleRuns() error {
@@ -500,80 +491,6 @@ ORDER BY rj.run_id, rj.position, rj.id`, runIDs)
 			result.Items[i].Jobs = []ArchiveScheduleRunJob{}
 		}
 	}
-	return result, nil
-}
-
-// CleanupArchiveScheduleRuns 清理某个计划已结束（成功/失败/取消）的执行明细与日志。
-//
-// 只删除 archive_schedule_runs / archive_schedule_run_jobs 中已完成执行的记录：
-//   - 运行中的执行记录保留；
-//   - archive_schedule_stats 的累计统计保持不变；
-//   - 不删除 jobs、downloads、tweets、媒体文件或 archive_user_runs。
-func (s *Store) CleanupArchiveScheduleRuns(ctx context.Context, scheduleID int64) (ArchiveScheduleCleanupResult, error) {
-	result := ArchiveScheduleCleanupResult{OK: true}
-	tx, err := s.db.BeginTxx(ctx, nil)
-	if err != nil {
-		return result, err
-	}
-	defer tx.Rollback()
-
-	var exists int
-	if err := tx.GetContext(ctx, &exists, `SELECT COUNT(*) FROM archive_schedules WHERE id = ?`, scheduleID); err != nil {
-		return result, err
-	}
-	if exists == 0 {
-		return result, sql.ErrNoRows
-	}
-	runIDs := []int64{}
-	if err := tx.SelectContext(ctx, &runIDs, `
-SELECT r.id FROM archive_schedule_runs r
-WHERE r.schedule_id = ?
-	AND r.status IN ('success', 'failed', 'canceled')
-	AND NOT EXISTS (
-		SELECT 1 FROM archive_schedule_run_jobs rj
-		WHERE rj.run_id = r.id
-			AND rj.status NOT IN ('completed', 'completed_with_errors', 'failed', 'canceled')
-	)
-	AND NOT EXISTS (
-		SELECT 1 FROM archive_schedule_run_jobs rj
-		JOIN jobs j ON j.id = rj.job_id
-		WHERE rj.run_id = r.id AND j.status IN (`+activeJobStatusesSQL+`)
-	)
-ORDER BY r.id`, scheduleID); err != nil {
-		return result, err
-	}
-	if len(runIDs) > 0 {
-		deleteJobsQuery, deleteJobsArgs, err := sqlx.In(`DELETE FROM archive_schedule_run_jobs WHERE run_id IN (?)`, runIDs)
-		if err != nil {
-			return result, err
-		}
-		deletedJobs, err := tx.ExecContext(ctx, s.db.Rebind(deleteJobsQuery), deleteJobsArgs...)
-		if err != nil {
-			return result, err
-		}
-		if affected, err := deletedJobs.RowsAffected(); err == nil {
-			result.DeletedJobs = int(affected)
-		}
-		deleteRunsQuery, deleteRunsArgs, err := sqlx.In(`DELETE FROM archive_schedule_runs WHERE id IN (?)`, runIDs)
-		if err != nil {
-			return result, err
-		}
-		deletedRuns, err := tx.ExecContext(ctx, s.db.Rebind(deleteRunsQuery), deleteRunsArgs...)
-		if err != nil {
-			return result, err
-		}
-		if affected, err := deletedRuns.RowsAffected(); err == nil {
-			result.DeletedRuns = int(affected)
-		}
-	}
-	stats, err := s.getArchiveScheduleStats(ctx, tx, scheduleID)
-	if err != nil {
-		return result, err
-	}
-	if err := tx.Commit(); err != nil {
-		return result, err
-	}
-	result.Stats = stats
 	return result, nil
 }
 

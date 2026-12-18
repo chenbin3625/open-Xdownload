@@ -33,8 +33,12 @@ describe("Pagination", () => {
     const { unmount } = render(
       <Pagination page={1} pageSize={10} total={100} onPageChange={() => {}} />,
     );
-    expect(screen.getByRole("button", { name: "上一页" }).getAttribute("aria-disabled")).toBe("true");
-    expect(screen.getByRole("button", { name: "下一页" }).getAttribute("aria-disabled")).toBe("false");
+    const previous = screen.getByRole("button", { name: "上一页" });
+    const next = screen.getByRole("button", { name: "下一页" });
+    expect(previous.getAttribute("aria-disabled")).toBe("true");
+    expect(previous.getAttribute("title")).toBe("上一页");
+    expect(next.getAttribute("aria-disabled")).toBe("false");
+    expect(next.getAttribute("title")).toBe("下一页");
     unmount();
 
     render(<Pagination page={10} pageSize={10} total={100} onPageChange={() => {}} />);

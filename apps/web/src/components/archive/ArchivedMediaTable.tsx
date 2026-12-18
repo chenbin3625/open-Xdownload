@@ -8,6 +8,7 @@ import { Download, Search, X } from "lucide-react";
 import { downloadArchivedMedia, downloadArchivedMediaByFilter, getArchivedMediaPage, type ArchivedMediaEntry, type ArchivedMediaFilter } from "../../lib/api";
 import { t, useTranslation } from "../../lib/i18n";
 import { getErrorMessage, notifyError } from "../common/CommonUI";
+import { IconButton } from "../semi/button";
 import { Alert } from "../semi/feedback";
 import { Pagination, Tag } from "../semi/data";
 import { Table, type TableColumn } from "../semi/table";
@@ -179,7 +180,7 @@ export function ArchivedMediaTable({ author = "", search: initialSearch = "", tw
           {selectionMode && (
             <>
               <Button size="small" type="primary" icon={<Download size={14} />} disabled={selectedCount === 0 || download.isPending} loading={download.isPending} onClick={handleDownload}>{t("下载选中媒体")}</Button>
-              <Button size="small" theme="borderless" type="tertiary" icon={<X size={14} />} aria-label={t("取消选择")} onClick={clearSelection} />
+              <IconButton size="small" theme="borderless" type="tertiary" icon={<X size={14} />} aria-label={t("取消选择")} onClick={clearSelection} />
             </>
           )}
         </div>

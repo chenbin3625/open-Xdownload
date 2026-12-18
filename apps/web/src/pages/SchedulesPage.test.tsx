@@ -10,7 +10,7 @@ import { SchedulesPage } from "./SchedulesPage";
 vi.mock("../lib/api", async original => ({
   ...await original<typeof import("../lib/api")>(),
   updateArchiveSchedule: vi.fn(), runArchiveSchedule: vi.fn(), deleteArchiveSchedule: vi.fn(),
-  getArchiveScheduleRuns: vi.fn(), cleanupArchiveScheduleRuns: vi.fn(),
+  getArchiveScheduleRuns: vi.fn(),
 }));
 
 const schedule: api.ArchiveSchedule = {
@@ -194,7 +194,7 @@ it("disables per-target remove buttons while saving an edited schedule", async (
   await act(async () => finish(schedule));
 });
 
-it("shows run history with job details and cleans completed runs after confirmation", async () => {
+it("shows run history with job details", async () => {
   const user = userEvent.setup();
   const stats: api.ArchiveScheduleStats = {
     runs: 2, successRuns: 1, failedRuns: 1, canceledRuns: 0,
@@ -221,9 +221,6 @@ it("shows run history with job details and cleans completed runs after confirmat
     page: 1, pageSize: 10, total: 1, stats,
   };
   vi.mocked(api.getArchiveScheduleRuns).mockResolvedValue(runPage);
-  vi.mocked(api.cleanupArchiveScheduleRuns).mockResolvedValue({
-    ok: true, deletedRuns: 1, deletedJobs: 1, stats,
-  });
   renderSchedules([withStats]);
 
   await user.click(screen.getByRole("button", { name: "History schedule" }));
@@ -234,12 +231,6 @@ it("shows run history with job details and cleans completed runs after confirmat
   // 执行记录默认展开，任务明细直接可见
   expect(await screen.findByText("Job title")).toBeTruthy();
   expect(screen.getByRole("link", { name: "#11" }).getAttribute("href")).toBe("/tasks?q=11");
-
-  await user.click(screen.getByRole("button", { name: "清理已完成记录" }));
-  expect(await screen.findByText("确定清理该计划的已完成执行记录？将删除执行明细与日志，保留统计汇总；已归档的推文和媒体不受影响。")).toBeTruthy();
-  await user.click(screen.getByRole("button", { name: "清理" }));
-  await waitFor(() => expect(api.cleanupArchiveScheduleRuns).toHaveBeenCalledWith(1));
-  expect(await screen.findByText("已清理 1 次执行记录、1 条任务明细")).toBeTruthy();
 });
 
 it("does not coerce cleared interval to 0 and trims target inputs before submission", async () => {

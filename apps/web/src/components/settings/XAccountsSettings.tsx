@@ -34,6 +34,7 @@ import {
   type XAccountView,
 } from "../../lib/api";
 import { formatDateTime, getErrorMessage, notifyError } from "../common/CommonUI";
+import { IconButton } from "../semi/button";
 import { Alert, Empty } from "../semi/feedback";
 import { Field, Input, Select, Switch, Textarea } from "../semi/controls";
 import { Modal, Popconfirm, Tooltip } from "../semi/overlays";
@@ -732,7 +733,7 @@ export function XAccountsSettings() {
                 disabled={busy || rowChecking || rowUnlocking}
                 onConfirm={() => handleRemove(account.id)}
               >
-                <Button
+                <IconButton
                   theme="borderless"
                   type="danger"
                   icon={<Trash2 className="size-4" />}

@@ -9,6 +9,8 @@ import Tag from "@douyinfe/semi-ui/lib/es/tag";
 import Tooltip from "@douyinfe/semi-ui/lib/es/tooltip";
 import { detectQuickInputTab } from "../../lib/quickInput";
 import { readThemePreference, setThemePreference, subscribeTheme, type ThemePreference } from "../../lib/theme";
+import { IconButton } from "../semi/button";
+import { ClearIcon } from "../semi/clearIcon";
 
 export interface AppHeaderProps {
   refreshPending: boolean;
@@ -103,7 +105,7 @@ export const AppHeader = React.memo(function AppHeader({
         </div>
         {showMenuButton && (
           <span className="hidden md:inline-flex">
-            <Button
+            <IconButton
               theme="borderless"
               type="tertiary"
               icon={<Menu className="size-4" />}
@@ -131,6 +133,7 @@ export const AppHeader = React.memo(function AppHeader({
             autoCorrect="off"
             spellCheck={false}
             showClear
+            clearIcon={<ClearIcon />}
             className="min-w-0 flex-1"
             prefix={<Search size={16} />}
             suffix={
@@ -235,13 +238,12 @@ export const AppHeader = React.memo(function AppHeader({
               </section>
             }
           >
-            <Button
+            <IconButton
               theme="borderless"
               type="tertiary"
               icon={<Badge count={failedTweetCount > 0 ? failedTweetCount : undefined} overflowCount={99} type="danger"><Bell className="size-4" /></Badge>}
               aria-label={t("通知中心")}
               aria-expanded={notificationsOpen}
-              title={t("通知中心")}
               onClick={() => setNotificationsOpen((open) => !open)}
             />
           </Popover>

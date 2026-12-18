@@ -20,6 +20,7 @@ import {
 import { notifyError } from "../common/CommonUI";
 import Button from "@douyinfe/semi-ui/lib/es/button";
 import Card from "@douyinfe/semi-ui/lib/es/card";
+import { IconButton } from "../semi/button";
 import { Popconfirm, Tooltip } from "../semi/overlays";
 import { Tag } from "../semi/data";
 import { toast } from "../semi/toast";
@@ -149,9 +150,10 @@ export function ConfigForm({
   }
 
   const reloadButton = (
-    <Button
+    <IconButton
       type="tertiary"
       icon={<RefreshCw className={`size-4 ${refreshPending ? "animate-spin" : ""}`} />}
+      tooltip={t("重新加载配置")}
       loading={refreshPending}
       disabled={refreshPending}
       aria-busy={refreshPending}

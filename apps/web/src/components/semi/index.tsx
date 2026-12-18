@@ -1,4 +1,5 @@
 export * from "./provider";
+export * from "./button";
 export * from "./controls";
 export * from "./overlays";
 export * from "./feedback";

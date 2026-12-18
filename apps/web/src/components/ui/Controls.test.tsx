@@ -3,15 +3,41 @@ import { fireEvent, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import React, { useState } from "react";
 import { describe, expect, it, vi } from "vitest";
-import { Checkbox, Select, Switch, Tabs } from "../semi";
+import { Checkbox, IconButton, Select, Switch, Tabs } from "../semi";
 import { Field } from "../semi";
 import { SearchSelect } from "../semi";
+import { ClearIcon } from "../semi/clearIcon";
 
 const options = [
   { value: "all", label: "全部" },
   { value: "user", label: "用户归档" },
   { value: "list", label: "列表归档" },
 ];
+
+describe("IconButton", () => {
+  it("悬浮时展示显式提示，未传 tooltip 时回退到 aria-label", async () => {
+    const user = userEvent.setup();
+    render(
+      <>
+        <IconButton icon={<span>+</span>} aria-label="新建任务" />
+        <IconButton icon={<span>!</span>} aria-label="打开菜单" tooltip="打开导航菜单" />
+      </>,
+    );
+
+    await user.hover(screen.getByRole("button", { name: "新建任务" }));
+    expect(await screen.findByText("新建任务")).toBeTruthy();
+
+    await user.hover(screen.getByRole("button", { name: "打开菜单" }));
+    expect(await screen.findByText("打开导航菜单")).toBeTruthy();
+  });
+});
+
+describe("ClearIcon", () => {
+  it("提供可自定义的悬浮说明", () => {
+    render(<ClearIcon label="清空搜索" />);
+    expect(screen.getByTitle("清空搜索")).toBeTruthy();
+  });
+});
 
 describe("Switch", () => {
   it("点击回传布尔值", async () => {

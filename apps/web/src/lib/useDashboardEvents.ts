@@ -12,7 +12,7 @@ import {
   jobsQueryRoot,
 } from "./api";
 import { isDashboardMeta } from "./bootstrap";
-import { archivedUsersQueryRoot, tweetAuthorsQueryKey, tweetsQueryKey } from "./archive";
+import { tweetAuthorsQueryKey, tweetsQueryKey } from "./archive";
 import {
   dashboardStatsWithJobStatusChange,
   isJobTerminal,
@@ -125,17 +125,6 @@ function sseInsertedIdsFor(queryClient: QueryClient): Set<number> {
     sseInsertedJobs.set(queryClient, ids);
   }
   return ids;
-}
-
-export async function refreshClearedJobHistory(queryClient: QueryClient) {
-  // 清理事件不携带逐条 ID。让后续分页响应重新确定哪些任务仍在列表中。
-  sseInsertedJobs.get(queryClient)?.clear();
-  await queryClient.cancelQueries({ queryKey: jobsQueryRoot });
-  return Promise.all([
-    queryClient.invalidateQueries({ queryKey: jobsQueryRoot }),
-    queryClient.invalidateQueries({ queryKey: dashboardMetaQueryRoot }),
-    queryClient.invalidateQueries({ queryKey: archiveScheduleQueryRoot }),
-  ]);
 }
 
 export function mergeNewerJobs(
@@ -529,17 +518,8 @@ export function applyDashboardEvent(
     void queryClient.invalidateQueries({ queryKey: archiveScheduleQueryRoot });
     return "handled";
   }
-  if (event.type === "failed_tweet.deleted" || event.type === "failed_tweets.cleared") {
+  if (event.type === "failed_tweet.deleted") {
     void queryClient.invalidateQueries({ queryKey: failedTweetQueryRoot });
-    return applyEventMeta() ? "handled" : "refresh-meta";
-  }
-  if (event.type === "archive.user_cleaned") {
-    void queryClient.invalidateQueries({ queryKey: failedTweetQueryRoot });
-    void queryClient.invalidateQueries({ queryKey: libraryDownloadsQueryRoot });
-    void queryClient.invalidateQueries({ queryKey: libraryUsersQueryRoot });
-    void queryClient.invalidateQueries({ queryKey: tweetsQueryKey });
-    void queryClient.invalidateQueries({ queryKey: tweetAuthorsQueryKey });
-    void queryClient.invalidateQueries({ queryKey: archivedUsersQueryRoot });
     return applyEventMeta() ? "handled" : "refresh-meta";
   }
   if (event.type === "jobs.created" && isDashboardJobList(event.payload)) {
@@ -563,10 +543,6 @@ export function applyDashboardEvent(
     const metaApplied = applyEventMeta();
     scheduleDeleteDataRefresh(queryClient);
     return metaApplied ? "handled" : "refresh-meta";
-  }
-  if (event.type === "jobs.completed_cleared") {
-    void refreshClearedJobHistory(queryClient);
-    return "handled";
   }
   if (event.type === "job.updated" && isDashboardJobPayload(event.payload)) {
     const patched = patchDashboardJobCaches(queryClient, event.payload);

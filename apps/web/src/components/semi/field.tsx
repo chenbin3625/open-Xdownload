@@ -1,5 +1,4 @@
 import React, { createContext, forwardRef, useContext, useId, useState } from "react";
-import SButton from "@douyinfe/semi-ui/lib/es/button";
 // 只取 Label：整个 Form 入口会连带 Upload/Cascader/Slider 等字段组件（约 300 KB）。
 import FormLabel from "@douyinfe/semi-ui/lib/es/form/label";
 import "@douyinfe/semi-foundation/lib/es/form/form.css";
@@ -7,6 +6,7 @@ import SInput from "@douyinfe/semi-ui/lib/es/input";
 import { Eye, EyeOff, X } from "lucide-react";
 import { cn } from "../../lib/cn";
 import { t } from "../../lib/i18n";
+import { IconButton } from "./button";
 
 const FieldContext = createContext<string | undefined>(undefined);
 export function useFieldId() { return useContext(FieldContext); }
@@ -48,7 +48,7 @@ export const Input = forwardRef<HTMLInputElement, InputProps>(function Input({ s
   const actions = (
     <>
       {allowClear && value !== "" && !props.disabled && !readOnly && (
-        <SButton
+        <IconButton
           theme="borderless"
           type="tertiary"
           size="small"
@@ -63,7 +63,7 @@ export const Input = forwardRef<HTMLInputElement, InputProps>(function Input({ s
         />
       )}
       {mode === "password" && (
-        <SButton
+        <IconButton
           theme="borderless"
           type="tertiary"
           size="small"

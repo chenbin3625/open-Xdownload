@@ -41,9 +41,6 @@ func TestArchiveScheduleRunsEndpoints(t *testing.T) {
 	if _, err := db.UpdateJobAndGet(ctx, job); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.CreateDownload(ctx, storage.DownloadRecord{JobID: job.ID, TweetID: "tweet-1", MediaURL: "https://example.com/a.jpg", FilePath: "/tmp/a.jpg", Bytes: 10}); err != nil {
-		t.Fatal(err)
-	}
 
 	handler := authenticatedRoutes(t, NewServer(db, nil, nil, nil))
 	get := func(path string) *httptest.ResponseRecorder {
@@ -75,40 +72,7 @@ func TestArchiveScheduleRunsEndpoints(t *testing.T) {
 		t.Fatalf("schedules status=%d body=%s", response.Code, response.Body)
 	}
 
-	cleanup := func() *httptest.ResponseRecorder {
-		response := httptest.NewRecorder()
-		handler.ServeHTTP(response, newLoopbackRequest(http.MethodPost, base+"/runs/cleanup", nil))
-		return response
-	}
-	response = cleanup()
-	if response.Code != http.StatusOK {
-		t.Fatalf("cleanup status = %d body=%s", response.Code, response.Body)
-	}
-	var result storage.ArchiveScheduleCleanupResult
-	if err := json.Unmarshal(response.Body.Bytes(), &result); err != nil {
-		t.Fatal(err)
-	}
-	if !result.OK || result.DeletedRuns != 1 || result.DeletedJobs != 1 || result.Stats.Runs != 1 || result.Stats.Tweets != 5 || result.Stats.Media != 3 {
-		t.Fatalf("cleanup result = %+v", result)
-	}
-	if _, err := db.GetJob(ctx, job.ID); err != nil {
-		t.Fatalf("job deleted by cleanup: %v", err)
-	}
-	downloads, err := db.ListDownloads(ctx, 10)
-	if err != nil || len(downloads) != 1 || downloads[0].JobID != job.ID {
-		t.Fatalf("downloads after cleanup = %+v, %v", downloads, err)
-	}
-	response = get(base + "/runs")
-	if response.Code != http.StatusOK || json.Unmarshal(response.Body.Bytes(), &page) != nil || page.Total != 0 || page.Stats.Runs != 1 || page.Stats.Tweets != 5 {
-		t.Fatalf("runs after cleanup status=%d body=%s", response.Code, response.Body)
-	}
-
 	if response := get("/api/archive-schedules/999999/runs"); response.Code != http.StatusNotFound {
 		t.Fatalf("missing schedule runs status = %d", response.Code)
-	}
-	missingCleanup := httptest.NewRecorder()
-	handler.ServeHTTP(missingCleanup, newLoopbackRequest(http.MethodPost, "/api/archive-schedules/999999/runs/cleanup", nil))
-	if missingCleanup.Code != http.StatusNotFound {
-		t.Fatalf("missing schedule cleanup status = %d", missingCleanup.Code)
 	}
 }

@@ -12,6 +12,7 @@ import {
 } from "../../lib/api";
 import { t, useTranslation } from "../../lib/i18n";
 import { copyToClipboard, formatDateTime, notifyError } from "../common/CommonUI";
+import { IconButton } from "../semi/button";
 import { Field, Input, NumberInput } from "../semi/controls";
 import { Alert, Empty } from "../semi/feedback";
 import { Modal, Popconfirm } from "../semi/overlays";
@@ -121,7 +122,7 @@ export function ApiTokensSettings() {
                   danger
                   onConfirm={() => deleteMutation.mutate(tok.id)}
                 >
-                  <Button
+                  <IconButton
                     size="small"
                     theme="borderless"
                     type="danger"

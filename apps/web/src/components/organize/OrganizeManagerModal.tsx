@@ -14,6 +14,7 @@ import {
 } from "../../lib/api";
 import { t, useTranslation } from "../../lib/i18n";
 import { notifyError } from "../common/CommonUI";
+import { IconButton } from "../semi/button";
 import { Field, Input, Select, Tabs } from "../semi/controls";
 import { Tag } from "../semi/data";
 import { Modal, Popconfirm } from "../semi/overlays";
@@ -162,7 +163,7 @@ export function OrganizeManagerModal({
                           danger
                           onConfirm={() => removeTag.mutate(item.id)}
                         >
-                          <Button
+                          <IconButton
                             size="small"
                             theme="borderless"
                             type="danger"
@@ -235,7 +236,7 @@ export function OrganizeManagerModal({
                           danger
                           onConfirm={() => removeCollection.mutate(col.id)}
                         >
-                          <Button
+                          <IconButton
                             size="small"
                             theme="borderless"
                             type="danger"
