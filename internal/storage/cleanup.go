@@ -2339,7 +2339,14 @@ func (c *cleanupDeleteCounts) addWarning(msg string) {
 	c.mu.Unlock()
 }
 
-func (s *Store) deleteCleanupResources(ctx context.Context, resources map[string]*cleanupResource, order []string) cleanupDeleteCounts {
+type cleanupDeleteResult struct {
+	deletedFiles   int
+	skippedFiles   int
+	reclaimedBytes int64
+	warnings       []string
+}
+
+func (s *Store) deleteCleanupResources(ctx context.Context, resources map[string]*cleanupResource, order []string) cleanupDeleteResult {
 	counts := cleanupDeleteCounts{}
 	roots, _ := s.DownloadRoots(ctx)
 	assetTasks := []*cleanupResource{}
@@ -2386,7 +2393,14 @@ func (s *Store) deleteCleanupResources(ctx context.Context, resources map[string
 			counts.addSkipped()
 		}
 	}
-	return counts
+	counts.mu.Lock()
+	defer counts.mu.Unlock()
+	return cleanupDeleteResult{
+		deletedFiles:   counts.deletedFiles,
+		skippedFiles:   counts.skippedFiles,
+		reclaimedBytes: counts.reclaimedBytes,
+		warnings:       append([]string(nil), counts.warnings...),
+	}
 }
 
 func (s *Store) deleteCleanupAssetResource(ctx context.Context, res *cleanupResource, roots []string, counts *cleanupDeleteCounts) {
