@@ -71,11 +71,6 @@ var (
 	followingPath        = xapi.FollowingPath
 )
 
-// graphQLPath 由 queryId + operation 构造 GraphQL 端点路径。
-func graphQLPath(queryID, operation string) string {
-	return xapi.GraphQLPath(queryID, operation)
-}
-
 // requesterAdapter 把包内 timelineRequester（未导出的 graphQL 方法）适配成
 // xapi.Requester，便于既有测试的假实现继续工作。
 type requesterAdapter struct {
@@ -122,4 +117,3 @@ func limitedErrorPayload(payload []byte) string { return xapi.LimitedErrorPayloa
 func looksLikeWAFChallenge(contentType string, payload []byte) bool {
 	return xapi.LooksLikeWAFChallenge(contentType, payload)
 }
-func encodeVariables(value any) string { return xapi.EncodeVariables(value) }

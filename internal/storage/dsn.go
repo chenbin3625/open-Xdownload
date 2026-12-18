@@ -63,12 +63,6 @@ func sqliteDSNForOSWithOptions(path, goos, options string) (string, error) {
 	return uri + options, nil
 }
 
-// windowsURIDSN encodes a Windows path containing '#', '?', or '%' as a SQLite file: URI
-// without introducing a non-empty URI authority (which modernc.org/sqlite rejects).
-func windowsURIDSN(path string) string {
-	return windowsURIDSNWithOptions(path, sqliteOpenOptions)
-}
-
 func windowsURIDSNWithOptions(path, options string) string {
 	slashPath := strings.ReplaceAll(path, "\\", "/")
 	switch {

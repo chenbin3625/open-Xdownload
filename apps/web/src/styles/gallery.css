@@ -21,6 +21,53 @@ body {
   gap: 8px;
 }
 
+.gallery-cover-size-control {
+  display: inline-flex;
+  min-width: 0;
+  height: 32px;
+  align-items: center;
+  gap: 8px;
+  padding: 0 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--semi-border-radius-small);
+  background: var(--surface);
+}
+
+.gallery-cover-size-slider {
+  width: 108px;
+  flex: none;
+  padding: 0 8px;
+}
+
+.gallery-cover-size-value {
+  min-width: 40px;
+  color: var(--fg-muted);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 16px;
+  text-align: right;
+  white-space: nowrap;
+}
+
+.gallery-cover-size-reset {
+  padding: 2px 4px;
+  border: 0;
+  border-radius: var(--semi-border-radius-small);
+  background: transparent;
+  color: var(--semi-color-primary);
+  cursor: pointer;
+  transition: background-color 0.15s ease;
+}
+
+.gallery-cover-size-reset:hover {
+  background: var(--semi-color-primary-light-default);
+}
+
+.gallery-cover-size-reset:focus-visible {
+  outline: 2px solid var(--semi-color-focus-border, var(--semi-color-primary));
+  outline-offset: 1px;
+}
+
 /* ---------------- 工作区与用户导航 ---------------- */
 
 .gallery-workspace {
@@ -171,21 +218,6 @@ body {
   gap: 6px;
 }
 
-.gallery-tag-nav {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 6px;
-  padding: 0;
-}
-
-.gallery-tag-nav-label {
-  margin-right: 2px;
-  color: var(--fg-muted);
-  font-size: 12px;
-  font-weight: 600;
-}
-
 /* ---------------- 结果栏与批量操作 ---------------- */
 
 .gallery-result-bar {
@@ -252,17 +284,16 @@ body {
 .gallery-grid {
   display: grid;
   min-width: 0;
-  grid-template-columns: repeat(auto-fill, minmax(min(100%, 208px), 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, var(--gallery-cover-size, 224px)), 1fr));
   gap: 16px;
 }
 
-.gallery-grid.gallery-density-standard {
-  grid-template-columns: repeat(auto-fill, minmax(min(100%, 224px), 1fr));
+.gallery-grid.gallery-size-compact {
+  gap: 12px;
 }
 
-.gallery-grid.gallery-density-compact {
-  grid-template-columns: repeat(auto-fill, minmax(min(100%, 176px), 1fr));
-  gap: 12px;
+.gallery-media-stream.gallery-size-compact .gallery-card .semi-card-body {
+  padding: 10px 12px;
 }
 
 /* 网格内卡片等高：正文撑满，元信息与操作固定在底部。 */
@@ -332,17 +363,12 @@ body {
 
 /* 瀑布流 */
 .gallery-masonry {
-  column-width: 208px;
-  column-count: 3;
+  column-width: var(--gallery-cover-size, 224px);
+  column-count: auto;
   column-gap: 16px;
 }
 
-.gallery-masonry.gallery-density-standard {
-  column-width: 224px;
-}
-
-.gallery-masonry.gallery-density-compact {
-  column-width: 176px;
+.gallery-masonry.gallery-size-compact {
   column-gap: 12px;
 }
 
@@ -353,7 +379,7 @@ body {
   break-inside: avoid;
 }
 
-.gallery-masonry.gallery-density-compact .gallery-entry {
+.gallery-masonry.gallery-size-compact .gallery-entry {
   margin-bottom: 12px;
 }
 
@@ -393,7 +419,8 @@ body {
 }
 
 .gallery-timeline .gallery-entry {
-  max-width: 760px;
+  width: 100%;
+  max-width: min(100%, calc(var(--gallery-cover-size, 224px) * 3.4));
 }
 
 .gallery-timeline .gallery-entry > .gallery-entry-checkbox {
@@ -401,7 +428,7 @@ body {
 }
 
 .gallery-timeline .gallery-card-cover {
-  max-height: min(55vh, 440px);
+  max-height: min(65vh, calc(var(--gallery-cover-size, 224px) * 2));
 }
 
 .gallery-timeline .gallery-entry::before {
@@ -442,6 +469,7 @@ body {
 
 /* 列表 */
 .gallery-list {
+  --gallery-list-cover-width: clamp(72px, calc(var(--gallery-cover-size, 224px) * 0.5), 240px);
   display: flex;
   flex-direction: column;
   gap: 10px;
@@ -468,9 +496,9 @@ body {
 
 .gallery-list .gallery-card.gallery-card {
   display: grid;
-  grid-template-columns: 112px minmax(0, 1fr);
+  grid-template-columns: var(--gallery-list-cover-width) minmax(0, 1fr);
   align-items: stretch;
-  contain-intrinsic-block-size: auto 96px;
+  contain-intrinsic-block-size: auto calc(var(--gallery-list-cover-width) * 0.75 + 12px);
 }
 
 .gallery-list .gallery-card > :first-child {
@@ -480,7 +508,7 @@ body {
 .gallery-list .gallery-card-cover {
   aspect-ratio: auto;
   height: 100%;
-  min-height: 84px;
+  min-height: calc(var(--gallery-list-cover-width) * 0.75);
   border-right: 1px solid var(--line);
   border-bottom: 0;
 }
@@ -494,12 +522,11 @@ body {
 
 .gallery-list .gallery-card-body {
   display: grid;
-  min-height: 84px;
+  min-height: calc(var(--gallery-list-cover-width) * 0.75);
   grid-template-columns: minmax(0, 1fr) minmax(150px, 190px);
   grid-template-areas:
     "title meta"
-    "user meta"
-    "tags meta";
+    "user meta";
   align-items: center;
   column-gap: 16px;
   row-gap: 2px;
@@ -520,11 +547,6 @@ body {
 .gallery-list .gallery-card-user {
   grid-area: user;
   align-self: start;
-}
-
-.gallery-list .gallery-card-tags {
-  grid-area: tags;
-  margin-top: 4px;
 }
 
 .gallery-list .gallery-card-meta {
@@ -679,10 +701,6 @@ body .gallery-card-cover .gallery-video-poster.semi-button .semi-button-content 
 
 .gallery-card-user {
   line-height: 16px;
-}
-
-.gallery-card-tags {
-  margin-top: 2px;
 }
 
 .gallery-card-meta {
@@ -927,7 +945,7 @@ body .gallery-card-cover .gallery-video-poster.semi-button .semi-button-content 
   justify-content: center;
 }
 
-/* ---------------- 弹窗与标签/合集管理 ---------------- */
+/* ---------------- 弹窗 ---------------- */
 
 .gallery-dialog-body {
   min-width: 0;
@@ -946,22 +964,6 @@ body .gallery-card-cover .gallery-video-poster.semi-button .semi-button-content 
   background: var(--surface-muted);
 }
 
-.gallery-dialog-options {
-  padding: 10px 12px;
-  border: 1px solid var(--line);
-  border-radius: var(--gallery-card-radius);
-  background: var(--surface-muted);
-}
-
-.gallery-dialog-hint {
-  margin: 0;
-  padding: 12px;
-  border: 1px dashed var(--line);
-  border-radius: var(--gallery-card-radius);
-  background: var(--surface-muted);
-  text-align: center;
-}
-
 /* ---------------- 响应式 ---------------- */
 
 @media (max-width: 1099.98px) {
@@ -975,7 +977,6 @@ body .gallery-card-cover .gallery-video-poster.semi-button .semi-button-content 
     grid-template-areas:
       "title"
       "user"
-      "tags"
       "meta";
     row-gap: 2px;
   }
@@ -1022,7 +1023,17 @@ body .gallery-card-cover .gallery-video-poster.semi-button .semi-button-content 
     width: 100%;
   }
 
-  .gallery-heading-actions .gallery-density-select,
+  .gallery-heading-actions .gallery-cover-size-control {
+    flex: 1 1 180px;
+    min-width: 0;
+  }
+
+  .gallery-heading-actions .gallery-cover-size-slider {
+    width: auto;
+    flex: 1 1 96px;
+    min-width: 72px;
+  }
+
   .gallery-heading-actions .gallery-fit-select {
     flex: 1 1 120px;
     width: auto;
@@ -1079,39 +1090,32 @@ body .gallery-card-cover .gallery-video-poster.semi-button .semi-button-content 
     position: static;
   }
 
-  .gallery-masonry,
-  .gallery-masonry.gallery-density-standard,
-  .gallery-masonry.gallery-density-compact {
-    column-width: 140px;
-    column-count: 2;
+  .gallery-masonry {
+    column-width: var(--gallery-cover-size, 224px);
+    column-count: auto;
     column-gap: 10px;
   }
 
   .gallery-masonry .gallery-entry,
-  .gallery-masonry.gallery-density-compact .gallery-entry {
+  .gallery-masonry.gallery-size-compact .gallery-entry {
     margin-bottom: 10px;
   }
 
-  .gallery-grid {
+  .gallery-grid:not(.gallery-media-stream) {
     grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 12px;
   }
 
-  .gallery-grid.gallery-density-standard,
-  .gallery-grid.gallery-density-compact {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
+  .gallery-media-stream.gallery-grid {
+    gap: 12px;
   }
 
-  .gallery-grid.gallery-density-compact {
+  .gallery-media-stream.gallery-grid.gallery-size-compact {
     gap: 10px;
   }
 
-  .gallery-list .gallery-card {
-    grid-template-columns: 92px minmax(0, 1fr);
-  }
-
-  .gallery-list .gallery-card-cover {
-    min-height: 72px;
+  .gallery-list .gallery-card.gallery-card {
+    grid-template-columns: min(44%, var(--gallery-list-cover-width)) minmax(0, 1fr);
   }
 
   .gallery-empty-state {
@@ -1158,8 +1162,7 @@ body .gallery-card-cover .gallery-video-poster.semi-button .semi-button-content 
 }
 
 @media (max-width: 639.98px) {
-  .gallery-grid,
-  .gallery-grid.gallery-density-standard {
+  .gallery-grid {
     gap: 10px;
   }
 
@@ -1214,17 +1217,16 @@ body .gallery-card-cover .gallery-video-poster.semi-button .semi-button-content 
     padding: 14px 16px;
   }
 
-  .gallery-grid {
+  .gallery-grid:not(.gallery-media-stream) {
     grid-template-columns: repeat(auto-fill, minmax(min(100%, 248px), 1fr));
     gap: 20px;
   }
 
-  .gallery-grid.gallery-density-standard {
-    grid-template-columns: repeat(auto-fill, minmax(min(100%, 272px), 1fr));
+  .gallery-media-stream.gallery-grid {
+    gap: 20px;
   }
 
-  .gallery-grid.gallery-density-compact {
-    grid-template-columns: repeat(auto-fill, minmax(min(100%, 208px), 1fr));
+  .gallery-media-stream.gallery-grid.gallery-size-compact {
     gap: 16px;
   }
 
@@ -1244,26 +1246,12 @@ body .gallery-card-cover .gallery-video-poster.semi-button .semi-button-content 
     line-height: 18px;
   }
 
-  .gallery-tag-nav-label {
-    font-size: 13px;
-  }
-
   .gallery-empty-state {
     padding: 56px 24px;
   }
 
-  .gallery-list .gallery-card.gallery-card {
-    grid-template-columns: 136px minmax(0, 1fr);
-    contain-intrinsic-block-size: auto 108px;
-  }
-
   .gallery-list .gallery-card-body {
-    min-height: 96px;
     grid-template-columns: minmax(0, 1fr) minmax(170px, 220px);
-  }
-
-  .gallery-list .gallery-card-cover {
-    min-height: 96px;
   }
 
 }
@@ -1289,17 +1277,16 @@ body .gallery-card-cover .gallery-video-poster.semi-button .semi-button-content 
     padding: 16px 18px;
   }
 
-  .gallery-grid {
+  .gallery-grid:not(.gallery-media-stream) {
     grid-template-columns: repeat(auto-fill, minmax(min(100%, 320px), 1fr));
     gap: 26px;
   }
 
-  .gallery-grid.gallery-density-standard {
-    grid-template-columns: repeat(auto-fill, minmax(min(100%, 348px), 1fr));
+  .gallery-media-stream.gallery-grid {
+    gap: 26px;
   }
 
-  .gallery-grid.gallery-density-compact {
-    grid-template-columns: repeat(auto-fill, minmax(min(100%, 260px), 1fr));
+  .gallery-media-stream.gallery-grid.gallery-size-compact {
     gap: 20px;
   }
 
@@ -1319,26 +1306,12 @@ body .gallery-card-cover .gallery-video-poster.semi-button .semi-button-content 
     line-height: 20px;
   }
 
-  .gallery-tag-nav-label {
-    font-size: 15px;
-  }
-
   .gallery-empty-state {
     padding: 72px 24px;
   }
 
-  .gallery-list .gallery-card.gallery-card {
-    grid-template-columns: 160px minmax(0, 1fr);
-    contain-intrinsic-block-size: auto 128px;
-  }
-
   .gallery-list .gallery-card-body {
-    min-height: 112px;
     grid-template-columns: minmax(0, 1fr) minmax(190px, 250px);
-  }
-
-  .gallery-list .gallery-card-cover {
-    min-height: 112px;
   }
 
 }

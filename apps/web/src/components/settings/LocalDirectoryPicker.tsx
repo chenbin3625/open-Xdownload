@@ -1,7 +1,7 @@
 import { t, useTranslation } from "../../lib/i18n";
 import { ArrowUp, Folder, FolderPlus, RefreshCw } from "lucide-react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import React, { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   createLocalDirectory,
   listLocalDirectories,

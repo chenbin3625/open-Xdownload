@@ -65,6 +65,15 @@ describe("URL 路由状态往返", () => {
     expect(readRouteState().shouldReplace).toBe(true);
   });
 
+  it("忽略并清理已移除的标签与合集筛选参数", () => {
+    setUrl("/gallery?kind=images&tagId=7&collectionId=3");
+    const state = readRouteState();
+    expect(state.gallery).toEqual({ ...defaultGalleryFilter, kind: "images" });
+    expect(state.shouldReplace).toBe(true);
+    updateBrowserRoute({ section: "gallery", gallery: state.gallery }, true);
+    expect(window.location.search).toBe("?kind=images");
+  });
+
   it("把状态写回 URL 并可原样读回", () => {
     setUrl("/gallery");
     updateBrowserRoute({ section: "gallery", gallery: { kind: "images", page: 2 } });

@@ -29,7 +29,6 @@ import Input from "@douyinfe/semi-ui/lib/es/input";
 import RadioGroup from "@douyinfe/semi-ui/lib/es/radio/radioGroup";
 import Select from "@douyinfe/semi-ui/lib/es/select";
 import {
-  collectionsQueryRoot,
   configQueryRoot,
   getConfig,
   libraryDownloadsQueryRoot,
@@ -204,7 +203,6 @@ function normalizeArchivedTweet(tweet: ArchivedTweet): ArchivedTweet {
     ...normalized,
     downloads: Array.isArray(tweet.downloads) ? tweet.downloads : [],
     jobIds: Array.isArray(tweet.jobIds) ? tweet.jobIds : [],
-    tags: Array.isArray(tweet.tags) ? tweet.tags : [],
   };
 }
 
@@ -459,7 +457,6 @@ export function TweetsPage({ realtimeConnected = true }: { realtimeConnected?: b
             setDeleteTarget({ kind: "ids", ids: remaining });
             void client.invalidateQueries({ queryKey: tweetsQueryKey });
             void client.invalidateQueries({ queryKey: tweetAuthorsQueryKey });
-            void client.invalidateQueries({ queryKey: collectionsQueryRoot });
             if (removeFiles || total.deletedFiles) void client.invalidateQueries({ queryKey: libraryDownloadsQueryRoot });
             throw new Error(t("已删除 {{count}} 条归档推文，剩余 {{remaining}} 条可重试", {
               count: total.deletedRecords, remaining: remaining.length,
@@ -492,7 +489,6 @@ export function TweetsPage({ realtimeConnected = true }: { realtimeConnected?: b
       }
       void client.invalidateQueries({ queryKey: tweetsQueryKey });
       void client.invalidateQueries({ queryKey: tweetAuthorsQueryKey });
-      void client.invalidateQueries({ queryKey: collectionsQueryRoot });
       if (removeFiles || res.deletedFiles > 0) {
         void client.invalidateQueries({ queryKey: libraryDownloadsQueryRoot });
       }
@@ -527,7 +523,7 @@ export function TweetsPage({ realtimeConnected = true }: { realtimeConnected?: b
   // 只有第一页的 total 有效（后续游标页为 0）；头部查询更新更及时，优先用它。
   const totalMatching = (feedReady ? head.data?.pagination.total : undefined) ?? feedFirstPage?.pagination.total ?? 0;
 
-  // 头部数据变化：同 id 条目原地替换为新版本（媒体状态、收藏、标签等）；头部覆盖范围内已消失的条目移除。
+  // 头部数据变化：同 id 条目原地替换为新版本（媒体状态、收藏等）；头部覆盖范围内已消失的条目移除。
   // 时间线为空时直接采用头部数据，不需要横幅。
   const timeSorted = sortValue === "desc" || sortValue === "asc";
   useEffect(() => {

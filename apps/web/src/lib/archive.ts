@@ -1,10 +1,9 @@
-import { api, type AssetKind, type DeleteResult, type DownloadRecord, type Job, type TagRecord, type TweetData } from "./api";
+import { api, type AssetKind, type DeleteResult, type DownloadRecord, type Job, type TweetData } from "./api";
 
 export interface ArchivedTweet extends TweetData {
   jobIds: number[]; bodyStatus: string; mediaStatus: string; mediaError?: string;
   downloads: DownloadRecord[]; archivedAt: string;
   starred?: boolean;
-  tags?: TagRecord[];
 }
 export interface TweetAuthor { value: string; label: string }
 // 游标模式（请求带 cursor 参数）额外返回 nextCursor/hasMore；后续页的 pagination.total 为 0，只有第一页的 total 有效。
@@ -54,8 +53,6 @@ export const getTweetThread = (tweetId: string, signal?: AbortSignal) =>
   api<{ items: ArchivedTweet[] }>(`/api/archive/tweets/${encodeURIComponent(tweetId)}/thread`, { signal });
 export const setTweetStar = (tweetId: string, starred: boolean) =>
   api<{ starred: boolean }>(`/api/archive/tweets/${encodeURIComponent(tweetId)}/star`, { method: "POST", body: JSON.stringify({ starred }) });
-export const setTweetTags = (tweetId: string, tagIds: number[]) =>
-  api<{ tags: TagRecord[] }>(`/api/archive/tweets/${encodeURIComponent(tweetId)}/tags`, { method: "PUT", body: JSON.stringify({ tagIds }) });
 export interface TweetBatchDeleteFilter {
   search?: string;
   author?: string;
@@ -67,8 +64,6 @@ export interface TweetBatchDeleteFilter {
   to?: string;
   jobId?: number;
   starred?: boolean;
-  tagId?: number;
-  collectionId?: number;
 }
 export const deleteTweet = (tweetId: string, deleteFiles = false) =>
   api<DeleteResult>(`/api/archive/tweets/${encodeURIComponent(tweetId)}${deleteFiles ? "?deleteFiles=1" : ""}`, { method: "DELETE" });

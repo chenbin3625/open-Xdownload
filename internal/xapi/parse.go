@@ -461,10 +461,6 @@ func bottomCursorFromEntries(array []gjson.Result) string {
 	return ""
 }
 
-func BottomCursor(entries gjson.Result) string {
-	return bottomCursorFromEntries(entries.Array())
-}
-
 // MaxTweetID 返回两个推文 ID 中数值较大的一个；任一无法解析为数字时退回字符串
 // 比较（雪花 ID 等长时字符串比较等价于数值比较）。空串视为"无"。
 func MaxTweetID(a, b string) string {

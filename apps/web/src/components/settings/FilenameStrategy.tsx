@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import Button from "@douyinfe/semi-ui/lib/es/button";
 import { ArrowDown, ArrowUp, X } from "lucide-react";
 import { t, useTranslation } from "../../lib/i18n";

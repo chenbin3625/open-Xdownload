@@ -118,7 +118,7 @@ func TestV15HTTPAPIEndToEnd(t *testing.T) {
 	}
 	resSched.Body.Close()
 
-	// 5. Seed tweet & local JPEG download for star, tag, collection, thread, export ZIP/Markdown/HTML, RSS, thumbnail, backup
+	// 5. Seed tweet & local JPEG download for star, thread, export ZIP/Markdown/HTML, RSS, thumbnail, backup
 	imgPath := filepath.Join(downloadDir, "photo.jpg")
 	f, _ := os.Create(imgPath)
 	_ = jpeg.Encode(f, image.NewRGBA(image.Rect(0, 0, 800, 600)), nil)
@@ -135,18 +135,12 @@ func TestV15HTTPAPIEndToEnd(t *testing.T) {
 		FilePath: imgPath, Bytes: 1024, ContentHash: "h1",
 	})
 
-	// Star & Tag & Collection
+	// Star
 	resStar := doReq(http.MethodPost, "/api/archive/tweets/9001/star", `{"starred":true}`, tokResp.Plaintext)
 	if resStar.StatusCode != http.StatusOK {
 		t.Fatalf("star tweet status = %d", resStar.StatusCode)
 	}
 	resStar.Body.Close()
-
-	resTag := doReq(http.MethodPost, "/api/tags", `{"name":"Inspo","color":"purple"}`, tokResp.Plaintext)
-	if resTag.StatusCode != http.StatusCreated {
-		t.Fatalf("create tag status = %d", resTag.StatusCode)
-	}
-	resTag.Body.Close()
 
 	// Thread endpoint
 	resThread := doReq(http.MethodGet, "/api/archive/tweets/9001/thread", "", tokResp.Plaintext)

@@ -222,13 +222,12 @@ it("blocks unsafe media src protocols, sets no-referrer on remote thumbnails/ima
   expect(quoteBox?.querySelector(".tweet-media-count")?.textContent).toBe("+1");
 });
 
-it("supports X-style card click to open detail, ALT popover, and thread connector lines without rendering tags", async () => {
+it("supports X-style card click to open detail, ALT popover, and thread connector lines", async () => {
   const onOpenDetail = vi.fn();
   const onOpenMedia = vi.fn();
   const tweet = makeTweet({
     id: "x-1",
     text: "Timeline post with alt text",
-    tags: [{ id: 7, name: "精选", color: "#1d9bf0", createdAt: "2026-11-01T00:00:00Z" }],
     media: [{
       id: "m-alt",
       type: "photo",
@@ -269,8 +268,6 @@ it("supports X-style card click to open detail, ALT popover, and thread connecto
   // Thread connector lines render
   expect(container.querySelector(".tweet-thread-line-top")).not.toBeNull();
   expect(container.querySelector(".tweet-thread-line-bottom")).not.toBeNull();
-
-  expect(screen.queryByText("精选")).toBeNull();
 
   // Clicking ALT button does not open media or detail
   const altBtn = screen.getByRole("button", { name: "图片描述" });

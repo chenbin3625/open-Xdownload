@@ -4001,18 +4001,10 @@ type userEntityPlan struct {
 	remote  bool
 }
 
-// userEntityPlans 计算归档用户需要登记与创建的目录。媒体存储启用、且目录模板只依赖
+// userEntityPlansWithDocument 计算归档用户需要登记与创建的目录。媒体存储启用、且目录模板只依赖
 // {kind}/{username} 时，实体目录直接与媒体落盘目录一致（默认模板即 <root>/image/<handle>
 // 与 <root>/video/<handle>），不再生成额外的 users/ 层级。模板依赖推文级变量、或存储
 // 未启用时，退回旧的 <root>/users/<显示名(handle)> 布局。
-func (m *Manager) userEntityPlans(ctx context.Context, target filestore.Store, user xapi.User) ([]userEntityPlan, error) {
-	document, err := m.store.GetStorageDocument(ctx)
-	if err != nil {
-		return nil, err
-	}
-	return m.userEntityPlansWithDocument(ctx, target, document, user)
-}
-
 func (m *Manager) userEntityPlansWithDocument(_ context.Context, target filestore.Store, document config.StorageDocument, user xapi.User) ([]userEntityPlan, error) {
 	if user.ScreenName != "" && document.Enabled {
 		plans := make([]userEntityPlan, 0, len(config.AssetKinds))

@@ -262,23 +262,6 @@ export interface TweetData {
   metrics?: TweetMetrics;
 }
 
-export interface TagRecord {
-  id: number;
-  name: string;
-  color: string;
-  createdAt: string;
-}
-
-export interface CollectionRecord {
-  id: number;
-  name: string;
-  description: string;
-  tweetCount: number;
-  downloadCount: number;
-  createdAt: string;
-  updatedAt: string;
-}
-
 export interface DeleteResult {
   deletedRecords: number;
   deletedFiles: number;
@@ -387,11 +370,101 @@ export interface StorageStats {
   databaseBytes: number;
 }
 
+export type CleanupMode = "media" | "duplicates" | "orphans" | "cache";
+
+export interface CleanupRequest {
+  mode: CleanupMode;
+  kinds?: string[];
+  users?: string[];
+  targetIds?: string[];
+  dateField?: "created_at" | "published_at";
+  olderThanDays?: number;
+  beforeDate?: string;
+  afterDate?: string;
+  minBytes?: number;
+  maxBytes?: number;
+  excludeStarred?: boolean;
+  deleteTweets?: boolean;
+  keepStrategy?: "oldest" | "newest";
+  cacheTargets?: string[];
+  confirm?: boolean;
+}
+
+export interface CleanupTargetStat {
+  id: string;
+  name: string;
+  type: string;
+  count: number;
+  bytes: number;
+}
+
+export interface CleanupCacheSummary {
+  thumbnailsCount: number;
+  thumbnailsBytes: number;
+  avatarsCount: number;
+  avatarsBytes: number;
+  databaseBytes: number;
+  reclaimableDatabaseBytes: number;
+}
+
+export interface CleanupOptions {
+  targets: CleanupTargetStat[];
+  users: LibraryUserSummary[];
+  cache: CleanupCacheSummary;
+  duplicateGroups: number;
+  duplicateBytes: number;
+}
+
+export interface CleanupBreakdown {
+  count: number;
+  bytes: number;
+}
+
+export interface CleanupSampleItem {
+  path: string;
+  kind: string;
+  user?: string;
+  targetId?: string;
+  targetName?: string;
+  bytes: number;
+  date?: string;
+  starred?: boolean;
+}
+
+export interface CleanupPreview {
+  mode: CleanupMode;
+  fileCount: number;
+  recordCount: number;
+  reclaimableBytes: number;
+  excludedStarredCount: number;
+  deletedTweetCount: number;
+  dedupedRecords?: number;
+  duplicateGroups?: number;
+  databaseReclaimableBytes?: number;
+  byKind: Record<string, CleanupBreakdown>;
+  byTarget: Record<string, CleanupBreakdown>;
+  samples: CleanupSampleItem[];
+  truncated: boolean;
+  warnings: string[];
+}
+
+export interface CleanupResult {
+  mode: CleanupMode;
+  deletedFiles: number;
+  deletedRecords: number;
+  deletedTweets: number;
+  dedupedRecords?: number;
+  reclaimedBytes: number;
+  skippedFiles: number;
+  excludedStarredCount: number;
+  databaseBeforeBytes?: number;
+  databaseAfterBytes?: number;
+  warnings: string[];
+}
+
 export interface ConfigImportResult {
   ok: boolean;
   createdSchedules: number;
-  createdTags: number;
-  createdCollections: number;
 }
 
 export interface DownloadRecord {
@@ -409,7 +482,6 @@ export interface DownloadRecord {
   fileUrl?: string;
   assetUrls?: Partial<Record<AssetKind, string>>;
   starred?: boolean;
-  tags?: TagRecord[];
 }
 
 export interface FailedMedia {
@@ -418,31 +490,6 @@ export interface FailedMedia {
   mediaUrl: string;
   error: string;
   createdAt: string;
-}
-
-export interface RateLimitSnapshot {
-  path: string;
-  limit: number;
-  remaining: number;
-  reset: string;
-  blocked: boolean;
-}
-
-export interface ClientStatus {
-  index: number;
-  primary: boolean;
-  screenName: string;
-  ok: boolean;
-  disabled: boolean;
-  error?: string;
-  requestCount: number;
-  rateLimits: RateLimitSnapshot[];
-}
-
-export interface PoolDiagnostics {
-  total: number;
-  available: number;
-  clients: ClientStatus[];
 }
 
 export interface FailedTweet {
@@ -459,14 +506,6 @@ export interface FailedTweet {
   userId: string;
   userScreenName: string;
   userName: string;
-}
-
-export interface AuthCheck {
-  configured: boolean;
-  ok: boolean;
-  screenName?: string;
-  message: string;
-  diagnostics?: PoolDiagnostics;
 }
 
 /** 当前生效的 X 爬虫实现，由后端 OPEN_XDOWNLOAD_SCRAPER 决定。 */
@@ -525,16 +564,6 @@ export interface XAccountsResponse {
   scraper: XScraperImplementation;
   accounts: XAccountView[];
   dailyLimits: XAccountDailyLimits;
-}
-
-export interface XAccountCreateRequest {
-  cookie: string;
-  userAgent?: string;
-  /** 绑定的代理 ID；0 表示使用全局默认代理。 */
-  proxyId?: number;
-  /** 兼容旧字段；新调用方应使用 proxyId。 */
-  proxy?: string;
-  isPrimary?: boolean;
 }
 
 export interface XAccountImportIssue {
@@ -766,12 +795,11 @@ export const archiveScheduleQueryRoot = ["archive-schedules"] as const;
 export const failedTweetQueryRoot = ["failed-tweets"] as const;
 export const libraryDownloadsQueryRoot = ["library-downloads"] as const;
 export const xAccountsQueryRoot = ["x-accounts"] as const;
-export const tagsQueryRoot = ["tags"] as const;
-export const collectionsQueryRoot = ["collections"] as const;
 export const webhooksQueryRoot = ["webhooks"] as const;
 export const proxiesQueryRoot = ["proxies"] as const;
 export const apiTokensQueryRoot = ["api-tokens"] as const;
 export const maintenanceStatsQueryRoot = ["maintenance-stats"] as const;
+export const cleanupOptionsQueryRoot = ["maintenance", "cleanup", "options"] as const;
 
 /** 归档库按账号聚合的统计（用户卡片视图）。 */
 export interface LibraryUserSummary {
@@ -1014,8 +1042,6 @@ export const getLibraryDownloadsPage = (
     minBytes?: string;
     maxBytes?: string;
     starred?: string;
-    tagId?: string;
-    collectionId?: string;
     omitUsers?: boolean;
     initial?: boolean;
   },
@@ -1028,7 +1054,7 @@ export const getLibraryDownloadsPage = (
     user: options.user,
     search: options.search,
   });
-  for (const key of ["sort", "from", "to", "minBytes", "maxBytes", "starred", "tagId", "collectionId"] as const) {
+  for (const key of ["sort", "from", "to", "minBytes", "maxBytes", "starred"] as const) {
     if (options[key] !== undefined && options[key] !== "") params.set(key, options[key]);
   }
   if (options.omitUsers) {
@@ -1161,14 +1187,6 @@ export const getFailedTweets = ({
 }: { page?: number; pageSize?: number; signal?: AbortSignal } = {}) =>
   api<FailedTweetPage>(`/api/failed-tweets?page=${page}&pageSize=${pageSize}`, { signal });
 
-export const checkAuth = (config: AppConfig) =>
-  api<AuthCheck>("/api/auth/check", {
-    method: "POST",
-    body: JSON.stringify(config),
-    // 后端自身有 20s 超时，这里必须留足余量。
-    timeoutMs: LONG_TIMEOUT_MS,
-  });
-
 // X 账号池。导入/检测可能逐个访问 X，使用与配置写入相同的长超时。
 export const getXAccounts = (signal?: AbortSignal) =>
   api<XAccountsResponse>("/api/x-accounts", { signal });
@@ -1177,12 +1195,6 @@ export const updateXAccountDailyLimits = (patch: Partial<XAccountDailyLimits>) =
   api<XAccountDailyLimits>("/api/x-accounts/daily-limits", {
     method: "PATCH",
     body: JSON.stringify(patch),
-  });
-
-export const createXAccount = (request: XAccountCreateRequest) =>
-  api<XAccountView>("/api/x-accounts", {
-    method: "POST",
-    body: JSON.stringify(request),
   });
 
 export const importXAccounts = (text: string) =>
@@ -1241,29 +1253,9 @@ export const updateProxy = (id: number, request: Partial<ProxyCreateRequest>) =>
   api<ProxyView>(`/api/proxies/${id}`, { method: "PATCH", body: JSON.stringify(request) });
 export const deleteProxy = (id: number) => api<void>(`/api/proxies/${id}`, { method: "DELETE" });
 
-// Tags, Collections & Download management
-export const getTags = (signal?: AbortSignal) => api<TagRecord[]>("/api/tags", { signal });
-export const createTag = (name: string, color = "blue") =>
-  api<TagRecord>("/api/tags", { method: "POST", body: JSON.stringify({ name, color }) });
-export const updateTag = (id: number, name: string, color: string) =>
-  api<TagRecord>(`/api/tags/${id}`, { method: "PUT", body: JSON.stringify({ name, color }) });
-export const deleteTag = (id: number) => api<void>(`/api/tags/${id}`, { method: "DELETE" });
-
-export const getCollections = (signal?: AbortSignal) => api<CollectionRecord[]>("/api/collections", { signal });
-export const createCollection = (name: string, description = "") =>
-  api<CollectionRecord>("/api/collections", { method: "POST", body: JSON.stringify({ name, description }) });
-export const updateCollection = (id: number, name: string, description = "") =>
-  api<CollectionRecord>(`/api/collections/${id}`, { method: "PUT", body: JSON.stringify({ name, description }) });
-export const deleteCollection = (id: number) => api<void>(`/api/collections/${id}`, { method: "DELETE" });
-export const addCollectionItems = (id: number, itemType: "tweet" | "download", itemIds: string[]) =>
-  api<{ ok: boolean }>(`/api/collections/${id}/items`, { method: "POST", body: JSON.stringify({ itemType, itemIds }) });
-export const removeCollectionItems = (id: number, itemType: "tweet" | "download", itemIds: string[]) =>
-  api<{ ok: boolean }>(`/api/collections/${id}/items`, { method: "DELETE", body: JSON.stringify({ itemType, itemIds }) });
-
+// Download management
 export const setDownloadStar = (id: number, starred: boolean) =>
   api<{ starred: boolean }>(`/api/library/downloads/${id}/star`, { method: "POST", body: JSON.stringify({ starred }) });
-export const setDownloadTags = (id: number, tagIds: number[]) =>
-  api<{ tags: TagRecord[] }>(`/api/library/downloads/${id}/tags`, { method: "PUT", body: JSON.stringify({ tagIds }) });
 export const deleteDownload = (id: number, deleteFiles = false, deleteTweet = false) => {
   const params = new URLSearchParams();
   if (deleteFiles) params.set("deleteFiles", "1");
@@ -1283,8 +1275,6 @@ export async function exportMediaZip(payload: {
   kind?: string;
   search?: string;
   starred?: boolean;
-  tagId?: number;
-  collectionId?: number;
 }): Promise<Blob> {
   const response = await fetch("/api/export/media-zip", {
     method: "POST",
@@ -1306,6 +1296,21 @@ export async function exportMediaZip(payload: {
 // Maintenance & Storage analytics
 export const getMaintenanceStats = (signal?: AbortSignal) =>
   api<StorageStats>("/api/maintenance/stats", { signal, timeoutMs: LONG_TIMEOUT_MS });
+export const getCleanupOptions = (signal?: AbortSignal) =>
+  api<CleanupOptions>("/api/maintenance/cleanup/options", { signal, timeoutMs: LONG_TIMEOUT_MS });
+export const previewStorageCleanup = (req: CleanupRequest, signal?: AbortSignal) =>
+  api<CleanupPreview>("/api/maintenance/cleanup/preview", {
+    method: "POST",
+    body: JSON.stringify(req),
+    signal,
+    timeoutMs: LONG_TIMEOUT_MS,
+  });
+export const executeStorageCleanup = (req: CleanupRequest) =>
+  api<CleanupResult>("/api/maintenance/cleanup/execute", {
+    method: "POST",
+    body: JSON.stringify({ ...req, confirm: true }),
+    timeoutMs: 300_000,
+  });
 export const importConfigBundle = (bundle: unknown) =>
   api<ConfigImportResult>("/api/maintenance/import-config", {
     method: "POST",

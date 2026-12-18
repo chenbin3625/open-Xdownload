@@ -11,8 +11,6 @@ import { Tooltip } from "../semi/overlays";
 import { Pagination as UiPagination } from "../semi/data";
 import { toast } from "../semi/toast";
 
-export const fullWidthStyle: React.CSSProperties = { width: "100%" };
-
 export const defaultListPageSizeOptions = [5, 10, 20, 50];
 export const tablePageSizeOptions = [10, 20, 50, 100];
 export const failedTweetPageSizeOptions = [10, 20, 50];
@@ -337,15 +335,6 @@ export function kindLabel(kind: JobKind) {
     asset_migration: t("storage.migrationJob"),
   };
   return labels[kind] ?? t("未知类型");
-}
-
-export function mediaTypeLabel(type: "photo" | "video" | "animated_gif" | "file") {
-  return {
-    photo: t("图片"),
-    video: t("视频"),
-    animated_gif: "GIF",
-    file: t("文件"),
-  }[type];
 }
 
 export function getErrorMessage(error: unknown) {

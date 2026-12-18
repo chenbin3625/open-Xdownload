@@ -99,7 +99,7 @@ export default defineConfig({
     modulePreload: {
       polyfill: false,
       // 日期筛选只在推文归档页使用；保留动态 import，避免入口 HTML 预加载这块大依赖。
-      resolveDependencies(filename, deps, context) {
+      resolveDependencies(_filename, deps, context) {
         if (context.hostType === "html") {
           return deps.filter(dep => !dep.includes("/datePicker-"));
         }

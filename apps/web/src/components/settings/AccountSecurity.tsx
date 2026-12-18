@@ -9,7 +9,7 @@ import Button from "@douyinfe/semi-ui/lib/es/button";
 import { Field, Input } from "../semi/controls";
 import { Modal } from "../semi/overlays";
 
-export function AccountSecurity({ compact = false }: { compact?: boolean }) {
+export function AccountSecurity() {
   useTranslation();
   const username = useContext(AccountContext);
   const formId = useId();

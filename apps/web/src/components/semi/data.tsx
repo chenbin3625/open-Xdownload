@@ -1,20 +1,14 @@
 import React, { useId, useLayoutEffect, useRef } from "react";
 import SAvatar from "@douyinfe/semi-ui/lib/es/avatar";
 import Badge from "@douyinfe/semi-ui/lib/es/badge";
-import SDescriptions from "@douyinfe/semi-ui/lib/es/descriptions";
-import SDivider from "@douyinfe/semi-ui/lib/es/divider";
 import SPagination from "@douyinfe/semi-ui/lib/es/pagination";
 import STag from "@douyinfe/semi-ui/lib/es/tag";
 import { cn } from "../../lib/cn";
 import { t, useTranslation } from "../../lib/i18n";
 
-export function Divider({ className }: { className?: string }) { return <SDivider className={className} />; }
-export function Descriptions({ items, columns = 3, className }: { items: { key: string; label: React.ReactNode; children: React.ReactNode }[]; columns?: 1 | 2 | 3; className?: string }) { return <SDescriptions data={items.map(item => ({ key: item.label, value: item.children }))} row align="left" className={cn("semi-description-grid", className)} style={{ "--description-grid-columns": `repeat(${columns}, minmax(0, 1fr))` } as React.CSSProperties} />; }
-
 export type Tone = "default" | "neutral" | "brand" | "success" | "warning" | "danger" | "info";
 const colors = { default: "grey", neutral: "grey", brand: "blue", success: "green", warning: "amber", danger: "red", info: "cyan" } as const;
 export function Tag({ tone = "default", size, icon, children, ...props }: React.HTMLAttributes<HTMLSpanElement> & { tone?: Tone; size?: "sm" | "md"; icon?: React.ReactNode }) { return <STag {...props as React.ComponentProps<typeof STag>} color={colors[tone]} size={size === "sm" ? "small" : "default"} prefixIcon={icon}>{children}</STag>; }
-export function StatusDot({ tone = "default", pulse, className }: { tone?: Tone; pulse?: boolean; className?: string }) { return <Badge dot type={tone === "danger" ? "danger" : tone === "success" ? "success" : tone === "warning" ? "warning" : "primary"} className={cn(pulse && "animate-pulse", className)} />; }
 const badgeTypes: Record<Tone, "primary" | "secondary" | "tertiary" | "danger" | "warning" | "success"> = { default: "primary", neutral: "tertiary", brand: "primary", success: "success", warning: "warning", danger: "danger", info: "secondary" };
 export function CountBadge({ count, overflowCount = 99, tone = "default", className }: { count: number; overflowCount?: number; tone?: Tone; className?: string }) { return count > 0 ? <Badge count={count} overflowCount={overflowCount} type={badgeTypes[tone]} className={className} /> : null; }
 type SemiAvatarProps = React.ComponentProps<typeof SAvatar>;

@@ -83,8 +83,6 @@ type configExportBundle struct {
 	WriteMetadataSidecar bool                      `json:"writeMetadataSidecar"`
 	OfflineThumbnails    bool                      `json:"offlineThumbnails"`
 	Schedules            []storage.ArchiveSchedule `json:"schedules"`
-	Tags                 []storage.Tag             `json:"tags"`
-	Collections          []storage.Collection      `json:"collections"`
 	Proxies              []configExportProxy       `json:"proxies,omitempty"`
 }
 
@@ -99,8 +97,6 @@ func (s *Server) exportConfigBundle(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
-	tags, _ := s.store.ListTags(r.Context())
-	collections, _ := s.store.ListCollections(r.Context())
 	proxies, _ := s.store.ListProxies(r.Context())
 	exportProxies := make([]configExportProxy, 0, len(proxies))
 	for _, p := range proxies {
@@ -122,8 +118,6 @@ func (s *Server) exportConfigBundle(w http.ResponseWriter, r *http.Request) {
 		WriteMetadataSidecar: cfg.WriteMetadataSidecar,
 		OfflineThumbnails:    cfg.OfflineThumbnails,
 		Schedules:            schedules,
-		Tags:                 tags,
-		Collections:          collections,
 		Proxies:              exportProxies,
 	}
 	filename := fmt.Sprintf("open-xdownload-config-%s.json", time.Now().UTC().Format("2006-01-02"))
@@ -174,32 +168,20 @@ func (s *Server) importConfigBundle(w http.ResponseWriter, r *http.Request) {
 			s.afterProxyChange(r.Context())
 		}
 	}
-	createdSchedules, createdTags, createdCollections := 0, 0, 0
+	createdSchedules := 0
 	for _, sc := range bundle.Schedules {
 		sc.ID = 0
 		if _, err := s.store.CreateArchiveSchedule(r.Context(), sc); err == nil {
 			createdSchedules++
 		}
 	}
-	for _, tg := range bundle.Tags {
-		if _, err := s.store.CreateTag(r.Context(), tg.Name, tg.Color); err == nil {
-			createdTags++
-		}
-	}
-	for _, col := range bundle.Collections {
-		if _, err := s.store.CreateCollection(r.Context(), col.Name, col.Description); err == nil {
-			createdCollections++
-		}
-	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":                 true,
-		"createdSchedules":   createdSchedules,
-		"createdTags":        createdTags,
-		"createdCollections": createdCollections,
-		"createdProxies":     createdProxies,
-		"updatedProxies":     updatedProxies,
-		"skippedProxies":     skippedProxies,
-		"backupDir":          filepath.Base(s.store.DataDir()),
+		"ok":               true,
+		"createdSchedules": createdSchedules,
+		"createdProxies":   createdProxies,
+		"updatedProxies":   updatedProxies,
+		"skippedProxies":   skippedProxies,
+		"backupDir":        filepath.Base(s.store.DataDir()),
 	})
 }
 

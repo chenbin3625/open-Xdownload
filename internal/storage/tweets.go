@@ -47,7 +47,6 @@ type ArchivedTweet struct {
 	Downloads   []DownloadRecord `json:"downloads"`
 	ArchivedAt  time.Time        `json:"archivedAt"`
 	Starred     bool             `json:"starred"`
-	Tags        []Tag            `json:"tags,omitempty"`
 }
 
 type TweetFilter struct {
@@ -55,8 +54,6 @@ type TweetFilter struct {
 	Search, Author, From, To, MediaType, ID, ConversationID string
 	JobID                                                   int64
 	Starred                                                 *bool
-	TagID                                                   int64
-	CollectionID                                            int64
 	Page, PageSize                                          int
 	// CursorMode 开启游标（keyset）分页：忽略 Page/OFFSET，按 Cursor 指向的
 	// 最后一条排序键继续取下一页。Cursor 为空表示游标模式的第一页（照常 COUNT），
@@ -1141,7 +1138,7 @@ type tweetRow struct {
 	Starred     bool      `db:"starred"`
 }
 
-func hydrateArchivedTweetRow(row tweetRow, jobIDs []int64, bodyStatus, mediaStatus, mediaError string, downloads []DownloadRecord, tags []Tag) (ArchivedTweet, error) {
+func hydrateArchivedTweetRow(row tweetRow, jobIDs []int64, bodyStatus, mediaStatus, mediaError string, downloads []DownloadRecord) (ArchivedTweet, error) {
 	if jobIDs == nil {
 		jobIDs = []int64{}
 	}
@@ -1162,7 +1159,6 @@ func hydrateArchivedTweetRow(row tweetRow, jobIDs []int64, bodyStatus, mediaStat
 		MediaError:  mediaError,
 		Downloads:   downloads,
 		Starred:     row.Starred,
-		Tags:        tags,
 	}
 	if err := json.Unmarshal([]byte(row.Payload), &result.TweetData); err != nil {
 		return result, err
@@ -1218,8 +1214,7 @@ SELECT
 	if err := s.reader().SelectContext(ctx, &downloads, `SELECT d.*, '' AS user_screen_name, '' AS user_name FROM downloads d WHERE tweet_id=? AND tweet_id<>'' ORDER BY id`, id); err != nil {
 		return ArchivedTweet{}, err
 	}
-	tagsByTweet, _ := s.ListTagsForTweets(ctx, []string{id})
-	return hydrateArchivedTweetRow(row, jobIDs, bodyStatus, mediaStatus, mediaError, downloads, tagsByTweet[id])
+	return hydrateArchivedTweetRow(row, jobIDs, bodyStatus, mediaStatus, mediaError, downloads)
 }
 
 // splitTweetSearchTokens 将搜索词拆分为 FTS5 trigram 查询（所有 >=3 个字符的词项）
@@ -1240,13 +1235,6 @@ func splitTweetSearchTokens(search string) (string, []string) {
 		}
 	}
 	return strings.Join(ftsParts, " AND "), shortTokens
-}
-
-// buildFTS5Query 将用户输入转为安全的 FTS5 trigram MATCH 表达式，
-// 避免 FTS5 特殊操作符（如 OR/NOT/:/-/"）造成语法错误。
-func buildFTS5Query(search string) string {
-	q, _ := splitTweetSearchTokens(search)
-	return q
 }
 
 // ListConversationTweets 返回与指定 tweetID 属于同一对话串（conversation_id）的所有已归档推文，
@@ -1457,8 +1445,6 @@ func (f TweetFilter) HasAnyFilter() bool {
 		strings.TrimSpace(f.ConversationID) != "" ||
 		f.JobID > 0 ||
 		f.Starred != nil ||
-		f.TagID > 0 ||
-		f.CollectionID > 0 ||
 		strings.TrimSpace(f.Retweets) != ""
 }
 
@@ -1496,14 +1482,6 @@ func (s *Store) buildTweetWhere(ctx context.Context, f TweetFilter) (string, []a
 		} else {
 			where = append(where, `t.starred=0`)
 		}
-	}
-	if f.TagID > 0 {
-		where = append(where, `EXISTS(SELECT 1 FROM tweet_tags tt WHERE tt.tweet_id=t.id AND tt.tag_id=?)`)
-		args = append(args, f.TagID)
-	}
-	if f.CollectionID > 0 {
-		where = append(where, `EXISTS(SELECT 1 FROM collection_items ci WHERE ci.collection_id=? AND ci.item_type='tweet' AND ci.item_id=t.id)`)
-		args = append(args, f.CollectionID)
 	}
 	if f.From != "" {
 		if norm, ok := normalizeTweetFilterTime(f.From, legacyTS); ok {
@@ -1724,12 +1702,6 @@ func (s *Store) ListTweets(ctx context.Context, f TweetFilter) (TweetPage, error
 		downloadsByTweet[d.TweetID] = append(downloadsByTweet[d.TweetID], d)
 	}
 
-	tweetIDs := make([]string, len(rows))
-	for i, row := range rows {
-		tweetIDs[i] = row.ID
-	}
-	tagsByTweet, _ := s.ListTagsForTweets(ctx, tweetIDs)
-
 	result.Items = make([]ArchivedTweet, 0, len(rows))
 	for _, row := range rows {
 		var jobIDs []int64
@@ -1740,7 +1712,7 @@ func (s *Store) ListTweets(ctx context.Context, f TweetFilter) (TweetPage, error
 			mediaStatus = agg.mediaStatus
 			mediaError = agg.mediaError
 		}
-		tweet, err := hydrateArchivedTweetRow(row, jobIDs, bodyStatus, mediaStatus, mediaError, downloadsByTweet[row.ID], tagsByTweet[row.ID])
+		tweet, err := hydrateArchivedTweetRow(row, jobIDs, bodyStatus, mediaStatus, mediaError, downloadsByTweet[row.ID])
 		if err != nil {
 			return result, err
 		}

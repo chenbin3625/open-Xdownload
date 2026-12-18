@@ -14,24 +14,42 @@ import Progress from "@douyinfe/semi-ui/lib/es/progress";
 import SemiUpload from "@douyinfe/semi-ui/lib/es/upload";
 import {
   archiveScheduleQueryRoot,
-  collectionsQueryRoot,
+  cleanupOptionsQueryRoot,
   configQueryRoot,
+  dashboardMetaQueryRoot,
   formatBytes,
   getMaintenanceStats,
   importConfigBundle,
+  libraryDownloadsQueryRoot,
+  libraryUsersQueryRoot,
   maintenanceStatsQueryRoot,
-  tagsQueryRoot,
 } from "../../lib/api";
+import { tweetAuthorsQueryKey, tweetsFeedQueryRoot, tweetsQueryKey } from "../../lib/archive";
 import { t, useTranslation } from "../../lib/i18n";
 import { notifyError } from "../common/CommonUI";
 import { toast } from "../semi/toast";
 import { SettingsSection, SettingsStat, downloadUrl } from "./SettingsSection";
+import { StorageCleanupPanel, type CleanupPreset } from "./StorageCleanupPanel";
 
 export function MaintenanceSettings() {
   useTranslation();
   const queryClient = useQueryClient();
   const sectionRef = useRef<HTMLElement>(null);
   const [statsEnabled, setStatsEnabled] = useState(() => typeof IntersectionObserver === "undefined");
+  const [cleanupPreset, setCleanupPreset] = useState<CleanupPreset | null>(null);
+  const applyCleanupPreset = (preset: CleanupPreset) => setCleanupPreset({ ...preset });
+  const handleCleaned = () => {
+    void queryClient.invalidateQueries({ queryKey: maintenanceStatsQueryRoot });
+    void queryClient.invalidateQueries({ queryKey: cleanupOptionsQueryRoot });
+    void queryClient.invalidateQueries({ queryKey: libraryDownloadsQueryRoot });
+    void queryClient.invalidateQueries({ queryKey: libraryUsersQueryRoot });
+    void queryClient.invalidateQueries({ queryKey: ["library"] });
+    void queryClient.invalidateQueries({ queryKey: tweetsQueryKey });
+    void queryClient.invalidateQueries({ queryKey: tweetsFeedQueryRoot });
+    void queryClient.invalidateQueries({ queryKey: tweetAuthorsQueryKey });
+    void queryClient.invalidateQueries({ queryKey: ["dashboard"] });
+    void queryClient.invalidateQueries({ queryKey: dashboardMetaQueryRoot });
+  };
 
   useEffect(() => {
     if (statsEnabled) return;
@@ -66,14 +84,10 @@ export function MaintenanceSettings() {
     onSuccess: (res) => {
       void queryClient.invalidateQueries({ queryKey: configQueryRoot });
       void queryClient.invalidateQueries({ queryKey: archiveScheduleQueryRoot });
-      void queryClient.invalidateQueries({ queryKey: tagsQueryRoot });
-      void queryClient.invalidateQueries({ queryKey: collectionsQueryRoot });
       toast.success({
         message: t("配置包已导入"),
-        description: t("新增计划 {{value0}} · 标签 {{value1}} · 合集 {{value2}}", {
+        description: t("已新增 {{value0}} 个计划", {
           value0: res.createdSchedules,
-          value1: res.createdTags,
-          value2: res.createdCollections,
         }),
       });
     },
@@ -123,7 +137,21 @@ export function MaintenanceSettings() {
             <SettingsStat label={t("归档推文")} value={stats.totalTweets.toLocaleString()} />
             <SettingsStat label={t("媒体文件")} value={stats.totalDownloads.toLocaleString()} sub={formatBytes(stats.totalBytes)} />
             <SettingsStat label={t("数据库大小")} value={formatBytes(stats.databaseBytes)} />
-            <SettingsStat label={t("重复文件组")} value={stats.duplicateGroups} sub={`${t("可省")} ${formatBytes(stats.duplicateBytes)}`} />
+            <SettingsStat
+              label={t("重复文件组")}
+              value={stats.duplicateGroups}
+              sub={`${t("可省")} ${formatBytes(stats.duplicateBytes)}`}
+              action={
+                <Button
+                  type="tertiary"
+                  size="small"
+                  aria-label={`${t("清理重复文件")}`}
+                  onClick={() => applyCleanupPreset({ mode: "duplicates" })}
+                >
+                  {t("清理")}
+                </Button>
+              }
+            />
           </div>
 
           {stats.diskAvailable && stats.diskTotalBytes > 0 && (
@@ -146,7 +174,17 @@ export function MaintenanceSettings() {
                   const label = key === "images" ? t("图片") : key === "videos" ? t("视频") : key === "gifs" ? "GIF" : t("其他");
                   return (
                     <div key={key} className="flex min-w-0 flex-col gap-1">
-                      <span className="text-xs leading-4 text-fg-muted">{label}</span>
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-xs leading-4 text-fg-muted">{label}</span>
+                        <Button
+                          type="tertiary"
+                          size="small"
+                          aria-label={`${t("清理")} ${label}`}
+                          onClick={() => applyCleanupPreset({ mode: "media", kinds: [key] })}
+                        >
+                          {t("清理")}
+                        </Button>
+                      </div>
                       <span className="font-mono text-sm font-semibold text-fg tabular-nums">{item.count} · {formatBytes(item.bytes)}</span>
                     </div>
                   );
@@ -167,8 +205,18 @@ export function MaintenanceSettings() {
                   <List.Item key={u.userId || u.screenName}>
                     <div className="flex w-full items-center justify-between gap-3 text-sm">
                       <span className="truncate text-fg">@{u.screenName} {u.displayName ? `(${u.displayName})` : ""}</span>
-                      <span className="shrink-0 font-mono text-xs text-fg-muted tabular-nums">
-                        {u.mediaCount} · {formatBytes(u.totalBytes)}
+                      <span className="flex shrink-0 items-center gap-2">
+                        <span className="font-mono text-xs text-fg-muted tabular-nums">
+                          {u.mediaCount} · {formatBytes(u.totalBytes)}
+                        </span>
+                        <Button
+                          type="tertiary"
+                          size="small"
+                          aria-label={`${t("清理")} @${u.screenName}`}
+                          onClick={() => applyCleanupPreset({ mode: "media", users: [u.screenName] })}
+                        >
+                          {t("清理")}
+                        </Button>
                       </span>
                     </div>
                   </List.Item>
@@ -178,6 +226,8 @@ export function MaintenanceSettings() {
           )}
         </div>
       )}
+
+      <StorageCleanupPanel enabled={statsEnabled} preset={cleanupPreset} onCleaned={handleCleaned} />
 
       {/* 备份与配置迁移 */}
       <Card bodyStyle={{ padding: 16 }}>

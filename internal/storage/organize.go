@@ -6,31 +6,11 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"time"
 
 	"github.com/jmoiron/sqlx"
 )
-
-// Tag 是归档推文和媒体的本地自定义标签。
-type Tag struct {
-	ID        int64     `json:"id" db:"id"`
-	Name      string    `json:"name" db:"name"`
-	Color     string    `json:"color" db:"color"`
-	CreatedAt time.Time `json:"createdAt" db:"created_at"`
-}
-
-// Collection 是用户自建的推文/媒体合集。
-type Collection struct {
-	ID            int64     `json:"id" db:"id"`
-	Name          string    `json:"name" db:"name"`
-	Description   string    `json:"description" db:"description"`
-	TweetCount    int       `json:"tweetCount" db:"tweet_count"`
-	DownloadCount int       `json:"downloadCount" db:"download_count"`
-	CreatedAt     time.Time `json:"createdAt" db:"created_at"`
-	UpdatedAt     time.Time `json:"updatedAt" db:"updated_at"`
-}
 
 // DeleteResult 汇报删除记录与关联物理文件的结果。
 type DeleteResult struct {
@@ -40,6 +20,8 @@ type DeleteResult struct {
 	DeletedTweetID string `json:"deletedTweetId,omitempty"`
 }
 
+// migrateOrganize 保留旧版标签与合集表结构，确保已有数据库升级/回滚时 schema 维持兼容。
+// 标签与合集功能本身已移除，新代码不再读写这些表。
 func (s *Store) migrateOrganize() error {
 	_, err := s.db.Exec(`
 CREATE TABLE IF NOT EXISTS tags (
@@ -84,70 +66,6 @@ CREATE TABLE IF NOT EXISTS library_hidden_files (
 	return err
 }
 
-func (s *Store) ListTags(ctx context.Context) ([]Tag, error) {
-	items := []Tag{}
-	err := s.reader().SelectContext(ctx, &items, `SELECT * FROM tags ORDER BY lower(name) ASC, id ASC`)
-	return items, err
-}
-
-func (s *Store) CreateTag(ctx context.Context, name, color string) (Tag, error) {
-	name = strings.TrimSpace(name)
-	if name == "" || len([]rune(name)) > 48 {
-		return Tag{}, ErrValidation("标签名称需为 1-48 个字符")
-	}
-	color = normalizeTagColor(color)
-	var created Tag
-	err := s.db.GetContext(ctx, &created, `INSERT INTO tags(name, color, created_at) VALUES(?, ?, ?) RETURNING *`,
-		name, color, formatSortableTime(time.Now().UTC()))
-	if err != nil {
-		if isSQLiteUniqueViolation(err) {
-			return Tag{}, ErrValidation("同名标签已存在")
-		}
-		return Tag{}, err
-	}
-	return created, nil
-}
-
-func (s *Store) UpdateTag(ctx context.Context, id int64, name, color string) (Tag, error) {
-	name = strings.TrimSpace(name)
-	if name == "" || len([]rune(name)) > 48 {
-		return Tag{}, ErrValidation("标签名称需为 1-48 个字符")
-	}
-	color = normalizeTagColor(color)
-	var updated Tag
-	err := s.db.GetContext(ctx, &updated, `UPDATE tags SET name = ?, color = ? WHERE id = ? RETURNING *`, name, color, id)
-	if errors.Is(err, sql.ErrNoRows) {
-		return Tag{}, ErrNotFound("标签不存在", err)
-	}
-	if err != nil {
-		if isSQLiteUniqueViolation(err) {
-			return Tag{}, ErrValidation("同名标签已存在")
-		}
-		return Tag{}, err
-	}
-	return updated, nil
-}
-
-func (s *Store) DeleteTag(ctx context.Context, id int64) error {
-	res, err := s.db.ExecContext(ctx, `DELETE FROM tags WHERE id = ?`, id)
-	if err != nil {
-		return err
-	}
-	if n, err := res.RowsAffected(); err == nil && n == 0 {
-		return ErrNotFound("标签不存在", sql.ErrNoRows)
-	}
-	return nil
-}
-
-func normalizeTagColor(color string) string {
-	switch strings.ToLower(strings.TrimSpace(color)) {
-	case "blue", "cyan", "green", "amber", "orange", "red", "pink", "purple", "indigo", "teal", "violet", "grey":
-		return strings.ToLower(strings.TrimSpace(color))
-	default:
-		return "blue"
-	}
-}
-
 func (s *Store) SetTweetStarred(ctx context.Context, tweetID string, starred bool) error {
 	res, err := s.db.ExecContext(ctx, `UPDATE tweets SET starred = ?, updated_at = ? WHERE id = ?`,
 		starred, formatSortableTime(time.Now().UTC()), tweetID)
@@ -170,252 +88,6 @@ func (s *Store) SetDownloadStarred(ctx context.Context, downloadID int64, starre
 	}
 	s.markLibraryDownloadsCacheStale()
 	return nil
-}
-
-func (s *Store) SetTweetTags(ctx context.Context, tweetID string, tagIDs []int64) ([]Tag, error) {
-	tx, err := s.db.BeginTxx(ctx, nil)
-	if err != nil {
-		return nil, err
-	}
-	defer tx.Rollback()
-	var exists int
-	if err := tx.GetContext(ctx, &exists, `SELECT COUNT(*) FROM tweets WHERE id = ?`, tweetID); err != nil {
-		return nil, err
-	}
-	if exists == 0 {
-		return nil, ErrNotFound("推文未归档", sql.ErrNoRows)
-	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM tweet_tags WHERE tweet_id = ?`, tweetID); err != nil {
-		return nil, err
-	}
-	now := formatSortableTime(time.Now().UTC())
-	for _, tagID := range tagIDs {
-		if tagID <= 0 {
-			continue
-		}
-		if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO tweet_tags(tweet_id, tag_id, created_at) VALUES(?, ?, ?)`, tweetID, tagID, now); err != nil {
-			return nil, err
-		}
-	}
-	tags := []Tag{}
-	if err := tx.SelectContext(ctx, &tags, `
-SELECT t.* FROM tags t JOIN tweet_tags tt ON tt.tag_id = t.id WHERE tt.tweet_id = ? ORDER BY lower(t.name) ASC`, tweetID); err != nil {
-		return nil, err
-	}
-	if err := tx.Commit(); err != nil {
-		return nil, err
-	}
-	return tags, nil
-}
-
-func (s *Store) SetDownloadTags(ctx context.Context, downloadID int64, tagIDs []int64) ([]Tag, error) {
-	tx, err := s.db.BeginTxx(ctx, nil)
-	if err != nil {
-		return nil, err
-	}
-	defer tx.Rollback()
-	var exists int
-	if err := tx.GetContext(ctx, &exists, `SELECT COUNT(*) FROM downloads WHERE id = ?`, downloadID); err != nil {
-		return nil, err
-	}
-	if exists == 0 {
-		return nil, ErrNotFound("媒体记录不存在", sql.ErrNoRows)
-	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM download_tags WHERE download_id = ?`, downloadID); err != nil {
-		return nil, err
-	}
-	now := formatSortableTime(time.Now().UTC())
-	for _, tagID := range tagIDs {
-		if tagID <= 0 {
-			continue
-		}
-		if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO download_tags(download_id, tag_id, created_at) VALUES(?, ?, ?)`, downloadID, tagID, now); err != nil {
-			return nil, err
-		}
-	}
-	tags := []Tag{}
-	if err := tx.SelectContext(ctx, &tags, `
-SELECT t.* FROM tags t JOIN download_tags dt ON dt.tag_id = t.id WHERE dt.download_id = ? ORDER BY lower(t.name) ASC`, downloadID); err != nil {
-		return nil, err
-	}
-	if err := tx.Commit(); err != nil {
-		return nil, err
-	}
-	s.markLibraryDownloadsCacheStale()
-	return tags, nil
-}
-
-func (s *Store) ListTagsForTweets(ctx context.Context, tweetIDs []string) (map[string][]Tag, error) {
-	result := map[string][]Tag{}
-	if len(tweetIDs) == 0 {
-		return result, nil
-	}
-	args := make([]any, len(tweetIDs))
-	for i, id := range tweetIDs {
-		args[i] = id
-	}
-	type row struct {
-		TweetID string `db:"tweet_id"`
-		Tag
-	}
-	rows := []row{}
-	if err := s.reader().SelectContext(ctx, &rows, `
-SELECT tt.tweet_id, t.id, t.name, t.color, t.created_at
-FROM tweet_tags tt JOIN tags t ON t.id = tt.tag_id
-WHERE tt.tweet_id IN (`+sqlPlaceholders(len(tweetIDs))+`)
-ORDER BY lower(t.name) ASC`, args...); err != nil {
-		return nil, err
-	}
-	for _, r := range rows {
-		result[r.TweetID] = append(result[r.TweetID], r.Tag)
-	}
-	return result, nil
-}
-
-func (s *Store) ListTagsForDownloads(ctx context.Context, downloadIDs []int64) (map[int64][]Tag, error) {
-	result := map[int64][]Tag{}
-	if len(downloadIDs) == 0 {
-		return result, nil
-	}
-	args := make([]any, len(downloadIDs))
-	for i, id := range downloadIDs {
-		args[i] = id
-	}
-	type row struct {
-		DownloadID int64 `db:"download_id"`
-		Tag
-	}
-	rows := []row{}
-	if err := s.reader().SelectContext(ctx, &rows, `
-SELECT dt.download_id, t.id, t.name, t.color, t.created_at
-FROM download_tags dt JOIN tags t ON t.id = dt.tag_id
-WHERE dt.download_id IN (`+sqlPlaceholders(len(downloadIDs))+`)
-ORDER BY lower(t.name) ASC`, args...); err != nil {
-		return nil, err
-	}
-	for _, r := range rows {
-		result[r.DownloadID] = append(result[r.DownloadID], r.Tag)
-	}
-	return result, nil
-}
-
-func (s *Store) ListCollections(ctx context.Context) ([]Collection, error) {
-	items := []Collection{}
-	err := s.reader().SelectContext(ctx, &items, `
-SELECT c.id, c.name, c.description, c.created_at, c.updated_at,
-  COALESCE((SELECT COUNT(*) FROM collection_items ci WHERE ci.collection_id = c.id AND ci.item_type = 'tweet'), 0) AS tweet_count,
-  COALESCE((SELECT COUNT(*) FROM collection_items ci WHERE ci.collection_id = c.id AND ci.item_type = 'download'), 0) AS download_count
-FROM collections c
-ORDER BY lower(c.name) ASC, c.id ASC`)
-	return items, err
-}
-
-func (s *Store) CreateCollection(ctx context.Context, name, description string) (Collection, error) {
-	name = strings.TrimSpace(name)
-	if name == "" || len([]rune(name)) > 80 {
-		return Collection{}, ErrValidation("合集名称需为 1-80 个字符")
-	}
-	description = strings.TrimSpace(description)
-	now := formatSortableTime(time.Now().UTC())
-	var created Collection
-	err := s.db.GetContext(ctx, &created, `
-INSERT INTO collections(name, description, created_at, updated_at) VALUES(?, ?, ?, ?)
-RETURNING id, name, description, created_at, updated_at, 0 AS tweet_count, 0 AS download_count`,
-		name, description, now, now)
-	if err != nil {
-		if isSQLiteUniqueViolation(err) {
-			return Collection{}, ErrValidation("同名合集已存在")
-		}
-		return Collection{}, err
-	}
-	return created, nil
-}
-
-func (s *Store) UpdateCollection(ctx context.Context, id int64, name, description string) (Collection, error) {
-	name = strings.TrimSpace(name)
-	if name == "" || len([]rune(name)) > 80 {
-		return Collection{}, ErrValidation("合集名称需为 1-80 个字符")
-	}
-	description = strings.TrimSpace(description)
-	now := formatSortableTime(time.Now().UTC())
-	res, err := s.db.ExecContext(ctx, `UPDATE collections SET name = ?, description = ?, updated_at = ? WHERE id = ?`, name, description, now, id)
-	if err != nil {
-		if isSQLiteUniqueViolation(err) {
-			return Collection{}, ErrValidation("同名合集已存在")
-		}
-		return Collection{}, err
-	}
-	if n, err := res.RowsAffected(); err == nil && n == 0 {
-		return Collection{}, ErrNotFound("合集不存在", sql.ErrNoRows)
-	}
-	items, err := s.ListCollections(ctx)
-	if err != nil {
-		return Collection{}, err
-	}
-	for _, item := range items {
-		if item.ID == id {
-			return item, nil
-		}
-	}
-	return Collection{}, ErrNotFound("合集不存在", sql.ErrNoRows)
-}
-
-func (s *Store) DeleteCollection(ctx context.Context, id int64) error {
-	res, err := s.db.ExecContext(ctx, `DELETE FROM collections WHERE id = ?`, id)
-	if err != nil {
-		return err
-	}
-	if n, err := res.RowsAffected(); err == nil && n == 0 {
-		return ErrNotFound("合集不存在", sql.ErrNoRows)
-	}
-	return nil
-}
-
-func (s *Store) AddCollectionItems(ctx context.Context, collectionID int64, itemType string, itemIDs []string) error {
-	if itemType != "tweet" && itemType != "download" {
-		return ErrValidation("无效的合集条目类型")
-	}
-	var exists int
-	if err := s.reader().GetContext(ctx, &exists, `SELECT COUNT(*) FROM collections WHERE id = ?`, collectionID); err != nil {
-		return err
-	}
-	if exists == 0 {
-		return ErrNotFound("合集不存在", sql.ErrNoRows)
-	}
-	tx, err := s.db.BeginTxx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	now := formatSortableTime(time.Now().UTC())
-	for _, raw := range itemIDs {
-		id := strings.TrimSpace(raw)
-		if id == "" {
-			continue
-		}
-		if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO collection_items(collection_id, item_type, item_id, created_at) VALUES(?, ?, ?, ?)`,
-			collectionID, itemType, id, now); err != nil {
-			return err
-		}
-	}
-	_, _ = tx.ExecContext(ctx, `UPDATE collections SET updated_at = ? WHERE id = ?`, now, collectionID)
-	return tx.Commit()
-}
-
-func (s *Store) RemoveCollectionItems(ctx context.Context, collectionID int64, itemType string, itemIDs []string) error {
-	if itemType != "tweet" && itemType != "download" {
-		return ErrValidation("无效的合集条目类型")
-	}
-	if len(itemIDs) == 0 {
-		return nil
-	}
-	args := make([]any, 0, len(itemIDs)+2)
-	args = append(args, collectionID, itemType)
-	for _, id := range itemIDs {
-		args = append(args, strings.TrimSpace(id))
-	}
-	_, err := s.db.ExecContext(ctx, `DELETE FROM collection_items WHERE collection_id = ? AND item_type = ? AND item_id IN (`+sqlPlaceholders(len(itemIDs))+`)`, args...)
-	return err
 }
 
 const deleteChunkSize = 500
@@ -502,10 +174,8 @@ func deleteDownloadsTx(ctx context.Context, tx *sqlx.Tx, ids []int64, deleteFile
 	for start := 0; start < len(ids); start += deleteChunkSize {
 		chunk := ids[start:min(start+deleteChunkSize, len(ids))]
 		idArgs := make([]any, len(chunk))
-		strArgs := make([]any, len(chunk))
 		for i, id := range chunk {
 			idArgs[i] = id
-			strArgs[i] = formatInt64(id)
 		}
 		ph := sqlPlaceholders(len(chunk))
 
@@ -522,12 +192,6 @@ func deleteDownloadsTx(ctx context.Context, tx *sqlx.Tx, ids []int64, deleteFile
 			}
 		}
 		if _, err := tx.ExecContext(ctx, `DELETE FROM download_assets WHERE download_id IN (`+ph+`)`, idArgs...); err != nil {
-			return result, nil, err
-		}
-		if _, err := tx.ExecContext(ctx, `DELETE FROM download_tags WHERE download_id IN (`+ph+`)`, idArgs...); err != nil {
-			return result, nil, err
-		}
-		if _, err := tx.ExecContext(ctx, `DELETE FROM collection_items WHERE item_type = 'download' AND item_id IN (`+ph+`)`, strArgs...); err != nil {
 			return result, nil, err
 		}
 		res, err := tx.ExecContext(ctx, `DELETE FROM downloads WHERE id IN (`+ph+`)`, idArgs...)
@@ -682,8 +346,6 @@ func deleteTweetsTx(ctx context.Context, tx *sqlx.Tx, ids []string) (int, error)
 			`DELETE FROM tweet_relations WHERE tweet_id IN (` + ph + `)`,
 			`DELETE FROM tweet_jobs WHERE tweet_id IN (` + ph + `)`,
 			`DELETE FROM tweet_media WHERE tweet_id IN (` + ph + `)`,
-			`DELETE FROM tweet_tags WHERE tweet_id IN (` + ph + `)`,
-			`DELETE FROM collection_items WHERE item_type = 'tweet' AND item_id IN (` + ph + `)`,
 		} {
 			if _, err := tx.ExecContext(ctx, stmt, args...); err != nil {
 				return deleted, err
@@ -720,10 +382,6 @@ func (s *Store) DeleteTweetsByFilter(ctx context.Context, filter TweetFilter, de
 		return DeleteResult{}, nil
 	}
 	return s.DeleteTweets(ctx, ids, deleteFiles)
-}
-
-func formatInt64(v int64) string {
-	return strconv.FormatInt(v, 10)
 }
 
 // removeFileWithinRoots 仅在路径严格位于可信下载根内时删除文件，防止路径穿越删除系统文件。

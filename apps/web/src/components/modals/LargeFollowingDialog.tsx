@@ -1,5 +1,5 @@
 import Button from "@douyinfe/semi-ui/lib/es/button";
-import React, { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { t, useTranslation } from "../../lib/i18n";
 import { Checkbox, NumberInput, Select } from "../semi/controls";
 import { Alert } from "../semi/feedback";

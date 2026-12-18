@@ -1,7 +1,5 @@
 import { t, useTranslation } from "../../lib/i18n";
 import {
-  AlertCircle,
-  CheckCircle2,
   Gauge,
   LockKeyhole,
   Pencil,

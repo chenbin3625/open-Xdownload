@@ -76,9 +76,6 @@ type response struct {
 
 func (r *response) contentType() string { return r.header.Get("Content-Type") }
 
-// bodyTooLarge 报告 err 是否是响应体超限。
-func bodyTooLarge(err error) bool { return errors.Is(err, httpx.ErrBodyTooLarge) }
-
 // applyTransactionID 为请求附加 x-client-transaction-id。生成失败只记录限频日志并
 // 省略该头：不能让一次 xtid 抓取失败阻断所有请求。
 func (e *Engine) applyTransactionID(ctx context.Context, request *http.Request, generator TransactionIDGenerator, method, path string) {

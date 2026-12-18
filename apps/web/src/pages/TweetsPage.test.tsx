@@ -129,12 +129,9 @@ it("keeps the full body and available relations when media fails, with local pre
   expect(body.textContent).toBe(tweet.text);
 });
 
-it("does not render the removed media table, export/subscribe, tags/collections or their filters", async () => {
+it("does not render the removed media table, export/subscribe or tags/collections controls", async () => {
   vi.mocked(getTweets).mockResolvedValue({
-    items: [{
-      ...tweet,
-      tags: [{ id: 7, name: "精选", color: "#1d9bf0", createdAt: "2026-11-01T00:00:00Z" }],
-    }],
+    items: [tweet],
     pagination: { page: 1, pageSize: 20, total: 1, totalPages: 1 },
   });
   window.history.replaceState(null, "", "/tweets?tagId=7&collectionId=3&author=alice");
@@ -146,7 +143,6 @@ it("does not render the removed media table, export/subscribe, tags/collections 
   expect(screen.queryByRole("button", { name: "标签与合集" })).toBeNull();
   expect(screen.queryByRole("button", { name: "标签/合集" })).toBeNull();
   expect(screen.queryByRole("button", { name: "设置标签与合集" })).toBeNull();
-  expect(screen.queryByText("精选")).toBeNull();
 
   const initial = vi.mocked(getTweets).mock.calls[0][0];
   expect(initial.get("tagId")).toBeNull();

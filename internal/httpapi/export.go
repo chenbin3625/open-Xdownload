@@ -28,13 +28,11 @@ const (
 
 func (s *Server) exportMediaZIP(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		IDs          []int64 `json:"ids"`
-		User         string  `json:"user"`
-		Kind         string  `json:"kind"`
-		Search       string  `json:"search"`
-		Starred      *bool   `json:"starred"`
-		TagID        int64   `json:"tagId"`
-		CollectionID int64   `json:"collectionId"`
+		IDs     []int64 `json:"ids"`
+		User    string  `json:"user"`
+		Kind    string  `json:"kind"`
+		Search  string  `json:"search"`
+		Starred *bool   `json:"starred"`
 	}
 	if err := decodeJSON(w, r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, err)
@@ -54,12 +52,10 @@ func (s *Server) exportMediaZIP(w http.ResponseWriter, r *http.Request) {
 			Page:     1,
 			PageSize: min(storage.MaxLibraryPageSize, maxExportZIPFiles),
 			Filter: storage.LibraryFilter{
-				Kind:         req.Kind,
-				User:         req.User,
-				Search:       req.Search,
-				Starred:      req.Starred,
-				TagID:        req.TagID,
-				CollectionID: req.CollectionID,
+				Kind:    req.Kind,
+				User:    req.User,
+				Search:  req.Search,
+				Starred: req.Starred,
 			},
 			Sort: "date_desc",
 		})
@@ -348,13 +344,6 @@ func writeTweetMarkdownItem(w io.StringWriter, tw storage.ArchivedTweet) {
 	if tw.Metrics != nil {
 		_, _ = w.WriteString(fmt.Sprintf("- **互动**: 赞 %d · 转发 %d · 回复 %d · 浏览 %d\n", tw.Metrics.Likes, tw.Metrics.Retweets, tw.Metrics.Replies, tw.Metrics.Views))
 	}
-	if len(tw.Tags) > 0 {
-		names := make([]string, len(tw.Tags))
-		for i, tg := range tw.Tags {
-			names[i] = "#" + tg.Name
-		}
-		_, _ = w.WriteString("- **标签**: " + strings.Join(names, " ") + "\n")
-	}
 	_, _ = w.WriteString("\n")
 	if tw.Text != "" {
 		_, _ = w.WriteString(tw.Text + "\n\n")
@@ -376,15 +365,6 @@ func writeTweetMarkdownItem(w io.StringWriter, tw storage.ArchivedTweet) {
 		_, _ = w.WriteString(fmt.Sprintf("- 媒体文件: `%s`\n", dl.FilePath))
 	}
 	_, _ = w.WriteString("\n---\n\n")
-}
-
-func renderTweetsMarkdown(tweets []storage.ArchivedTweet) string {
-	var b strings.Builder
-	writeTweetsMarkdownHeader(&b, len(tweets))
-	for _, tw := range tweets {
-		writeTweetMarkdownItem(&b, tw)
-	}
-	return b.String()
 }
 
 func writeTweetsHTMLHeader(w io.StringWriter) {
@@ -424,14 +404,4 @@ func writeTweetHTMLItem(w io.StringWriter, tw storage.ArchivedTweet) {
 		_, _ = w.WriteString(fmt.Sprintf(`<a href="%s" target="_blank" rel="noreferrer">原推文</a>`, html.EscapeString(tw.URL)))
 	}
 	_, _ = w.WriteString("</div></article>")
-}
-
-func renderTweetsHTML(tweets []storage.ArchivedTweet) string {
-	var b strings.Builder
-	writeTweetsHTMLHeader(&b)
-	for _, tw := range tweets {
-		writeTweetHTMLItem(&b, tw)
-	}
-	b.WriteString("</body></html>")
-	return b.String()
 }

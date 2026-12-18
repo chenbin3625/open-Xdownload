@@ -13,6 +13,12 @@ vi.mock("../lib/api", async (importOriginal) => ({
   ...await importOriginal<typeof import("../lib/api")>(),
   getXAccounts: vi.fn().mockResolvedValue({ scraper: "legacy", accounts: [] }),
   getProxies: vi.fn().mockResolvedValue({ proxies: [], envOverridden: false }),
+  getCleanupOptions: vi.fn().mockResolvedValue({
+    targets: [],
+    users: [],
+    cache: { thumbnailsCount: 0, thumbnailsBytes: 0, avatarsCount: 0, avatarsBytes: 0, databaseBytes: 0, reclaimableDatabaseBytes: 0 },
+    duplicateGroups: 0, duplicateBytes: 0,
+  }),
   getMaintenanceStats: vi.fn().mockResolvedValue({
     downloadDir: "/downloads", diskTotalBytes: 0, diskFreeBytes: 0, diskAvailable: false,
     totalTweets: 10, totalDownloads: 2, totalBytes: 200, byKind: {},

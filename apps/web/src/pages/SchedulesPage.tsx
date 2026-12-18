@@ -14,7 +14,7 @@ import {
 } from "lucide-react";
 import "../styles/schedules.css";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import React, { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import Button from "@douyinfe/semi-ui/lib/es/button";
 import Input from "@douyinfe/semi-ui/lib/es/input";
 import InputNumber from "@douyinfe/semi-ui/lib/es/inputNumber";
@@ -224,7 +224,6 @@ export function SchedulesPage({
   const timeZone = useMemo(() => localTimeZone(), []);
   const detail = schedules.find((schedule) => schedule.id === detailId);
   const detailRunStatus = runStatusLabel(detail?.lastRunStatus);
-  const detailStats = detail?.stats;
 
   useEffect(() => {
     setRunPage(1);

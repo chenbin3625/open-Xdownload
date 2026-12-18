@@ -28,8 +28,6 @@ export interface GalleryRouteState {
   minBytes: string;
   maxBytes: string;
   starred?: string;
-  tagId?: string;
-  collectionId?: string;
 }
 
 export const gallerySortValues = ["published_desc", "published_asc", "date_desc", "date_asc", "size_desc", "size_asc"] as const;
@@ -171,7 +169,7 @@ export function buildRoutePath(state: RouteQueryState) {
     if (gallery.user && gallery.user !== "all") params.set("user", gallery.user);
     if (gallery.search) params.set("q", gallery.search);
     if (gallery.sort !== defaultGalleryFilter.sort) params.set("sort", gallery.sort);
-    for (const key of ["from", "to", "minBytes", "maxBytes", "starred", "tagId", "collectionId"] as const) {
+    for (const key of ["from", "to", "minBytes", "maxBytes", "starred"] as const) {
       if (gallery[key]) params.set(key, gallery[key]!);
     }
   } else if (section === "tweets" && typeof window !== "undefined" && normalizePathname(window.location.pathname) === "/tweets") {
@@ -223,8 +221,6 @@ export function readRouteState(): RouteState {
           minBytes: parseGalleryBytes(params.get("minBytes")),
           maxBytes: parseGalleryBytes(params.get("maxBytes")),
           ...(params.get("starred") === "1" ? { starred: "1" } : {}),
-          ...(parseGalleryBytes(params.get("tagId")) ? { tagId: parseGalleryBytes(params.get("tagId")) } : {}),
-          ...(parseGalleryBytes(params.get("collectionId")) ? { collectionId: parseGalleryBytes(params.get("collectionId")) } : {}),
         }
       : { ...defaultGalleryFilter };
 

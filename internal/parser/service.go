@@ -307,10 +307,6 @@ func parseMedia(media gjson.Result) []Media {
 	return items
 }
 
-func parseTweetResultMedia(result gjson.Result, options ParseOptions) []Media {
-	return parseTweetResultMediaWithArticle(result, nil, false, options)
-}
-
 func parseTweetResultMediaWithArticle(result gjson.Result, article *TweetArticle, hasArticle bool, options ParseOptions) []Media {
 	items := []Media{}
 	seen := map[string]struct{}{}

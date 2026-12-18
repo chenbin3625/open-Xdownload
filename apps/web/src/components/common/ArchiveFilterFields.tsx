@@ -1,4 +1,4 @@
-import React, { useId } from "react";
+import { useId } from "react";
 import { t, useTranslation } from "../../lib/i18n";
 import type { ArchiveFilter } from "../../lib/api";
 import { Checkbox, Field, Input, NumberInput } from "../semi/controls";

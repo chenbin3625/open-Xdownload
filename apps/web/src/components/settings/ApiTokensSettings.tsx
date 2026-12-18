@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Check, Copy, Download, KeyRound, Plus, Puzzle, Trash2 } from "lucide-react";
 import Button from "@douyinfe/semi-ui/lib/es/button";

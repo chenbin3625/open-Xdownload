@@ -69,22 +69,30 @@ export function SettingsStat({
   value,
   sub,
   inline = false,
+  action,
 }: {
   label: React.ReactNode;
   value: React.ReactNode;
   sub?: React.ReactNode;
   inline?: boolean;
+  action?: React.ReactNode;
 }) {
   return (
     <Card bodyStyle={{ padding: 16 }} className="min-w-0">
       {inline ? (
         <div className="flex flex-wrap items-center justify-between gap-2 text-sm">
           <span className="text-fg-muted">{label}</span>
-          <span className="font-mono tabular-nums text-fg">{value}</span>
+          <span className="flex items-center gap-2">
+            <span className="font-mono tabular-nums text-fg">{value}</span>
+            {action}
+          </span>
         </div>
       ) : (
         <>
-          <div className="text-xs leading-4 text-fg-muted">{label}</div>
+          <div className="flex items-start justify-between gap-2">
+            <div className="text-xs leading-4 text-fg-muted">{label}</div>
+            {action}
+          </div>
           <div className="mt-1 text-xl font-semibold leading-7 tabular-nums text-fg">{value}</div>
           {sub && <div className="text-xs leading-4 tabular-nums text-fg-subtle">{sub}</div>}
         </>

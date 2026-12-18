@@ -221,12 +221,6 @@ func maxTime(a, b time.Time) time.Time {
 	return b
 }
 
-func (rl *rateLimiter) markAccountCooldown(block time.Duration) {
-	rl.mu.Lock()
-	defer rl.mu.Unlock()
-	rl.accountUntil = maxTime(rl.accountUntil, time.Now().Add(block))
-}
-
 func (rl *rateLimiter) markWAFCooldown(path string, block time.Duration) {
 	if block <= 0 {
 		block = time.Minute

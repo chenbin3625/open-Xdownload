@@ -90,6 +90,8 @@ type Server struct {
 
 	// backupRunning 限制同一时刻仅执行一个在线 SQLite 备份。
 	backupRunning atomic.Bool
+	// cleanupRunning 限制同一时刻仅执行一个存储清理任务。
+	cleanupRunning atomic.Bool
 }
 
 const maxLoginAttempts = 10             // 窗口内最大尝试次数
@@ -239,30 +241,16 @@ func (s *Server) Routes() http.Handler {
 	r.Delete("/api/webhooks/{id}", s.deleteWebhook)
 	r.Post("/api/webhooks/{id}/test", s.testWebhook)
 
-	// Archive Organization: Thread, Star, Delete, Tags, Collections
+	// Archive Tweets: Thread, Star, Delete
 	read("/api/archive/tweets/{tweetID}/thread", s.getTweetThread)
 	r.Delete("/api/archive/tweets/{tweetID}", s.deleteTweet)
 	r.Post("/api/archive/tweets/batch-delete", s.batchDeleteTweets)
 	r.Post("/api/archive/tweets/{tweetID}/star", s.setTweetStar)
-	r.Put("/api/archive/tweets/{tweetID}/tags", s.setTweetTags)
 
 	r.Delete("/api/library/downloads/{id}", s.deleteDownload)
 	r.Post("/api/library/downloads/batch-delete", s.batchDeleteDownloads)
 	r.Post("/api/library/downloads/{id}/star", s.setDownloadStar)
-	r.Put("/api/library/downloads/{id}/tags", s.setDownloadTags)
 	read("/api/library/downloads/{id}/thumbnail", s.serveDownloadThumbnail)
-
-	read("/api/tags", s.listTags)
-	r.Post("/api/tags", s.createTag)
-	r.Put("/api/tags/{id}", s.updateTag)
-	r.Delete("/api/tags/{id}", s.deleteTag)
-
-	read("/api/collections", s.listCollections)
-	r.Post("/api/collections", s.createCollection)
-	r.Put("/api/collections/{id}", s.updateCollection)
-	r.Delete("/api/collections/{id}", s.deleteCollection)
-	r.Post("/api/collections/{id}/items", s.addCollectionItems)
-	r.Delete("/api/collections/{id}/items", s.removeCollectionItems)
 
 	// Export, RSS, Avatars & Maintenance
 	r.Post("/api/export/media-zip", s.exportMediaZIP)
@@ -274,6 +262,9 @@ func (s *Server) Routes() http.Handler {
 	read("/api/maintenance/backup", s.downloadBackup)
 	read("/api/maintenance/export-config", s.exportConfigBundle)
 	r.Post("/api/maintenance/import-config", s.importConfigBundle)
+	read("/api/maintenance/cleanup/options", s.getCleanupOptions)
+	r.Post("/api/maintenance/cleanup/preview", s.previewStorageCleanup)
+	r.Post("/api/maintenance/cleanup/execute", s.executeStorageCleanup)
 
 	// JSON 按 Accept-Encoding 协商 br/gzip；SSE 与过小 payload 保持 identity。
 	return compressJSON(r)
@@ -1451,16 +1442,6 @@ func (s *Server) listDownloads(w http.ResponseWriter, r *http.Request) {
 	if rawStarred := q.Get("starred"); rawStarred != "" {
 		v := rawStarred == "1" || rawStarred == "true"
 		filter.Starred = &v
-	}
-	if rawTag := q.Get("tagId"); rawTag != "" {
-		if tagID, err := strconv.ParseInt(rawTag, 10, 64); err == nil && tagID > 0 {
-			filter.TagID = tagID
-		}
-	}
-	if rawCol := q.Get("collectionId"); rawCol != "" {
-		if colID, err := strconv.ParseInt(rawCol, 10, 64); err == nil && colID > 0 {
-			filter.CollectionID = colID
-		}
 	}
 	for key, target := range map[string]*time.Time{"from": &filter.From, "to": &filter.To} {
 		if value := q.Get(key); value != "" {

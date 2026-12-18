@@ -11,7 +11,6 @@ import {
   Download,
   ExternalLink,
   Film,
-  FolderPlus,
   HardDrive,
   LayoutGrid,
   Link,
@@ -21,7 +20,6 @@ import {
   Search,
   Star,
   Rows3,
-  Tag as TagIcon,
   Trash2,
   Users,
   Video,
@@ -36,24 +34,19 @@ import Input from "@douyinfe/semi-ui/lib/es/input";
 import InputNumber from "@douyinfe/semi-ui/lib/es/inputNumber";
 import RadioGroup from "@douyinfe/semi-ui/lib/es/radio/radioGroup";
 import Select from "@douyinfe/semi-ui/lib/es/select";
+import Slider from "@douyinfe/semi-ui/lib/es/slider";
 import {
-  addCollectionItems,
   batchDeleteDownloads,
-  collectionsQueryRoot,
   configQueryRoot,
   deleteDownload,
   exportMediaZip,
   formatBytes,
-  getCollections,
   getConfig,
   getLibraryDownloadsPage,
   getLibraryUsers,
-  getTags,
   libraryDownloadsQueryRoot,
   libraryUsersQueryRoot,
   setDownloadStar,
-  setDownloadTags,
-  tagsQueryRoot,
   type AppConfig,
   type DownloadRecord,
   type LibraryUserSummary,
@@ -71,15 +64,10 @@ import {
 import { Alert, Empty, Skeleton } from "../components/semi/feedback";
 import { IconButton } from "../components/semi/button";
 import { MediaModal, Modal, SimplePopover, Tooltip } from "../components/semi/overlays";
-import { Pagination, Tag } from "../components/semi/data";
-import { Checkbox as ControlCheckbox, Field, Select as ControlSelect } from "../components/semi/controls";
+import { Pagination } from "../components/semi/data";
+import { Checkbox as ControlCheckbox } from "../components/semi/controls";
 import { toast } from "../components/semi/toast";
-import { safeCollectionList, safeTagList } from "../components/organize/organizeUtils";
 import { ArchivedMediaTable } from "../components/archive/ArchivedMediaTable";
-
-const OrganizeManagerModal = React.lazy(() =>
-  import("../components/organize/OrganizeManagerModal").then((module) => ({ default: module.OrganizeManagerModal })),
-);
 
 const VIDEO_EXTENSIONS = [".mp4", ".mov", ".m4v", ".webm", ".ogv"];
 const IMAGE_EXTENSIONS = [".jpg", ".jpeg", ".png", ".webp", ".avif"];
@@ -112,6 +100,7 @@ function isKeyboardOwnedTarget(target: EventTarget | null) {
   if (target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement || target instanceof HTMLSelectElement) {
     return true;
   }
+  if (target.getAttribute("role") === "slider") return true;
   const editable = target.closest("[contenteditable]");
   return editable !== null && editable.getAttribute("contenteditable") !== "false";
 }
@@ -133,6 +122,33 @@ const LIBRARY_USERS_PAGE_SIZE = 48;
 const OBJECT_URL_REVOKE_DELAY_MS = 60_000;
 /** 批量下载逐个错峰触发，避免同一 tick 内连续触发数十次 <a>.click() 被浏览器限流丢弃。 */
 const BATCH_DOWNLOAD_STAGGER_MS = 150;
+/** 媒体卡片封面自定义宽度范围与默认值（像素），步进 8px 保证标准/紧凑档位精确命中。 */
+const GALLERY_COVER_SIZE_STORAGE_KEY = "gallery-cover-size";
+const GALLERY_COVER_SIZE_MIN = 120;
+const GALLERY_COVER_SIZE_MAX = 480;
+const GALLERY_COVER_SIZE_STEP = 8;
+const GALLERY_COVER_SIZE_DEFAULT = 224;
+const GALLERY_COVER_SIZE_COMPACT = 176;
+
+function clampCoverSize(value: number) {
+  if (!Number.isFinite(value)) return GALLERY_COVER_SIZE_DEFAULT;
+  return Math.min(GALLERY_COVER_SIZE_MAX, Math.max(GALLERY_COVER_SIZE_MIN, Math.round(value)));
+}
+
+function readInitialCoverSize() {
+  try {
+    const stored = localStorage.getItem(GALLERY_COVER_SIZE_STORAGE_KEY);
+    if (stored !== null && stored.trim() !== "") {
+      const parsed = Number(stored);
+      if (Number.isFinite(parsed)) return clampCoverSize(parsed);
+    }
+    return localStorage.getItem("gallery-density") === "compact"
+      ? GALLERY_COVER_SIZE_COMPACT
+      : GALLERY_COVER_SIZE_DEFAULT;
+  } catch {
+    return GALLERY_COVER_SIZE_DEFAULT;
+  }
+}
 
 function VideoPoster({
   item,
@@ -331,14 +347,6 @@ const GalleryCard = React.memo(function GalleryCard({
           )}
         </div>
 
-        {item.tags && item.tags.length > 0 && (
-          <div className="gallery-card-tags mt-1 flex flex-wrap gap-1">
-            {item.tags.map((tg) => (
-              <Tag key={tg.id} size="sm">{tg.name}</Tag>
-            ))}
-          </div>
-        )}
-
         <div className="gallery-card-meta">
           {item.tweetId && <a className="text-brand-600" href={`/tweets?id=${encodeURIComponent(item.tweetId)}`}>{t("archive.title")}</a>}
           <time dateTime={item.createdAt} title={formatDateTime(item.createdAt)}>{formatDateTime(item.createdAt)}</time>
@@ -477,17 +485,11 @@ export function GalleryPage({ filter: controlledFilter, onFilterChange }: Galler
     select: (cfg) => Boolean(cfg?.offlineThumbnails),
   });
   const offlineThumbnails = configQuery.data ?? (configQuery.isLoading || configQuery.isError);
-  const [organizeOpen, setOrganizeOpen] = useState(false);
-  const [organizeLoaded, setOrganizeLoaded] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<{ item: DownloadRecord } | { items: DownloadRecord[] } | null>(null);
   const [deleteLocalFiles, setDeleteLocalFiles] = useState(false);
   const [deleteTweetChoice, setDeleteTweetChoice] = useState("");
   const singleDeleteItem = deleteTarget && "item" in deleteTarget ? deleteTarget.item : null;
   const canDeleteSourceTweet = Boolean(singleDeleteItem && singleDeleteItem.id > 0 && singleDeleteItem.tweetId);
-  const [organizingDownload, setOrganizingDownload] = useState<DownloadRecord | null>(null);
-  const [batchCollectionOpen, setBatchCollectionOpen] = useState(false);
-  const [selectedTagIds, setSelectedTagIds] = useState<number[]>([]);
-  const [selectedCollectionId, setSelectedCollectionId] = useState("");
   const updateFilter = useCallback(
     (patch: Partial<GalleryRouteState>, options?: { replace?: boolean }) => {
       if (controlledFilter !== undefined) {
@@ -507,14 +509,24 @@ export function GalleryPage({ filter: controlledFilter, onFilterChange }: Galler
       return stored === "list" || stored === "masonry" || stored === "timeline" ? stored : "grid";
     } catch { return "grid"; }
   });
-  const [density, setDensity] = useState(() => { try { return localStorage.getItem("gallery-density") === "compact" ? "compact" : "standard"; } catch { return "standard"; } });
+  const [coverSize, setCoverSize] = useState<number>(readInitialCoverSize);
   const [thumbnailFit, setThumbnailFit] = useState<"contain" | "cover">(() => { try { return localStorage.getItem("gallery-thumbnail-fit") === "cover" ? "cover" : "contain"; } catch { return "contain"; } });
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const lastSelectedKeyRef = useRef<string | null>(null);
   const shiftSelectRef = useRef(false);
   useEffect(() => { setPreviewZoomed(false); }, [previewId]);
-  useEffect(() => { try { localStorage.setItem("gallery-view", view); localStorage.setItem("gallery-density", density); localStorage.setItem("gallery-thumbnail-fit", thumbnailFit); } catch { /* Storage may be unavailable in private browsing. */ } }, [view, density, thumbnailFit]);
-  useEffect(() => { setSelected(new Set()); lastSelectedKeyRef.current = null; }, [filter.page, filter.kind, filter.user, filter.search, filter.sort, filter.from, filter.to, filter.minBytes, filter.maxBytes, filter.starred, filter.tagId, filter.collectionId]);
+  useEffect(() => {
+    try {
+      localStorage.setItem("gallery-view", view);
+      localStorage.setItem(GALLERY_COVER_SIZE_STORAGE_KEY, String(coverSize));
+      localStorage.setItem("gallery-thumbnail-fit", thumbnailFit);
+    } catch { /* Storage may be unavailable in private browsing. */ }
+  }, [view, coverSize, thumbnailFit]);
+  const mediaStreamStyle = useMemo(
+    () => ({ "--gallery-cover-size": `${coverSize}px` }) as React.CSSProperties,
+    [coverSize],
+  );
+  useEffect(() => { setSelected(new Set()); lastSelectedKeyRef.current = null; }, [filter.page, filter.kind, filter.user, filter.search, filter.sort, filter.from, filter.to, filter.minBytes, filter.maxBytes, filter.starred]);
   const pageSize = galleryPageSize;
   // 输入框本地缓冲：即时回显且避免每次按键都触发 history.replaceState 和父组件重渲染；
   // 300ms 防抖收敛后统一写回路由筛选与服务端查询。
@@ -596,15 +608,6 @@ export function GalleryPage({ filter: controlledFilter, onFilterChange }: Galler
     : minBytesInput !== "" && maxBytesInput !== "" && Number(minBytesInput) > Number(maxBytesInput)
       ? t("最小体积不能大于最大体积") : "";
 
-  const shouldLoadOrganize = organizeLoaded || organizeOpen || Boolean(organizingDownload) || batchCollectionOpen || Boolean(filter.tagId) || Boolean(filter.collectionId);
-  const collectionsQuery = useQuery({
-    queryKey: collectionsQueryRoot,
-    queryFn: ({ signal }) => getCollections(signal),
-    enabled: shouldLoadOrganize,
-    staleTime: 60_000,
-  });
-  const collectionsList = safeCollectionList(collectionsQuery.data);
-
   // 只有切到「按账号」时才拉分页聚合数据，避免每次进归档库或展开数千张卡片卡顿。
   const trimmedUsersSearch = debouncedUsersSearch.trim();
   const usersQuery = useQuery({
@@ -645,9 +648,7 @@ export function GalleryPage({ filter: controlledFilter, onFilterChange }: Galler
     filter.to === "" &&
     debouncedMinBytes === "" &&
     debouncedMaxBytes === "" &&
-    !filter.starred &&
-    !filter.tagId &&
-    !filter.collectionId;
+    !filter.starred;
   const shouldOmitUsers = cachedUserOptions.length > 0 && !isDefaultUnfilteredFirstPage;
   const [initialLibraryItems, setInitialLibraryItems] = useState<DownloadRecord[]>();
 
@@ -665,8 +666,6 @@ export function GalleryPage({ filter: controlledFilter, onFilterChange }: Galler
         minBytes: debouncedMinBytes,
         maxBytes: debouncedMaxBytes,
         starred: filter.starred ?? "",
-        tagId: filter.tagId ?? "",
-        collectionId: filter.collectionId ?? "",
       },
     ],
     queryFn: async ({ signal, queryKey }) => {
@@ -682,8 +681,6 @@ export function GalleryPage({ filter: controlledFilter, onFilterChange }: Galler
         minBytes: debouncedMinBytes,
         maxBytes: debouncedMaxBytes,
         starred: filter.starred || undefined,
-        tagId: filter.tagId || undefined,
-        collectionId: filter.collectionId || undefined,
         omitUsers: shouldOmitUsers,
       };
       if (viewMode === "media" && isDefaultUnfilteredFirstPage && !queryClient.getQueryData(queryKey)) {
@@ -715,13 +712,6 @@ export function GalleryPage({ filter: controlledFilter, onFilterChange }: Galler
   }, [libraryQuery.data?.users]);
 
   const allDownloads = libraryQuery.data?.items ?? (showingInitialPage ? initialLibraryItems : undefined) ?? [];
-  const tagsQuery = useQuery({
-    queryKey: tagsQueryRoot,
-    queryFn: ({ signal }) => getTags(signal),
-    enabled: shouldLoadOrganize || (viewMode === "media" && libraryQuery.isSuccess),
-    staleTime: 60_000,
-  });
-  const tagsList = safeTagList(tagsQuery.data);
 
   const indexedDownloads = useMemo(() => {
     const groups = new Map<string, DownloadRecord[]>();
@@ -815,7 +805,7 @@ export function GalleryPage({ filter: controlledFilter, onFilterChange }: Galler
   const hasActiveFilter =
     filter.kind !== "all" || filter.user !== "all" || searchInput.trim() !== "" ||
     filter.from !== "" || filter.to !== "" || minBytesInput !== "" || maxBytesInput !== "" ||
-    Boolean(filter.starred) || Boolean(filter.tagId) || Boolean(filter.collectionId);
+    Boolean(filter.starred);
 
   const starMutation = useMutation({
     mutationFn: ({ id, starred }: { id: number; starred: boolean }) => setDownloadStar(id, starred),
@@ -846,7 +836,6 @@ export function GalleryPage({ filter: controlledFilter, onFilterChange }: Galler
       void queryClient.invalidateQueries({ queryKey: libraryDownloadsQueryRoot });
       void queryClient.invalidateQueries({ queryKey: libraryUsersQueryRoot });
       if (res.deletedRecords > 0) {
-        void queryClient.invalidateQueries({ queryKey: collectionsQueryRoot });
         void queryClient.invalidateQueries({ queryKey: tweetsQueryKey });
         void queryClient.invalidateQueries({ queryKey: ["tweet-thread"] });
         if (res.deletedTweetId) {
@@ -867,39 +856,6 @@ export function GalleryPage({ filter: controlledFilter, onFilterChange }: Galler
       }
     },
     onError: notifyError(t("删除失败")),
-  });
-
-  const saveOrganizeDownload = useMutation({
-    mutationFn: async () => {
-      if (!organizingDownload) return;
-      await setDownloadTags(organizingDownload.id, selectedTagIds);
-      if (selectedCollectionId) {
-        await addCollectionItems(Number(selectedCollectionId), "download", [String(organizingDownload.id)]);
-      }
-    },
-    onSuccess: () => {
-      setOrganizingDownload(null);
-      setSelectedCollectionId("");
-      void queryClient.invalidateQueries({ queryKey: libraryDownloadsQueryRoot });
-      void queryClient.invalidateQueries({ queryKey: collectionsQueryRoot });
-      toast.success({ message: t("已更新标签与合集") });
-    },
-    onError: notifyError(t("保存失败")),
-  });
-
-  const batchAddCollection = useMutation({
-    mutationFn: async () => {
-      const ids = selectedEntries.map(({ item }) => item.id).filter((id) => id > 0).map(String);
-      if (!selectedCollectionId || ids.length === 0) return;
-      await addCollectionItems(Number(selectedCollectionId), "download", ids);
-    },
-    onSuccess: () => {
-      setBatchCollectionOpen(false);
-      setSelectedCollectionId("");
-      void queryClient.invalidateQueries({ queryKey: collectionsQueryRoot });
-      toast.success({ message: t("已加入合集") });
-    },
-    onError: notifyError(t("操作失败")),
   });
 
   const zipExportMutation = useMutation({
@@ -1106,9 +1062,40 @@ export function GalleryPage({ filter: controlledFilter, onFilterChange }: Galler
             ]}
           />
           {viewMode === "media" && <>
-            <Button type="tertiary" icon={<FolderPlus size={16} />} onClick={() => { setOrganizeLoaded(true); setOrganizeOpen(true); }}>{t("标签与合集")}</Button>
             <RadioGroup type="button" buttonSize="middle" className="gallery-view-switch" aria-label={t("媒体视图")} value={view} onChange={event => setView(event.target.value as typeof view)} options={[{ value: "grid", label: <span title={t("网格视图")} aria-label={t("网格视图")}><LayoutGrid size={16} /></span> }, { value: "masonry", label: <span title={t("瀑布流视图")} aria-label={t("瀑布流视图")}><Columns3 size={16} /></span> }, { value: "timeline", label: <span title={t("时间线视图")} aria-label={t("时间线视图")}><Rows3 size={16} /></span> }, { value: "list", label: <span title={t("列表视图")} aria-label={t("列表视图")}><List size={16} /></span> }]} />
-            {(view === "grid" || view === "masonry") && <><label id="gallery-density-label" className="sr-only">{t("缩略图大小")}</label><Select className="gallery-density-select" value={density} aria-labelledby="gallery-density-label" onChange={value => setDensity(String(value))} optionList={[{ value: "standard", label: t("标准缩略图") }, { value: "compact", label: t("紧凑缩略图") }]} /><label id="gallery-fit-label" className="sr-only">{t("缩略图显示方式")}</label><Select className="gallery-fit-select" value={thumbnailFit} aria-labelledby="gallery-fit-label" onChange={value => setThumbnailFit(value as "contain" | "cover")} optionList={[{ value: "contain", label: t("完整显示") }, { value: "cover", label: t("填充裁剪") }]} /></>}
+            <div className="gallery-cover-size-control" title={t("封面大小")}>
+              <ImageIcon size={14} className="gallery-cover-size-icon shrink-0 text-fg-muted" aria-hidden="true" />
+              <Slider
+                className="gallery-cover-size-slider"
+                min={GALLERY_COVER_SIZE_MIN}
+                max={GALLERY_COVER_SIZE_MAX}
+                step={GALLERY_COVER_SIZE_STEP}
+                value={coverSize}
+                tipFormatter={(value) => `${value}px`}
+                getAriaValueText={(value) => `${value}px`}
+                aria-label={t("封面大小")}
+                onChange={(value) => {
+                  if (typeof value === "number" && Number.isFinite(value)) {
+                    setCoverSize(clampCoverSize(value));
+                  }
+                }}
+              />
+              {coverSize !== GALLERY_COVER_SIZE_DEFAULT ? (
+                <Tooltip title={t("恢复默认封面大小")}>
+                  <button
+                    type="button"
+                    className="gallery-cover-size-value gallery-cover-size-reset tabular-nums"
+                    onClick={() => setCoverSize(GALLERY_COVER_SIZE_DEFAULT)}
+                    aria-label={t("恢复默认封面大小")}
+                  >
+                    {coverSize}px
+                  </button>
+                </Tooltip>
+              ) : (
+                <span className="gallery-cover-size-value tabular-nums">{coverSize}px</span>
+              )}
+            </div>
+            {(view === "grid" || view === "masonry") && <><label id="gallery-fit-label" className="sr-only">{t("缩略图显示方式")}</label><Select className="gallery-fit-select" value={thumbnailFit} aria-labelledby="gallery-fit-label" onChange={value => setThumbnailFit(value as "contain" | "cover")} optionList={[{ value: "contain", label: t("完整显示") }, { value: "cover", label: t("填充裁剪") }]} /></>}
           </>}
         </div>
       </div>
@@ -1236,25 +1223,6 @@ export function GalleryPage({ filter: controlledFilter, onFilterChange }: Galler
             onClick={() => updateFilter({ starred: filter.starred === "1" ? "" : "1", page: 1 })}
           />
         </Tooltip>
-        <SimplePopover trigger={<IconButton
-          icon={<TagIcon size={16} />}
-          theme="light"
-          type={filter.tagId || filter.collectionId ? "primary" : "tertiary"}
-          aria-label={t("标签与合集筛选")}
-          aria-pressed={Boolean(filter.tagId || filter.collectionId)}
-          onClick={() => setOrganizeLoaded(true)}
-        />}>
-          <div className="space-y-3 min-w-56">
-            <Field label={t("按合集筛选")}>
-              <ControlSelect
-                ariaLabel={t("按合集筛选")}
-                value={filter.collectionId ?? ""}
-                onChange={(val) => updateFilter({ collectionId: val, page: 1 })}
-                options={[{ value: "", label: t("全部合集") }, ...collectionsList.map((col) => ({ value: String(col.id), label: col.name }))]}
-              />
-            </Field>
-          </div>
-        </SimplePopover>
         <SimplePopover trigger={<Button
           icon={<CalendarDays size={16} />}
           theme="light"
@@ -1308,7 +1276,7 @@ export function GalleryPage({ filter: controlledFilter, onFilterChange }: Galler
           setSearchInput("");
           setMinBytesInput("");
           setMaxBytesInput("");
-          updateFilter({ kind: "all", user: "all", search: "", from: "", to: "", minBytes: "", maxBytes: "", ...(filter.starred ? { starred: "" } : {}), ...(filter.tagId ? { tagId: "" } : {}), ...(filter.collectionId ? { collectionId: "" } : {}), page: 1 });
+          updateFilter({ kind: "all", user: "all", search: "", from: "", to: "", minBytes: "", maxBytes: "", ...(filter.starred ? { starred: "" } : {}), page: 1 });
         }} /></Tooltip>}
         </div>
         </div>
@@ -1321,25 +1289,16 @@ export function GalleryPage({ filter: controlledFilter, onFilterChange }: Galler
           { key: "dates", label: filter.from || filter.to ? `${filter.from || t("不限")} ~ ${filter.to || t("不限")}` : "", patch: { from: "", to: "" } },
           { key: "bytes", label: minBytesInput || maxBytesInput ? `${minBytesInput ? formatBytes(Number(minBytesInput)) : t("不限")} ~ ${maxBytesInput ? formatBytes(Number(maxBytesInput)) : t("不限")}` : "", patch: { minBytes: "", maxBytes: "" } },
           { key: "starred", label: filter.starred === "1" ? t("已收藏") : "", patch: { starred: "" } },
-          { key: "tagId", label: filter.tagId ? `${t("标签")}: ${tagsList.find((tg) => String(tg.id) === filter.tagId)?.name ?? filter.tagId}` : "", patch: { tagId: "" } },
-          { key: "collectionId", label: filter.collectionId ? `${t("合集")}: ${collectionsList.find((col) => String(col.id) === filter.collectionId)?.name ?? filter.collectionId}` : "", patch: { collectionId: "" } },
         ].filter(item => item.label).map(item => <Button className="filter-chip" size="small" type="tertiary" icon={<X size={12} />} iconPosition="right" key={item.key} onClick={() => {
           if (item.key === "search") { lastSyncedInputsRef.current.search = ""; setSearchInput(""); }
           if (item.key === "bytes") { lastSyncedInputsRef.current.minBytes = ""; lastSyncedInputsRef.current.maxBytes = ""; setMinBytesInput(""); setMaxBytesInput(""); }
           updateFilter({ ...item.patch, page: 1 });
         }} aria-label={`${t("移除筛选")} ${item.label}`}>{item.label}</Button>)}
       </div>}
-      {tagsList.length > 0 && <div className="gallery-tag-nav" role="group" aria-label={t("按标签浏览")}>
-        <span className="gallery-tag-nav-label">{t("标签")}</span>
-        {tagsList.map((tag) => {
-          const active = filter.tagId === String(tag.id);
-          return <Button key={tag.id} size="small" type={active ? "primary" : "tertiary"} theme={active ? "light" : "borderless"} aria-pressed={active} onClick={() => updateFilter({ tagId: active ? "" : String(tag.id), page: 1 })}>{tag.name}</Button>;
-        })}
-      </div>}
       <div className={`gallery-result-bar${selectedEntries.length > 0 ? " gallery-result-bar-active" : ""}`}>
         <Checkbox checked={Boolean(visibleEntries.length) && selectedEntries.length === visibleEntries.length} indeterminate={selectedEntries.length > 0 && selectedEntries.length < visibleEntries.length} disabled={selectionDisabled || !visibleEntries.length} onChange={event => setSelected(event.target.checked ? new Set(visibleEntries.map(({ item }) => entryKey(item))) : new Set())}>{t("选择本页")}</Checkbox>
         <span className="gallery-result-count text-xs text-fg-muted" aria-live="polite">{rangeError ? `${t("筛选结果")} —` : showingInitialPage ? t("加载中...") : libraryQuery.isPlaceholderData && libraryQuery.isFetching ? t("正在应用筛选...") : `${t("筛选结果")} ${totalEntries} ${t("项")}`}</span>
-        {selectedEntries.length > 0 && <div className="gallery-batch-actions"><span className="gallery-selected-label text-xs">{t("已选")} <span className="gallery-selected-count">{selectedEntries.length}</span></span><Button size="small" type="tertiary" icon={<Copy size={14} />} disabled={selectionDisabled} onClick={() => void copyToClipboard(selectedEntries.map(({ item }) => item.filePath).join("\n"), t("所选文件路径"))}>{t("复制路径")}</Button><Button size="small" type="tertiary" icon={<Download size={14} />} disabled={selectionDisabled} onClick={downloadSelected}>{t("批量下载")}</Button><Button size="small" type="tertiary" icon={<Archive size={14} />} disabled={selectionDisabled || zipExportMutation.isPending} loading={zipExportMutation.isPending} onClick={() => zipExportMutation.mutate()}>{t("打包 ZIP")}</Button><Button size="small" type="tertiary" icon={<FolderPlus size={14} />} disabled={selectionDisabled} onClick={() => { setOrganizeLoaded(true); setSelectedCollectionId(""); setBatchCollectionOpen(true); }}>{t("加入合集")}</Button><Button size="small" type="tertiary" icon={<ExternalLink size={14} />} disabled={selectionDisabled} onClick={exportSelected}>{t("导出清单")}</Button>
+        {selectedEntries.length > 0 && <div className="gallery-batch-actions"><span className="gallery-selected-label text-xs">{t("已选")} <span className="gallery-selected-count">{selectedEntries.length}</span></span><Button size="small" type="tertiary" icon={<Copy size={14} />} disabled={selectionDisabled} onClick={() => void copyToClipboard(selectedEntries.map(({ item }) => item.filePath).join("\n"), t("所选文件路径"))}>{t("复制路径")}</Button><Button size="small" type="tertiary" icon={<Download size={14} />} disabled={selectionDisabled} onClick={downloadSelected}>{t("批量下载")}</Button><Button size="small" type="tertiary" icon={<Archive size={14} />} disabled={selectionDisabled || zipExportMutation.isPending} loading={zipExportMutation.isPending} onClick={() => zipExportMutation.mutate()}>{t("打包 ZIP")}</Button><Button size="small" type="tertiary" icon={<ExternalLink size={14} />} disabled={selectionDisabled} onClick={exportSelected}>{t("导出清单")}</Button>
           <Button size="small" type="danger" icon={<Trash2 size={14} />} disabled={selectionDisabled} onClick={() => {
             setDeleteLocalFiles(false);
             setDeleteTarget({ items: selectedEntries.map(({ item }) => item) });
@@ -1443,7 +1402,10 @@ export function GalleryPage({ filter: controlledFilter, onFilterChange }: Galler
         <>
       {/* 媒体内容流展示 */}
       {libraryQuery.isLoading && !showingInitialPage ? (
-        <div className="gallery-grid">
+        <div
+          className={`gallery-media-stream gallery-grid${coverSize <= GALLERY_COVER_SIZE_COMPACT ? " gallery-size-compact" : ""}`}
+          style={mediaStreamStyle}
+        >
           {Array.from({ length: 12 }, (_, index) => (
             <Card key={index} className="gallery-card gallery-skeleton-card">
               <div className="space-y-2">
@@ -1484,7 +1446,8 @@ export function GalleryPage({ filter: controlledFilter, onFilterChange }: Galler
           </div>
       ) : (
         <div
-          className={`gallery-${view} gallery-density-${density}${selectedEntries.length > 0 ? " gallery-selecting" : ""}${libraryQuery.isFetching ? " opacity-60 transition-opacity" : ""}`}
+          className={`gallery-media-stream gallery-${view}${coverSize <= GALLERY_COVER_SIZE_COMPACT ? " gallery-size-compact" : ""}${selectedEntries.length > 0 ? " gallery-selecting" : ""}${libraryQuery.isFetching ? " opacity-60 transition-opacity" : ""}`}
+          style={mediaStreamStyle}
           aria-busy={libraryQuery.isFetching}
         >
           {visibleEntries.map(({ item, isVideo, isImage, isGif }, index) => {
@@ -1649,20 +1612,6 @@ export function GalleryPage({ filter: controlledFilter, onFilterChange }: Galler
                           onClick={() => handleToggleDownloadStar(item)}
                         />
                       </Tooltip>
-                      <Tooltip title={t("设置标签与合集")}>
-                        <Button
-                          theme="borderless"
-                          type="tertiary"
-                          icon={<TagIcon size={16} />}
-                          aria-label={t("设置标签与合集")}
-                          onClick={() => {
-                            setOrganizeLoaded(true);
-                            setOrganizingDownload(item);
-                            setSelectedTagIds((item.tags ?? []).map((tg) => tg.id));
-                            setSelectedCollectionId("");
-                          }}
-                        />
-                      </Tooltip>
                     </>
                   )}
                   <Tooltip title={t("下载原文件")}>
@@ -1775,79 +1724,6 @@ export function GalleryPage({ filter: controlledFilter, onFilterChange }: Galler
           </div>
         </div>
       </Modal>
-
-      {/* 单个媒体打标签与加入合集 */}
-      <Modal
-        open={Boolean(organizingDownload)}
-        onClose={() => setOrganizingDownload(null)}
-        title={t("设置标签与合集")}
-        footer={
-          <div className="flex justify-end gap-2">
-            <Button type="tertiary" onClick={() => setOrganizingDownload(null)}>{t("取消")}</Button>
-            <Button theme="solid" loading={saveOrganizeDownload.isPending} onClick={() => saveOrganizeDownload.mutate()}>{t("保存设置")}</Button>
-          </div>
-        }
-      >
-        <div className="gallery-dialog-body space-y-4">
-          <div className="gallery-dialog-section">
-            <div className="mb-2 text-xs font-semibold text-fg-muted">{t("选择标签")}</div>
-            {tagsList.length === 0 ? (
-              <p className="gallery-dialog-hint text-xs text-fg-subtle">{t("暂无自定义标签，请先点击“标签与合集”创建。")}</p>
-            ) : (
-              <div className="gallery-dialog-options flex flex-wrap gap-3">
-                {tagsList.map((tg) => (
-                  <ControlCheckbox
-                    key={tg.id}
-                    checked={selectedTagIds.includes(tg.id)}
-                    onChange={(checked) =>
-                      setSelectedTagIds((current) =>
-                        checked ? Array.from(new Set([...current, tg.id])) : current.filter((id) => id !== tg.id),
-                      )
-                    }
-                    label={tg.name}
-                  />
-                ))}
-              </div>
-            )}
-          </div>
-          <Field label={t("加入合集 (可选)")}>
-            <ControlSelect
-              ariaLabel={t("加入合集")}
-              value={selectedCollectionId}
-              onChange={setSelectedCollectionId}
-              options={[{ value: "", label: t("不加入合集") }, ...collectionsList.map((col) => ({ value: String(col.id), label: col.name }))]}
-            />
-          </Field>
-        </div>
-      </Modal>
-
-      {/* 批量加入合集 */}
-      <Modal
-        open={batchCollectionOpen}
-        onClose={() => setBatchCollectionOpen(false)}
-        title={t("批量加入合集")}
-        footer={
-          <div className="flex justify-end gap-2">
-            <Button type="tertiary" onClick={() => setBatchCollectionOpen(false)}>{t("取消")}</Button>
-            <Button theme="solid" disabled={!selectedCollectionId} loading={batchAddCollection.isPending} onClick={() => batchAddCollection.mutate()}>{t("确认加入")}</Button>
-          </div>
-        }
-      >
-        <Field label={t("选择目标合集")}>
-          <ControlSelect
-            ariaLabel={t("选择目标合集")}
-            value={selectedCollectionId}
-            onChange={setSelectedCollectionId}
-            options={[{ value: "", label: t("请选择合集") }, ...collectionsList.map((col) => ({ value: String(col.id), label: col.name }))]}
-          />
-        </Field>
-      </Modal>
-
-      {organizeOpen && (
-        <React.Suspense fallback={null}>
-          <OrganizeManagerModal open={organizeOpen} onClose={() => setOrganizeOpen(false)} />
-        </React.Suspense>
-      )}
     </div>
   );
 }

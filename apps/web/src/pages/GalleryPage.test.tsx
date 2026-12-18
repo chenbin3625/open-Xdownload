@@ -132,7 +132,6 @@ it("shows recorded media while the full library is still loading", async () => {
   let finishLibrary!: (response: Response) => void;
   const fullLibrary = new Promise<Response>(resolve => { finishLibrary = resolve; });
   const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
-    if (String(input).includes("/api/tags")) return Response.json([]);
     if (requestParams(input).get("initial") === "1") {
       return pagedResponse([records[0]], { partial: true, total: 0 });
     }
@@ -151,20 +150,20 @@ it("shows recorded media while the full library is still loading", async () => {
   expect(screen.getByText("筛选结果 200 项")).toBeTruthy();
 });
 
-it("从账号卡片返回指定用户，直接按标签筛选并按发布时间显示媒体时间线", async () => {
+it("从账号卡片返回指定用户并按发布时间显示媒体时间线", async () => {
   const publishedAt = "2025-03-04T00:00:00Z";
-  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
-    if (String(input).includes("/api/tags")) return Response.json([{ id: 7, name: "风景" }]);
+  const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
     if (String(input).includes("/api/library/users")) return pagedResponse([]);
     return pagedResponse([{ ...records[0], publishedAt }], { users: [{ value: "alice", label: "Alice (@alice)" }] });
-  }));
+  });
+  vi.stubGlobal("fetch", fetchMock);
   const { onFilterChange } = renderControlled();
   const user = userEvent.setup();
-  const tags = await screen.findByRole("group", { name: "按标签浏览" });
+  await screen.findByText("shared.jpg");
   expect(screen.queryByRole("combobox", { name: "按用户筛选..." })).toBeNull();
-  expect(screen.queryByRole("combobox", { name: "按标签筛选" })).toBeNull();
-  await user.click(within(tags).getByRole("button", { name: "风景" }));
-  expect(onFilterChange.mock.calls.at(-1)?.[0]).toMatchObject({ tagId: "7", page: 1 });
+  expect(screen.queryByRole("button", { name: "标签与合集" })).toBeNull();
+  expect(screen.queryByRole("group", { name: "按标签浏览" })).toBeNull();
+  expect(fetchMock.mock.calls.some(([input]) => /\/(api\/tags|api\/collections)/.test(String(input)))).toBe(false);
   const nav = within(screen.getByRole("complementary", { name: "媒体库用户导航" }));
   await user.click(nav.getByRole("button", { name: "查看账号卡片" }));
   await user.click(nav.getByRole("button", { name: "Alice" }));
@@ -276,7 +275,6 @@ it.each([
   vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = new URL(String(input), "http://localhost");
     if (url.pathname === `/api/library/downloads/${item.id}` && init?.method === "DELETE") return deleteRequest(url.searchParams);
-    if (url.pathname === "/api/tags") return Response.json([]);
     return pagedResponse(items);
   }));
   const user = userEvent.setup();
@@ -486,7 +484,6 @@ it("页码超出总页数时收敛到最后一页", async () => {
 it.each(["category", "search"])("does not clamp restored pagination using stale %s data", async (mode) => {
   let release!: () => void;
   const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
-    if (String(input).includes("/api/tags")) return Response.json([]);
     const params = requestParams(input);
     const page = Number(params.get("page"));
     const oldFilter = mode === "category" ? params.get("kind") === "images" : params.get("search") === "needle";
@@ -620,7 +617,6 @@ it.each([false, true])("批量删除提交未登记媒体并刷新列表（同�
       items = [];
       return Response.json({ deletedRecords: deleteFiles ? 1 : 0, deletedFiles: deleteFiles ? 2 : 0, skippedFiles: 0 });
     }
-    if (String(input).includes("/api/tags")) return Response.json([]);
     return pagedResponse(items);
   });
   vi.stubGlobal("fetch", fetchMock);
@@ -1048,4 +1044,73 @@ it("buffers gallery search input locally and updates thumbnails reactively when 
     expect(onFilterChange).toHaveBeenCalledTimes(1);
     expect(onFilterChange).toHaveBeenCalledWith({ search: "abc", page: 1 }, { replace: true });
   });
+});
+
+it("supports customizing media cover size with the slider, persists it, and resets to default", async () => {
+  localStorage.removeItem("gallery-cover-size");
+  localStorage.removeItem("gallery-density");
+  vi.stubGlobal("fetch", vi.fn(async () => pagedResponse(records)));
+  try {
+    renderGallery();
+    await screen.findByText("shared.jpg");
+
+    const slider = screen.getByRole("slider", { name: "封面大小" });
+    expect(slider.getAttribute("aria-valuemin")).toBe("120");
+    expect(slider.getAttribute("aria-valuemax")).toBe("480");
+    expect(slider.getAttribute("aria-valuenow")).toBe("224");
+    const stream = document.querySelector<HTMLElement>(".gallery-media-stream")!;
+    expect(stream.style.getPropertyValue("--gallery-cover-size")).toBe("224px");
+    expect(stream.className).not.toContain("gallery-size-compact");
+
+    // Step up with keyboard and verify CSS custom property + localStorage persistence
+    fireEvent.keyDown(slider, { key: "ArrowRight" });
+    expect(slider.getAttribute("aria-valuenow")).toBe("232");
+    expect(stream.style.getPropertyValue("--gallery-cover-size")).toBe("232px");
+    expect(localStorage.getItem("gallery-cover-size")).toBe("232");
+
+    // Jump to minimum (compact threshold) and verify compact class + cross-view preservation
+    fireEvent.keyDown(slider, { key: "Home" });
+    expect(slider.getAttribute("aria-valuenow")).toBe("120");
+    expect(stream.style.getPropertyValue("--gallery-cover-size")).toBe("120px");
+    expect(stream.className).toContain("gallery-size-compact");
+
+    const user = userEvent.setup();
+    await user.click(screen.getByRole("radio", { name: "列表视图" }));
+    expect(document.querySelector<HTMLElement>(".gallery-media-stream.gallery-list")?.style.getPropertyValue("--gallery-cover-size")).toBe("120px");
+    await user.click(screen.getByRole("radio", { name: "网格视图" }));
+
+    // Reset back to default 224px
+    await user.click(screen.getByRole("button", { name: "恢复默认封面大小" }));
+    expect(slider.getAttribute("aria-valuenow")).toBe("224");
+    expect(document.querySelector<HTMLElement>(".gallery-media-stream")?.style.getPropertyValue("--gallery-cover-size")).toBe("224px");
+    expect(localStorage.getItem("gallery-cover-size")).toBe("224");
+  } finally {
+    localStorage.removeItem("gallery-cover-size");
+    localStorage.removeItem("gallery-density");
+  }
+});
+
+it("restores saved cover size with clamping and migrates legacy compact density", async () => {
+  vi.stubGlobal("fetch", vi.fn(async () => pagedResponse(records)));
+  try {
+    // Legacy compact density migrates to 176px when gallery-cover-size is absent
+    localStorage.removeItem("gallery-cover-size");
+    localStorage.setItem("gallery-density", "compact");
+    const first = renderGallery();
+    await screen.findByText("shared.jpg");
+    expect(screen.getByRole("slider", { name: "封面大小" }).getAttribute("aria-valuenow")).toBe("176");
+    expect(document.querySelector<HTMLElement>(".gallery-media-stream")?.style.getPropertyValue("--gallery-cover-size")).toBe("176px");
+    expect(document.querySelector<HTMLElement>(".gallery-media-stream")?.className).toContain("gallery-size-compact");
+    first.unmount();
+
+    // Out-of-range stored cover size is clamped to max 480px
+    localStorage.setItem("gallery-cover-size", "999");
+    renderGallery();
+    await screen.findByText("shared.jpg");
+    expect(screen.getByRole("slider", { name: "封面大小" }).getAttribute("aria-valuenow")).toBe("480");
+    expect(document.querySelector<HTMLElement>(".gallery-media-stream")?.style.getPropertyValue("--gallery-cover-size")).toBe("480px");
+  } finally {
+    localStorage.removeItem("gallery-cover-size");
+    localStorage.removeItem("gallery-density");
+  }
 });

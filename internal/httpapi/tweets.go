@@ -53,8 +53,6 @@ type tweetFilterPayload struct {
 	To             string `json:"to"`
 	JobID          int64  `json:"jobId"`
 	Starred        *bool  `json:"starred"`
-	TagID          int64  `json:"tagId"`
-	CollectionID   int64  `json:"collectionId"`
 }
 
 func (p tweetFilterPayload) toStorageFilter() (storage.TweetFilter, error) {
@@ -80,12 +78,6 @@ func (p tweetFilterPayload) toStorageFilter() (storage.TweetFilter, error) {
 		return filter, storage.ErrValidation("无效的任务 ID")
 	}
 	filter.JobID = p.JobID
-	if p.TagID > 0 {
-		filter.TagID = p.TagID
-	}
-	if p.CollectionID > 0 {
-		filter.CollectionID = p.CollectionID
-	}
 	return filter, nil
 }
 
@@ -126,16 +118,6 @@ func parseTweetFilterFromRequest(r *http.Request) (storage.TweetFilter, error) {
 	if rawStarred := q.Get("starred"); rawStarred != "" {
 		v := rawStarred == "1" || rawStarred == "true"
 		filter.Starred = &v
-	}
-	if rawTag := q.Get("tagId"); rawTag != "" {
-		if tagID, err := strconv.ParseInt(rawTag, 10, 64); err == nil && tagID > 0 {
-			filter.TagID = tagID
-		}
-	}
-	if rawCol := q.Get("collectionId"); rawCol != "" {
-		if colID, err := strconv.ParseInt(rawCol, 10, 64); err == nil && colID > 0 {
-			filter.CollectionID = colID
-		}
 	}
 	return filter, nil
 }

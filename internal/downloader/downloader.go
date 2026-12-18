@@ -670,12 +670,6 @@ func Filename(rawURL string, hint string, contentType string, maxFilenameLength 
 	return composeFilename(base, ext, "", maxFilenameLength)
 }
 
-func FilenameWithSuffix(filename string, suffix string, maxFilenameLength int) string {
-	ext := filepath.Ext(filename)
-	stem := strings.TrimSuffix(filename, ext)
-	return composeFilename(stem, ext, suffix, maxFilenameLength)
-}
-
 func mediaExtension(rawURL string, contentType string) string {
 	if mediaType, _, err := mime.ParseMediaType(contentType); err == nil {
 		if ext := extensionFromContentType(mediaType); ext != "" {

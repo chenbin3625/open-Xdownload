@@ -18,7 +18,7 @@ import {
   Star,
   Trash2,
 } from "lucide-react";
-import type { DownloadRecord, Media, TweetArticle, TweetData, TweetMetrics, TweetPoll } from "../../lib/api";
+import type { DownloadRecord, TweetArticle, TweetData, TweetMetrics, TweetPoll } from "../../lib/api";
 import type { ArchivedTweet } from "../../lib/archive";
 import { t, useTranslation } from "../../lib/i18n";
 import { copyToClipboard, formatDateTime } from "../common/CommonUI";
@@ -269,10 +269,6 @@ function sanitizeMediaSrc(raw: string | null | undefined): MediaSourceCandidate 
     return undefined;
   }
   return undefined;
-}
-
-function recordType(tweet: TweetData, record: DownloadRecord): Media["type"] {
-  return mediaOfRecord(tweet, record)?.type ?? (videoFile.test(record.filePath) ? "video" : "photo");
 }
 
 function MediaTile({ tweet, owner, record, overflow = 0, offlineThumbnails = false, naturalRatio, onOpen, onMore }: {

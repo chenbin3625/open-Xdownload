@@ -7,7 +7,6 @@ import (
 	"net/url"
 	"os"
 	"regexp"
-	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -502,16 +501,4 @@ func spanDistance(aStart, aEnd, bStart, bEnd int) int {
 		return aStart - bEnd
 	}
 	return 0
-}
-
-// discoveredOperations 返回已发现的 operation 名（按字母序），仅用于日志/测试。
-func (t *queryIDTable) discoveredOperations() []string {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	names := make([]string, 0, len(t.ids))
-	for name := range t.ids {
-		names = append(names, name)
-	}
-	sort.Strings(names)
-	return names
 }

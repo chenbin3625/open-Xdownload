@@ -1,7 +1,7 @@
 import { t, useTranslation } from "../../lib/i18n";
 import { AlertCircle, RotateCcw, Trash2 } from "lucide-react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import React, { useEffect, useState } from "react";
+import { useEffect, useState } from "react";
 import {
   deleteFailedTweet,
   getFailedTweets,

@@ -257,7 +257,7 @@ export function ConfigForm({
             <LanguageSettings />
           </div>
           <div className="min-w-0 border-t border-line pt-4 md:col-span-7 md:border-t-0 md:border-l md:pt-0 md:pl-6">
-            <AccountSecurity compact />
+            <AccountSecurity />
           </div>
         </div>
       </Card>

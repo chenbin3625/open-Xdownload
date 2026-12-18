@@ -1,7 +1,7 @@
 import { t, useTranslation } from "../../lib/i18n";
 import { AlertTriangle, History } from "lucide-react";
 import { keepPreviousData, useQuery } from "@tanstack/react-query";
-import React, { useState } from "react";
+import { useState } from "react";
 import Button from "@douyinfe/semi-ui/lib/es/button";
 import {
   getJobArchiveRuns,

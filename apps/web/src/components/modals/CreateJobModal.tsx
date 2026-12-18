@@ -2,7 +2,6 @@ import { t, useTranslation } from "../../lib/i18n";
 import {
   Bookmark,
   Clock,
-  Download,
   Filter,
   Heart,
   Link as LinkIcon,

@@ -328,7 +328,7 @@ func TestConfigBundleExportImportProxiesCompat(t *testing.T) {
 		t.Fatalf("export bundle = %+v", bundle)
 	}
 
-	// 旧版导出（无 proxies 字段）仍可导入，且不影响已有代理。
+	// 旧版导出（无 proxies 字段，且仍含已移除的 tags/collections 字段）仍可导入，且不影响已有代理。
 	oldBundle := `{"version":1,"writeMetadataSidecar":true,"offlineThumbnails":false,"schedules":[],"tags":[],"collections":[]}`
 	req, _ := http.NewRequest(http.MethodPost, httpServer.URL+"/api/maintenance/import-config", strings.NewReader(oldBundle))
 	req.Header.Set("Content-Type", "application/json")

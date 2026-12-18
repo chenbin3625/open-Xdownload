@@ -82,7 +82,7 @@ func TestV15FeaturesStorageEndToEnd(t *testing.T) {
 		t.Fatalf("CreateArchiveSchedule cron: %+v err=%v", sched, err)
 	}
 
-	// Archive tweets with metrics, alt texts, conversation thread, star, tags, collections, FTS5
+	// Archive tweets with metrics, alt texts, conversation thread, star, FTS5
 	job, err := store.CreateArchiveJob(ctx, JobDraft{
 		Kind: JobKindUser, Input: "alice", Title: "alice", ArchiveMode: ArchiveBoth,
 		Filter: &config.ArchiveFilter{MediaTypes: []string{"photo"}},
@@ -126,28 +126,14 @@ func TestV15FeaturesStorageEndToEnd(t *testing.T) {
 		t.Fatalf("ListConversationTweets failed: %+v err=%v", thread, err)
 	}
 
-	// Star, Tags, Collections
-	tag, err := store.CreateTag(ctx, "GoLang", "cyan")
-	if err != nil {
-		t.Fatal(err)
-	}
-	col, err := store.CreateCollection(ctx, "Favorites", "Best posts")
-	if err != nil {
-		t.Fatal(err)
-	}
+	// Star
 	if err := store.SetTweetStarred(ctx, "1001", true); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.SetTweetTags(ctx, "1001", []int64{tag.ID}); err != nil {
-		t.Fatal(err)
-	}
-	if err := store.AddCollectionItems(ctx, col.ID, "tweet", []string{"1001"}); err != nil {
-		t.Fatal(err)
-	}
 	starredTrue := true
-	filtered, err := store.ListTweets(ctx, TweetFilter{Starred: &starredTrue, TagID: tag.ID, CollectionID: col.ID})
-	if err != nil || len(filtered.Items) != 1 || filtered.Items[0].ID != "1001" || !filtered.Items[0].Starred || len(filtered.Items[0].Tags) != 1 {
-		t.Fatalf("star/tag/collection filter failed: %+v err=%v", filtered, err)
+	filtered, err := store.ListTweets(ctx, TweetFilter{Starred: &starredTrue})
+	if err != nil || len(filtered.Items) != 1 || filtered.Items[0].ID != "1001" || !filtered.Items[0].Starred {
+		t.Fatalf("star filter failed: %+v err=%v", filtered, err)
 	}
 
 	// Downloads, Maintenance & Online Backup

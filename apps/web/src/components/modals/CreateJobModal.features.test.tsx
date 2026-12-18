@@ -125,7 +125,6 @@ describe("v15 frontend features", () => {
       bodyStatus: "completed",
       mediaStatus: "completed",
       starred: false,
-      tags: [{ id: 1, name: "精选", color: "blue", createdAt: "" }],
       article: { title: "Deep Dive into X Archive", plainText: "Full article body text here." },
       poll: { totalVotes: 100, choices: [{ label: "Go", votes: 70 }, { label: "Rust", votes: 30 }] },
       metrics: { likes: 1200, retweets: 340, replies: 56, views: 25000 },

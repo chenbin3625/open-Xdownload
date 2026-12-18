@@ -42,12 +42,6 @@ type assetCache struct {
 	inflight map[string]*assetInflightCall
 }
 
-func (c *assetCache) get(key string, now time.Time) (*assetCacheEntry, bool) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.getLocked(key, now)
-}
-
 func (c *assetCache) getLocked(key string, now time.Time) (*assetCacheEntry, bool) {
 	entry, ok := c.entries[key]
 	if !ok {
