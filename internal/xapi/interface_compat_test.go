@@ -1,0 +1,110 @@
+package xapi
+
+import (
+	"context"
+	"net/url"
+	"strings"
+	"testing"
+
+	"github.com/chenbin3625/open-Xdownload/internal/parser"
+)
+
+func TestGraphQLQueryIDsRotatedValues(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		got  string
+		want string
+	}{
+		{"Likes", GraphQLQueryIDs.Likes, "IohM3gxQHfvWePH5E3KuNA"},
+		{"Bookmarks", GraphQLQueryIDs.Bookmarks, "qToeLeMs43Q8cr7tRYXmaQ"},
+		{"BookmarkFolderTimeline", GraphQLQueryIDs.BookmarkFolderTimeline, "8HoabOvl7jl9IC1Aixj-vg"},
+		{"SearchTimeline", GraphQLQueryIDs.SearchTimeline, "flaR-PUMshxFWZWPNpq4zA"},
+	} {
+		if tc.got != tc.want {
+			t.Errorf("%s queryId = %q, want %q", tc.name, tc.got, tc.want)
+		}
+	}
+	if !strings.Contains(LikesPath, GraphQLQueryIDs.Likes) || !strings.Contains(BookmarksPath, GraphQLQueryIDs.Bookmarks) ||
+		!strings.Contains(BookmarkFolderPath, GraphQLQueryIDs.BookmarkFolderTimeline) || !strings.Contains(SearchTimelinePath, GraphQLQueryIDs.SearchTimeline) {
+		t.Fatal("GraphQL paths were not built from the updated queryIds")
+	}
+}
+
+func TestGenericTimelineSupportsTypeInstructionsAndNestedModules(t *testing.T) {
+	tweet := func(id string) string {
+		return `{"rest_id":"` + id + `","core":{"user_results":{"result":{"rest_id":"u1","core":{"name":"Alice","screen_name":"alice"}}}},"legacy":{"full_text":"post ` + id + `","created_at":"Tue Nov 10 12:00:00 +0000 2026"}}`
+	}
+	payload := []byte(`{"data":{"user":{"result":{"timeline_v2":{"timeline":{"instructions":[
+		{"type":"TimelineClearCache"},
+		{"type":"TimelineAddEntries","entries":[
+			{"entryId":"tweet-1","content":{"entryType":"TimelineTimelineItem","itemContent":{"__typename":"TimelineTweet","tweet_results":{"result":` + tweet("801") + `}}}},
+			{"entryId":"module-1","content":{"type":"TimelineTimelineModule","items":[
+				{"item":{"item":{"content":{"__typename":"TimelineTweet","tweet_results":{"result":` + tweet("802") + `}}}}},
+				{"item":{"item":{"itemContent":{"tweet_results":{"result":` + tweet("803") + `}}}}}
+			]}},
+			{"entryId":"cursor-bottom-1","content":{"entryType":"TimelineTimelineCursor","cursorType":"Bottom","value":"next-cursor"}}
+		]},
+		{"type":"TimelineTerminateTimeline"}
+	]}}}}}`)
+	tweets, next, err := extractGenericTimelineTweets(payload, "data.user.result.timeline_v2.timeline.instructions")
+	if err != nil {
+		t.Fatalf("extractGenericTimelineTweets: %v", err)
+	}
+	if next != "next-cursor" {
+		t.Fatalf("next = %q, want next-cursor", next)
+	}
+	var ids []string
+	for _, item := range tweets {
+		ids = append(ids, TweetResultID(item))
+	}
+	want := []string{"801", "802", "803"}
+	if strings.Join(ids, ",") != strings.Join(want, ",") {
+		t.Fatalf("tweet IDs = %v, want %v", ids, want)
+	}
+}
+
+func TestFullTimelineItemsSupportsTypeInstructionsAndNestedModules(t *testing.T) {
+	payload := []byte(`{"data":{"user_result_by_screen_name":{"result":{"profile_with_replies_timeline_v2":{"timeline":{"instructions":[
+		{"type":"TimelineClearCache"},
+		{"type":"TimelineAddEntries","entries":[
+			{"content":{"entryType":"TimelineTimelineItem","content":{"__typename":"TimelineTweet","tweet_results":{"result":{"rest_id":"901"}}}}},
+			{"content":{"type":"TimelineTimelineModule","items":[
+				{"item":{"item":{"content":{"tweet_results":{"result":{"rest_id":"902"}}}}}}
+			]}},
+			{"content":{"type":"TimelineTimelineCursor","cursorType":"Bottom","value":"full-next"}}
+		]},
+		{"type":"TimelineTerminateTimeline"}
+	]}}}}}}`)
+	items, next, err := FullTimelineItems(payload)
+	if err != nil {
+		t.Fatalf("FullTimelineItems: %v", err)
+	}
+	if next != "full-next" {
+		t.Fatalf("next = %q, want full-next", next)
+	}
+	if len(items) != 2 || TweetResultID(items[0].Result) != "901" || TweetResultID(items[1].Result) != "902" {
+		t.Fatalf("items = %+v", items)
+	}
+}
+
+func TestFetchTweetThreadSupportsTypeInstructions(t *testing.T) {
+	req := stubRequester(func(_ context.Context, _ string, _ url.Values) ([]byte, error) {
+		return []byte(`{"data":{"threaded_conversation_with_injections_v2":{"instructions":[
+			{"type":"TimelineClearCache"},
+			{"type":"TimelineAddEntries","entries":[
+				{"content":{"entryType":"TimelineTimelineItem","itemContent":{"tweet_results":{"result":{"rest_id":"1001","core":{"user_results":{"result":{"rest_id":"u1","core":{"name":"Alice","screen_name":"alice"}}}},"legacy":{"full_text":"Thread 1/2","conversation_id_str":"1001","created_at":"Tue Nov 10 12:00:00 +0000 2026"}}}}}},
+				{"content":{"entryType":"TimelineTimelineModule","items":[
+					{"item":{"itemContent":{"tweet_results":{"result":{"rest_id":"1002","core":{"user_results":{"result":{"rest_id":"u1","core":{"name":"Alice","screen_name":"alice"}}}},"legacy":{"full_text":"Thread 2/2","conversation_id_str":"1001","in_reply_to_status_id_str":"1001","created_at":"Tue Nov 10 12:01:00 +0000 2026"}}}}}}
+				]}}
+			]},
+			{"type":"TimelineTerminateTimeline"}
+		]}}}`), nil
+	})
+	got, err := FetchTweetThread(context.Background(), req, "1001", false, parser.ParseOptions{})
+	if err != nil || len(got) != 2 || got[0].ID != "1001" || got[1].ID != "1002" {
+		t.Fatalf("FetchTweetThread = %+v, err=%v", got, err)
+	}
+	if maxTweetThreadPages <= 20 {
+		t.Fatalf("maxTweetThreadPages = %d, should allow long threads beyond 20 pages", maxTweetThreadPages)
+	}
+}

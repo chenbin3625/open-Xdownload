@@ -26,6 +26,25 @@ type ExtendedSource interface {
 	WalkSearchTimeline(ctx context.Context, rawQuery, product string, options TweetTimelineOptions, save func(TweetTimelinePage) error) error
 }
 
+// timelineModuleItemPaths 是模块条目中推文结果可能出现的路径。X 的全文时间线等接口
+// 会在模块条目外再包一层 item（item.item.content.tweet_results.result），这里逐一兼容。
+var timelineModuleItemPaths = []string{
+	"item.item.itemContent.tweet_results.result",
+	"item.item.content.tweet_results.result",
+	"item.itemContent.tweet_results.result",
+	"item.content.tweet_results.result",
+}
+
+// timelineModuleItemResult 从模块条目中取第一个存在的推文结果。
+func timelineModuleItemResult(item gjson.Result) (gjson.Result, bool) {
+	for _, p := range timelineModuleItemPaths {
+		if r := item.Get(p); r.Exists() {
+			return r, true
+		}
+	}
+	return gjson.Result{}, false
+}
+
 // extractGenericTimelineTweets 从常见 X GraphQL 时间线结构中提取推文条目和 Bottom 游标。
 func extractGenericTimelineTweets(payload []byte, instructionPaths ...string) ([]gjson.Result, string, error) {
 	root := gjson.ParseBytes(payload)
@@ -37,7 +56,7 @@ func extractGenericTimelineTweets(payload []byte, instructionPaths ...string) ([
 		tweets := []gjson.Result{}
 		next := ""
 		for _, instruction := range instructions.Array() {
-			kind := instruction.Get("__typename").String()
+			kind := instructionKind(instruction)
 			switch kind {
 			case "TimelineAddEntries", "TimelineReplaceEntry", "TimelinePinEntry":
 				entries := instruction.Get("entries").Array()
@@ -46,7 +65,7 @@ func extractGenericTimelineTweets(payload []byte, instructionPaths ...string) ([
 				}
 				for _, entry := range entries {
 					content := entry.Get("content")
-					entryType := content.Get("__typename").String()
+					entryType := contentKind(content)
 					switch entryType {
 					case "TimelineTimelineCursor":
 						if strings.EqualFold(content.Get("cursorType").String(), "bottom") ||
@@ -62,30 +81,21 @@ func extractGenericTimelineTweets(payload []byte, instructionPaths ...string) ([
 						}
 					case "TimelineTimelineModule":
 						for _, item := range content.Get("items").Array() {
-							for _, p := range []string{"item.itemContent.tweet_results.result", "item.content.tweet_results.result"} {
-								if r := item.Get(p); r.Exists() {
-									tweets = append(tweets, r)
-									break
-								}
+							if r, ok := timelineModuleItemResult(item); ok {
+								tweets = append(tweets, r)
 							}
 						}
 					}
 				}
 			case "TimelineAddToModule":
 				for _, item := range instruction.Get("moduleItems").Array() {
-					for _, p := range []string{"item.itemContent.tweet_results.result", "item.content.tweet_results.result"} {
-						if r := item.Get(p); r.Exists() {
-							tweets = append(tweets, r)
-							break
-						}
+					if r, ok := timelineModuleItemResult(item); ok {
+						tweets = append(tweets, r)
 					}
 				}
 				for _, item := range instruction.Get("module_items").Array() {
-					for _, p := range []string{"item.itemContent.tweet_results.result", "item.content.tweet_results.result"} {
-						if r := item.Get(p); r.Exists() {
-							tweets = append(tweets, r)
-							break
-						}
+					if r, ok := timelineModuleItemResult(item); ok {
+						tweets = append(tweets, r)
 					}
 				}
 			}
@@ -240,6 +250,9 @@ func WalkSearchTimeline(ctx context.Context, requester Requester, rawQuery, prod
 	)
 }
 
+// maxTweetThreadPages 是单条长串最多读取的页数，超长长串（>20 页）也可完整归档。
+const maxTweetThreadPages = 100
+
 // FetchTweetThread 使用 TweetDetail 抓取单条推文所属的完整对话长串（默认保留作者自回复长串，
 // includeReplies=true 时保留同对话下的其他回复）。结果按发布时间升序排列。
 func FetchTweetThread(ctx context.Context, requester Requester, tweetID string, includeReplies bool, options parser.ParseOptions) ([]parser.TweetData, error) {
@@ -249,7 +262,7 @@ func FetchTweetThread(ctx context.Context, requester Requester, tweetID string, 
 	focalAuthorID := ""
 	focalConvID := ""
 
-	for page := 0; page < 20; page++ {
+	for page := 0; page < maxTweetThreadPages; page++ {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
@@ -298,8 +311,8 @@ func FetchTweetThread(ctx context.Context, requester Requester, tweetID string, 
 		if next == "" || next == cursor || seenCursors[next] {
 			break
 		}
-		if page == 19 {
-			return nil, errors.New("长串超过 20 页，未能完整读取")
+		if page == maxTweetThreadPages-1 {
+			return nil, fmt.Errorf("长串超过 %d 页，未能完整读取", maxTweetThreadPages)
 		}
 		seenCursors[next] = true
 		cursor = next
