@@ -400,24 +400,26 @@ func FullTimelineItems(payload []byte) ([]FullTimelineTweet, string, error) {
 		next := ""
 		recognized := len(instructions.Array()) == 0
 		for _, instruction := range instructions.Array() {
-			kind := instruction.Get("__typename").String()
+			kind := instructionKind(instruction)
 			switch kind {
 			case "TimelineAddEntries", "TimelineReplaceEntry", "TimelinePinEntry":
 				recognized = true
 			case "TimelineAddToModule":
 				recognized = true
 				for _, item := range instruction.Get("module_items").Array() {
-					var result gjson.Result
-					for _, path := range []string{"item.content.tweet_results.result", "item.itemContent.tweet_results.result", "content.tweet_results.result"} {
-						if candidate := item.Get(path); candidate.Exists() {
-							result = candidate
-							break
+					result, found := timelineModuleItemResult(item)
+					if !found {
+						for _, path := range []string{"content.tweet_results.result"} {
+							if candidate := item.Get(path); candidate.Exists() {
+								result, found = candidate, true
+								break
+							}
 						}
 					}
-					if result.Exists() {
+					if found && result.Exists() {
 						results = append(results, FullTimelineTweet{Result: result})
-					} else if item.Get("item.content.__typename").String() == "TimelineTweet" || item.Get("item.itemContent.__typename").String() == "TimelineTweet" {
-						if isUnavailableTweetResult(item, "item.content.tweet_results", "item.itemContent.tweet_results", "content.tweet_results") {
+					} else if contentKind(item.Get("item.content")) == "TimelineTweet" || contentKind(item.Get("item.itemContent")) == "TimelineTweet" || contentKind(item.Get("item.item.content")) == "TimelineTweet" {
+						if isUnavailableTweetResult(item, "item.content.tweet_results", "item.itemContent.tweet_results", "item.item.content.tweet_results", "content.tweet_results") {
 							continue
 						}
 						log.Printf("xapi: 跳过缺少推文内容的全文模块项")
@@ -439,17 +441,18 @@ func FullTimelineItems(payload []byte) ([]FullTimelineTweet, string, error) {
 			}
 			for _, entry := range entries {
 				content := entry.Get("content")
-				entryKind := content.Get("__typename").String()
+				entryKind := contentKind(content)
 				switch entryKind {
 				case "TimelineTimelineCursor":
-					if strings.EqualFold(content.Get("cursor_type").String(), "bottom") {
+					cursorType := FirstString(content.Get("cursorType"), content.Get("cursor_type"))
+					if strings.EqualFold(cursorType, "bottom") {
 						next = content.Get("value").String()
 					}
 				case "TimelineTimelineItem":
 					tweetContent := content.Get("content")
 					if result := tweetContent.Get("tweet_results.result"); result.Exists() {
 						results = append(results, FullTimelineTweet{Result: result, Pinned: kind == "TimelinePinEntry"})
-					} else if tweetContent.Get("__typename").String() == "TimelineTweet" {
+					} else if contentKind(tweetContent) == "TimelineTweet" {
 						if isUnavailableTweetResult(tweetContent, "tweet_results") {
 							continue
 						}
@@ -457,16 +460,12 @@ func FullTimelineItems(payload []byte) ([]FullTimelineTweet, string, error) {
 					}
 				case "TimelineTimelineModule":
 					for _, item := range content.Get("items").Array() {
-						found := false
-						for _, p := range []string{"item.content.tweet_results.result", "item.itemContent.tweet_results.result"} {
-							if r := item.Get(p); r.Exists() {
-								results = append(results, FullTimelineTweet{Result: r})
-								found = true
-								break
-							}
+						if r, ok := timelineModuleItemResult(item); ok {
+							results = append(results, FullTimelineTweet{Result: r})
+							continue
 						}
-						if !found && (item.Get("item.content.__typename").String() == "TimelineTweet" || item.Get("item.itemContent.__typename").String() == "TimelineTweet") {
-							if isUnavailableTweetResult(item, "item.content.tweet_results", "item.itemContent.tweet_results") {
+						if contentKind(item.Get("item.content")) == "TimelineTweet" || contentKind(item.Get("item.itemContent")) == "TimelineTweet" || contentKind(item.Get("item.item.content")) == "TimelineTweet" {
+							if isUnavailableTweetResult(item, "item.content.tweet_results", "item.itemContent.tweet_results", "item.item.content.tweet_results") {
 								continue
 							}
 							log.Printf("xapi: 跳过缺少推文内容的全文模块项")

@@ -38,11 +38,11 @@ var GraphQLQueryIDs = struct {
 	ListByRestId:           "ZMQOSpxDo0cP5Cdt8MgEVA",
 	ListMembers:            "3dQPyRyAj6Lslp4e0ClXzg",
 	Following:              "7FEKOPNAvxWASt6v9gfCXw",
-	Bookmarks:              "qMDtp_J522083286420123",
-	BookmarkFolderTimeline: "h5r2qG9uP3z6X8vN2mK1wQ",
-	Likes:                  "kgZtsNyE46T3s9DFvpdklg",
+	Bookmarks:              "qToeLeMs43Q8cr7tRYXmaQ",
+	BookmarkFolderTimeline: "8HoabOvl7jl9IC1Aixj-vg",
+	Likes:                  "IohM3gxQHfvWePH5E3KuNA",
 	TweetDetail:            "nBS-WpgA6ZG0CyNHD517JQ",
-	SearchTimeline:         "nK1dw4oV3k4w5TdtcAdSww",
+	SearchTimeline:         "flaR-PUMshxFWZWPNpq4zA",
 }
 
 // GraphQLPath 由 queryId + operation 构造 GraphQL 端点路径。

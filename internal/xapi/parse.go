@@ -349,6 +349,18 @@ func TimelineItems(payload []byte, instructionsPath string) ([]gjson.Result, str
 	return items, next, nil
 }
 
+// instructionKind 返回时间线 instruction 的类型。X 的时间线结构已从 __typename
+// 改为 type，优先取 __typename，缺失时回退到 type，以兼容新旧两种响应。
+func instructionKind(instruction gjson.Result) string {
+	return FirstString(instruction.Get("__typename"), instruction.Get("type"))
+}
+
+// contentKind 返回 entry content 的类型。不同接口/版本可能分别返回
+// __typename、entryType 或 type，按顺序依次回退。
+func contentKind(content gjson.Result) string {
+	return FirstString(content.Get("__typename"), content.Get("entryType"), content.Get("type"))
+}
+
 func timelineItems(payload []byte, instructionsPath string) ([]timelineItem, string, error) {
 	instructions := gjson.GetBytes(payload, instructionsPath)
 	if !instructions.Exists() {
@@ -374,7 +386,7 @@ func timelineItems(payload []byte, instructionsPath string) ([]timelineItem, str
 	allModuleItems := []timelineItem{}
 	recognized := false
 	for _, instruction := range instructions.Array() {
-		switch instruction.Get("type").String() {
+		switch instructionKind(instruction) {
 		case "TimelineAddEntries":
 			recognized = true
 			allEntries = append(allEntries, instruction.Get("entries").Array()...)
@@ -418,7 +430,7 @@ func timelineItems(payload []byte, instructionsPath string) ([]timelineItem, str
 		if isTimelineCursorContent(content) {
 			continue
 		}
-		switch content.Get("entryType").String() {
+		switch contentKind(content) {
 		case "TimelineTimelineModule":
 			for _, item := range content.Get("items").Array() {
 				if itemContent := item.Get("item.itemContent"); itemContent.Exists() {
@@ -440,8 +452,7 @@ func timelineItems(payload []byte, instructionsPath string) ([]timelineItem, str
 }
 
 func isTimelineCursorContent(content gjson.Result) bool {
-	return content.Get("entryType").String() == "TimelineTimelineCursor" ||
-		content.Get("__typename").String() == "TimelineTimelineCursor"
+	return contentKind(content) == "TimelineTimelineCursor"
 }
 
 func bottomCursorFromEntries(array []gjson.Result) string {
