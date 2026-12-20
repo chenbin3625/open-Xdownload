@@ -849,3 +849,325 @@ func TestCleanupOptionsTargetsUsersAndDuplicates(t *testing.T) {
 		t.Fatalf("duplicate overview = %d/%d", options.DuplicateGroups, options.DuplicateBytes)
 	}
 }
+
+func TestCleanupDuplicateLegacyIntoAssetKeeper(t *testing.T) {
+	env := newCleanupTestEnv(t)
+	ctx := context.Background()
+	env.addTweet(t, "lk1", "alice", time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC))
+	env.addTweet(t, "lk2", "bob", time.Date(2024, 6, 1, 0, 0, 0, 0, time.UTC))
+
+	keeperPath := env.writeFile(t, "assets/keeper.jpg", 222)
+	legacyPath := env.writeFile(t, "legacy/dup.jpg", 222)
+	keeperAsset := env.addAsset(t, "asset-keeper", config.AssetImage, env.localTarget, "assets/keeper.jpg", 222)
+
+	dlKeeper := env.addDownload(t, "lk1", "https://x.test/keeper.jpg", "asset:"+keeperAsset.ID+"/keeper.jpg", 222, "legacy-asset-dup")
+	if err := env.store.LinkDownloadAsset(ctx, dlKeeper.ID, config.AssetImage, keeperAsset.ID); err != nil {
+		t.Fatal(err)
+	}
+	// Legacy download has no download_assets rows.
+	dlLegacy := env.addDownload(t, "lk2", "https://x.test/legacy.jpg", legacyPath, 222, "legacy-asset-dup")
+	env.setCreatedAt(t, dlKeeper.ID, time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC))
+	env.setCreatedAt(t, dlLegacy.ID, time.Date(2024, 6, 1, 0, 0, 0, 0, time.UTC))
+
+	preview, err := env.store.PreviewStorageCleanup(ctx, CleanupRequest{Mode: CleanupModeDuplicates})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if preview.DedupedRecords != 1 || preview.FileCount != 1 || preview.ReclaimableBytes != 222 {
+		t.Fatalf("legacy-into-asset preview = %+v", preview)
+	}
+
+	res, err := env.store.ExecuteStorageCleanup(ctx, CleanupRequest{Mode: CleanupModeDuplicates})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.DedupedRecords != 1 || res.DeletedFiles != 1 || res.ReclaimedBytes != 222 {
+		t.Fatalf("legacy-into-asset execute = %+v", res)
+	}
+	if _, err := os.Stat(legacyPath); !os.IsNotExist(err) {
+		t.Fatalf("duplicate local file should be removed: %v", err)
+	}
+	if _, err := os.Stat(keeperPath); err != nil {
+		t.Fatalf("keeper asset file missing: %v", err)
+	}
+	links, err := env.store.DownloadAssets(ctx, dlLegacy.ID)
+	if err != nil || links[config.AssetImage] != keeperAsset.ID {
+		t.Fatalf("legacy download missing inserted link to keeper asset: %+v err=%v", links, err)
+	}
+
+	// Deleting the keeper download later must keep the keeper asset and file alive via dlLegacy's link.
+	delRes, err := env.store.ExecuteStorageCleanup(ctx, CleanupRequest{
+		Mode:       CleanupModeMedia,
+		BeforeDate: "2024-02-01",
+		DateField:  "created_at",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if delRes.DeletedRecords != 1 || delRes.DeletedFiles != 0 {
+		t.Fatalf("deleting keeper should not remove shared asset: %+v", delRes)
+	}
+	if _, err := env.store.GetAsset(ctx, keeperAsset.ID); err != nil {
+		t.Fatalf("keeper asset row deleted despite legacy redirect link: %v", err)
+	}
+	if _, err := os.Stat(keeperPath); err != nil {
+		t.Fatalf("keeper asset file deleted despite legacy redirect link: %v", err)
+	}
+}
+
+func TestCleanupCacheVacuumTruncatesWAL(t *testing.T) {
+	env := newCleanupTestEnv(t)
+	ctx := context.Background()
+
+	var journalMode string
+	if err := env.store.reader().GetContext(ctx, &journalMode, `PRAGMA journal_mode`); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.EqualFold(journalMode, "wal") {
+		t.Fatalf("journal_mode = %q, want wal", journalMode)
+	}
+
+	now := time.Now().UTC()
+	payload := strings.Repeat("w", 1024)
+	tx, err := env.store.db.BeginTxx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 600; i++ {
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO unavailable_media(media_url, tweet_id, error, created_at, updated_at) VALUES (?, '', ?, ?, ?)`,
+			"https://x.test/wal/"+strconv.Itoa(i), payload, now, now); err != nil {
+			_ = tx.Rollback()
+			t.Fatal(err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := env.store.db.ExecContext(ctx, `DELETE FROM unavailable_media`); err != nil {
+		t.Fatal(err)
+	}
+
+	dbPath := env.store.databaseFilePath(ctx)
+	walInfo, err := os.Stat(dbPath + "-wal")
+	if err != nil || walInfo.Size() == 0 {
+		t.Fatalf("expected non-empty WAL file before vacuum, err=%v info=%v", err, walInfo)
+	}
+
+	res, err := env.store.ExecuteStorageCleanup(ctx, CleanupRequest{
+		Mode:         CleanupModeCache,
+		CacheTargets: []string{"vacuum"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if walAfter, err := os.Stat(dbPath + "-wal"); err == nil && walAfter.Size() != 0 {
+		t.Fatalf("WAL file not truncated: size=%d", walAfter.Size())
+	} else if err != nil && !os.IsNotExist(err) {
+		t.Fatalf("stat WAL after vacuum: %v", err)
+	}
+	if res.DatabaseAfterBytes >= res.DatabaseBeforeBytes {
+		t.Fatalf("expected DatabaseAfterBytes < DatabaseBeforeBytes, got %+v", res)
+	}
+	if res.ReclaimedBytes <= 0 {
+		t.Fatalf("expected ReclaimedBytes > 0, got %+v", res)
+	}
+}
+
+func TestCleanupMediaPreviewDeletedTweetCount(t *testing.T) {
+	env := newCleanupTestEnv(t)
+	ctx := context.Background()
+	env.addTweet(t, "tw-exists", "alice", time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC))
+	p1 := env.writeFile(t, "exists.jpg", 64)
+	p2 := env.writeFile(t, "missing.jpg", 64)
+	env.addDownload(t, "tw-exists", "https://x.test/exists.jpg", p1, 64, "h-exists")
+	env.addDownload(t, "tw-missing", "https://x.test/missing.jpg", p2, 64, "h-missing")
+
+	previewNoDelete, err := env.store.PreviewStorageCleanup(ctx, CleanupRequest{
+		Mode:         CleanupModeMedia,
+		Kinds:        []string{"images"},
+		DeleteTweets: false,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if previewNoDelete.RecordCount != 2 || previewNoDelete.DeletedTweetCount != 0 {
+		t.Fatalf("DeleteTweets=false preview = %+v, want 2 records and 0 deleted tweets", previewNoDelete)
+	}
+
+	previewDelete, err := env.store.PreviewStorageCleanup(ctx, CleanupRequest{
+		Mode:         CleanupModeMedia,
+		Kinds:        []string{"images"},
+		DeleteTweets: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if previewDelete.RecordCount != 2 || previewDelete.DeletedTweetCount != 1 {
+		t.Fatalf("DeleteTweets=true preview = %+v, want 2 records and 1 deleted tweet", previewDelete)
+	}
+}
+
+func TestCleanupOptionsDoesNotDoubleCountTargetBytes(t *testing.T) {
+	env := newCleanupTestEnv(t)
+	ctx := context.Background()
+	env.addTweet(t, "dc1", "alice", time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC))
+	env.addTweet(t, "dc2", "alice", time.Date(2024, 1, 2, 0, 0, 0, 0, time.UTC))
+	env.addTweet(t, "dc3", "alice", time.Date(2024, 1, 3, 0, 0, 0, 0, time.UTC))
+	env.addTweet(t, "dc4", "alice", time.Date(2024, 1, 4, 0, 0, 0, 0, time.UTC))
+
+	aImg := env.addAsset(t, "dc-img", config.AssetImage, env.localTarget, "dc/img.jpg", 100)
+	aVid := env.addAsset(t, "dc-vid", config.AssetVideo, env.localTarget, "dc/vid.mp4", 300)
+	aZero := env.addAsset(t, "dc-zero", config.AssetImage, env.localTarget, "dc/zero.jpg", 0)
+
+	// d1 links 2 assets on the same target ("local").
+	d1 := env.addDownload(t, "dc1", "https://x.test/dc1.mp4", "asset:"+aVid.ID+"/vid.mp4", 400, "dc-h1")
+	if err := env.store.LinkDownloadAsset(ctx, d1.ID, config.AssetImage, aImg.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := env.store.LinkDownloadAsset(ctx, d1.ID, config.AssetVideo, aVid.ID); err != nil {
+		t.Fatal(err)
+	}
+	// d2 shares aImg with d1.
+	d2 := env.addDownload(t, "dc2", "https://x.test/dc2.jpg", "asset:"+aImg.ID+"/img.jpg", 100, "dc-h2")
+	if err := env.store.LinkDownloadAsset(ctx, d2.ID, config.AssetImage, aImg.ID); err != nil {
+		t.Fatal(err)
+	}
+	// d3 and d4 share aZero (size=0 -> falls back to MAX(d.bytes) once = 250).
+	d3 := env.addDownload(t, "dc3", "https://x.test/dc3.jpg", "asset:"+aZero.ID+"/zero.jpg", 200, "dc-h3")
+	d4 := env.addDownload(t, "dc4", "https://x.test/dc4.jpg", "asset:"+aZero.ID+"/zero.jpg", 250, "dc-h4")
+	if err := env.store.LinkDownloadAsset(ctx, d3.ID, config.AssetImage, aZero.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := env.store.LinkDownloadAsset(ctx, d4.ID, config.AssetImage, aZero.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	options, err := env.store.GetCleanupOptions(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var localStat CleanupTargetStat
+	found := false
+	for _, target := range options.Targets {
+		if target.ID == "local" {
+			localStat = target
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("local target missing: %+v", options.Targets)
+	}
+	if localStat.Count != 4 || localStat.Bytes != 650 {
+		t.Fatalf("local target = %+v, want count=4 bytes=650", localStat)
+	}
+}
+
+func TestCleanupOrphansSymlinkedRootPreservesKnownFiles(t *testing.T) {
+	ctx := context.Background()
+	base := t.TempDir()
+	realBase := filepath.Join(base, "real-parent")
+	realRoot := filepath.Join(realBase, "downloads")
+	if err := os.MkdirAll(realRoot, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	linkBase := filepath.Join(base, "link-parent")
+	if err := os.Symlink(realBase, linkBase); err != nil {
+		t.Fatal(err)
+	}
+	linkRoot := filepath.Join(linkBase, "downloads")
+
+	store, err := Open(filepath.Join(base, "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	if _, err := store.UpdateConfig(ctx, config.AppConfig{DownloadDir: linkRoot}); err != nil {
+		t.Fatal(err)
+	}
+	doc := config.DefaultStorage(linkRoot)
+	savedDoc, err := store.SaveStorageDocument(ctx, doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var localTarget config.StorageTarget
+	for _, target := range savedDoc.Targets {
+		if target.ID == "local" {
+			localTarget = target
+			break
+		}
+	}
+	job, err := store.CreateJob(ctx, JobKindMediaURL, "https://x.test/media", "symlink-orphan-test")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	knownReal := filepath.Join(realRoot, "known-real.jpg")
+	knownLink := filepath.Join(realRoot, "known-link.jpg")
+	knownAsset := filepath.Join(realRoot, "known-asset.jpg")
+	orphanFile := filepath.Join(realRoot, "orphan.jpg")
+	for _, p := range []string{knownReal, knownLink, knownAsset, orphanFile} {
+		if err := os.WriteFile(p, []byte(strings.Repeat("s", 80)), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := store.CreateDownload(ctx, DownloadRecord{
+		JobID: job.ID, MediaURL: "https://x.test/1.jpg", FilePath: knownReal, Bytes: 80, ContentHash: "sr1",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.CreateDownload(ctx, DownloadRecord{
+		JobID: job.ID, MediaURL: "https://x.test/2.jpg", FilePath: filepath.Join(linkRoot, "known-link.jpg"), Bytes: 80, ContentHash: "sr2",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.CreateAsset(ctx, Asset{
+		ID:            "sym-asset",
+		Kind:          config.AssetImage,
+		PolicyVersion: savedDoc.Version,
+		TargetID:      localTarget.ID,
+		TargetVersion: localTarget.Version,
+		Key:           "known-asset.jpg",
+		ContentHash:   "sr3",
+		Size:          80,
+		ContentType:   "image/jpeg",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	docs, _, err := loadCleanupDocuments(ctx, store.reader())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ref, err := pathStillReferencedWith(ctx, store.reader(), docs, filepath.Join(linkRoot, "known-real.jpg")); err != nil || !ref {
+		t.Fatalf("pathStillReferencedWith(link known-real) = %v, err=%v; want true", ref, err)
+	}
+	if ref, err := pathStillReferencedWith(ctx, store.reader(), docs, knownAsset); err != nil || !ref {
+		t.Fatalf("pathStillReferencedWith(real known-asset) = %v, err=%v; want true", ref, err)
+	}
+
+	preview, err := store.PreviewStorageCleanup(ctx, CleanupRequest{Mode: CleanupModeOrphans})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if preview.FileCount != 1 || len(preview.Samples) != 1 || filepath.Base(preview.Samples[0].Path) != "orphan.jpg" {
+		t.Fatalf("symlink root orphan preview = %+v, want only orphan.jpg", preview)
+	}
+
+	res, err := store.ExecuteStorageCleanup(ctx, CleanupRequest{Mode: CleanupModeOrphans})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.DeletedFiles != 1 {
+		t.Fatalf("symlink root orphan execute = %+v, want 1 deleted file", res)
+	}
+	for _, keep := range []string{knownReal, knownLink, knownAsset} {
+		if _, err := os.Stat(keep); err != nil {
+			t.Fatalf("known file under symlinked root was deleted: %s (%v)", keep, err)
+		}
+	}
+	if _, err := os.Stat(orphanFile); !os.IsNotExist(err) {
+		t.Fatalf("orphan file should be deleted: %v", err)
+	}
+}

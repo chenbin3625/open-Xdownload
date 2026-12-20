@@ -184,8 +184,20 @@ func pathStillReferencedWith(ctx context.Context, q sqlxContextGetter, documents
 		return true, nil
 	}
 	candidates := []string{clean}
+	if resolved, err := filepath.EvalSymlinks(clean); err == nil {
+		resolved = filepath.Clean(resolved)
+		if resolved != clean {
+			candidates = append(candidates, resolved)
+		}
+	}
 	if media, ok := strings.CutSuffix(clean, videoPosterSuffix); ok {
 		candidates = append(candidates, media)
+		if resolved, err := filepath.EvalSymlinks(media); err == nil {
+			resolved = filepath.Clean(resolved)
+			if resolved != media {
+				candidates = append(candidates, resolved)
+			}
+		}
 	}
 	for _, candidate := range candidates {
 		var n int
@@ -210,6 +222,11 @@ func assetPathReferencedWith(ctx context.Context, q sqlxContextGetter, documents
 	if err != nil {
 		return true, nil
 	}
+	absPath = filepath.Clean(absPath)
+	resolvedPath, resolvePathErr := filepath.EvalSymlinks(absPath)
+	if resolvePathErr == nil {
+		resolvedPath = filepath.Clean(resolvedPath)
+	}
 	query := `SELECT COUNT(*) FROM assets a WHERE a.target_id = ? AND a.target_version = ? AND a.object_key = ?`
 	if linkedOnly {
 		query += ` AND EXISTS (SELECT 1 FROM download_assets da WHERE da.asset_id = a.id)`
@@ -223,7 +240,13 @@ func assetPathReferencedWith(ctx context.Context, q sqlxContextGetter, documents
 			if err != nil {
 				continue
 			}
-			rel, err := filepath.Rel(filepath.Clean(absRoot), absPath)
+			absRoot = filepath.Clean(absRoot)
+			rel, err := filepath.Rel(absRoot, absPath)
+			if (err != nil || !filepath.IsLocal(rel)) && resolvePathErr == nil {
+				if resolvedRoot, resolveRootErr := filepath.EvalSymlinks(absRoot); resolveRootErr == nil {
+					rel, err = filepath.Rel(filepath.Clean(resolvedRoot), resolvedPath)
+				}
+			}
 			if err != nil || !filepath.IsLocal(rel) {
 				continue
 			}

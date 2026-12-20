@@ -168,21 +168,45 @@ func TestCleanupExecuteConflict(t *testing.T) {
 	server := NewServer(db, nil, nil, nil)
 	handler := authenticatedRoutes(t, server)
 
-	server.cleanupRunning.Store(true)
+	releaseCleanup, msg := server.tryBeginCleanup(false)
+	if releaseCleanup == nil {
+		t.Fatalf("tryBeginCleanup(false) failed unexpectedly: %s", msg)
+	}
 	rec := httptest.NewRecorder()
 	handler.ServeHTTP(rec, cleanupRequest(http.MethodPost, "/api/maintenance/cleanup/execute", `{"mode":"cache","cacheTargets":["thumbnails"],"confirm":true}`))
 	if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), "正在执行") {
 		t.Fatalf("cleanup conflict status=%d body=%s", rec.Code, rec.Body.String())
 	}
-	server.cleanupRunning.Store(false)
+	releaseCleanup()
 
-	server.backupRunning.Store(true)
+	// Active vacuum blocks backup with 409 Conflict.
+	releaseVacuum, msg := server.tryBeginCleanup(true)
+	if releaseVacuum == nil {
+		t.Fatalf("tryBeginCleanup(true) failed unexpectedly: %s", msg)
+	}
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, newLoopbackRequest(http.MethodGet, "/api/maintenance/backup", nil))
+	if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), "压缩") {
+		t.Fatalf("vacuum->backup conflict status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	releaseVacuum()
+
+	// Active backup blocks cache vacuum with 409 Conflict, but allows media cleanup carrying stale cacheTargets.
+	releaseBackup, msg := server.tryBeginBackup()
+	if releaseBackup == nil {
+		t.Fatalf("tryBeginBackup failed unexpectedly: %s", msg)
+	}
 	rec = httptest.NewRecorder()
 	handler.ServeHTTP(rec, cleanupRequest(http.MethodPost, "/api/maintenance/cleanup/execute", `{"mode":"cache","cacheTargets":["vacuum"],"confirm":true}`))
 	if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), "备份") {
 		t.Fatalf("backup conflict status=%d body=%s", rec.Code, rec.Body.String())
 	}
-	server.backupRunning.Store(false)
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, cleanupRequest(http.MethodPost, "/api/maintenance/cleanup/execute", `{"mode":"media","kinds":["images"],"cacheTargets":["vacuum"],"confirm":true}`))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("media cleanup with stale cacheTargets during backup status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	releaseBackup()
 
 	// 恢复后可正常执行。
 	rec = httptest.NewRecorder()

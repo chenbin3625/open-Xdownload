@@ -356,6 +356,7 @@ type cleanupDownload struct {
 	PublishedAt     time.Time
 	DownloadStarred bool
 	TweetStarred    bool
+	HasTweet        bool
 	ScreenName      string
 	User            string
 	ContentHash     string
@@ -612,6 +613,7 @@ func loadCleanupDataset(ctx context.Context, q cleanupQueryer) (*cleanupDataset,
 		TweetPublishedAt string `db:"tweet_published_at"`
 		TweetScreenName  string `db:"tweet_screen_name"`
 		TweetStarred     bool   `db:"tweet_starred"`
+		HasTweet         bool   `db:"has_tweet"`
 	}
 	rows := []downloadRow{}
 	if err := q.SelectContext(ctx, &rows, `
@@ -624,7 +626,8 @@ SELECT d.id AS id,
        COALESCE(d.content_hash, '') AS content_hash,
        COALESCE('' || t.published_at, '') AS tweet_published_at,
        COALESCE(t.screen_name, '') AS tweet_screen_name,
-       COALESCE(t.starred, 0) <> 0 AS tweet_starred
+       COALESCE(t.starred, 0) <> 0 AS tweet_starred,
+       t.id IS NOT NULL AS has_tweet
 FROM downloads d
 LEFT JOIN tweets t ON t.id = d.tweet_id AND d.tweet_id <> ''
 ORDER BY d.id ASC`); err != nil {
@@ -638,6 +641,7 @@ ORDER BY d.id ASC`); err != nil {
 			Bytes:           row.Bytes,
 			DownloadStarred: row.DownloadStarred,
 			TweetStarred:    row.TweetStarred,
+			HasTweet:        row.HasTweet,
 			ScreenName:      strings.TrimSpace(row.TweetScreenName),
 			ContentHash:     strings.TrimSpace(row.ContentHash),
 		}
@@ -987,9 +991,13 @@ func buildMediaPlan(ds *cleanupDataset, candidates []*cleanupDownload, filter cl
 	referencedAssets := map[string]bool{}
 	remainingTweetCount := map[string]int{}
 	tweetStarred := map[string]bool{}
+	tweetExists := map[string]bool{}
 	for _, dl := range ds.downloads {
 		if dl.TweetID != "" {
 			tweetStarred[dl.TweetID] = dl.TweetStarred
+			if dl.HasTweet {
+				tweetExists[dl.TweetID] = true
+			}
 		}
 	}
 	for _, dl := range ds.downloads {
@@ -1042,24 +1050,29 @@ func buildMediaPlan(ds *cleanupDataset, candidates []*cleanupDownload, filter cl
 		}
 		addLocalCleanupResource(&plan.resourceOrder, plan.resources, path, localFileSize(path, dl.size(ds.assets)), dl.kind(), LegacyLocalTargetID, nil)
 	}
-	// 需要同步删除的推文：仅当该推文不再有任何未删除下载，且（排除星标时）推文未星标。
-	tweetSeen := map[string]bool{}
-	tweetOrder := []string{}
-	for _, dl := range candidates {
-		if dl.TweetID == "" || tweetSeen[dl.TweetID] {
-			continue
+	// 需要同步删除的推文：仅当启用删除推文、推文记录存在、不再有任何未删除下载，且（排除星标时）推文未星标。
+	if filter.req.DeleteTweets {
+		tweetSeen := map[string]bool{}
+		tweetOrder := []string{}
+		for _, dl := range candidates {
+			if dl.TweetID == "" || tweetSeen[dl.TweetID] {
+				continue
+			}
+			tweetSeen[dl.TweetID] = true
+			tweetOrder = append(tweetOrder, dl.TweetID)
 		}
-		tweetSeen[dl.TweetID] = true
-		tweetOrder = append(tweetOrder, dl.TweetID)
-	}
-	for _, tweetID := range tweetOrder {
-		if remainingTweetCount[tweetID] > 0 {
-			continue
+		for _, tweetID := range tweetOrder {
+			if !tweetExists[tweetID] {
+				continue
+			}
+			if remainingTweetCount[tweetID] > 0 {
+				continue
+			}
+			if filter.excludeStarred && tweetStarred[tweetID] {
+				continue
+			}
+			plan.tweetsToDelete = append(plan.tweetsToDelete, tweetID)
 		}
-		if filter.excludeStarred && tweetStarred[tweetID] {
-			continue
-		}
-		plan.tweetsToDelete = append(plan.tweetsToDelete, tweetID)
 	}
 	// 样本：命中的下载记录，最多 50 条。
 	for _, dl := range candidates {
@@ -1390,17 +1403,27 @@ func buildDuplicatePlan(ds *cleanupDataset, filter cleanupFilter) *duplicatePlan
 				redirectedPath[dl.ID] = keeper.FilePath
 				changed = true
 			}
-			// 重定向资产关联。
+			// 重定向资产关联（补齐保留记录上存在但当前记录缺失的 kind）。
 			links := linkMap[dl.ID]
-			kinds := make([]string, 0, len(links))
+			if links == nil {
+				links = map[string]string{}
+				linkMap[dl.ID] = links
+			}
+			kindSet := make(map[string]struct{}, len(links)+len(keptAssetsByKind))
 			for kind := range links {
+				kindSet[kind] = struct{}{}
+			}
+			for kind := range keptAssetsByKind {
+				kindSet[kind] = struct{}{}
+			}
+			kinds := make([]string, 0, len(kindSet))
+			for kind := range kindSet {
 				kinds = append(kinds, kind)
 			}
 			sort.Strings(kinds)
 			for _, kind := range kinds {
-				currentAssetID := links[kind]
 				if keptAssetID, ok := keptAssetsByKind[kind]; ok && keptAssetID != "" {
-					if currentAssetID != keptAssetID {
+					if links[kind] != keptAssetID {
 						plan.linkUpdates = append(plan.linkUpdates, duplicateLinkUpdate{DownloadID: dl.ID, Kind: kind, AssetID: keptAssetID})
 						links[kind] = keptAssetID
 						changed = true
@@ -1446,9 +1469,8 @@ func buildDuplicatePlan(ds *cleanupDataset, filter cleanupFilter) *duplicatePlan
 			referencedPaths[path] = true
 		}
 		links := linkMap[dl.ID]
-		// 保留记录自己的链接不因模拟删除而丢失；重定向后的链接已在上面修改。
-		for _, asset := range dl.Assets {
-			assetID := links[string(asset.Kind)]
+		// 保留记录自己的链接不因模拟删除而丢失；重定向或新补齐的链接已在上面写入 linkMap。
+		for _, assetID := range links {
 			if assetID == "" {
 				continue
 			}
@@ -1710,6 +1732,11 @@ func loadCleanupKnownPaths(ctx context.Context, q cleanupQueryer, documents map[
 			clean := filepath.Clean(abs)
 			known[clean] = true
 			known[strings.ToLower(clean)] = true
+			if resolved, err := filepath.EvalSymlinks(clean); err == nil {
+				resolved = filepath.Clean(resolved)
+				known[resolved] = true
+				known[strings.ToLower(resolved)] = true
+			}
 		}
 	}
 	paths := []string{}
@@ -1772,6 +1799,12 @@ func scanOrphanCandidates(ctx context.Context, roots []string, rootTarget map[st
 			cleaned := filepath.Clean(path)
 			if known[cleaned] || known[strings.ToLower(cleaned)] {
 				return nil
+			}
+			if resolved, err := filepath.EvalSymlinks(cleaned); err == nil {
+				resolved = filepath.Clean(resolved)
+				if known[resolved] || known[strings.ToLower(resolved)] {
+					return nil
+				}
 			}
 			info, err := entry.Info()
 			if err != nil || !info.Mode().IsRegular() {
@@ -1966,18 +1999,49 @@ func (s *Store) GetCleanupOptions(ctx context.Context) (CleanupOptions, error) {
 		Count    int    `db:"count"`
 		Bytes    int64  `db:"bytes"`
 	}
-	stats := []targetStatRow{}
-	if err := s.reader().SelectContext(ctx, &stats, `
-SELECT a.target_id AS target_id, COUNT(DISTINCT d.id) AS count, COALESCE(SUM(d.bytes), 0) AS bytes
-FROM downloads d
-JOIN download_assets da ON da.download_id = d.id
+	type targetCountRow struct {
+		TargetID string `db:"target_id"`
+		Count    int    `db:"count"`
+	}
+	counts := []targetCountRow{}
+	if err := s.reader().SelectContext(ctx, &counts, `
+SELECT a.target_id AS target_id, COUNT(DISTINCT da.download_id) AS count
+FROM download_assets da
 JOIN assets a ON a.id = da.asset_id
 GROUP BY a.target_id`); err != nil {
 		return options, err
 	}
+	type targetBytesRow struct {
+		TargetID string `db:"target_id"`
+		Bytes    int64  `db:"bytes"`
+	}
+	bytesRows := []targetBytesRow{}
+	if err := s.reader().SelectContext(ctx, &bytesRows, `
+SELECT target_id, COALESCE(SUM(asset_bytes), 0) AS bytes
+FROM (
+  SELECT a.target_id AS target_id,
+         a.id AS asset_id,
+         CASE WHEN a.size > 0 THEN a.size ELSE COALESCE(MAX(d.bytes), 0) END AS asset_bytes
+  FROM assets a
+  JOIN download_assets da ON da.asset_id = a.id
+  JOIN downloads d ON d.id = da.download_id
+  GROUP BY a.target_id, a.id
+)
+GROUP BY target_id`); err != nil {
+		return options, err
+	}
 	statByTarget := map[string]targetStatRow{}
-	for _, row := range stats {
-		statByTarget[row.TargetID] = row
+	for _, row := range counts {
+		stat := statByTarget[row.TargetID]
+		stat.TargetID = row.TargetID
+		stat.Count = row.Count
+		statByTarget[row.TargetID] = stat
+	}
+	for _, row := range bytesRows {
+		stat := statByTarget[row.TargetID]
+		stat.TargetID = row.TargetID
+		stat.Bytes = row.Bytes
+		statByTarget[row.TargetID] = stat
 	}
 	type targetType struct {
 		id, name, typ string
@@ -1999,12 +2063,12 @@ GROUP BY a.target_id`); err != nil {
 		targets = append(targets, targetType{id: target.ID, name: name, typ: target.Type})
 	}
 	extraIDs := []string{}
-	for _, row := range stats {
-		if row.TargetID == "" || seen[row.TargetID] {
+	for targetID := range statByTarget {
+		if targetID == "" || seen[targetID] {
 			continue
 		}
-		seen[row.TargetID] = true
-		extraIDs = append(extraIDs, row.TargetID)
+		seen[targetID] = true
+		extraIDs = append(extraIDs, targetID)
 	}
 	sort.Strings(extraIDs)
 	for _, id := range extraIDs {
@@ -2543,7 +2607,7 @@ func (s *Store) executeDuplicateCleanup(ctx context.Context, req CleanupRequest,
 		}
 	}
 	for _, update := range plan.linkUpdates {
-		if _, err := tx.ExecContext(ctx, `UPDATE download_assets SET asset_id = ? WHERE download_id = ? AND kind = ?`, update.AssetID, update.DownloadID, update.Kind); err != nil {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO download_assets(download_id, kind, asset_id) VALUES(?, ?, ?) ON CONFLICT(download_id, kind) DO UPDATE SET asset_id = excluded.asset_id`, update.DownloadID, update.Kind, update.AssetID); err != nil {
 			return result, err
 		}
 	}
@@ -2726,11 +2790,14 @@ func (s *Store) executeCacheCleanup(ctx context.Context, req CleanupRequest, fil
 	if selected["vacuum"] {
 		dbPath := s.databaseFilePath(ctx)
 		before := databaseBytesAt(dbPath)
-		if _, err := s.db.ExecContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE)`); err != nil {
-			result.Warnings = append(result.Warnings, fmt.Sprintf("检查点压缩 WAL 失败: %v", err))
-		}
 		if _, err := s.db.ExecContext(ctx, `VACUUM`); err != nil {
 			return result, fmt.Errorf("VACUUM 失败: %w", err)
+		}
+		var busy, logPages, checkpointed int
+		if err := s.db.QueryRowContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE)`).Scan(&busy, &logPages, &checkpointed); err != nil {
+			result.Warnings = append(result.Warnings, "检查点压缩 WAL 失败: "+err.Error())
+		} else if busy != 0 {
+			result.Warnings = append(result.Warnings, "WAL 检查点被活跃读连接阻塞，部分 WAL 空间将在空闲后释放")
 		}
 		after := databaseBytesAt(dbPath)
 		result.DatabaseBeforeBytes = before

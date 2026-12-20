@@ -19,7 +19,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 	"unicode"
 
@@ -88,10 +87,51 @@ type Server struct {
 	thumbGroup   *posterFetchSingleFlight
 	thumbLimiter countingSemaphore
 
-	// backupRunning 限制同一时刻仅执行一个在线 SQLite 备份。
-	backupRunning atomic.Bool
-	// cleanupRunning 限制同一时刻仅执行一个存储清理任务。
-	cleanupRunning atomic.Bool
+	// maintenanceMu 串行化在线 SQLite 备份与存储清理/压缩的互斥状态。
+	maintenanceMu  sync.Mutex
+	backupRunning  bool
+	cleanupRunning bool
+	vacuumRunning  bool
+}
+
+func (s *Server) tryBeginBackup() (release func(), conflictMsg string) {
+	s.maintenanceMu.Lock()
+	defer s.maintenanceMu.Unlock()
+	if s.backupRunning {
+		return nil, "数据库备份正在进行中，请稍后再试"
+	}
+	if s.vacuumRunning {
+		return nil, "存储清理（数据库压缩）正在进行中，请稍后再试"
+	}
+	s.backupRunning = true
+	return func() {
+		s.maintenanceMu.Lock()
+		s.backupRunning = false
+		s.maintenanceMu.Unlock()
+	}, ""
+}
+
+func (s *Server) tryBeginCleanup(isVacuum bool) (release func(), conflictMsg string) {
+	s.maintenanceMu.Lock()
+	defer s.maintenanceMu.Unlock()
+	if s.cleanupRunning {
+		return nil, "已有存储清理任务正在执行，请稍后再试"
+	}
+	if isVacuum && s.backupRunning {
+		return nil, "数据库备份正在进行中，请稍后再试"
+	}
+	s.cleanupRunning = true
+	if isVacuum {
+		s.vacuumRunning = true
+	}
+	return func() {
+		s.maintenanceMu.Lock()
+		s.cleanupRunning = false
+		if isVacuum {
+			s.vacuumRunning = false
+		}
+		s.maintenanceMu.Unlock()
+	}, ""
 }
 
 const maxLoginAttempts = 10             // 窗口内最大尝试次数

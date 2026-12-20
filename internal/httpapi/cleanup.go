@@ -50,21 +50,16 @@ func (s *Server) executeStorageCleanup(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, storage.ErrValidation("请确认执行清理操作"))
 		return
 	}
-	if !s.cleanupRunning.CompareAndSwap(false, true) {
+	isVacuum := req.Mode == storage.CleanupModeCache && cleanupHasCacheTarget(req.CacheTargets, "vacuum")
+	release, conflictMsg := s.tryBeginCleanup(isVacuum)
+	if release == nil {
 		writeError(w, http.StatusConflict, &storage.UserFacingError{
 			Status:  http.StatusConflict,
-			Message: "已有存储清理任务正在执行，请稍后再试",
+			Message: conflictMsg,
 		})
 		return
 	}
-	defer s.cleanupRunning.Store(false)
-	if cleanupHasCacheTarget(req.CacheTargets, "vacuum") && s.backupRunning.Load() {
-		writeError(w, http.StatusConflict, &storage.UserFacingError{
-			Status:  http.StatusConflict,
-			Message: "数据库备份正在进行中，请稍后再试",
-		})
-		return
-	}
+	defer release()
 	result, err := s.store.ExecuteStorageCleanup(r.Context(), req)
 	if err != nil {
 		writeStorageError(w, err)

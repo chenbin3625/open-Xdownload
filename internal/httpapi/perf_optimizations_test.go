@@ -420,13 +420,16 @@ func TestDownloadBackupConcurrencyGuardAndContentLength(t *testing.T) {
 	handler := authenticatedRoutes(t, srv)
 
 	// Simulate an in-progress backup: second request must receive 409 Conflict.
-	srv.backupRunning.Store(true)
+	release, conflictMsg := srv.tryBeginBackup()
+	if release == nil {
+		t.Fatalf("tryBeginBackup failed unexpectedly: %s", conflictMsg)
+	}
 	conflictRec := httptest.NewRecorder()
 	handler.ServeHTTP(conflictRec, newLoopbackRequest(http.MethodGet, "/api/maintenance/backup", nil))
 	if conflictRec.Code != http.StatusConflict {
 		t.Fatalf("concurrent backup status = %d, want 409", conflictRec.Code)
 	}
-	srv.backupRunning.Store(false)
+	release()
 
 	// Normal backup succeeds and sets Content-Length via http.ServeContent.
 	okRec := httptest.NewRecorder()

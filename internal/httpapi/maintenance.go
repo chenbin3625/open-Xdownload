@@ -24,14 +24,15 @@ func (s *Server) getMaintenanceStats(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) downloadBackup(w http.ResponseWriter, r *http.Request) {
-	if !s.backupRunning.CompareAndSwap(false, true) {
+	release, conflictMsg := s.tryBeginBackup()
+	if release == nil {
 		writeError(w, http.StatusConflict, &storage.UserFacingError{
 			Status:  http.StatusConflict,
-			Message: "数据库备份正在进行中，请稍后再试",
+			Message: conflictMsg,
 		})
 		return
 	}
-	defer s.backupRunning.Store(false)
+	defer release()
 
 	tmpFile, err := os.CreateTemp(s.store.DataDir(), "open-xdownload-backup-*.db")
 	if err != nil {
