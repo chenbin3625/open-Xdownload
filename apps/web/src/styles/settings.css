@@ -21,15 +21,24 @@
   z-index: var(--z-sticky);
   top: 0;
   margin-top: -4px;
-  padding: 12px 0 14px;
+  padding: 8px 0 10px;
   border-bottom: 1px solid var(--line);
   /* 粘性标题必须有实底，否则滚动时下方内容会透出。 */
   background: var(--canvas);
   transition: border-color 0.15s ease;
 }
 
-.settings-sticky-header > .page-heading {
-  margin-bottom: 0;
+.settings-toolbar {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: 12px;
+}
+
+.settings-toolbar > .page-actions {
+  flex: 0 0 auto;
+  margin-left: auto;
+  flex-wrap: nowrap;
 }
 
 .settings-sticky-header.is-dirty {
@@ -38,15 +47,34 @@
 
 /* 分段快速跳转导航栏 */
 .settings-jump-nav {
+  position: relative;
   display: flex;
   min-width: 0;
-  flex-wrap: wrap;
+  flex: 0 1 auto;
+  flex-wrap: nowrap;
   align-items: center;
   gap: 6px;
   padding: 6px;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  scrollbar-width: thin;
+  scrollbar-color: var(--line) transparent;
   border: 1px solid var(--line);
   border-radius: var(--semi-border-radius-medium);
   background: var(--surface);
+}
+
+.settings-jump-nav::-webkit-scrollbar {
+  height: 4px;
+}
+
+.settings-jump-nav::-webkit-scrollbar-thumb {
+  border-radius: 9999px;
+  background: var(--line);
+}
+
+.settings-jump-nav::-webkit-scrollbar-track {
+  background: transparent;
 }
 
 .settings-jump-btn.semi-button {
@@ -56,7 +84,7 @@
 
 /* 锚点滚动时为顶部粘性保存栏留出安全间距 */
 .settings-section {
-  scroll-margin-top: 84px;
+  scroll-margin-top: 68px;
 }
 
 /* 下载开关双列卡片网格 */
@@ -75,13 +103,25 @@
 @media (max-width: 767.98px) {
   .settings-sticky-header {
     margin-top: 0;
-    padding: 10px 0 12px;
+    padding: 6px 0 8px;
+  }
+
+  .settings-toolbar {
+    flex-wrap: wrap;
+    row-gap: 6px;
+    column-gap: 8px;
+  }
+
+  .settings-toolbar > .page-actions {
+    order: 1;
+    width: 100%;
+    justify-content: flex-end;
   }
 
   .settings-jump-nav {
-    flex-wrap: nowrap;
-    overflow-x: auto;
-    overscroll-behavior-x: contain;
+    order: 2;
+    flex: 1 1 100%;
+    width: 100%;
     scrollbar-width: none;
   }
 
@@ -90,7 +130,7 @@
   }
 
   .settings-section {
-    scroll-margin-top: 76px;
+    scroll-margin-top: 102px;
   }
 }
 

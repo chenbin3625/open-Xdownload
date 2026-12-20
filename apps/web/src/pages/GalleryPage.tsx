@@ -466,6 +466,7 @@ export function GalleryPage({ filter: controlledFilter, onFilterChange }: Galler
   const [usersPage, setUsersPage] = useState(1);
   const [usersSearch, setUsersSearch] = useState("");
   const [archiveSearch, setArchiveSearch] = useState("");
+  const debouncedArchiveSearch = useDebouncedValue(archiveSearch, GALLERY_SEARCH_DEBOUNCE_MS);
   const [archiveStatus, setArchiveStatus] = useState<"" | "missing" | "downloaded">("");
   const debouncedUsersSearch = useDebouncedValue(usersSearch, GALLERY_SEARCH_DEBOUNCE_MS);
   const [userNavSearch, setUserNavSearch] = useState("");
@@ -1356,7 +1357,7 @@ export function GalleryPage({ filter: controlledFilter, onFilterChange }: Galler
 
       {/* 按账号浏览：头像 + 名字的分页卡片网格，点卡片回到该账号的媒体列表 */}
       {viewMode === "archive" ? (
-        <ArchivedMediaTable searchValue={archiveSearch} onSearchChange={setArchiveSearch} status={archiveStatus} onStatusChange={setArchiveStatus} hideToolbar />
+        <ArchivedMediaTable searchValue={debouncedArchiveSearch} onSearchChange={setArchiveSearch} status={archiveStatus} onStatusChange={setArchiveStatus} hideToolbar />
       ) : viewMode === "users" ? (
         <>
           {usersQuery.isLoading ? (

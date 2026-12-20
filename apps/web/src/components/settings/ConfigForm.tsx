@@ -159,6 +159,31 @@ export function ConfigForm({
   );
 
   const [activeSectionId, setActiveSectionId] = useState<string>(JUMP_SECTIONS[0].id);
+  const jumpNavRef = useRef<HTMLElement | null>(null);
+
+  useEffect(() => {
+    const nav = jumpNavRef.current;
+    if (!nav || nav.scrollWidth <= nav.clientWidth) return;
+    const activeBtn = nav.querySelector<HTMLElement>('[aria-current="location"]');
+    if (!activeBtn) return;
+    const padding = 8;
+    const viewLeft = nav.scrollLeft;
+    const viewRight = viewLeft + nav.clientWidth;
+    const btnLeft = activeBtn.offsetLeft;
+    const btnRight = btnLeft + activeBtn.offsetWidth;
+    let targetLeft: number | null = null;
+    if (btnLeft < viewLeft + padding) {
+      targetLeft = Math.max(0, btnLeft - padding);
+    } else if (btnRight > viewRight - padding) {
+      targetLeft = Math.min(nav.scrollWidth - nav.clientWidth, btnRight - nav.clientWidth + padding);
+    }
+    if (targetLeft === null || targetLeft === viewLeft) return;
+    if (typeof nav.scrollTo === "function") {
+      nav.scrollTo({ left: targetLeft, behavior: "smooth" });
+    } else {
+      nav.scrollLeft = targetLeft;
+    }
+  }, [activeSectionId]);
 
   useEffect(() => {
     if (typeof IntersectionObserver === "undefined") return;
@@ -184,7 +209,29 @@ export function ConfigForm({
   return (
     <div className="workspace-page settings-form">
       <div className={`settings-sticky-header${draftDirty ? " is-dirty" : ""}`}>
-        <div className="page-heading">
+        <div className="settings-toolbar">
+          <nav ref={jumpNavRef} className="settings-jump-nav" aria-label={t("快速跳转")}>
+            {JUMP_SECTIONS.map((item) => {
+              const isActive = activeSectionId === item.id;
+              return (
+                <Button
+                  key={item.id}
+                  className="settings-jump-btn"
+                  type={isActive ? "primary" : "tertiary"}
+                  theme={isActive ? "light" : "borderless"}
+                  size="small"
+                  icon={item.icon}
+                  aria-current={isActive ? "location" : undefined}
+                  onClick={() => {
+                    setActiveSectionId(item.id);
+                    document.getElementById(item.id)?.scrollIntoView({ behavior: "smooth", block: "start" });
+                  }}
+                >
+                  {t(item.labelKey)}
+                </Button>
+              );
+            })}
+          </nav>
           <div className="page-actions">
             {draftDirty && <Tag tone="warning" className="shrink-0">{t("未保存")}</Tag>}
             {draftDirty ? (
@@ -223,29 +270,6 @@ export function ConfigForm({
           </div>
         </div>
       </div>
-
-      <nav className="settings-jump-nav" aria-label={t("快速跳转")}>
-        {JUMP_SECTIONS.map((item) => {
-          const isActive = activeSectionId === item.id;
-          return (
-            <Button
-              key={item.id}
-              className="settings-jump-btn"
-              type={isActive ? "primary" : "tertiary"}
-              theme={isActive ? "light" : "borderless"}
-              size="small"
-              icon={item.icon}
-              aria-current={isActive ? "location" : undefined}
-              onClick={() => {
-                setActiveSectionId(item.id);
-                document.getElementById(item.id)?.scrollIntoView({ behavior: "smooth", block: "start" });
-              }}
-            >
-              {t(item.labelKey)}
-            </Button>
-          );
-        })}
-      </nav>
 
       <Card bodyStyle={{ padding: 20 }}>
         <div className="grid gap-5 md:grid-cols-12 md:items-start">

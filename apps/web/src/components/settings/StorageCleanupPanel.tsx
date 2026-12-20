@@ -282,14 +282,38 @@ export function StorageCleanupPanel({ enabled = true, preset = null, onCleaned }
     () => buildRequest(mode, media, duplicates, orphans, cacheTargets),
     [mode, media, duplicates, orphans, cacheTargets],
   );
+  const numericValidationError = useMemo(() => {
+    if (mode === "media") {
+      if (
+        (media.olderDays !== null && media.olderDays <= 0) ||
+        (media.minMB !== null && media.minMB < 0) ||
+        (media.maxMB !== null && media.maxMB < 0)
+      ) {
+        return t("早于天数需大于 0，文件大小不能为负数");
+      }
+    } else if (mode === "duplicates") {
+      if (duplicates.minMB !== null && duplicates.minMB < 0) {
+        return t("早于天数需大于 0，文件大小不能为负数");
+      }
+    } else if (mode === "orphans") {
+      if (
+        (orphans.olderDays !== null && orphans.olderDays <= 0) ||
+        (orphans.minMB !== null && orphans.minMB < 0)
+      ) {
+        return t("早于天数需大于 0，文件大小不能为负数");
+      }
+    }
+    return null;
+  }, [mode, media.olderDays, media.minMB, media.maxMB, duplicates.minMB, orphans.olderDays, orphans.minMB]);
   const signature = JSON.stringify(currentRequest);
   const previewStale = previewState !== null && JSON.stringify(previewState.request) !== signature;
   const activePreview = previewState && !previewStale ? previewState.preview : null;
+  const showDeletedTweetCount = currentRequest.mode === "media" && Boolean(currentRequest.deleteTweets);
   const hasActionableItems = Boolean(
     activePreview &&
       (activePreview.fileCount > 0 ||
         activePreview.recordCount > 0 ||
-        activePreview.deletedTweetCount > 0 ||
+        (showDeletedTweetCount && activePreview.deletedTweetCount > 0) ||
         (currentRequest.mode === "cache" && (currentRequest.cacheTargets ?? []).includes("vacuum"))),
   );
 
@@ -424,6 +448,7 @@ export function StorageCleanupPanel({ enabled = true, preset = null, onCleaned }
           <div className="flex flex-wrap items-center gap-2">
             <NumberInput
               aria-label={t("早于天数")}
+              min={1}
               value={media.olderDays}
               onChange={(olderDays) => updateMedia({ olderDays })}
               addonAfter={t("天")}
@@ -459,6 +484,7 @@ export function StorageCleanupPanel({ enabled = true, preset = null, onCleaned }
         <Field label={t("最小大小 (MB)")}>
           <NumberInput
             aria-label={t("最小大小 (MB)")}
+            min={0}
             value={media.minMB}
             onChange={(minMB) => updateMedia({ minMB })}
             addonAfter="MB"
@@ -467,6 +493,7 @@ export function StorageCleanupPanel({ enabled = true, preset = null, onCleaned }
         <Field label={t("最大大小 (MB)")}>
           <NumberInput
             aria-label={t("最大大小 (MB)")}
+            min={0}
             value={media.maxMB}
             onChange={(maxMB) => updateMedia({ maxMB })}
             addonAfter="MB"
@@ -493,7 +520,11 @@ export function StorageCleanupPanel({ enabled = true, preset = null, onCleaned }
         {media.deleteTweets && (
           <Alert
             type="warning"
-            message={t("仅删除所有关联媒体均被清理且未星标的推文归档。")}
+            message={
+              media.excludeStarred
+                ? t("仅删除所有关联媒体均被清理且未星标的推文归档。")
+                : t("已关闭星标保护：所有关联媒体均被清理的推文归档（含已星标）也会一并删除。")
+            }
           />
         )}
       </div>
@@ -519,6 +550,7 @@ export function StorageCleanupPanel({ enabled = true, preset = null, onCleaned }
         <Field label={t("最小大小 (MB)")}>
           <NumberInput
             aria-label={t("重复文件最小大小 (MB)")}
+            min={0}
             value={duplicates.minMB}
             onChange={(minMB) => setDuplicates((prev) => ({ ...prev, minMB }))}
             addonAfter="MB"
@@ -543,6 +575,7 @@ export function StorageCleanupPanel({ enabled = true, preset = null, onCleaned }
         <Field label={t("早于天数（按修改时间）")}>
           <NumberInput
             aria-label={t("早于天数（按修改时间）")}
+            min={1}
             value={orphans.olderDays}
             onChange={(olderDays) => setOrphans((prev) => ({ ...prev, olderDays }))}
             addonAfter={t("天")}
@@ -551,6 +584,7 @@ export function StorageCleanupPanel({ enabled = true, preset = null, onCleaned }
         <Field label={t("最小大小 (MB)")}>
           <NumberInput
             aria-label={t("孤儿文件最小大小 (MB)")}
+            min={0}
             value={orphans.minMB}
             onChange={(minMB) => setOrphans((prev) => ({ ...prev, minMB }))}
             addonAfter="MB"
@@ -653,7 +687,7 @@ export function StorageCleanupPanel({ enabled = true, preset = null, onCleaned }
     if (!preview) return null;
     return (
       <div className="flex flex-col gap-3">
-        <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+        <div className={`grid gap-3 sm:grid-cols-2 ${showDeletedTweetCount ? "lg:grid-cols-4" : "lg:grid-cols-3"}`}>
           <div className="rounded-md border border-line p-3">
             <div className="text-xs text-fg-muted">{t("预计释放空间")}</div>
             <div className="mt-1 font-mono text-lg font-semibold text-fg tabular-nums">{formatBytes(preview.reclaimableBytes)}</div>
@@ -666,10 +700,12 @@ export function StorageCleanupPanel({ enabled = true, preset = null, onCleaned }
             <div className="text-xs text-fg-muted">{t("影响记录数")}</div>
             <div className="mt-1 font-mono text-lg font-semibold text-fg tabular-nums">{preview.recordCount}</div>
           </div>
-          <div className="rounded-md border border-line p-3">
-            <div className="text-xs text-fg-muted">{t("同时删除推文数")}</div>
-            <div className="mt-1 font-mono text-lg font-semibold text-fg tabular-nums">{preview.deletedTweetCount}</div>
-          </div>
+          {showDeletedTweetCount && (
+            <div className="rounded-md border border-line p-3">
+              <div className="text-xs text-fg-muted">{t("同时删除推文数")}</div>
+              <div className="mt-1 font-mono text-lg font-semibold text-fg tabular-nums">{preview.deletedTweetCount}</div>
+            </div>
+          )}
         </div>
         {renderBreakdown(preview)}
         {(preview.warnings ?? []).map((warning) => (
@@ -768,20 +804,28 @@ export function StorageCleanupPanel({ enabled = true, preset = null, onCleaned }
               { key: "cache", label: t("缓存与数据库"), children: renderCacheForm() },
             ]}
           />
+          {numericValidationError && <Alert type="error" message={numericValidationError} />}
           <div className="flex flex-wrap items-center gap-2">
             <Button
               type="tertiary"
               icon={<ScanSearch size={16} />}
               loading={previewMutation.isPending}
-              onClick={() => previewMutation.mutate(currentRequest)}
+              disabled={Boolean(numericValidationError)}
+              onClick={() => {
+                if (numericValidationError) return;
+                previewMutation.mutate(currentRequest);
+              }}
             >
               {t("扫描预览")}
             </Button>
             <Button
               type="danger"
               icon={<Play size={16} />}
-              disabled={!hasActionableItems || previewStale || executeMutation.isPending}
-              onClick={() => setConfirmOpen(true)}
+              disabled={Boolean(numericValidationError) || !hasActionableItems || previewStale || executeMutation.isPending}
+              onClick={() => {
+                if (numericValidationError) return;
+                setConfirmOpen(true);
+              }}
             >
               {t("执行清理")}
             </Button>
@@ -824,7 +868,11 @@ export function StorageCleanupPanel({ enabled = true, preset = null, onCleaned }
             <Button
               type="danger"
               loading={executeMutation.isPending}
-              onClick={() => executeMutation.mutate(currentRequest)}
+              disabled={Boolean(numericValidationError)}
+              onClick={() => {
+                if (numericValidationError) return;
+                executeMutation.mutate(currentRequest);
+              }}
             >
               {t("确认执行")}
             </Button>
@@ -839,11 +887,16 @@ export function StorageCleanupPanel({ enabled = true, preset = null, onCleaned }
                 {modeLabel(currentRequest.mode)}
               </Tag>
               <span>{t("影响记录数")}: {activePreview.recordCount}</span>
-              {activePreview.deletedTweetCount > 0 && (
+              {showDeletedTweetCount && activePreview.deletedTweetCount > 0 && (
                 <span>{t("同时删除推文数")}: {activePreview.deletedTweetCount}</span>
               )}
-              {currentRequest.deleteTweets && (
-                <span>{t("同时删除关联推文归档")}: {t("仅删除所有关联媒体均被清理且未星标的推文归档。")}</span>
+              {showDeletedTweetCount && (
+                <span>
+                  {t("同时删除关联推文归档")}:{" "}
+                  {currentRequest.excludeStarred !== false
+                    ? t("仅删除所有关联媒体均被清理且未星标的推文归档。")
+                    : t("已关闭星标保护：所有关联媒体均被清理的推文归档（含已星标）也会一并删除。")}
+                </span>
               )}
             </div>
             {(activePreview.warnings ?? []).length > 0 && (

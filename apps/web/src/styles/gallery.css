@@ -1127,7 +1127,7 @@ body .gallery-card-cover .gallery-video-poster.semi-button .semi-button-content 
 @media (max-width: 639.98px) {
   .gallery-toolbar .toolbar-filters {
     display: grid;
-    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    grid-template-columns: minmax(0, 1fr);
     gap: 8px;
   }
 

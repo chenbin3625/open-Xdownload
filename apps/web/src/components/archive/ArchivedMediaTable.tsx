@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import Button from "@douyinfe/semi-ui/lib/es/button";
 import Checkbox from "@douyinfe/semi-ui/lib/es/checkbox";
 import Input from "@douyinfe/semi-ui/lib/es/input";
@@ -26,24 +26,33 @@ export interface ArchivedMediaTableProps {
   hideToolbar?: boolean;
 }
 
+const EMPTY_SELECTION = new Set<string>();
+
 export function ArchivedMediaTable({ author = "", search: initialSearch = "", tweetId = "", jobId = "", status: controlledStatus, onStatusChange, searchValue, onSearchChange, hideToolbar = false }: ArchivedMediaTableProps) {
   useTranslation();
   const client = useQueryClient();
   const [localStatus, setLocalStatus] = useState<"" | "missing" | "downloaded">(controlledStatus ?? "");
   const [localSearch, setLocalSearch] = useState(initialSearch);
   const search = searchValue ?? localSearch;
-  const [page, setPage] = useState(1);
-  const [selected, setSelected] = useState<Set<string>>(() => new Set());
-  const [selectAllMatching, setSelectAllMatching] = useState(false);
   const status = controlledStatus ?? localStatus;
+  const filterKey = `${status}\0${search}\0${author}\0${tweetId}\0${jobId}`;
+  const [pageState, setPageState] = useState<{ key: string; value: number }>({ key: filterKey, value: 1 });
+  const page = pageState.key === filterKey ? pageState.value : 1;
+  const setPage = (next: number) => setPageState({ key: filterKey, value: next });
+  const [selectionState, setSelectionState] = useState<{ key: string; selected: Set<string>; selectAllMatching: boolean }>({
+    key: filterKey,
+    selected: EMPTY_SELECTION,
+    selectAllMatching: false,
+  });
+  const selected = selectionState.key === filterKey ? selectionState.selected : EMPTY_SELECTION;
+  const selectAllMatching = selectionState.key === filterKey ? selectionState.selectAllMatching : false;
   const query = useQuery({
     queryKey: ["archived-media", page, status, search, author, tweetId, jobId],
     queryFn: ({ signal }) => getArchivedMediaPage({ page, pageSize: 50, status, search, author, tweetId, jobId }, signal),
     refetchInterval: query => query.state.data?.hasActiveDownloads ? 5000 : 60000,
   });
   const clearSelection = () => {
-    setSelected(new Set());
-    setSelectAllMatching(false);
+    setSelectionState({ key: filterKey, selected: EMPTY_SELECTION, selectAllMatching: false });
   };
   const updateSearch = (value: string) => {
     setPage(1);
@@ -51,11 +60,6 @@ export function ArchivedMediaTable({ author = "", search: initialSearch = "", tw
     if (onSearchChange) onSearchChange(value);
     else setLocalSearch(value);
   };
-  useEffect(() => {
-    setPage(1);
-    clearSelection();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [status, search]);
   const download = useMutation({
     mutationFn: (input: { items: Array<{ tweetId: string; mediaId: string }> } | { filter: ArchivedMediaFilter }) =>
       "items" in input ? downloadArchivedMedia(input.items) : downloadArchivedMediaByFilter(input.filter),
@@ -91,10 +95,11 @@ export function ArchivedMediaTable({ author = "", search: initialSearch = "", tw
   };
   const toggle = (item: ArchivedMediaEntry) => {
     const key = keyOf(item);
-    setSelected(current => {
-      const next = new Set(current);
+    setSelectionState(current => {
+      const base = current.key === filterKey ? current.selected : EMPTY_SELECTION;
+      const next = new Set(base);
       if (next.has(key)) next.delete(key); else next.add(key);
-      return next;
+      return { key: filterKey, selected: next, selectAllMatching: false };
     });
   };
   const handleDownload = () => {
@@ -165,8 +170,7 @@ export function ArchivedMediaTable({ author = "", search: initialSearch = "", tw
           disabled={!selectableItems.length || download.isPending}
           onChange={event => {
             if (event.target.checked) {
-              setSelectAllMatching(false);
-              setSelected(new Set(selectableItems.map(keyOf)));
+              setSelectionState({ key: filterKey, selected: new Set(selectableItems.map(keyOf)), selectAllMatching: false });
             } else {
               clearSelection();
             }
@@ -189,8 +193,7 @@ export function ArchivedMediaTable({ author = "", search: initialSearch = "", tw
               type="primary"
               disabled={download.isPending}
               onClick={() => {
-                setSelected(new Set());
-                setSelectAllMatching(true);
+                setSelectionState({ key: filterKey, selected: EMPTY_SELECTION, selectAllMatching: true });
               }}
             >
               {t("全选当前筛选的全部 {{count}} 个未下载媒体", { count: totalMissing })}

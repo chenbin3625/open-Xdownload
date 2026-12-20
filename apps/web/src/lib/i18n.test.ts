@@ -75,6 +75,14 @@ it("translates frontend error summaries while preserving backend diagnostics", a
   expect(getJobProgressDisplay({ status: "completed", message: "后端原文" } as Job).displayMsg).toBe("后端原文");
 });
 
+it("translates multiline job error tooltips and error detail templates in English", async () => {
+  await i18n.changeLanguage("en");
+  expect(
+    getJobProgressDisplay({ status: "failed", message: "Stopped", error: "Network error" } as Job).tooltip,
+  ).toBe("Network error\nStatus: Stopped");
+  expect(t("错误详情:\n{{value0}}", { value0: "boom" })).toBe("Error details:\nboom");
+});
+
 it("keeps distinct keys for file media kind and task files tab without duplicate JSON keys", async () => {
   const fs = await import("node:fs");
   const path = await import("node:path");

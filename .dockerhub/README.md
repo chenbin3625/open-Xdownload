@@ -79,12 +79,12 @@ Images are multi-platform: `linux/amd64` and `linux/arm64`.
 - Task center: follow live progress, following-archive user progress, per-user archive counts, errors, and downloaded files. Pin failed retries or batch-cancel, retry, and delete tasks.
 - Scheduled plans: run at fixed intervals from 5 to 43200 minutes or with a cron expression and IANA timezone. Each target keeps its own filters when edited.
 - Duplicate skipping and reuse: match the same media across retweets, quotes, cards, and quality variants. Existing readable files and SHA-256-identical assets are reused across storage policies.
-- Tweet archive: browse by user, vertical date timeline, tags, collections, media type, date, favorites, and full-text search. Includes compact and comfortable layouts, J/K shortcuts, thread view, infinite scrolling, Markdown and offline HTML export, and RSS subscriptions.
-- Media library: switch between grid, masonry, timeline, and list views. Filter by user, tags, type, date, and favorites, with published-time sorting by default and preview zoom, keyboard navigation, batch download, and export.
+- Tweet archive: browse by user, vertical date timeline, media type, date, favorites, and full-text search. Includes compact and comfortable layouts, J/K shortcuts, thread view, infinite scrolling, Markdown and offline HTML export, and RSS subscriptions.
+- Media library: switch between grid, masonry, timeline, and list views. Filter by user, type, date, and favorites, with published-time sorting by default and preview zoom, keyboard navigation, batch download, and export.
 - Duplicate cleanup: scan trusted local and NAS targets, group identical files, verify contents byte by byte, update references first, and delete only selected redundant copies. S3 targets are not scanned.
 - Cookie pool: distribute requests across enabled accounts and promote an enabled backup when the primary account is confirmed invalid.
 - Flexible storage: use local directories, NAS mounts, or S3/R2/MinIO targets with custom directory and filename templates, per-media rules, historical-file migration, metadata sidecars/XMP, and offline-first thumbnails.
-- Automation and alerts: create Personal API Tokens for browser scripts, shortcuts, automation, and RSS. Send task, schedule, and X account alerts to Telegram, Discord, Bark, Feishu, WeCom, DingTalk, or a generic webhook.
+- Alerts: send task, schedule, and X account alerts to Telegram, Discord, Bark, Feishu, WeCom, DingTalk, or a generic webhook.
 - Chinese and English interface, following the browser language by default.
 
 ## Configuration
@@ -131,7 +131,7 @@ At startup the entrypoint recursively fixes ownership of `/data`. `/downloads` i
 
 ## Security Notes
 
-open-Xdownload targets personal or family archiving and protects the Web UI with a single local account. Create the account before exposing the service, use a strong password, and keep the `data/` directory private because it contains cookies, API tokens, and archived records. The binary binds to `127.0.0.1:8787` by default. LAN access requires `-addr 0.0.0.0:8787` or `OPEN_XDOWNLOAD_ADDR=0.0.0.0:8787`.
+open-Xdownload targets personal or family archiving and protects the Web UI with a single local account. Create the account before exposing the service, use a strong password, and keep the `data/` directory private because it contains cookies and archived records. The binary binds to `127.0.0.1:8787` by default. LAN access requires `-addr 0.0.0.0:8787` or `OPEN_XDOWNLOAD_ADDR=0.0.0.0:8787`.
 
 The Docker image sets `0.0.0.0` by default for port mapping — restrict the published port accordingly. The Compose example maps it as:
 
@@ -232,12 +232,12 @@ PGID=1000
 - 任务中心：查看实时进度、关注用户进度、单用户归档数量、失败原因和入库文件，支持置顶失败重试以及批量取消、重试和删除。
 - 定时计划：支持 5 到 43200 分钟的固定间隔，或使用 Cron 表达式和 IANA 时区。编辑计划时会保留每个目标的过滤规则。
 - 去重与复用：转推、引用、卡片和质量版本会识别为同一媒体。可读的历史文件和 SHA-256 相同的资产会跨存储策略复用。
-- 推文归档：支持按用户导航、竖直日期时间线、标签与合集、媒体类型、日期、收藏和全文搜索，并提供紧凑 / 舒适布局、J/K 快捷键、对话视图、无限滚动、Markdown / 离线 HTML 导出和 RSS 订阅。
-- 媒体归档库：支持网格、瀑布流、时间线和列表视图，可按用户、标签、类型、日期和收藏筛选，默认按推文发布时间排序，支持预览缩放、键盘切换、批量下载和导出清单。
+- 推文归档：支持按用户导航、竖直日期时间线、媒体类型、日期、收藏和全文搜索，并提供紧凑 / 舒适布局、J/K 快捷键、对话视图、无限滚动、Markdown / 离线 HTML 导出和 RSS 订阅。
+- 媒体归档库：支持网格、瀑布流、时间线和列表视图，可按用户、类型、日期和收藏筛选，默认按推文发布时间排序，支持预览缩放、键盘切换、批量下载和导出清单。
 - 重复媒体清理：扫描可信的本地与 NAS 目标，对相同文件分组并逐字节校验，先更新引用再删除选中的副本。S3 目标不在扫描范围内。
 - Cookie 池：按近期请求量和最近使用时间分配请求，主账号确认失效后会自动提升启用的备用账号。
 - 多目标存储：支持本地目录、NAS 挂载路径和 S3 / R2 / MinIO，可自定义目录与文件命名模板、按媒体类型设置规则、迁移历史文件、写入元数据 Sidecar / XMP，并启用离线优先缩略图。
-- 自动化与通知：可创建 Personal API Token 用于浏览器脚本、快捷指令、自动化程序和 RSS，也可把任务、计划与 X 账号异常推送到 Telegram、Discord、Bark、飞书、企业微信、钉钉或通用 Webhook。
+- 通知推送：可把任务、计划与 X 账号异常推送到 Telegram、Discord、Bark、飞书、企业微信、钉钉或通用 Webhook。
 - 中文 / English 界面，默认跟随浏览器语言。
 
 ## 配置说明
@@ -284,7 +284,7 @@ downloads/                 # 实际媒体文件
 
 ## 安全说明
 
-open-Xdownload 面向个人或家庭归档，Web 界面使用单个本地账号保护。对外开放前请先创建账号并设置强密码，同时妥善保护 `data/` 目录，因为其中包含 Cookie、API 令牌和归档记录。二进制默认只监听本机回环地址 `127.0.0.1:8787`，局域网访问需通过 `-addr 0.0.0.0:8787` 或 `OPEN_XDOWNLOAD_ADDR=0.0.0.0:8787` 显式放开。
+open-Xdownload 面向个人或家庭归档，Web 界面使用单个本地账号保护。对外开放前请先创建账号并设置强密码，同时妥善保护 `data/` 目录，因为其中包含 Cookie 和归档记录。二进制默认只监听本机回环地址 `127.0.0.1:8787`，局域网访问需通过 `-addr 0.0.0.0:8787` 或 `OPEN_XDOWNLOAD_ADDR=0.0.0.0:8787` 显式放开。
 
 Docker 镜像为便于端口映射默认设置了 `0.0.0.0`，发布端口时请自行限制。Compose 示例中的端口映射为：
 

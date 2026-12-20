@@ -1084,5 +1084,9 @@
   "重复文件最小大小 (MB)": "Minimum duplicate file size (MB)",
   "预计释放空间": "Estimated reclaimable space",
   "清理": "Clean up",
-  "清理重复文件": "Clean duplicate files"
+  "清理重复文件": "Clean duplicate files",
+  "{{value0}}\n状态: {{value1}}": "{{value0}}\nStatus: {{value1}}",
+  "错误详情:\n{{value0}}": "Error details:\n{{value0}}",
+  "已关闭星标保护：所有关联媒体均被清理的推文归档（含已星标）也会一并删除。": "Starred protection is off: archived tweets whose media are all cleaned (including starred ones) will also be deleted.",
+  "早于天数需大于 0，文件大小不能为负数": "Older-than days must be greater than 0, and file size cannot be negative"
 }

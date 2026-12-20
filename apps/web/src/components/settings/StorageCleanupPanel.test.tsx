@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { waitFor } from "@testing-library/react";
+import { fireEvent, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, expect, it, vi } from "vitest";
 import { renderWithProviders, screen } from "../../test/render";
@@ -227,4 +227,81 @@ it("builds cache cleanup requests with selected targets", async () => {
     cacheTargets: ["thumbnails", "avatars", "vacuum"],
   });
   expect((await screen.findAllByText("100 B")).length).toBeGreaterThan(0);
+});
+
+it("shows a validation error and blocks preview for invalid negative size or non-positive days", async () => {
+  const user = userEvent.setup();
+  renderPanel();
+  await waitFor(() => expect(getCleanupOptions).toHaveBeenCalled());
+
+  const previewButton = screen.getByRole("button", { name: "扫描预览" }) as HTMLButtonElement;
+  const executeButton = screen.getByRole("button", { name: "执行清理" }) as HTMLButtonElement;
+  const minSizeInput = screen.getByRole("spinbutton", { name: "最小大小 (MB)" });
+
+  await user.type(minSizeInput, "-5");
+  expect(await screen.findByText("早于天数需大于 0，文件大小不能为负数")).toBeTruthy();
+  expect(previewButton.disabled).toBe(true);
+  expect(executeButton.disabled).toBe(true);
+  fireEvent.click(previewButton);
+  expect(previewStorageCleanup).not.toHaveBeenCalled();
+
+  await user.clear(minSizeInput);
+  await waitFor(() => expect(screen.queryByText("早于天数需大于 0，文件大小不能为负数")).toBeNull());
+  expect(previewButton.disabled).toBe(false);
+
+  const olderDaysInput = screen.getByRole("spinbutton", { name: "早于天数" });
+  await user.type(olderDaysInput, "0");
+  expect(await screen.findByText("早于天数需大于 0，文件大小不能为负数")).toBeTruthy();
+  expect(previewButton.disabled).toBe(true);
+  expect(executeButton.disabled).toBe(true);
+  fireEvent.click(previewButton);
+  expect(previewStorageCleanup).not.toHaveBeenCalled();
+});
+
+it("updates deleteTweets warning when excludeStarred is toggled off", async () => {
+  const user = userEvent.setup();
+  renderPanel();
+  await waitFor(() => expect(getCleanupOptions).toHaveBeenCalled());
+
+  await user.click(screen.getByRole("switch", { name: "同时删除关联推文归档" }));
+  expect(screen.getByText("仅删除所有关联媒体均被清理且未星标的推文归档。")).toBeTruthy();
+  expect(screen.queryByText("已关闭星标保护：所有关联媒体均被清理的推文归档（含已星标）也会一并删除。")).toBeNull();
+
+  await user.click(screen.getByRole("switch", { name: "排除已星标内容" }));
+  expect(screen.getByText("已关闭星标保护：所有关联媒体均被清理的推文归档（含已星标）也会一并删除。")).toBeTruthy();
+  expect(screen.queryByText("仅删除所有关联媒体均被清理且未星标的推文归档。")).toBeNull();
+
+  await user.click(screen.getByRole("button", { name: "扫描预览" }));
+  await waitFor(() => expect(previewStorageCleanup).toHaveBeenCalledTimes(1));
+  expect(vi.mocked(previewStorageCleanup).mock.calls[0][0]).toMatchObject({
+    mode: "media",
+    excludeStarred: false,
+    deleteTweets: true,
+  });
+
+  await user.click(screen.getByRole("button", { name: "执行清理" }));
+  const dialog = screen.getByRole("dialog");
+  expect(
+    within(dialog).getByText("同时删除关联推文归档: 已关闭星标保护：所有关联媒体均被清理的推文归档（含已星标）也会一并删除。"),
+  ).toBeTruthy();
+});
+
+it("does not warn about deleting tweets in summary or confirm modal when deleteTweets is false", async () => {
+  const user = userEvent.setup();
+  vi.mocked(previewStorageCleanup).mockResolvedValueOnce({
+    ...structuredClone(mediaPreview),
+    deletedTweetCount: 0,
+  });
+  renderPanel();
+  await waitFor(() => expect(getCleanupOptions).toHaveBeenCalled());
+
+  await user.click(screen.getByRole("button", { name: "扫描预览" }));
+  await waitFor(() => expect(previewStorageCleanup).toHaveBeenCalledTimes(1));
+  expect(screen.queryByText("同时删除推文数")).toBeNull();
+
+  await user.click(screen.getByRole("button", { name: "执行清理" }));
+  const dialog = screen.getByRole("dialog");
+  expect(within(dialog).getByText("确认执行存储清理")).toBeTruthy();
+  expect(within(dialog).queryByText(/同时删除推文数/)).toBeNull();
+  expect(within(dialog).queryByText(/同时删除关联推文归档/)).toBeNull();
 });

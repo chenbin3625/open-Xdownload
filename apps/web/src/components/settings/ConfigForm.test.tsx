@@ -188,11 +188,59 @@ it("updates active quick-jump state on click, marks sticky header dirty on edit,
 
     const stickyHeader = container.querySelector(".settings-sticky-header");
     expect(stickyHeader?.classList.contains("is-dirty")).toBe(false);
+    const toolbar = stickyHeader?.querySelector(".settings-toolbar");
+    expect(toolbar?.contains(screen.getByRole("navigation", { name: "快速跳转" }))).toBe(true);
+    expect(toolbar?.contains(screen.getByRole("button", { name: "保存" }))).toBe(true);
     await user.click(screen.getByRole("switch", { name: "切换保护账号自动关注" }));
     expect(stickyHeader?.classList.contains("is-dirty")).toBe(true);
 
     const toggleGrid = container.querySelector(".settings-toggle-grid");
     expect(toggleGrid?.querySelectorAll('[role="switch"]').length).toBe(6);
+  } finally {
+    scrollIntoViewSpy.mockRestore();
+  }
+});
+
+it("horizontally scrolls the overflowing quick-jump nav without calling scrollIntoView on the button", async () => {
+  const config = baseConfig();
+  const user = userEvent.setup();
+  const scrollIntoViewSpy = vi.spyOn(HTMLElement.prototype, "scrollIntoView").mockImplementation(() => {});
+
+  try {
+    const { container } = renderWithProviders(
+      <QueryClientProvider client={new QueryClient()}><ConfigForm config={config} /></QueryClientProvider>,
+    );
+    const nav = container.querySelector<HTMLElement>(".settings-jump-nav");
+    expect(nav).not.toBeNull();
+    if (!nav) return;
+
+    const scrollToSpy = vi.fn();
+    Object.defineProperty(nav, "scrollWidth", { configurable: true, value: 640 });
+    Object.defineProperty(nav, "clientWidth", { configurable: true, value: 240 });
+    Object.defineProperty(nav, "scrollLeft", { configurable: true, writable: true, value: 0 });
+    Object.defineProperty(nav, "scrollTo", { configurable: true, writable: true, value: scrollToSpy });
+
+    const maintenanceJump = screen.getByRole("button", { name: "统计与维护" });
+    Object.defineProperty(maintenanceJump, "offsetLeft", { configurable: true, value: 480 });
+    Object.defineProperty(maintenanceJump, "offsetWidth", { configurable: true, value: 120 });
+
+    await user.click(maintenanceJump);
+    expect(maintenanceJump.getAttribute("aria-current")).toBe("location");
+    expect(scrollToSpy).toHaveBeenCalledWith({ left: 368, behavior: "smooth" });
+    expect(scrollIntoViewSpy).toHaveBeenCalledOnce();
+    expect(scrollIntoViewSpy.mock.instances[0]).toBe(document.getElementById("settings-maintenance"));
+
+    // Fallback to scrollLeft when scrollTo is unavailable
+    Object.defineProperty(nav, "scrollTo", { configurable: true, writable: true, value: undefined });
+    nav.scrollLeft = 368;
+    const downloadJump = screen.getByRole("button", { name: "下载与归档" });
+    Object.defineProperty(downloadJump, "offsetLeft", { configurable: true, value: 6 });
+    Object.defineProperty(downloadJump, "offsetWidth", { configurable: true, value: 100 });
+
+    await user.click(downloadJump);
+    expect(nav.scrollLeft).toBe(0);
+    expect(scrollIntoViewSpy).toHaveBeenCalledTimes(2);
+    expect(scrollIntoViewSpy.mock.instances[1]).toBe(document.getElementById("settings-download"));
   } finally {
     scrollIntoViewSpy.mockRestore();
   }

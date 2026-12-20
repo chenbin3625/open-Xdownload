@@ -1114,3 +1114,46 @@ it("restores saved cover size with clamping and migrates legacy compact density"
     localStorage.removeItem("gallery-density");
   }
 });
+
+it("debounces archive search requests in the media integrity view", async () => {
+  const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+    const url = new URL(String(input), "http://localhost");
+    if (url.pathname === "/api/archive/media") {
+      return new Response(
+        JSON.stringify({
+          items: [],
+          counts: { total: 0, downloaded: 0, missing: 0 },
+          pagination: { page: 1, pageSize: 50, total: 0, totalPages: 1 },
+        }),
+        { headers: { "Content-Type": "application/json" } },
+      );
+    }
+    return pagedResponse(records);
+  });
+  vi.stubGlobal("fetch", fetchMock);
+  renderGallery();
+
+  await screen.findByText("shared.jpg");
+  const user = userEvent.setup();
+  await user.click(screen.getByRole("radio", { name: "媒体完整性" }));
+  await waitFor(() => {
+    expect(fetchMock.mock.calls.some(([input]) => new URL(String(input), "http://localhost").pathname === "/api/archive/media")).toBe(true);
+  });
+
+  const archiveSearchInput = screen.getByRole("textbox", { name: "搜索推文 ID、作者或媒体地址" });
+  fetchMock.mockClear();
+  fireEvent.change(archiveSearchInput, { target: { value: "a" } });
+  fireEvent.change(archiveSearchInput, { target: { value: "al" } });
+  fireEvent.change(archiveSearchInput, { target: { value: "alice" } });
+
+  expect(fetchMock.mock.calls.filter(([input]) => new URL(String(input), "http://localhost").pathname === "/api/archive/media")).toHaveLength(0);
+
+  await waitFor(
+    () => {
+      const archiveCalls = fetchMock.mock.calls.filter(([input]) => new URL(String(input), "http://localhost").pathname === "/api/archive/media");
+      expect(archiveCalls).toHaveLength(1);
+      expect(requestParams(archiveCalls[0][0]).get("search")).toBe("alice");
+    },
+    { timeout: 2_000 },
+  );
+});
