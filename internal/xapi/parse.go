@@ -361,6 +361,32 @@ func contentKind(content gjson.Result) string {
 	return FirstString(content.Get("__typename"), content.Get("entryType"), content.Get("type"))
 }
 
+// timelineModuleItemContentPaths 是模块条目中 itemContent/content 可能出现的路径。
+var timelineModuleItemContentPaths = []string{
+	"item.item.itemContent",
+	"item.item.content",
+	"item.itemContent",
+	"item.content",
+}
+
+func timelineModuleItemContent(item gjson.Result) (gjson.Result, bool) {
+	for _, path := range timelineModuleItemContentPaths {
+		if content := item.Get(path); content.Exists() {
+			return content, true
+		}
+	}
+	return gjson.Result{}, false
+}
+
+func timelineEntryItemContent(content gjson.Result) (gjson.Result, bool) {
+	for _, path := range []string{"itemContent", "content"} {
+		if itemContent := content.Get(path); itemContent.Exists() {
+			return itemContent, true
+		}
+	}
+	return gjson.Result{}, false
+}
+
 func timelineItems(payload []byte, instructionsPath string) ([]timelineItem, string, error) {
 	instructions := gjson.GetBytes(payload, instructionsPath)
 	if !instructions.Exists() {
@@ -395,12 +421,15 @@ func timelineItems(payload []byte, instructionsPath string) ([]timelineItem, str
 			for _, item := range instruction.Get("moduleItems").Array() {
 				allModuleItems = append(allModuleItems, timelineItem{content: item})
 			}
+			for _, item := range instruction.Get("module_items").Array() {
+				allModuleItems = append(allModuleItems, timelineItem{content: item})
+			}
 		case "TimelinePinEntry":
 			recognized = true
 			// 置顶推文以单条 entry 形式出现（非数组），追加到 entries 逻辑外单独处理。
 			if entry := instruction.Get("entry"); entry.Exists() {
 				content := entry.Get("content")
-				if itemContent := content.Get("itemContent"); itemContent.Exists() {
+				if itemContent, ok := timelineEntryItemContent(content); ok {
 					// 直接放入下方的 items（不通过 entries 数组，避免干扰 cursor 提取）。
 					allModuleItems = append(allModuleItems, timelineItem{content: gjson.Parse(`{"item":{"itemContent":` + itemContent.Raw + `}}`), pinned: true})
 				}
@@ -412,10 +441,14 @@ func timelineItems(payload []byte, instructionsPath string) ([]timelineItem, str
 				content := entry.Get("content")
 				if isTimelineCursorContent(content) {
 					allEntries = append(allEntries, entry)
-				} else if itemContent := content.Get("itemContent"); itemContent.Exists() {
+				} else if itemContent, ok := timelineEntryItemContent(content); ok {
 					allModuleItems = append(allModuleItems, timelineItem{content: gjson.Parse(`{"item":{"itemContent":` + itemContent.Raw + `}}`)})
 				}
 			}
+		case "TimelineTerminateTimeline", "TimelineClearCache",
+			"TimelineShowAlert", "TimelineClearEntriesUnreadState",
+			"TimelineMarkEntriesUnreadGreaterThanSortIndex", "TimelineRemoveEntries", "TimelineShowCover":
+			recognized = true
 		}
 	}
 	// instructions 非空但没有任何已知类型：说明 X 改了 timeline 结构。此时若仍返回空结果，
@@ -433,18 +466,18 @@ func timelineItems(payload []byte, instructionsPath string) ([]timelineItem, str
 		switch contentKind(content) {
 		case "TimelineTimelineModule":
 			for _, item := range content.Get("items").Array() {
-				if itemContent := item.Get("item.itemContent"); itemContent.Exists() {
+				if itemContent, ok := timelineModuleItemContent(item); ok {
 					items = append(items, timelineItem{content: itemContent})
 				}
 			}
 		case "TimelineTimelineItem":
-			if itemContent := content.Get("itemContent"); itemContent.Exists() {
+			if itemContent, ok := timelineEntryItemContent(content); ok {
 				items = append(items, timelineItem{content: itemContent})
 			}
 		}
 	}
 	for _, item := range allModuleItems {
-		if itemContent := item.content.Get("item.itemContent"); itemContent.Exists() {
+		if itemContent, ok := timelineModuleItemContent(item.content); ok {
 			items = append(items, timelineItem{content: itemContent, pinned: item.pinned})
 		}
 	}

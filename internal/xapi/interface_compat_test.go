@@ -1,7 +1,9 @@
 package xapi
 
 import (
+	"bytes"
 	"context"
+	"log"
 	"net/url"
 	"strings"
 	"testing"
@@ -106,5 +108,143 @@ func TestFetchTweetThreadSupportsTypeInstructions(t *testing.T) {
 	}
 	if maxTweetThreadPages <= 20 {
 		t.Fatalf("maxTweetThreadPages = %d, should allow long threads beyond 20 pages", maxTweetThreadPages)
+	}
+}
+
+func TestTimelineItemsAndFullTimelineV2SupportNestedModulesAndAddToModule(t *testing.T) {
+	const path = "data.user.result.timeline_v2.timeline.instructions"
+	payload := []byte(`{"data":{"user":{"result":{"timeline_v2":{"timeline":{"instructions":[
+		{"type":"TimelineClearCache"},
+		{"type":"TimelineAddEntries","entries":[
+			{"entryId":"tweet-1","content":{"entryType":"TimelineTimelineItem","content":{"__typename":"TimelineTweet","tweet_results":{"result":{"rest_id":"1101"}}}}},
+			{"entryId":"module-1","content":{"type":"TimelineTimelineModule","items":[
+				{"item":{"item":{"content":{"__typename":"TimelineTweet","tweet_results":{"result":{"rest_id":"1102"}}}}}},
+				{"item":{"item":{"itemContent":{"__typename":"TimelineTweet","tweet_results":{"result":{"rest_id":"1103"}}}}}}
+			]}},
+			{"entryId":"cursor-bottom-1","content":{"entryType":"TimelineTimelineCursor","cursorType":"Bottom","value":"v2-next"}}
+		]},
+		{"type":"TimelineAddToModule","moduleItems":[
+			{"item":{"item":{"content":{"__typename":"TimelineTweet","tweet_results":{"result":{"rest_id":"1104"}}}}}}
+		]},
+		{"type":"TimelineAddToModule","module_items":[
+			{"item":{"item":{"itemContent":{"__typename":"TimelineTweet","tweet_results":{"result":{"rest_id":"1105"}}}}}}
+		]},
+		{"type":"TimelinePinEntry","entry":{"content":{"entryType":"TimelineTimelineItem","content":{"__typename":"TimelineTweet","tweet_results":{"result":{"rest_id":"1106"}}}}}},
+		{"type":"TimelineReplaceEntry","entry":{"content":{"entryType":"TimelineTimelineItem","content":{"__typename":"TimelineTweet","tweet_results":{"result":{"rest_id":"1107"}}}}}},
+		{"type":"TimelineTerminateTimeline"}
+	]}}}}}`)
+
+	want := []string{"1101", "1102", "1103", "1104", "1105", "1106", "1107"}
+
+	rawItems, next, err := TimelineItems(payload, path)
+	if err != nil {
+		t.Fatalf("TimelineItems: %v", err)
+	}
+	if next != "v2-next" {
+		t.Fatalf("TimelineItems next = %q, want v2-next", next)
+	}
+	var rawIDs []string
+	for _, item := range rawItems {
+		rawIDs = append(rawIDs, item.Get("tweet_results.result.rest_id").String())
+	}
+	if strings.Join(rawIDs, ",") != strings.Join(want, ",") {
+		t.Fatalf("TimelineItems IDs = %v, want %v", rawIDs, want)
+	}
+
+	fullItems, fullNext, err := FullTimelineItems(payload)
+	if err != nil {
+		t.Fatalf("FullTimelineItems: %v", err)
+	}
+	if fullNext != "v2-next" {
+		t.Fatalf("FullTimelineItems next = %q, want v2-next", fullNext)
+	}
+	var fullIDs []string
+	for _, item := range fullItems {
+		id := TweetResultID(item.Result)
+		fullIDs = append(fullIDs, id)
+		if (id == "1106") != item.Pinned {
+			t.Fatalf("FullTimelineItems item %s pinned = %v, want %v", id, item.Pinned, id == "1106")
+		}
+	}
+	if strings.Join(fullIDs, ",") != strings.Join(want, ",") {
+		t.Fatalf("FullTimelineItems IDs = %v, want %v", fullIDs, want)
+	}
+}
+
+func TestTimelineItemsControlOnlyAndUnknownInstructions(t *testing.T) {
+	const path = "data.user.result.timeline_v2.timeline.instructions"
+
+	controlOnly := []byte(`{"data":{"user":{"result":{"timeline_v2":{"timeline":{"instructions":[
+		{"type":"TimelineClearCache"},
+		{"type":"TimelineTerminateTimeline"}
+	]}}}}}`)
+	items, next, err := TimelineItems(controlOnly, path)
+	if err != nil {
+		t.Fatalf("control-only TimelineItems err = %v, want nil", err)
+	}
+	if len(items) != 0 || next != "" {
+		t.Fatalf("control-only TimelineItems = (%d items, next=%q), want empty", len(items), next)
+	}
+
+	unknown := []byte(`{"data":{"user":{"result":{"timeline_v2":{"timeline":{"instructions":[
+		{"type":"TimelineSomethingNew"}
+	]}}}}}`)
+	if _, _, err := TimelineItems(unknown, path); err == nil || !strings.Contains(err.Error(), "无法识别 timeline 结构") {
+		t.Fatalf("unknown instruction err = %v, want substring %q", err, "无法识别 timeline 结构")
+	}
+}
+
+func TestFullTimelineItemsProfileWithRepliesCompat(t *testing.T) {
+	var logBuf bytes.Buffer
+	origOut := log.Writer()
+	log.SetOutput(&logBuf)
+	defer log.SetOutput(origOut)
+
+	payload := []byte(`{"data":{"user_result_by_screen_name":{"result":{"profile_with_replies_timeline_v2":{"timeline":{"instructions":[
+		{"type":"TimelineAddToModule","moduleItems":[
+			{"item":{"item":{"itemContent":{"__typename":"TimelineTweet","tweet_results":{"result":{"rest_id":"1201"}}}}}},
+			{"item":{"item":{"itemContent":{"__typename":"TimelineTweet","tweet_results":{"rest_id":"1298"}}}}}
+		]},
+		{"type":"TimelineAddEntries","entries":[
+			{"content":{"entryType":"TimelineTimelineItem","itemContent":{"__typename":"TimelineTweet","tweet_results":{"result":{"rest_id":"1202"}}}}},
+			{"content":{"type":"TimelineTimelineModule","items":[
+				{"item":{"item":{"itemContent":{"__typename":"TimelineTweet","tweet_results":{"rest_id":"1299"}}}}},
+				{"item":{"item":{"itemContent":{"__typename":"TimelineTweet","tweet_results":{"result":{"rest_id":"1203"}}}}}}
+			]}},
+			{"content":{"entryType":"TimelineTimelineCursor","cursorType":"Bottom","value":"pwr-next"}}
+		]}
+	]}}}}}}`)
+
+	items, next, err := FullTimelineItems(payload)
+	if err != nil {
+		t.Fatalf("FullTimelineItems: %v", err)
+	}
+	if next != "pwr-next" {
+		t.Fatalf("next = %q, want pwr-next", next)
+	}
+	var ids []string
+	for _, item := range items {
+		ids = append(ids, TweetResultID(item.Result))
+	}
+	want := []string{"1201", "1202", "1203"}
+	if strings.Join(ids, ",") != strings.Join(want, ",") {
+		t.Fatalf("tweet IDs = %v, want %v", ids, want)
+	}
+	if strings.Contains(logBuf.String(), "缺少推文内容") {
+		t.Fatalf("unexpected missing-content log for unavailable tombstones: %s", logBuf.String())
+	}
+
+	logBuf.Reset()
+	emptyItemPayload := []byte(`{"data":{"user_result_by_screen_name":{"result":{"profile_with_replies_timeline_v2":{"timeline":{"instructions":[
+		{"type":"TimelineAddEntries","entries":[
+			{"content":{"entryType":"TimelineTimelineItem","content":{"__typename":"TimelineTweet"},"itemContent":{"__typename":"TimelineTweet"}}}
+		]}
+	]}}}}}}`)
+	emptyItems, _, err := FullTimelineItems(emptyItemPayload)
+	if err != nil || len(emptyItems) != 0 {
+		t.Fatalf("emptyItemPayload = (%v, %v), want empty nil err", emptyItems, err)
+	}
+	if got := strings.Count(logBuf.String(), "跳过缺少推文内容的全文条目"); got != 1 {
+		t.Fatalf("missing-content log count = %d, want 1; log=%s", got, logBuf.String())
 	}
 }
