@@ -146,5 +146,7 @@ export default defineConfig({
     environment: "node",
     include: ["src/**/*.test.{ts,tsx}"],
     setupFiles: ["src/test/setup.ts"],
+    // 限制并发 worker 数，避免在高负载/少核机器上默认满核并发导致 5s 用例超时。
+    maxWorkers: 4,
   },
 });
