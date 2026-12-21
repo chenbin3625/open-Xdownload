@@ -275,7 +275,7 @@ func TestArchiveMediaTimelineDoesNotAdvanceWatermarkOnMidScanFailure(t *testing.
 	if entity.LastSeenTweetID != "" {
 		t.Fatalf("user_entities.last_seen_tweet_id advanced on failed page: %q", entity.LastSeenTweetID)
 	}
-	syncState, err := store.GetMediaSync(ctx, user.ID)
+	syncState, err := store.GetMediaSync(ctx, mediaSyncKey(job.ID, user.ID))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -458,7 +458,7 @@ func TestArchiveMediaTimelineFreshScanDoesNotWipeOnPage2InvalidCursor(t *testing
 	if len(calls) != 2 || calls[0] != "" || calls[1] != "page-2" {
 		t.Fatalf("calls = %q, want [\"\" page-2]", calls)
 	}
-	state, err := store.GetMediaSync(ctx, user.ID)
+	state, err := store.GetMediaSync(ctx, mediaSyncKey(job.ID, user.ID))
 	if err != nil || state.Cursor != "page-2" || state.Count != 1 {
 		t.Fatalf("media_sync state = %+v, %v (expected preserved page-2, count 1)", state, err)
 	}

@@ -20,6 +20,8 @@ var (
 )
 
 type accountRequestLimit struct {
+	key        [32]byte
+	registered bool
 	slot       chan struct{}
 	next       atomic.Int64 // UnixNano
 	lastAccess atomic.Int64 // UnixNano
@@ -45,11 +47,42 @@ func requestLimitForAccount(authToken string) *accountRequestLimit {
 	}
 	limit := accountRequests.items[key]
 	if limit == nil {
-		limit = &accountRequestLimit{slot: make(chan struct{}, 1), limiter: newRateLimiter()}
+		limit = &accountRequestLimit{key: key, registered: true, slot: make(chan struct{}, 1), limiter: newRateLimiter()}
 		accountRequests.items[key] = limit
 	}
 	limit.lastAccess.Store(now.UnixNano())
 	return limit
+}
+
+// acquireAccountRequestLimit 递增在途计数，并在 0 -> 1 跳变时加锁与 TTL 清理串行化，
+// 防止条目在刚被剪除后、但旧 Client 仍持有引用时出现"同账号双执行槽"竞态。
+func acquireAccountRequestLimit(req *accountRequestLimit) *accountRequestLimit {
+	now := time.Now().UnixNano()
+	for {
+		cur := req.inFlight.Load()
+		if cur > 0 {
+			if req.inFlight.CompareAndSwap(cur, cur+1) {
+				req.lastAccess.Store(now)
+				return req
+			}
+			continue
+		}
+		accountRequests.Lock()
+		if req.registered {
+			if current := accountRequests.items[req.key]; current == nil {
+				accountRequests.items[req.key] = req
+			} else if current != req {
+				current.lastAccess.Store(now)
+				current.inFlight.Add(1)
+				accountRequests.Unlock()
+				return current
+			}
+		}
+		req.lastAccess.Store(now)
+		req.inFlight.Add(1)
+		accountRequests.Unlock()
+		return req
+	}
 }
 
 // pruneAccountRequestsLocked 清理长期未访问、无在途请求、无未到期节奏/限流阻塞的条目。
@@ -64,7 +97,7 @@ func pruneAccountRequestsLocked(now time.Time) {
 			delete(accountRequests.items, key)
 			continue
 		}
-		if item.inFlight.Load() > 0 {
+		if item.inFlight.Load() != 0 {
 			continue
 		}
 		last := time.Unix(0, item.lastAccess.Load())
@@ -84,18 +117,18 @@ func pruneAccountRequestsLocked(now time.Time) {
 // 执行槽覆盖响应体的读取；所有实际尝试（包括重试和登录检测）共用此入口。
 func (c *Client) beginRequest(ctx context.Context, path string) (func(), error) {
 	release := func() {}
+	var active *accountRequestLimit
 	if c.requests != nil {
-		c.requests.lastAccess.Store(time.Now().UnixNano())
-		c.requests.inFlight.Add(1)
+		active = acquireAccountRequestLimit(c.requests)
 		select {
-		case c.requests.slot <- struct{}{}:
+		case active.slot <- struct{}{}:
 			release = func() {
-				c.requests.lastAccess.Store(time.Now().UnixNano())
-				<-c.requests.slot
-				c.requests.inFlight.Add(-1)
+				active.lastAccess.Store(time.Now().UnixNano())
+				<-active.slot
+				active.inFlight.Add(-1)
 			}
 		case <-ctx.Done():
-			c.requests.inFlight.Add(-1)
+			active.inFlight.Add(-1)
 			return nil, ctx.Err()
 		}
 	}
@@ -105,8 +138,8 @@ func (c *Client) beginRequest(ctx context.Context, path string) (func(), error) 
 			return nil, err
 		}
 	}
-	if c.requests != nil {
-		if nextNano := c.requests.next.Load(); nextNano > 0 {
+	if active != nil {
+		if nextNano := active.next.Load(); nextNano > 0 {
 			if wait := time.Until(time.Unix(0, nextNano)); wait > 0 {
 				timer := time.NewTimer(wait)
 				select {
@@ -129,8 +162,8 @@ func (c *Client) beginRequest(ctx context.Context, path string) (func(), error) 
 			return nil, err
 		}
 		now := time.Now()
-		c.requests.lastAccess.Store(now.UnixNano())
-		c.requests.next.Store(now.Add(accountRequestInterval).UnixNano())
+		active.lastAccess.Store(now.UnixNano())
+		active.next.Store(now.Add(accountRequestInterval).UnixNano())
 	}
 	return release, nil
 }

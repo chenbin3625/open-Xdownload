@@ -166,7 +166,11 @@ func samePath(a, b string) bool {
 // 注意家目录自身也要解析软链：macOS 上 /tmp 是 /private/tmp 的软链，
 // 只解析候选路径而不同时解析 HOME 会让"软链形式的家目录"绕过校验。
 func ValidateDownloadRoot(root string) error {
-	abs := resolveForCompare(root)
+	trimmed := strings.TrimSpace(root)
+	if trimmed == "" {
+		return fmt.Errorf("%w（当前值不能为空）", ErrInvalidDownloadRoot)
+	}
+	abs := resolveForCompare(trimmed)
 	home := ""
 	if h, err := os.UserHomeDir(); err == nil && h != "" {
 		home = resolveForCompare(h)
@@ -568,6 +572,9 @@ func ParseCookiePairs(raw string) []AuthCookie {
 	for _, line := range blocks {
 		line = strings.TrimSpace(line)
 		line = strings.TrimSpace(strings.TrimPrefix(line, "-"))
+		if len(line) >= len("cookie:") && strings.EqualFold(line[:len("cookie:")], "cookie:") {
+			line = strings.TrimSpace(line[len("cookie:"):])
+		}
 		if line == "" {
 			flush()
 			continue
@@ -829,11 +836,11 @@ func normalizeHost(u *url.URL) string {
 // the URL, possibly with new credentials). A placeholder with no matching stored
 // userinfo is dropped entirely so credentials are never replayed to a new host.
 func RestoreURLUserinfo(redacted, stored string) string {
-	if redacted == "" {
+	if redacted == "" || redacted == ClearSentinel {
 		return ""
 	}
 	if redacted == SecretPlaceholder {
-		if stored != "" && RedactURLUserinfo(stored) == SecretPlaceholder {
+		if stored != "" {
 			return stored
 		}
 		return ""

@@ -1,9 +1,10 @@
 // @vitest-environment jsdom
 import { expect, it, vi } from "vitest";
+import { fireEvent } from "@testing-library/react";
 import i18n from "../../lib/i18n";
 import type { ArchivedTweet } from "../../lib/archive";
 import { act, renderWithProviders, screen } from "../../test/render";
-import { TweetCard } from "./TweetCard";
+import { ArticleCard, isSafeHttpUrl, PollCard, sanitizeMediaSrc, TweetAvatar, TweetCard } from "./TweetCard";
 
 function makeTweet(overrides: Partial<ArchivedTweet> = {}): ArchivedTweet {
   return {
@@ -409,4 +410,108 @@ it("puts retry in the toolbar, drops the meta row, and moves archive info into t
   const pending = container.querySelector(".tweet-retry");
   expect(pending?.getAttribute("aria-busy")).toBe("true");
   expect(pending?.hasAttribute("disabled")).toBe(true);
+});
+
+it("exports isSafeHttpUrl and sanitizeMediaSrc rejecting unsafe schemes and protocol-relative URLs", () => {
+  expect(isSafeHttpUrl("https://pbs.twimg.com/media/a.jpg")).toBe(true);
+  expect(isSafeHttpUrl("http://example.com/a.jpg")).toBe(true);
+  expect(isSafeHttpUrl("javascript:alert(1)")).toBe(false);
+  expect(isSafeHttpUrl("data:text/html,<script>1</script>")).toBe(false);
+  expect(isSafeHttpUrl("//evil.example/a.jpg")).toBe(false);
+
+  expect(sanitizeMediaSrc("/api/library/downloads/1/file")).toEqual({ url: "/api/library/downloads/1/file", remote: false });
+  expect(sanitizeMediaSrc("https://pbs.twimg.com/media/a.jpg")).toEqual({ url: "https://pbs.twimg.com/media/a.jpg", remote: true });
+  expect(sanitizeMediaSrc("javascript:alert(1)")).toBeUndefined();
+  expect(sanitizeMediaSrc("data:image/svg+xml,<svg/>")).toBeUndefined();
+  expect(sanitizeMediaSrc("//evil.example/a.jpg")).toBeUndefined();
+  expect(sanitizeMediaSrc("/\\evil.example/a.jpg")).toBeUndefined();
+});
+
+it("TweetAvatar omits remote avatarUrl fallback when offlineThumbnails is true", () => {
+  const { container, rerender } = renderWithProviders(
+    <TweetAvatar
+      name="Alice"
+      screenName="alice"
+      avatarUrl="https://pbs.twimg.com/profile_images/alice.jpg"
+      offlineThumbnails
+    />,
+  );
+  const img = container.querySelector("img");
+  expect(img?.getAttribute("src")).toBe("/api/avatars/alice");
+  fireEvent.error(img!);
+  // Offline mode falls straight back to initials instead of remote pbs.twimg.com
+  expect(container.querySelector("img")).toBeNull();
+  expect(container.textContent).toContain("A");
+
+  // Online mode falls back to remote avatarUrl with no-referrer
+  rerender(
+    <TweetAvatar
+      name="Alice"
+      screenName="alice"
+      avatarUrl="https://pbs.twimg.com/profile_images/alice.jpg"
+      offlineThumbnails={false}
+    />,
+  );
+  const onlineImg = container.querySelector("img");
+  expect(onlineImg?.getAttribute("src")).toBe("/api/avatars/alice");
+  fireEvent.error(onlineImg!);
+  expect(container.querySelector("img")?.getAttribute("src")).toBe("https://pbs.twimg.com/profile_images/alice.jpg");
+  expect(container.querySelector("img")?.getAttribute("referrerpolicy")).toBe("no-referrer");
+});
+
+it("PollCard guards null/non-finite votes and clamps percentages to [0, 100]", () => {
+  renderWithProviders(
+    <PollCard
+      poll={{
+        totalVotes: 10,
+        choices: [
+          { label: "Overflow", votes: 50 },
+          { label: "NullVotes", votes: null as unknown as number },
+          { label: "NaNVotes", votes: Number.NaN },
+          { label: "Negative", votes: -5 },
+        ],
+      }}
+    />,
+  );
+  expect(screen.getByText("100% (50)")).toBeTruthy();
+  expect(screen.getAllByText("0% (0)")).toHaveLength(3);
+  const bars = Array.from(document.querySelectorAll<HTMLElement>(".tweet-poll-bar")).map((el) => el.style.width);
+  expect(bars).toEqual(["100%", "0%", "0%", "0%"]);
+});
+
+it("ArticleCard resets expanded on article/compact change, detects multiline text, and sets aria-expanded", () => {
+  const multilineArticle = { title: "Notes", plainText: "Line 1\nLine 2\nLine 3\nLine 4\nLine 5" };
+  const secondArticle = { title: "Next", plainText: "A\nB\nC\nD\nE" };
+  const { rerender } = renderWithProviders(<ArticleCard article={multilineArticle} compact />);
+
+  const expandBtn = screen.getByRole("button", { name: "展开全文" });
+  expect(expandBtn.getAttribute("aria-expanded")).toBe("false");
+  expect(expandBtn.getAttribute("aria-controls")).toBeTruthy();
+
+  fireEvent.click(expandBtn);
+  const collapseBtn = screen.getByRole("button", { name: "收起文章" });
+  expect(collapseBtn.getAttribute("aria-expanded")).toBe("true");
+
+  // Changing article prop resets expanded back to false
+  rerender(<ArticleCard article={secondArticle} compact />);
+  expect(screen.getByRole("button", { name: "展开全文" }).getAttribute("aria-expanded")).toBe("false");
+});
+
+it("TweetCard does not show copied Check icon when clipboard copy fails", async () => {
+  const origClipboard = navigator.clipboard;
+  const origExecCommand = document.execCommand;
+  Object.defineProperty(navigator, "clipboard", { value: undefined, configurable: true });
+  document.execCommand = vi.fn().mockReturnValue(false);
+  try {
+    renderCard(makeTweet({ id: "copy-fail", text: "Cannot copy" }));
+    const copyBtn = screen.getByRole("button", { name: "复制正文" });
+    await act(async () => {
+      fireEvent.click(copyBtn);
+      await Promise.resolve();
+    });
+    expect(copyBtn.querySelector(".text-success")).toBeNull();
+  } finally {
+    Object.defineProperty(navigator, "clipboard", { value: origClipboard, configurable: true });
+    document.execCommand = origExecCommand;
+  }
 });

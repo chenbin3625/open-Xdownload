@@ -37,14 +37,16 @@ func (s *Server) downloadBackup(w http.ResponseWriter, r *http.Request) {
 	}
 	defer release()
 
-	tmpFile, err := os.CreateTemp(s.store.DataDir(), "open-xdownload-backup-*.db")
+	// 在 0700 的私有临时目录中生成备份：VACUUM INTO 创建文件时使用的是进程
+	// umask（常见 022 即 0644），若直接放在 DataDir 下，真空写入期间其他本地用户
+	// 可读到含明文凭据的数据库快照。目录权限从源头阻断穿越读取。
+	tmpDir, err := os.MkdirTemp(s.store.DataDir(), "open-xdownload-backup-*")
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
-	tmpPath := tmpFile.Name()
-	_ = tmpFile.Close()
-	defer os.Remove(tmpPath)
+	defer os.RemoveAll(tmpDir)
+	tmpPath := filepath.Join(tmpDir, "backup.db")
 
 	if err := s.store.CreateOnlineBackup(r.Context(), tmpPath); err != nil {
 		writeError(w, http.StatusInternalServerError, err)
@@ -140,6 +142,11 @@ func (s *Server) exportConfigBundle(w http.ResponseWriter, r *http.Request) {
 	_ = enc.Encode(bundle)
 }
 
+const (
+	maxConfigImportSchedules = 200
+	maxConfigImportProxies   = 200
+)
+
 func (s *Server) importConfigBundle(w http.ResponseWriter, r *http.Request) {
 	var bundle struct {
 		configExportBundle
@@ -149,6 +156,14 @@ func (s *Server) importConfigBundle(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := decodeJSON(w, r, &bundle); err != nil {
 		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	if len(bundle.Schedules) > maxConfigImportSchedules {
+		writeError(w, http.StatusBadRequest, storage.ErrValidation(fmt.Sprintf("配置包最多包含 %d 个定时计划", maxConfigImportSchedules)))
+		return
+	}
+	if len(bundle.Proxies) > maxConfigImportProxies {
+		writeError(w, http.StatusBadRequest, storage.ErrValidation(fmt.Sprintf("配置包最多包含 %d 个代理", maxConfigImportProxies)))
 		return
 	}
 	fields := map[string]json.RawMessage{}
@@ -226,16 +241,28 @@ func (s *Server) importProxies(ctx context.Context, exported []configExportProxy
 			skipped++
 			continue
 		}
-		var matched *storage.Proxy
+		containsPlaceholder := strings.Contains(rawURL, config.SecretPlaceholder)
+		matchIndex := -1
+		matchCount := 0
 		for i := range existing {
-			if existing[i].URL == rawURL || config.RedactURLUserinfo(existing[i].URL) == rawURL {
-				matched = &existing[i]
-				break
+			if existing[i].URL == rawURL || (containsPlaceholder && config.RedactURLUserinfo(existing[i].URL) == rawURL) {
+				matchIndex = i
+				matchCount++
 			}
 		}
-		if matched != nil {
+		if matchCount > 1 {
+			// 脱敏地址匹配到多条同源署代理时无法判断凭据归属，跳过而非覆盖首条。
+			skipped++
+			continue
+		}
+		if matchIndex >= 0 {
+			matched := &existing[matchIndex]
 			api, media, isDefault, enabled := item.API, item.Media, item.IsDefault, item.Enabled
 			name, limit, resetDay := item.Name, item.TrafficLimitBytes, item.ResetDay
+			if resetDay == 0 {
+				// 旧版导出可能省略 resetDay（零值），回落到每个月都存在的 1 号。
+				resetDay = storage.ProxyMinResetDay
+			}
 			if _, updateErr := s.store.UpdateProxy(ctx, matched.ID, storage.ProxyPatch{
 				Name:              &name,
 				API:               &api,
@@ -251,7 +278,7 @@ func (s *Server) importProxies(ctx context.Context, exported []configExportProxy
 			updated++
 			continue
 		}
-		if strings.Contains(rawURL, config.SecretPlaceholder) {
+		if containsPlaceholder {
 			// 导出脱敏后的新代理没有可用密码，跳过而不是写入不可用的代理。
 			skipped++
 			continue

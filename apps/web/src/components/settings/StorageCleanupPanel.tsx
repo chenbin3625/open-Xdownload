@@ -18,7 +18,7 @@ import {
 } from "../../lib/api";
 import { t, useTranslation } from "../../lib/i18n";
 import { notifyError } from "../common/CommonUI";
-import { Checkbox, Field, Input, NumberInput, SearchSelect, Select, Switch, Tabs } from "../semi/controls";
+import { Checkbox, Field, Input, NumberInput, SearchSelect, Select, Switch, Tabs, type NumberInputProps } from "../semi/controls";
 import { Tag } from "../semi/data";
 import { Alert } from "../semi/feedback";
 import { Modal } from "../semi/overlays";
@@ -74,6 +74,20 @@ interface OrphanState {
 }
 
 const mediaKindValues = ["images", "videos", "gifs", "other"] as const;
+const integerNumberInputProps = { precision: 0 } as unknown as Partial<NumberInputProps>;
+
+function hasMediaFilterCondition(media: MediaState): boolean {
+  return (
+    media.kinds.length > 0 ||
+    media.user !== "" ||
+    media.targets.length > 0 ||
+    (media.olderDays !== null && media.olderDays > 0) ||
+    media.beforeDate !== "" ||
+    media.afterDate !== "" ||
+    media.minMB !== null ||
+    media.maxMB !== null
+  );
+}
 
 const initialMedia: MediaState = {
   kinds: [],
@@ -224,12 +238,14 @@ export function StorageCleanupPanel({ enabled = true, preset = null, onCleaned }
   const rootRef = useRef<HTMLDivElement>(null);
   const previewSeqRef = useRef(0);
   const previewAbortRef = useRef<AbortController | null>(null);
+  const executePendingRef = useRef(false);
   const [mode, setMode] = useState<CleanupMode>("media");
   const [media, setMedia] = useState<MediaState>(initialMedia);
   const [duplicates, setDuplicates] = useState<DuplicateState>({ keepStrategy: "oldest", kinds: [], minMB: null });
   const [orphans, setOrphans] = useState<OrphanState>({ kinds: [], olderDays: null, minMB: null });
   const [cacheTargets, setCacheTargets] = useState<string[]>(["thumbnails", "avatars"]);
   const [previewState, setPreviewState] = useState<{ preview: CleanupPreview; request: CleanupRequest; signature: string } | null>(null);
+  const [isPreviewing, setIsPreviewing] = useState(false);
   const [confirmOpen, setConfirmOpen] = useState(false);
   const [result, setResult] = useState<CleanupResult | null>(null);
 
@@ -249,7 +265,7 @@ export function StorageCleanupPanel({ enabled = true, preset = null, onCleaned }
   const options = optionsQuery.data;
 
   useEffect(() => {
-    if (!preset) return;
+    if (!preset || executePendingRef.current) return;
     setMode(preset.mode);
     if (preset.mode === "media") {
       setMedia({
@@ -284,6 +300,7 @@ export function StorageCleanupPanel({ enabled = true, preset = null, onCleaned }
     previewAbortRef.current?.abort();
     previewAbortRef.current = null;
     previewSeqRef.current += 1;
+    setIsPreviewing(false);
     setConfirmOpen(false);
     setPreviewState(null);
     setResult(null);
@@ -296,6 +313,19 @@ export function StorageCleanupPanel({ enabled = true, preset = null, onCleaned }
     [mode, media, duplicates, orphans, cacheTargets],
   );
   const signature = useMemo(() => JSON.stringify(currentRequest), [currentRequest]);
+  const prevSignatureRef = useRef(signature);
+  useEffect(() => {
+    if (prevSignatureRef.current === signature) return;
+    prevSignatureRef.current = signature;
+    if (previewAbortRef.current) {
+      previewAbortRef.current.abort();
+      previewAbortRef.current = null;
+      previewSeqRef.current += 1;
+      setIsPreviewing(false);
+    }
+  }, [signature]);
+
+  const mediaMissingCondition = mode === "media" && !hasMediaFilterCondition(media);
   const numericValidationError = useMemo(() => {
     if (mode === "media") {
       if (
@@ -304,6 +334,9 @@ export function StorageCleanupPanel({ enabled = true, preset = null, onCleaned }
         (media.maxMB !== null && media.maxMB < 0)
       ) {
         return t("早于天数需大于 0，文件大小不能为负数");
+      }
+      if (media.olderDays !== null && !Number.isInteger(media.olderDays)) {
+        return t("早于天数必须为正整数");
       }
       if (media.minMB !== null && media.maxMB !== null && media.minMB > media.maxMB) {
         return t("最小大小不能大于最大大小");
@@ -321,6 +354,9 @@ export function StorageCleanupPanel({ enabled = true, preset = null, onCleaned }
         (orphans.minMB !== null && orphans.minMB < 0)
       ) {
         return t("早于天数需大于 0，文件大小不能为负数");
+      }
+      if (orphans.olderDays !== null && !Number.isInteger(orphans.olderDays)) {
+        return t("早于天数必须为正整数");
       }
     } else if (mode === "cache" && cacheTargets.length === 0) {
       return t("请至少选择一项缓存或数据库维护项");
@@ -355,20 +391,35 @@ export function StorageCleanupPanel({ enabled = true, preset = null, onCleaned }
       previewStorageCleanup(req, signal),
     onSuccess: (preview, vars) => {
       if (vars.seq !== previewSeqRef.current) return;
+      previewAbortRef.current = null;
+      setIsPreviewing(false);
       setPreviewState({ preview, request: vars.req, signature: vars.signature });
     },
     onError: (error, vars) => {
-      if (vars.signal.aborted || vars.seq !== previewSeqRef.current) return;
+      if (vars.seq !== previewSeqRef.current) return;
+      previewAbortRef.current = null;
+      setIsPreviewing(false);
+      if (vars.signal.aborted) return;
       notifyError(t("扫描预览失败"))(error);
     },
   });
 
+  const cancelPreview = () => {
+    if (previewAbortRef.current) {
+      previewAbortRef.current.abort();
+      previewAbortRef.current = null;
+    }
+    previewSeqRef.current += 1;
+    setIsPreviewing(false);
+  };
+
   const startPreview = () => {
-    if (numericValidationError || previewMutation.isPending) return;
+    if (numericValidationError || mediaMissingCondition || executePendingRef.current) return;
     previewAbortRef.current?.abort();
     const controller = new AbortController();
     previewAbortRef.current = controller;
     const seq = ++previewSeqRef.current;
+    setIsPreviewing(true);
     previewMutation.mutate({ req: currentRequest, seq, signature, signal: controller.signal });
   };
 
@@ -389,6 +440,7 @@ export function StorageCleanupPanel({ enabled = true, preset = null, onCleaned }
     },
     onError: notifyError(t("清理失败")),
   });
+  executePendingRef.current = executeMutation.isPending;
 
   const updateMedia = (patch: Partial<MediaState>) => setMedia((prev) => ({ ...prev, ...patch }));
   const userOptions = useMemo(() => {
@@ -494,8 +546,10 @@ export function StorageCleanupPanel({ enabled = true, preset = null, onCleaned }
         <Field label={t("早于天数")}>
           <div className="flex flex-wrap items-center gap-2">
             <NumberInput
+              {...integerNumberInputProps}
               aria-label={t("早于天数")}
               min={1}
+              step={1}
               value={media.olderDays}
               onChange={(olderDays) => updateMedia({ olderDays })}
               addonAfter={t("天")}
@@ -621,8 +675,10 @@ export function StorageCleanupPanel({ enabled = true, preset = null, onCleaned }
       <div className="grid gap-4 md:grid-cols-2">
         <Field label={t("早于天数（按修改时间）")}>
           <NumberInput
+            {...integerNumberInputProps}
             aria-label={t("早于天数（按修改时间）")}
             min={1}
+            step={1}
             value={orphans.olderDays}
             onChange={(olderDays) => setOrphans((prev) => ({ ...prev, olderDays }))}
             addonAfter={t("天")}
@@ -859,26 +915,34 @@ export function StorageCleanupPanel({ enabled = true, preset = null, onCleaned }
             ]}
           />
           {numericValidationError && <Alert type="error" message={numericValidationError} />}
+          {!numericValidationError && mediaMissingCondition && (
+            <Alert type="info" message={t("请至少选择一项筛选条件后再扫描预览")} />
+          )}
           <div className="settings-cleanup-toolbar">
             <div className="flex flex-wrap items-center gap-2">
               <Button
                 type="tertiary"
                 icon={<ScanSearch size={16} />}
-                loading={previewMutation.isPending}
-                disabled={Boolean(numericValidationError) || previewMutation.isPending}
+                loading={isPreviewing}
+                disabled={Boolean(numericValidationError) || mediaMissingCondition || executeMutation.isPending}
                 onClick={startPreview}
               >
                 {t("扫描预览")}
               </Button>
+              {isPreviewing && (
+                <Button type="tertiary" size="small" onClick={cancelPreview}>
+                  {t("取消扫描")}
+                </Button>
+              )}
               {previewStale && <span className="text-xs font-medium text-warning">{t("条件已变更，需重新扫描预览")}</span>}
             </div>
             <Button
               type="danger"
               theme={hasActionableItems && !previewStale ? "solid" : "light"}
               icon={<Play size={16} />}
-              disabled={Boolean(numericValidationError) || !hasActionableItems || previewStale || executeMutation.isPending}
+              disabled={Boolean(numericValidationError) || mediaMissingCondition || !hasActionableItems || previewStale || executeMutation.isPending}
               onClick={() => {
-                if (numericValidationError || !activePreview || previewStale || executeMutation.isPending) return;
+                if (numericValidationError || mediaMissingCondition || !activePreview || previewStale || executeMutation.isPending) return;
                 setConfirmOpen(true);
               }}
             >

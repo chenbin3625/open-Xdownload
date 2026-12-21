@@ -33,6 +33,7 @@ import RadioGroup from "@douyinfe/semi-ui/lib/es/radio/radioGroup";
 import Select from "@douyinfe/semi-ui/lib/es/select";
 import Slider from "@douyinfe/semi-ui/lib/es/slider";
 import {
+  archivedMediaQueryRoot,
   batchDeleteDownloads,
   configQueryRoot,
   deleteDownload,
@@ -50,6 +51,7 @@ import {
 import { tweetAuthorsQueryKey, tweetsFeedQueryRoot, tweetsQueryKey } from "../lib/archive";
 import { copyToClipboard, formatDateTime, getErrorMessage, notifyError } from "../components/common/CommonUI";
 import { isKeyboardOwnedTarget } from "../lib/keyboard";
+import { handleSPALinkClick } from "../lib/navigation";
 import { useDebouncedValue } from "../lib/useDebouncedValue";
 import {
   defaultGalleryFilter,
@@ -73,9 +75,11 @@ import {
   UserCard,
 } from "../components/gallery/GalleryGridItem";
 import { GalleryUserNav } from "../components/gallery/GalleryUserNav";
+import { resolveSafeDownloadUrl } from "../components/tweets/mediaUrl";
 
 const VIDEO_EXTENSIONS = [".mp4", ".mov", ".m4v", ".webm", ".ogv"];
 const IMAGE_EXTENSIONS = [".jpg", ".jpeg", ".png", ".webp", ".avif"];
+const usersOmittedByResponse = new WeakMap<object, boolean>();
 
 const timelineDateFormatters = new Map<string, Intl.DateTimeFormat>();
 function getTimelineDateFormatter(language: string) {
@@ -152,7 +156,6 @@ export function GalleryPage({ filter: controlledFilter, onFilterChange }: Galler
   const [usersPage, setUsersPage] = useState(1);
   const [usersSearch, setUsersSearch] = useState("");
   const [archiveSearch, setArchiveSearch] = useState("");
-  const debouncedArchiveSearch = useDebouncedValue(archiveSearch, GALLERY_SEARCH_DEBOUNCE_MS);
   const [archiveStatus, setArchiveStatus] = useState<"" | "missing" | "downloaded">("");
   const debouncedUsersSearch = useDebouncedValue(usersSearch, GALLERY_SEARCH_DEBOUNCE_MS);
   const [userNavSearch, setUserNavSearch] = useState("");
@@ -179,7 +182,7 @@ export function GalleryPage({ filter: controlledFilter, onFilterChange }: Galler
     enabled: false,
     select: (cfg) => Boolean(cfg?.offlineThumbnails),
   });
-  const offlineThumbnails = configQuery.data ?? (configQuery.isLoading ? false : configQuery.isError);
+  const offlineThumbnails = configQuery.data ?? true;
   const [deleteTarget, setDeleteTarget] = useState<{ item: DownloadRecord } | { items: DownloadRecord[] } | null>(null);
   const [deleteLocalFiles, setDeleteLocalFiles] = useState(false);
   const [deleteTweetChoice, setDeleteTweetChoice] = useState("");
@@ -300,17 +303,24 @@ export function GalleryPage({ filter: controlledFilter, onFilterChange }: Galler
     updateFilter,
   ]);
 
+  const effectiveMinBytes = externalMinBytesChanged ? filter.minBytes : minBytesInput;
+  const effectiveMaxBytes = externalMaxBytesChanged ? filter.maxBytes : maxBytesInput;
+  const rangeError = filter.from && filter.to && filter.from > filter.to
+    ? t("开始日期不能晚于结束日期")
+    : effectiveMinBytes !== "" && effectiveMaxBytes !== "" && Number(effectiveMinBytes) > Number(effectiveMaxBytes)
+      ? t("最小体积不能大于最大体积") : "";
   const filtersPendingDebounce =
     debouncedSearch !== searchInput ||
     debouncedMinBytes !== minBytesInput ||
     debouncedMaxBytes !== maxBytesInput ||
+    (!rangeError && (
+      searchInput !== filter.search ||
+      minBytesInput !== filter.minBytes ||
+      maxBytesInput !== filter.maxBytes
+    )) ||
     externalSearchChanged ||
     externalMinBytesChanged ||
     externalMaxBytesChanged;
-  const rangeError = filter.from && filter.to && filter.from > filter.to
-    ? t("开始日期不能晚于结束日期")
-    : minBytesInput !== "" && maxBytesInput !== "" && Number(minBytesInput) > Number(maxBytesInput)
-      ? t("最小体积不能大于最大体积") : "";
 
   // 只有切到「按账号」时才拉分页聚合数据，避免每次进归档库或展开数千张卡片卡顿。
   const trimmedUsersSearch = debouncedUsersSearch.trim();
@@ -346,12 +356,12 @@ export function GalleryPage({ filter: controlledFilter, onFilterChange }: Galler
     filter.page === 1 &&
     filter.kind === "all" &&
     filter.user === "all" &&
-    debouncedSearch === "" &&
+    filter.search === "" &&
     filter.sort === "published_desc" &&
     filter.from === "" &&
     filter.to === "" &&
-    debouncedMinBytes === "" &&
-    debouncedMaxBytes === "" &&
+    filter.minBytes === "" &&
+    filter.maxBytes === "" &&
     !filter.starred;
   const [initialLibraryItems, setInitialLibraryItems] = useState<DownloadRecord[]>();
 
@@ -362,12 +372,12 @@ export function GalleryPage({ filter: controlledFilter, onFilterChange }: Galler
         page: filter.page,
         kind: filter.kind,
         user: filter.user,
-        search: debouncedSearch,
+        search: filter.search,
         sort: filter.sort,
         from: filter.from,
         to: filter.to,
-        minBytes: debouncedMinBytes,
-        maxBytes: debouncedMaxBytes,
+        minBytes: filter.minBytes,
+        maxBytes: filter.maxBytes,
         starred: filter.starred ?? "",
       },
     ],
@@ -378,23 +388,28 @@ export function GalleryPage({ filter: controlledFilter, onFilterChange }: Galler
         pageSize,
         kind: filter.kind,
         user: filter.user,
-        search: debouncedSearch,
+        search: filter.search,
         sort: filter.sort,
         from: filter.from,
         to: filter.to,
-        minBytes: debouncedMinBytes,
-        maxBytes: debouncedMaxBytes,
+        minBytes: filter.minBytes,
+        maxBytes: filter.maxBytes,
         starred: filter.starred || undefined,
         omitUsers,
       };
       if (viewMode === "media" && isDefaultUnfilteredFirstPage && !queryClient.getQueryData(queryKey)) {
         // 保留完整查询的缓存契约，临时列表只在完整首页加载期间显示。
         const initial = await getLibraryDownloadsPage({ ...options, initial: true }, signal);
-        if (!initial.partial) return initial;
+        if (!initial.partial) {
+          usersOmittedByResponse.set(initial, omitUsers);
+          return initial;
+        }
         signal.throwIfAborted();
         setInitialLibraryItems(initial.items);
       }
-      return getLibraryDownloadsPage(options, signal);
+      const result = await getLibraryDownloadsPage(options, signal);
+      usersOmittedByResponse.set(result, omitUsers);
+      return result;
     },
     // 翻页/切筛选时保留上一页内容，避免整块骨架闪烁与分页条消失。
     placeholderData: keepPreviousData,
@@ -409,12 +424,13 @@ export function GalleryPage({ filter: controlledFilter, onFilterChange }: Galler
   }, [libraryQuery.isLoading, isDefaultUnfilteredFirstPage]);
 
   useEffect(() => {
-    const incomingUsers = libraryQuery.data?.users;
-    if (incomingUsers && incomingUsers.length > 0) {
-      cachedUserOptionsRef.current = incomingUsers;
-      setCachedUserOptions(incomingUsers);
-    }
-  }, [libraryQuery.data?.users]);
+    const data = libraryQuery.data;
+    if (!data) return;
+    if (usersOmittedByResponse.get(data) === true) return;
+    const incomingUsers = data.users ?? [];
+    cachedUserOptionsRef.current = incomingUsers;
+    setCachedUserOptions(incomingUsers);
+  }, [libraryQuery.data]);
 
   const allDownloads = libraryQuery.data?.items ?? (showingInitialPage ? initialLibraryItems : undefined) ?? [];
 
@@ -437,7 +453,8 @@ export function GalleryPage({ filter: controlledFilter, onFilterChange }: Galler
   }, [allDownloads]);
 
   const categoryCounts = libraryQuery.data?.counts ?? { all: 0, images: 0, videos: 0, gifs: 0 };
-  const userOptions = (libraryQuery.data?.users?.length ?? 0) > 0 ? libraryQuery.data!.users : cachedUserOptions;
+  const responseOmittedUsers = libraryQuery.data ? usersOmittedByResponse.get(libraryQuery.data) === true : true;
+  const userOptions = responseOmittedUsers ? cachedUserOptions : (libraryQuery.data?.users ?? []);
   const [userLimit, setUserLimit] = useState(100);
   const userNavOptions = useMemo(
     () => userOptions.filter((option) => option.value && option.value !== "all"),
@@ -536,11 +553,13 @@ export function GalleryPage({ filter: controlledFilter, onFilterChange }: Galler
       setDeleteTarget(null);
       setDeleteLocalFiles(false);
       setSelected(new Set());
+      setPendingPreviewEdge(null);
       setPreviewId(null);
       cachedUserOptionsRef.current = [];
       setCachedUserOptions([]);
       void queryClient.invalidateQueries({ queryKey: libraryDownloadsQueryRoot });
       void queryClient.invalidateQueries({ queryKey: libraryUsersQueryRoot });
+      void queryClient.invalidateQueries({ queryKey: archivedMediaQueryRoot });
       if (res.deletedRecords > 0) {
         void queryClient.invalidateQueries({ queryKey: tweetsQueryKey });
         void queryClient.invalidateQueries({ queryKey: ["tweet-thread"] });
@@ -568,20 +587,21 @@ export function GalleryPage({ filter: controlledFilter, onFilterChange }: Galler
     mutationFn: async () => {
       const ids = selectedEntries.map(({ item }) => item.id).filter((id) => id > 0);
       if (ids.length === 0) throw new Error(t("所选文件尚未登记，无法打包"));
+      const skippedCount = selectedEntries.length - ids.length;
       zipExportAbortRef.current?.abort();
       const controller = new AbortController();
       zipExportAbortRef.current = controller;
       const seq = ++zipExportSeqRef.current;
       try {
         const blob = await exportMediaZip({ ids }, controller.signal);
-        return { blob, seq };
+        return { blob, seq, skippedCount };
       } finally {
         if (zipExportAbortRef.current === controller) {
           zipExportAbortRef.current = null;
         }
       }
     },
-    onSuccess: ({ blob, seq }) => {
+    onSuccess: ({ blob, seq, skippedCount }) => {
       if (!mountedRef.current || seq !== zipExportSeqRef.current) return;
       const url = URL.createObjectURL(blob);
       const anchor = document.createElement("a");
@@ -591,6 +611,11 @@ export function GalleryPage({ filter: controlledFilter, onFilterChange }: Galler
       anchor.click();
       anchor.remove();
       window.setTimeout(() => URL.revokeObjectURL(url), OBJECT_URL_REVOKE_DELAY_MS);
+      if (skippedCount > 0) {
+        toast.warning({
+          message: t("已忽略 {{value0}} 个未登记文件，其余文件已开始打包下载", { value0: skippedCount }),
+        });
+      }
     },
     onError: (error) => {
       if (
@@ -624,23 +649,26 @@ export function GalleryPage({ filter: controlledFilter, onFilterChange }: Galler
   const downloadSelected = useCallback(() => {
     downloadTimersRef.current.forEach((timerId) => window.clearTimeout(timerId));
     downloadTimersRef.current = [];
-    const triggerDownload = (item: DownloadRecord) => {
+    const downloadable = selectedEntries
+      .map(({ item }) => ({ item, url: fileURL(item) }))
+      .filter((entry) => Boolean(entry.url));
+    const triggerDownload = (item: DownloadRecord, url: string) => {
       const anchor = document.createElement("a");
-      anchor.href = fileURL(item);
+      anchor.href = url;
       anchor.download = displayFileName(item);
       anchor.rel = "noreferrer";
       document.body.appendChild(anchor);
       anchor.click();
       anchor.remove();
     };
-    selectedEntries.forEach(({ item }, index) => {
+    downloadable.forEach(({ item, url }, index) => {
       if (index === 0) {
-        triggerDownload(item);
+        triggerDownload(item, url);
         return;
       }
       const timerId = window.setTimeout(() => {
         downloadTimersRef.current = downloadTimersRef.current.filter((id) => id !== timerId);
-        triggerDownload(item);
+        triggerDownload(item, url);
       }, index * BATCH_DOWNLOAD_STAGGER_MS);
       downloadTimersRef.current.push(timerId);
     });
@@ -1105,7 +1133,7 @@ export function GalleryPage({ filter: controlledFilter, onFilterChange }: Galler
 
       {/* 按账号浏览：头像 + 名字的分页卡片网格，点卡片回到该账号的媒体列表 */}
       {viewMode === "archive" ? (
-        <ArchivedMediaTable searchValue={debouncedArchiveSearch} status={archiveStatus} hideToolbar />
+        <ArchivedMediaTable searchValue={archiveSearch} status={archiveStatus} hideToolbar />
       ) : viewMode === "users" ? (
         <>
           {usersQuery.isLoading ? (
@@ -1152,7 +1180,7 @@ export function GalleryPage({ filter: controlledFilter, onFilterChange }: Galler
                 aria-busy={usersQuery.isFetching}
               >
                 {usersItems.map((summary) => (
-                  <UserCard key={summary.screenName} summary={summary} onOpen={openUserMedia} />
+                  <UserCard key={summary.screenName} summary={summary} offlineThumbnails={offlineThumbnails} onOpen={openUserMedia} />
                 ))}
               </div>
               {usersTotalPages > 1 && (
@@ -1303,12 +1331,20 @@ export function GalleryPage({ filter: controlledFilter, onFilterChange }: Galler
         {previewEntry && (() => {
           const { item, isVideo } = previewEntry;
           const fileName = displayFileName(item);
-          const previewURL = fileURL(item);
+          const safePreview = resolveSafeDownloadUrl(item);
+          const previewURL = safePreview?.url ?? "";
+          const jobHref = item.jobId > 0 ? `/tasks?q=${item.jobId}` : "";
+          const tweetHref = item.tweetId ? `/tweets?id=${encodeURIComponent(item.tweetId)}` : "";
 
           return (
             <div className="gallery-preview-shell flex flex-col">
               <div className={`gallery-preview-frame relative flex items-center justify-center p-2${!isVideo && previewZoomed ? " gallery-preview-frame-zoomed" : " overflow-hidden"}`}>
-                {isVideo ? (
+                {!previewURL ? (
+                  <div className="gallery-card-fallback flex h-full flex-col items-center justify-center gap-1.5 text-fg-subtle">
+                    <ImageIcon className="size-8 opacity-70" />
+                    <span className="text-xs">{t("预览不可用")}</span>
+                  </div>
+                ) : isVideo ? (
                   <video
                     key={entryKey(item)}
                     src={previewURL}
@@ -1322,6 +1358,7 @@ export function GalleryPage({ filter: controlledFilter, onFilterChange }: Galler
                     src={previewURL}
                     alt={fileName}
                     decoding="async"
+                    referrerPolicy={safePreview?.remote ? "no-referrer" : undefined}
                     onClick={() => setPreviewZoomed(z => !z)}
                     className={previewZoomed ? "cursor-zoom-out" : "h-full w-full min-h-0 min-w-0 object-contain cursor-zoom-in"}
                   />
@@ -1350,8 +1387,8 @@ export function GalleryPage({ filter: controlledFilter, onFilterChange }: Galler
               <div className="gallery-preview-details">
                 <span className="gallery-preview-counter tabular-nums">{showingInitialPage || pendingPreviewEdge || libraryQuery.isPlaceholderData ? t("加载中...") : `${((libraryQuery.data?.pagination.page ?? filter.page) - 1) * pageSize + previewIndex + 1} / ${totalEntries}`}</span>
                 <span className="gallery-preview-hint text-fg-subtle">{isVideo ? t("按 ← / → 切换") : t("按 ← / → 切换，点击图片缩放")}</span>
-                {item.jobId > 0 && <a href={`/tasks?q=${item.jobId}`}>{t("来源任务")} #{item.jobId}</a>}
-                {item.tweetId && <a href={`/tweets?id=${encodeURIComponent(item.tweetId)}`}>{t("archive.title")} <ExternalLink size={12} /></a>}
+                {jobHref && <a href={jobHref} onClick={handleSPALinkClick(jobHref)}>{t("来源任务")} #{item.jobId}</a>}
+                {tweetHref && <a href={tweetHref} onClick={handleSPALinkClick(tweetHref)}>{t("archive.title")} <ExternalLink size={12} /></a>}
                 <code title={item.filePath}>{item.filePath}</code>
               </div>
 
@@ -1378,16 +1415,18 @@ export function GalleryPage({ filter: controlledFilter, onFilterChange }: Galler
                       />
                     </Tooltip>
                   )}
-                  <Tooltip title={t("下载原文件")}>
-                    <a
-                      className="gallery-download semi-button semi-button-borderless semi-button-tertiary semi-button-size-default semi-button-with-icon-only"
-                      href={previewURL}
-                      download={fileName}
-                      aria-label={t("下载原文件")}
-                    >
-                      <Download size={16} />
-                    </a>
-                  </Tooltip>
+                  {previewURL && (
+                    <Tooltip title={t("下载原文件")}>
+                      <a
+                        className="gallery-download semi-button semi-button-borderless semi-button-tertiary semi-button-size-default semi-button-with-icon-only"
+                        href={previewURL}
+                        download={fileName}
+                        aria-label={t("下载原文件")}
+                      >
+                        <Download size={16} />
+                      </a>
+                    </Tooltip>
+                  )}
                   <Tooltip title={t("复制本地路径")}>
                     <Button
                       theme="borderless"

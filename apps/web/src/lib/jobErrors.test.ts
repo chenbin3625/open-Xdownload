@@ -1,6 +1,13 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
 import type { Job } from "./api";
+import i18n from "./i18n";
 import { getJobProgressDisplay, parseAggregatedErrors } from "./jobErrors";
+
+afterEach(async () => {
+  if (i18n.resolvedLanguage !== "zh-CN") {
+    await i18n.changeLanguage("zh-CN");
+  }
+});
 
 describe("jobErrors", () => {
   describe("parseAggregatedErrors", () => {
@@ -130,6 +137,23 @@ describe("jobErrors", () => {
       expect(groups[0].count).toBe(3);
       expect(groups[0].action).toBe("读取媒体时间线失败");
     });
+
+    it("splits on the earliest positive colon separator when CJK colon precedes ASCII colon", () => {
+      const groups = parseAggregatedErrors("查询用户 @alice 失败：X 返回: User has been suspended");
+      expect(groups).toHaveLength(1);
+      expect(groups[0].targets).toEqual(["@alice"]);
+      expect(groups[0].action).toBe("查询用户失败");
+      expect(groups[0].reason).toBe("X 返回: User has been suspended");
+    });
+
+    it("does not fold occurrence trailerCount into a countUnit='kinds' summary group", () => {
+      const groups = parseAggregatedErrors("另有 2 种其他异常\n另有 5 个错误");
+      expect(groups).toHaveLength(2);
+      expect(groups[0]).toMatchObject({ count: 2, countUnit: "kinds" });
+      expect(groups[1]).toMatchObject({ count: 5 });
+      expect(groups[1].countUnit).toBeUndefined();
+      expect(groups[0].id).not.toBe(groups[1].id);
+    });
   });
 
   describe("getJobProgressDisplay", () => {
@@ -213,6 +237,24 @@ describe("jobErrors", () => {
       expect(display.hasError).toBe(true);
       expect(display.tooltip).toContain("归档完成");
       expect(display.tooltip).toContain("X 客户端暂时全部限流，请稍后重试 [31项]");
+    });
+
+    it("uses a locale-appropriate target separator in tooltips", async () => {
+      const job: Job = {
+        id: 5,
+        kind: "following",
+        status: "completed_with_errors",
+        input: "@alice",
+        title: "关注 @alice",
+        progress: 100,
+        message: "",
+        error: "读取 @u1 的媒体时间线失败: timeout\n读取 @u2 的媒体时间线失败: timeout",
+        createdAt: "",
+        updatedAt: "",
+      };
+      expect(getJobProgressDisplay(job).tooltip).toContain("(@u1、@u2)");
+      await i18n.changeLanguage("en");
+      expect(getJobProgressDisplay(job).tooltip).toContain("(@u1, @u2)");
     });
   });
 });

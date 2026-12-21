@@ -57,6 +57,7 @@ import {
   retryableStatuses,
 } from "../lib/jobStatus";
 import { invalidateWorkbenchQueries, removeJobFromCaches } from "../lib/useDashboardEvents";
+import { handleSPALinkClick } from "../lib/navigation";
 import { useBreakpointUp } from "../lib/useMediaQuery";
 import { TaskFilterToolbar } from "../components/tasks/TaskFilterToolbar";
 import { Drawer, Tooltip, Popconfirm } from "../components/semi/overlays";
@@ -320,9 +321,14 @@ export const TaskCenterPage = React.memo(function TaskCenterPage({
   tableLoadingRef.current = tableLoading;
   const cancelingIdsRef = useRef(new Set<number>());
   const removingIdsRef = useRef(new Set<number>());
+  const retryingRef = useRef(false);
+  const bulkRetryingRef = useRef(false);
+  const retryingAllFailedRef = useRef(false);
 
   const liveDetailJob = detailId === null ? undefined : jobs.find(job => job.id === detailId);
-  const detailJob = liveDetailJob ?? (detailId !== null && detailSnapshot?.id === detailId ? detailSnapshot : undefined);
+  const detailJob = liveDetailJob ?? (
+    tableLoading && detailId !== null && detailSnapshot?.id === detailId ? detailSnapshot : undefined
+  );
 
   useEffect(() => {
     if (liveDetailJob && liveDetailJob !== detailSnapshot) {
@@ -444,9 +450,16 @@ export const TaskCenterPage = React.memo(function TaskCenterPage({
     onSuccess: (job, retriedId) => {
       if (detailIdRef.current === retriedId) setRetryCreatedJobId(job.id);
       void invalidateWorkbenchQueries(queryClient);
-      toast.success({ message: t("已创建重试任务 #{{value0}}", { value0: job.id }), description: <a href={`/tasks?q=${job.id}`} className="text-brand-600">{t("查看新任务")}</a> });
+      const href = `/tasks?q=${job.id}`;
+      toast.success({
+        message: t("已创建重试任务 #{{value0}}", { value0: job.id }),
+        description: <a href={href} className="text-brand-600" onClick={handleSPALinkClick(href)}>{t("查看新任务")}</a>,
+      });
     },
     onError: notifyError(t("重试失败")),
+    onSettled: () => {
+      retryingRef.current = false;
+    },
   });
 
   const bulkCancel = useMutation({
@@ -517,7 +530,10 @@ export const TaskCenterPage = React.memo(function TaskCenterPage({
       }
     },
     onError: notifyError(t("批量重试失败")),
-    onSettled: () => { void invalidateWorkbenchQueries(queryClient); },
+    onSettled: () => {
+      bulkRetryingRef.current = false;
+      void invalidateWorkbenchQueries(queryClient);
+    },
   });
 
   const bulkDelete = useMutation({
@@ -593,6 +609,9 @@ export const TaskCenterPage = React.memo(function TaskCenterPage({
       });
     },
     onError: notifyError(t("重试失败")),
+    onSettled: () => {
+      retryingAllFailedRef.current = false;
+    },
   });
 
   const handleCancelJob = useCallback((id: number) => {
@@ -616,8 +635,11 @@ export const TaskCenterPage = React.memo(function TaskCenterPage({
   }, [bulkCancel.mutate, markCanceling]);
 
   const handleBulkRetry = useCallback((ids: number[]) => {
-    if (tableLoadingRef.current || ids.length === 0) return;
-    bulkRetry.mutate(ids);
+    if (tableLoadingRef.current || bulkRetryingRef.current || retryingRef.current) return;
+    const eligible = ids.filter(id => !cancelingIdsRef.current.has(id) && !removingIdsRef.current.has(id));
+    if (eligible.length === 0) return;
+    bulkRetryingRef.current = true;
+    bulkRetry.mutate(eligible);
   }, [bulkRetry.mutate]);
 
   const handleBulkDelete = useCallback((ids: number[]) => {
@@ -631,7 +653,11 @@ export const TaskCenterPage = React.memo(function TaskCenterPage({
   const hasActiveFilter =
     statusFilter !== "all" || kindFilter !== "all" || filterKeyword.trim() !== "";
 
-  const handleRetryAllFailed = useCallback(() => retryAllFailed.mutate(), [retryAllFailed.mutate]);
+  const handleRetryAllFailed = useCallback(() => {
+    if (retryingAllFailedRef.current) return;
+    retryingAllFailedRef.current = true;
+    retryAllFailed.mutate();
+  }, [retryAllFailed.mutate]);
 
   const bucketCounts = useMemo(() => {
     if (filterCounts) return null;
@@ -700,16 +726,16 @@ export const TaskCenterPage = React.memo(function TaskCenterPage({
 
   // 把 mutation 的瞬时状态收敛成标量，列定义不必随 useMutation 返回的新对象每次重建。
   const retryPendingId = retry.isPending ? retry.variables : undefined;
-  const bulkRetryPendingRef = useRef(false);
-  bulkRetryPendingRef.current = bulkRetry.isPending;
   const retryGloballyDisabled = retryPendingId !== undefined || bulkRetry.isPending;
   const handleRetryJob = useCallback((id: number) => {
     if (
       tableLoadingRef.current ||
       cancelingIdsRef.current.has(id) ||
       removingIdsRef.current.has(id) ||
-      bulkRetryPendingRef.current
+      retryingRef.current ||
+      bulkRetryingRef.current
     ) return;
+    retryingRef.current = true;
     retry.mutate(id);
   }, [retry.mutate]);
 
@@ -901,7 +927,7 @@ export const TaskCenterPage = React.memo(function TaskCenterPage({
                 icon={<RotateCcw className="size-4" />}
                 loading={retryAllFailed.isPending}
                 disabled={retryAllFailed.isPending}
-                onClick={() => retryAllFailed.mutate()}
+                onClick={handleRetryAllFailed}
               >
                 {t("重试失败推文")}
               </Button>
@@ -1062,7 +1088,21 @@ export const TaskCenterPage = React.memo(function TaskCenterPage({
               </div>
             )}
           </div>
-          {retryCreatedJobId && <Alert type="success" message={t("重试任务已创建")} action={<a href={`/tasks?q=${retryCreatedJobId}`} className="text-brand-600">{t("查看新任务")}</a>} />}
+          {retryCreatedJobId && (
+            <Alert
+              type="success"
+              message={t("重试任务已创建")}
+              action={
+                <a
+                  href={`/tasks?q=${retryCreatedJobId}`}
+                  className="text-brand-600"
+                  onClick={handleSPALinkClick(`/tasks?q=${retryCreatedJobId}`)}
+                >
+                  {t("查看新任务")}
+                </a>
+              }
+            />
+          )}
           <ExpandedJobDetails
             key={detailJob.id}
             job={detailJob}
@@ -1448,13 +1488,15 @@ function JobErrorAlert({ job }: { job: Job }) {
   const groups = useMemo(() => parseAggregatedErrors(job.error), [job.error, i18n.resolvedLanguage]);
   const [copied, setCopied] = useState(false);
   const copiedTimerRef = useRef<number | null>(null);
+  const mountedRef = useRef(true);
 
-  useEffect(
-    () => () => {
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
       if (copiedTimerRef.current !== null) window.clearTimeout(copiedTimerRef.current);
-    },
-    [],
-  );
+    };
+  }, []);
 
   const handleCopy = async () => {
     const textToCopy = [
@@ -1466,7 +1508,9 @@ function JobErrorAlert({ job }: { job: Job }) {
       .filter(Boolean)
       .join("\n");
 
-    if (!(await writeClipboard(textToCopy))) {
+    const ok = await writeClipboard(textToCopy);
+    if (!mountedRef.current) return;
+    if (!ok) {
       toast.warning({
         message: t("复制失败"),
         description: t("当前浏览器环境不支持自动复制，请手动复制错误信息"),
@@ -1477,7 +1521,7 @@ function JobErrorAlert({ job }: { job: Job }) {
     if (copiedTimerRef.current !== null) window.clearTimeout(copiedTimerRef.current);
     copiedTimerRef.current = window.setTimeout(() => {
       copiedTimerRef.current = null;
-      setCopied(false);
+      if (mountedRef.current) setCopied(false);
     }, 2000);
   };
 
@@ -1610,6 +1654,15 @@ function ExpandedJobDetails({
     refetchInterval: shouldPollFiles ? 3_000 : false,
   });
 
+  const prevActiveRef = useRef(filesActive);
+  useEffect(() => {
+    const wasActive = prevActiveRef.current;
+    prevActiveRef.current = filesActive;
+    if (wasActive && !filesActive) {
+      void filesQuery.refetch();
+    }
+  }, [filesActive, filesQuery.refetch]);
+
   const downloads = filesQuery.data?.downloads ?? [];
   const pending = filesQuery.data?.pending ?? [];
   const failed = filesQuery.data?.failed ?? [];
@@ -1696,7 +1749,9 @@ function ExpandedJobDetails({
       emptyDescription={t("暂无下载文件记录")}
       renderItem={(item) => {
         const fileName = item.filePath.split(/[\\/]/).pop() || item.filePath;
-        const ext = fileName.split(".").pop()?.toUpperCase() || "FILE";
+        const lastDot = fileName.lastIndexOf(".");
+        const rawExt = lastDot > 0 ? fileName.slice(lastDot + 1).toUpperCase() : "";
+        const ext = rawExt && rawExt.length <= 5 ? rawExt : "FILE";
         return (
           <div className="task-detail-item flex items-center justify-between gap-3 text-xs">
             <div className="flex min-w-0 flex-1 items-start gap-2.5">
@@ -1833,7 +1888,23 @@ function ExpandedJobDetails({
   const renderErrorsContent = () => (
     <div className="task-errors-content space-y-3">
       {hasJobError && <JobErrorAlert job={job} />}
-      {failed.length > 0 ? renderFailedList() : !hasJobError && <Empty description={t("暂无错误与日志")} />}
+      {filesQuery.isLoading ? (
+        <div className="task-detail-loading">
+          <Spinner className="size-5 mx-auto" />
+          <p className="task-detail-loading-text">{t("正在获取已下载媒体文件清单...")}</p>
+        </div>
+      ) : filesQuery.isError ? (
+        <Alert
+          type="error"
+          message={t("读取文件清单失败")}
+          description={getErrorMessage(filesQuery.error)}
+          action={<Button type="tertiary" onClick={() => void filesQuery.refetch()}>{t("重试")}</Button>}
+        />
+      ) : failed.length > 0 ? (
+        renderFailedList()
+      ) : !hasJobError ? (
+        <Empty description={t("暂无错误与日志")} />
+      ) : null}
     </div>
   );
 
@@ -1856,28 +1927,37 @@ function ExpandedJobDetails({
           )}
           <div className="task-detail-meta-item task-detail-meta-item--wide"><dt>{t("入库文件")}</dt><dd>
                 <div className="flex flex-wrap items-center gap-1.5">
-                  <Tag tone="success" className="tabular-nums">
-                    {filesQuery.data?.truncated ? t("已加载 ") : t("成功 ")}{downloads.length}
-                  </Tag>
-                  {pending.length > 0 && (
-                    <Tag tone="brand" className="tabular-nums">
-                      {filesActive ? t("下载中 ") : t("待下载 ")}{pending.length}
-                    </Tag>
-                  )}
-                  {failed.length > 0 && (
-                    <Tag tone="danger" className="tabular-nums">
-                      {t("失败 ")}{failed.length}
-                    </Tag>
-                  )}
-                  {hasJobError && failed.length === 0 && (
-                    <Tag tone="danger">
-                      {t("异常")}</Tag>
+                  {filesQuery.isLoading ? (
+                    <Tag tone="default">{t("加载中")}</Tag>
+                  ) : filesQuery.isError ? (
+                    <Tag tone="danger">{t("读取文件清单失败")}</Tag>
+                  ) : (
+                    <>
+                      <Tag tone="success" className="tabular-nums">
+                        {filesQuery.data?.truncated ? t("已加载 ") : t("成功 ")}{downloads.length}
+                      </Tag>
+                      {pending.length > 0 && (
+                        <Tag tone="brand" className="tabular-nums">
+                          {filesActive ? t("下载中 ") : t("待下载 ")}{pending.length}
+                        </Tag>
+                      )}
+                      {failed.length > 0 && (
+                        <Tag tone="danger" className="tabular-nums">
+                          {t("失败 ")}{failed.length}
+                        </Tag>
+                      )}
+                      {hasJobError && failed.length === 0 && (
+                        <Tag tone="danger">
+                          {t("异常")}
+                        </Tag>
+                      )}
+                    </>
                   )}
                 </div>
           </dd></div>
         </dl>
         <div className="task-details-actions">
-        <Typography.Text link={{ href: `/tweets?jobId=${job.id}` }}>{t("archive.title")}</Typography.Text>
+        <Typography.Text link={{ href: `/tweets?jobId=${job.id}`, onClick: handleSPALinkClick(`/tweets?jobId=${job.id}`) }}>{t("archive.title")}</Typography.Text>
         {retryableStatuses.includes(job.status) && (
           <Button
             type="primary"
@@ -1921,7 +2001,7 @@ function ExpandedJobDetails({
               ]
             : []),
           { key: "overview", label: t("概览"), children: <div className="task-overview space-y-3"><p className="task-overview-message">{job.message || t("暂无状态说明")}</p>{hasJobError ? <JobErrorAlert job={job} /> : <Empty description={t("任务未报告错误")} />}</div> },
-          { key: "files", label: <span className="flex items-center gap-1.5"><span>{t("文件列表")}</span>{pending.length > 0 && <Tag tone="brand" size="sm" className="tabular-nums">{pending.length}</Tag>}<Tag tone="success" size="sm" className="tabular-nums">{downloads.length}</Tag></span>, children: renderFilesContent() },
+          { key: "files", label: <span className="flex items-center gap-1.5"><span>{t("文件列表")}</span>{!filesQuery.isLoading && !filesQuery.isError && <>{pending.length > 0 && <Tag tone="brand" size="sm" className="tabular-nums">{pending.length}</Tag>}<Tag tone="success" size="sm" className="tabular-nums">{downloads.length}</Tag></>}</span>, children: renderFilesContent() },
           { key: "errors", label: <span className="flex items-center gap-1.5"><span className={failed.length || hasJobError ? "text-danger" : ""}>{t("错误与日志")}</span>{(failed.length > 0 || hasJobError) && <Tag tone="danger" size="sm" className="tabular-nums">{failed.length || 1}</Tag>}</span>, children: renderErrorsContent() },
         ]}
       />

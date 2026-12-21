@@ -30,7 +30,7 @@ body {
   top: var(--tweet-author-nav-top);
   display: flex;
   min-width: 0;
-  height: calc(100dvh - 68px - var(--tweet-author-nav-top) - 16px);
+  height: calc(100dvh - var(--app-header-height) - 32px);
   flex-direction: column;
   gap: 6px;
   padding: 12px 10px;
@@ -160,7 +160,7 @@ body {
   flex-direction: column;
   gap: 12px;
   min-width: 0;
-  max-height: calc(100dvh - 32px);
+  max-height: calc(100dvh - var(--app-header-height) - 32px);
   overflow-y: auto;
   padding-bottom: 4px;
   scrollbar-width: thin;
@@ -463,6 +463,7 @@ body {
   z-index: 5;
   background: color-mix(in srgb, var(--surface) 92%, transparent);
   backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
   border-bottom: 1px solid var(--line);
 }
 
@@ -1256,6 +1257,7 @@ body {
   border-radius: 999px;
   background: rgba(15, 20, 25, 0.68);
   backdrop-filter: blur(6px);
+  -webkit-backdrop-filter: blur(6px);
   box-shadow: 0 6px 20px rgba(0, 0, 0, 0.32);
   color: var(--semi-color-white);
   transform: translate(-50%, -50%);
@@ -1277,6 +1279,7 @@ body {
   border-radius: 6px;
   background: rgba(15, 20, 25, 0.78);
   backdrop-filter: blur(6px);
+  -webkit-backdrop-filter: blur(6px);
   color: var(--semi-color-white);
   font-size: 11px;
   font-weight: 700;
@@ -1297,6 +1300,7 @@ body {
   border-radius: 6px;
   background-color: rgba(15, 20, 25, 0.78);
   backdrop-filter: blur(6px);
+  -webkit-backdrop-filter: blur(6px);
   color: var(--semi-color-white);
   font-size: 11px;
   font-weight: 700;
@@ -1322,6 +1326,7 @@ body {
   border-radius: 0;
   background: rgba(15, 20, 25, 0.62);
   backdrop-filter: blur(2px);
+  -webkit-backdrop-filter: blur(2px);
   color: var(--semi-color-white);
   font-size: 20px;
   font-weight: 700;
@@ -1849,6 +1854,7 @@ button.tweet-media-count:focus-visible {
   border-radius: var(--semi-border-radius-full);
   background-color: rgba(15, 20, 25, 0.68);
   backdrop-filter: blur(6px);
+  -webkit-backdrop-filter: blur(6px);
   color: var(--semi-color-white);
 }
 
@@ -2233,7 +2239,7 @@ button.tweet-media-count:focus-visible {
 
   .tweet-back-to-top.semi-button {
     right: 16px;
-    bottom: 84px;
+    bottom: calc(84px + env(safe-area-inset-bottom, 0px));
   }
 }
 
@@ -2249,6 +2255,7 @@ button.tweet-media-count:focus-visible {
   }
 
   .tweet-archive-compact .tweet-has-media > .tweet-media,
+  .tweet-archive-compact .tweet-has-media > .tweet-media.tweet-media-count-1,
   .tweet-archive-compact .tweet-media-multiple {
     width: min(100%, 358px);
   }

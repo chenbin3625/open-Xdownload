@@ -61,6 +61,8 @@ function urlPlaceholderForKind(kind: string): string {
   }
 }
 
+const CLEAR_SECRET_SENTINEL = "__CLEAR__";
+
 const emptyDraft = (): WebhookPayload => ({
   name: "",
   kind: "generic",
@@ -99,6 +101,8 @@ export const WebhookSettings = React.memo(function WebhookSettings() {
   const [modalOpen, setModalOpen] = useState(false);
   const [editingId, setEditingId] = useState<number | null>(null);
   const [draft, setDraft] = useState<WebhookPayload>(emptyDraft);
+  const [hasExistingSecret, setHasExistingSecret] = useState(false);
+  const [clearSecret, setClearSecret] = useState(false);
   const [togglingIds, setTogglingIds] = useState<Set<number>>(() => new Set());
   const [testingIds, setTestingIds] = useState<Set<number>>(() => new Set());
   const [deletingIds, setDeletingIds] = useState<Set<number>>(() => new Set());
@@ -118,6 +122,8 @@ export const WebhookSettings = React.memo(function WebhookSettings() {
       setModalOpen(false);
       setEditingId(null);
       setDraft(emptyDraft());
+      setHasExistingSecret(false);
+      setClearSecret(false);
       void queryClient.invalidateQueries({ queryKey: webhooksQueryRoot });
       toast.success({ message: t("通知通道已保存") });
     },
@@ -130,7 +136,7 @@ export const WebhookSettings = React.memo(function WebhookSettings() {
         name: wh.name,
         kind: wh.kind,
         url: wh.url,
-        secret: wh.secret,
+        secret: "",
         events: wh.events,
         enabled: !wh.enabled,
       }),
@@ -167,16 +173,20 @@ export const WebhookSettings = React.memo(function WebhookSettings() {
   function openCreate() {
     setEditingId(null);
     setDraft(emptyDraft());
+    setHasExistingSecret(false);
+    setClearSecret(false);
     setModalOpen(true);
   }
 
   function openEdit(wh: Webhook) {
     setEditingId(wh.id);
+    setHasExistingSecret(Boolean(wh.secret && wh.secret.trim() !== ""));
+    setClearSecret(false);
     setDraft({
       name: wh.name,
       kind: wh.kind,
       url: wh.url,
-      secret: wh.secret ?? "",
+      secret: "",
       events: Array.isArray(wh.events) ? wh.events : [],
       enabled: wh.enabled,
     });
@@ -186,6 +196,8 @@ export const WebhookSettings = React.memo(function WebhookSettings() {
   function closeModal() {
     if (saveMutation.isPending) return;
     setModalOpen(false);
+    setHasExistingSecret(false);
+    setClearSecret(false);
   }
 
   function submitSave() {
@@ -193,9 +205,16 @@ export const WebhookSettings = React.memo(function WebhookSettings() {
     const name = draft.name.trim();
     const url = draft.url.trim();
     if (!name || !url || draft.events.length === 0) return;
+    const typedSecret = draft.secret ?? "";
+    const resolvedSecret =
+      typedSecret !== ""
+        ? typedSecret
+        : editingId !== null && clearSecret
+          ? CLEAR_SECRET_SENTINEL
+          : "";
     saveMutation.mutate({
       editingId,
-      payload: { ...draft, name, url },
+      payload: { ...draft, name, url, secret: resolvedSecret },
     });
   }
 
@@ -305,7 +324,7 @@ export const WebhookSettings = React.memo(function WebhookSettings() {
                       type="tertiary"
                       icon={<Pencil size={14} />}
                       aria-label={`${t("编辑通道")} ${wh.name}`}
-                      disabled={isDeleting}
+                      disabled={rowBusy}
                       onClick={() => openEdit(wh)}
                     >
                       {t("编辑")}
@@ -386,9 +405,54 @@ export const WebhookSettings = React.memo(function WebhookSettings() {
           <Field label={t("签名密钥 (可选，用于通用 HMAC-SHA256 / 飞书 / 钉钉加签)")}>
             <PasswordInput
               value={draft.secret ?? ""}
-              onChange={(e) => setDraft((c) => ({ ...c, secret: e.target.value }))}
-              placeholder={t("留空表示不启用签名")}
+              autoComplete="new-password"
+              onChange={(e) => {
+                const value = e.target.value;
+                if (value !== "" && clearSecret) {
+                  setClearSecret(false);
+                }
+                setDraft((c) => ({ ...c, secret: value }));
+              }}
+              placeholder={
+                editingId !== null && hasExistingSecret
+                  ? clearSecret
+                    ? t("保存后将清除已保存密钥，或输入新密钥覆盖")
+                    : t("已保存 · 留空保持不变，输入新值将覆盖")
+                  : t("留空表示不启用签名")
+              }
             />
+            {editingId !== null && hasExistingSecret && (
+              <div className="mt-1.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+                {clearSecret ? (
+                  <>
+                    <span className="font-medium text-warning">{t("保存后将清除已保存密钥")}</span>
+                    <Button
+                      size="small"
+                      type="tertiary"
+                      theme="borderless"
+                      onClick={() => setClearSecret(false)}
+                    >
+                      {t("撤销清除")}
+                    </Button>
+                  </>
+                ) : (
+                  <>
+                    <span className="text-fg-muted">{t("已保存 · 留空保持不变")}</span>
+                    <Button
+                      size="small"
+                      type="danger"
+                      theme="borderless"
+                      onClick={() => {
+                        setClearSecret(true);
+                        setDraft((c) => ({ ...c, secret: "" }));
+                      }}
+                    >
+                      {t("清除已保存密钥")}
+                    </Button>
+                  </>
+                )}
+              </div>
+            )}
           </Field>
           <div>
             <div className="mb-2 text-sm font-semibold text-fg">{t("订阅事件")}</div>

@@ -19,18 +19,22 @@ describe("Input", () => {
     expect(onPressEnter).toHaveBeenCalledTimes(1);
   });
 
-  it("allowClear 有值才显示清除按钮，点击后清空并提供 currentTarget", async () => {
+  it("allowClear 有值才显示清除按钮，点击后清空、恢复焦点并提供真实 input target/currentTarget", async () => {
     const user = userEvent.setup();
     const onChangeSpy = vi.fn();
+    const inputRef = createRef<HTMLInputElement>();
     function Harness() {
       const [value, setValue] = useState("");
       return (
         <Input
+          ref={inputRef}
           aria-label="关键词"
           allowClear
           value={value}
           onChange={(event) => {
             onChangeSpy({
+              target: event.target,
+              currentTarget: event.currentTarget,
               targetValue: event.target.value,
               currentTargetValue: event.currentTarget.value,
             });
@@ -43,33 +47,42 @@ describe("Input", () => {
 
     expect(screen.queryByRole("button", { name: "清空" })).toBeNull();
 
-    const input = screen.getByLabelText("关键词");
+    const input = screen.getByLabelText("关键词") as HTMLInputElement;
+    expect(inputRef.current).toBe(input);
     await user.type(input, "hello");
     await user.click(screen.getByRole("button", { name: "清空" }));
 
-    expect((input as HTMLInputElement).value).toBe("");
+    expect(input.value).toBe("");
+    expect(document.activeElement).toBe(input);
     expect(onChangeSpy).toHaveBeenLastCalledWith({
+      target: input,
+      currentTarget: input,
       targetValue: "",
       currentTargetValue: "",
     });
   });
 
-  it("Input 与 Textarea 支持 forwardRef 并透传 readOnly", () => {
+  it("Input、Textarea 与 NumberInput 支持 forwardRef 并透传 readOnly", () => {
     const inputRef = createRef<HTMLInputElement>();
     const textareaRef = createRef<HTMLTextAreaElement>();
+    const numberRef = createRef<HTMLInputElement>();
     render(
       <>
         <Input ref={inputRef} aria-label="只读输入" value="locked" readOnly allowClear onChange={() => {}} />
         <Textarea ref={textareaRef} aria-label="只读多行" value="locked-area" readOnly onChange={() => {}} />
+        <NumberInput ref={numberRef} aria-label="只读数字" value={42} readOnly onChange={() => {}} />
       </>,
     );
 
     const input = screen.getByLabelText("只读输入") as HTMLInputElement;
     const textarea = screen.getByLabelText("只读多行") as HTMLTextAreaElement;
+    const numberInput = screen.getByLabelText("只读数字") as HTMLInputElement;
     expect(inputRef.current).toBe(input);
     expect(textareaRef.current).toBe(textarea);
+    expect(numberRef.current).toBe(numberInput);
     expect(input.readOnly).toBe(true);
     expect(textarea.readOnly).toBe(true);
+    expect(numberInput.readOnly).toBe(true);
     expect(screen.queryByRole("button", { name: "清空" })).toBeNull();
   });
 });

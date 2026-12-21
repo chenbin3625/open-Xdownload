@@ -204,7 +204,12 @@ func (m *Manager) Close() {
 }
 
 // Refresh 从数据库重新加载代理列表（增删改后调用）。
+// 与 Flush 共用 flushMu：避免 Flush 已把增量写入数据库但尚未回写内存快照时，
+// Refresh 读到新用量后被随后回写覆盖/重复累加。
 func (m *Manager) Refresh(ctx context.Context) error {
+	m.flushMu.Lock()
+	defer m.flushMu.Unlock()
+
 	proxies, err := m.store.ListProxies(ctx)
 	if err != nil {
 		return err
@@ -422,6 +427,7 @@ func (m *Manager) Flush(ctx context.Context) error {
 
 	type flushPlan struct {
 		id         int64
+		resetDay   int
 		oldPeriod  string
 		period     string
 		initPeriod bool
@@ -445,6 +451,7 @@ func (m *Manager) Flush(ctx context.Context) error {
 		period := storage.ProxyPeriodStart(p.ResetDay, now)
 		plan[i] = flushPlan{
 			id:         p.ID,
+			resetDay:   p.ResetDay,
 			oldPeriod:  p.PeriodStart,
 			period:     period,
 			initPeriod: p.PeriodStart == "",
@@ -458,7 +465,7 @@ func (m *Manager) Flush(ctx context.Context) error {
 	for i := range plan {
 		item := &plan[i]
 		if item.rollover {
-			if err := m.store.ResetProxyUsage(ctx, item.id, item.period, now); err != nil {
+			if err := m.store.ResetProxyUsageForResetDay(ctx, item.id, item.resetDay, item.period, now); err != nil {
 				if firstErr == nil {
 					firstErr = err
 				}
@@ -469,7 +476,7 @@ func (m *Manager) Flush(ctx context.Context) error {
 			continue
 		}
 		if item.initPeriod {
-			if err := m.store.ResetProxyUsage(ctx, item.id, item.period, now); err != nil {
+			if err := m.store.ResetProxyUsageForResetDay(ctx, item.id, item.resetDay, item.period, now); err != nil {
 				if firstErr == nil {
 					firstErr = err
 				}
@@ -478,7 +485,7 @@ func (m *Manager) Flush(ctx context.Context) error {
 			item.resetOK = true
 		}
 		if item.delta > 0 {
-			if err := m.store.AddProxyUsage(ctx, item.id, item.period, item.delta, now); err != nil {
+			if err := m.store.AddProxyUsageForResetDay(ctx, item.id, item.resetDay, item.period, item.delta, now); err != nil {
 				if firstErr == nil {
 					firstErr = err
 				}
@@ -498,7 +505,7 @@ func (m *Manager) Flush(ctx context.Context) error {
 		}
 		p := &m.proxies[idx]
 		if item.rollover && item.resetOK {
-			if p.PeriodStart == item.oldPeriod {
+			if p.ResetDay == item.resetDay && p.PeriodStart == item.oldPeriod {
 				p.PeriodStart = item.period
 				p.UsedBytes = 0
 			}
@@ -508,7 +515,7 @@ func (m *Manager) Flush(ctx context.Context) error {
 				delete(m.pending, item.id)
 			}
 		} else {
-			if item.initPeriod && item.resetOK && p.PeriodStart == "" {
+			if item.initPeriod && item.resetOK && p.ResetDay == item.resetDay && p.PeriodStart == "" {
 				p.PeriodStart = item.period
 				p.UsedBytes = 0
 			}
@@ -518,7 +525,7 @@ func (m *Manager) Flush(ctx context.Context) error {
 				} else {
 					delete(m.pending, item.id)
 				}
-				if p.PeriodStart == item.period {
+				if p.ResetDay == item.resetDay && p.PeriodStart == item.period {
 					p.UsedBytes += item.delta
 				}
 			}

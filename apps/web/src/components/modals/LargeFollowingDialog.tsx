@@ -1,9 +1,11 @@
 import Button from "@douyinfe/semi-ui/lib/es/button";
 import { useEffect, useMemo, useState } from "react";
 import { t, useTranslation } from "../../lib/i18n";
-import { Checkbox, NumberInput, Select } from "../semi/controls";
+import { Checkbox, NumberInput, Select, type NumberInputProps } from "../semi/controls";
 import { Alert } from "../semi/feedback";
 import { Modal } from "../semi/overlays";
+
+const integerPrecision = { precision: 0 } as unknown as Partial<NumberInputProps>;
 
 /** 关注数达到该值时，创建关注归档前先提示首轮耗时并给出拆分方案。 */
 export const LARGE_FOLLOWING_THRESHOLD = 200;
@@ -64,11 +66,18 @@ export function sinceDateDaysAgo(days: number, now = Date.now()) {
   return new Date(now - days * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
 }
 
+export function hasCompatibleRangeForUntil(existingUntilDate?: string, now = Date.now()) {
+  if (!existingUntilDate) return true;
+  return RANGE_DAY_OPTIONS.some(days => sinceDateDaysAgo(days, now) <= existingUntilDate);
+}
+
 export function LargeFollowingDialog({
   open,
   targets,
   scheduleMode,
   existingSinceDate,
+  existingUntilDate,
+  existingBatchSize,
   pending,
   onCancel,
   onDirect,
@@ -78,6 +87,8 @@ export function LargeFollowingDialog({
   targets: LargeFollowingTarget[];
   scheduleMode: boolean;
   existingSinceDate?: string;
+  existingUntilDate?: string;
+  existingBatchSize?: number;
   pending: boolean;
   onCancel: () => void;
   onDirect: () => void;
@@ -85,27 +96,43 @@ export function LargeFollowingDialog({
 }) {
   useTranslation();
   const maxCount = useMemo(() => Math.max(0, ...targets.map(target => target.followingCount)), [targets]);
-  const [splitEnabled, setSplitEnabled] = useState(true);
-  const [days, setDays] = useState<number | null>(() => defaultSplitDays(maxCount));
-  const [perRun, setPerRun] = useState<number | null>(() => defaultScheduleBatchSize(maxCount));
-  const [rangeEnabled, setRangeEnabled] = useState(!existingSinceDate);
+  const hasExistingBatchSize = scheduleMode && Boolean(existingBatchSize && existingBatchSize > 0);
   const suggestedRange = suggestedRangeDays(maxCount);
-  const [rangeDays, setRangeDays] = useState(() => String(suggestedRange));
+  const compatibleRangeOptions = useMemo(
+    () => (existingUntilDate ? RANGE_DAY_OPTIONS.filter(value => sinceDateDaysAgo(value) <= existingUntilDate) : RANGE_DAY_OPTIONS),
+    [existingUntilDate],
+  );
+  const hasCompatibleRange = compatibleRangeOptions.length > 0;
+  const suggestedRangeCompatible = !existingUntilDate || sinceDateDaysAgo(suggestedRange) <= existingUntilDate;
+  const defaultRangeDays = suggestedRangeCompatible
+    ? suggestedRange
+    : (compatibleRangeOptions[0] ?? suggestedRange);
+
+  const [splitEnabled, setSplitEnabled] = useState(!hasExistingBatchSize);
+  const [days, setDays] = useState<number | null>(() => defaultSplitDays(maxCount));
+  const [perRun, setPerRun] = useState<number | null>(() =>
+    hasExistingBatchSize ? existingBatchSize! : defaultScheduleBatchSize(maxCount),
+  );
+  const [rangeEnabled, setRangeEnabled] = useState(!existingSinceDate && suggestedRangeCompatible);
+  const [rangeDays, setRangeDays] = useState(() => String(defaultRangeDays));
 
   // 每次打开都按当前目标重新给出默认值。
   useEffect(() => {
     if (!open) return;
-    setSplitEnabled(true);
+    setSplitEnabled(!hasExistingBatchSize);
     setDays(defaultSplitDays(maxCount));
-    setPerRun(defaultScheduleBatchSize(maxCount));
-    setRangeEnabled(!existingSinceDate);
-    setRangeDays(String(suggestedRange));
-  }, [open, maxCount, existingSinceDate, suggestedRange]);
+    setPerRun(hasExistingBatchSize ? existingBatchSize! : defaultScheduleBatchSize(maxCount));
+    setRangeEnabled(!existingSinceDate && suggestedRangeCompatible);
+    setRangeDays(String(defaultRangeDays));
+  }, [open, maxCount, existingSinceDate, existingBatchSize, hasExistingBatchSize, suggestedRangeCompatible, defaultRangeDays]);
 
   const daysValid = days !== null && Number.isInteger(days) && days >= 1 && days <= 60;
   const perRunValid = perRun !== null && Number.isInteger(perRun) && perRun >= 1 && perRun <= MAX_BATCH_SIZE;
   const splitValid = !splitEnabled || (scheduleMode ? perRunValid : daysValid);
-  const confirmDisabled = pending || (!splitEnabled && !rangeEnabled) || !splitValid;
+  const selectedSinceDate = sinceDateDaysAgo(Number(rangeDays));
+  const rangeConflictsUntil = Boolean(existingUntilDate && selectedSinceDate > existingUntilDate);
+  const rangeValid = !rangeEnabled || (hasCompatibleRange && !rangeConflictsUntil);
+  const confirmDisabled = pending || (!splitEnabled && !rangeEnabled) || !splitValid || !rangeValid;
 
   const confirm = () => {
     if (confirmDisabled) return;
@@ -117,14 +144,16 @@ export function LargeFollowingDialog({
       ]));
       if (!scheduleMode) plan.days = days!;
     }
-    if (rangeEnabled) plan.sinceDate = sinceDateDaysAgo(Number(rangeDays));
+    if (rangeEnabled) plan.sinceDate = selectedSinceDate;
     onConfirm(plan);
   };
 
   return (
     <Modal
       open={open}
-      onClose={onCancel}
+      onClose={() => {
+        if (!pending) onCancel();
+      }}
       width="min(92vw, 34rem)"
       title={t("关注列表较大")}
       footer={
@@ -164,14 +193,14 @@ export function LargeFollowingDialog({
                 <div className="flex items-center gap-2 text-xs">
                   <span className="text-fg-body">{t("每轮最多")}</span>
                   <div className="w-32">
-                    <NumberInput aria-label={t("每轮最多处理的关注用户数")} min={1} max={MAX_BATCH_SIZE} value={perRun} onChange={setPerRun} addonAfter={t("人")} />
+                    <NumberInput {...integerPrecision} aria-label={t("每轮最多处理的关注用户数")} min={1} max={MAX_BATCH_SIZE} value={perRun} onChange={setPerRun} addonAfter={t("人")} />
                   </div>
                 </div>
               ) : (
                 <div className="flex items-center gap-2 text-xs">
                   <span className="text-fg-body">{t("分")}</span>
                   <div className="w-28">
-                    <NumberInput aria-label={t("分批天数")} min={1} max={60} value={days} onChange={setDays} addonAfter={t("天")} />
+                    <NumberInput {...integerPrecision} aria-label={t("分批天数")} min={1} max={60} value={days} onChange={setDays} addonAfter={t("天")} />
                   </div>
                   <span className="text-fg-body">{t("完成")}</span>
                 </div>
@@ -183,10 +212,15 @@ export function LargeFollowingDialog({
               </p>
             </div>
           )}
+          {!splitEnabled && hasExistingBatchSize && (
+            <p className="pl-6 text-xs text-fg-muted">
+              {t("每轮最多")} {existingBatchSize} {t("人")}
+            </p>
+          )}
         </div>
 
         <div className="create-job-strategy-card space-y-2.5 p-3.5" data-active={rangeEnabled || undefined}>
-          <Checkbox checked={rangeEnabled} onChange={setRangeEnabled} label={t("只归档最近一段时间")} />
+          <Checkbox checked={rangeEnabled} disabled={!hasCompatibleRange} onChange={setRangeEnabled} label={t("只归档最近一段时间")} />
           {rangeEnabled && (
             <div className="space-y-2 pl-6">
               <div className="w-44">
@@ -194,7 +228,7 @@ export function LargeFollowingDialog({
                   ariaLabel={t("归档时间范围")}
                   value={rangeDays}
                   onChange={setRangeDays}
-                  options={RANGE_DAY_OPTIONS.map(value => ({
+                  options={compatibleRangeOptions.map(value => ({
                     value: String(value),
                     label: value === suggestedRange
                       ? t("最近 {{value0}} 天（建议）", { value0: value })
@@ -203,14 +237,22 @@ export function LargeFollowingDialog({
                 />
               </div>
               <p className="text-xs leading-relaxed text-fg-muted">
-                {t("每个用户的时间线翻到 {{value0}} 之前就停止，更早的内容不会下载。", { value0: sinceDateDaysAgo(Number(rangeDays)) })}
+                {t("每个用户的时间线翻到 {{value0}} 之前就停止，更早的内容不会下载。", { value0: selectedSinceDate })}
                 {" "}
                 {t("按关注 {{value0}} 人估算，建议只归档最近 {{value1}} 天。", { value0: maxCount, value1: suggestedRange })}
               </p>
+              {rangeConflictsUntil && (
+                <p className="text-xs text-danger">{t("开始日期不能晚于结束日期")}</p>
+              )}
             </div>
           )}
           {!rangeEnabled && existingSinceDate && (
             <p className="pl-6 text-xs text-fg-muted">{t("过滤规则已设置起始日期 {{value0}}", { value0: existingSinceDate })}</p>
+          )}
+          {!rangeEnabled && existingUntilDate && !suggestedRangeCompatible && (
+            <p className="pl-6 text-xs text-fg-muted">
+              {t("发布结束日期")}: {existingUntilDate}（{t("开始日期不能晚于结束日期")}）
+            </p>
           )}
         </div>
       </div>

@@ -125,3 +125,43 @@ it("does not invoke onSelect after unmounting while directory creation is pendin
   });
   expect(onSelect).not.toHaveBeenCalled();
 });
+
+it("aborts an in-flight child directory load started after refresh when unmounting", async () => {
+  const initial: api.LocalDirectoryListing = {
+    path: "/downloads",
+    parent: "/",
+    entries: [{ name: "sub", path: "/downloads/sub", hasChildren: true }],
+  };
+  let childSignal: AbortSignal | undefined;
+  vi.mocked(api.listLocalDirectories).mockReset().mockImplementation((requestedPath, signal) => {
+    if (requestedPath === "/downloads") {
+      return Promise.resolve(initial);
+    }
+    if (requestedPath === "/downloads/sub") {
+      childSignal = signal;
+      return new Promise(() => {});
+    }
+    return Promise.resolve({ path: requestedPath ?? "/", parent: "/", entries: [] });
+  });
+
+  const user = userEvent.setup();
+  const { unmount } = renderWithProviders(
+    <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
+      <LocalDirectoryPicker path="/downloads" onSelect={() => {}} />
+    </QueryClientProvider>,
+  );
+
+  await screen.findByText("sub");
+  // Refresh replaces nodeLoadControllerRef.current with a fresh AbortController
+  await user.click(screen.getByRole("button", { name: "刷新目录" }));
+  await waitFor(() => expect(api.listLocalDirectories).toHaveBeenCalledTimes(2));
+
+  // Start loading a child directory using the post-refresh controller
+  await user.dblClick(screen.getByText("sub"));
+  await waitFor(() => expect(childSignal).toBeDefined());
+  expect(childSignal?.aborted).toBe(false);
+
+  // Unmounting must abort the post-refresh controller stored in nodeLoadControllerRef.current
+  unmount();
+  expect(childSignal?.aborted).toBe(true);
+});

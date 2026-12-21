@@ -1,5 +1,5 @@
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import Button from "@douyinfe/semi-ui/lib/es/button";
 import Checkbox from "@douyinfe/semi-ui/lib/es/checkbox";
 import Input from "@douyinfe/semi-ui/lib/es/input";
@@ -90,6 +90,14 @@ export function ArchivedMediaTable({ author = "", search: initialSearch = "", tw
     onError: notifyError(t("媒体下载失败")),
   });
   const items = query.data?.items ?? [];
+  const totalPages = Math.max(1, query.data?.pagination.totalPages ?? 1);
+  useEffect(() => {
+    if (!query.data || query.isPlaceholderData || searchSettling) return;
+    if (page > totalPages) {
+      setPageState({ key: filterKey, value: totalPages });
+    }
+  }, [query.data, query.isPlaceholderData, searchSettling, page, totalPages, filterKey]);
+  const selectionDisabled = searchSettling || query.isPlaceholderData || download.isPending;
   const canDownload = (item: ArchivedMediaEntry) => item.status === "missing" && Boolean(item.sourceUrl.trim());
   const keyOf = (item: Pick<ArchivedMediaEntry, "tweetId" | "mediaId">) => item.tweetId + "\0" + item.mediaId;
   const selectableItems = items.filter(canDownload);
@@ -116,11 +124,12 @@ export function ArchivedMediaTable({ author = "", search: initialSearch = "", tw
     });
   };
   const handleDownload = () => {
+    if (selectionDisabled) return;
     if (selectAllMatching) {
       const numericJobID = Number(jobId);
       download.mutate({
         filter: {
-          search: search.trim() || undefined,
+          search: debouncedSearch.trim() || undefined,
           author: author.trim() || undefined,
           tweetId: tweetId.trim() || undefined,
           jobId: jobId.trim() && Number.isFinite(numericJobID) && numericJobID > 0 ? numericJobID : undefined,
@@ -139,7 +148,7 @@ export function ArchivedMediaTable({ author = "", search: initialSearch = "", tw
       render: item => (
         <Checkbox
           checked={canDownload(item) && (selectAllMatching || selected.has(keyOf(item)))}
-          disabled={!canDownload(item) || selectAllMatching}
+          disabled={!canDownload(item) || selectAllMatching || selectionDisabled}
           onChange={() => toggle(item)}
           aria-label={t("选择媒体 {{value0}}", { value0: item.mediaId })}
         />
@@ -190,7 +199,7 @@ export function ArchivedMediaTable({ author = "", search: initialSearch = "", tw
         <Checkbox
           checked={allPageSelected}
           indeterminate={somePageSelected}
-          disabled={!selectableItems.length || download.isPending}
+          disabled={!selectableItems.length || selectionDisabled}
           onChange={event => {
             if (event.target.checked) {
               setSelectionState({ key: filterKey, selected: new Set(selectableItems.map(keyOf)), selectAllMatching: false });
@@ -214,7 +223,7 @@ export function ArchivedMediaTable({ author = "", search: initialSearch = "", tw
               size="small"
               theme="borderless"
               type="primary"
-              disabled={download.isPending}
+              disabled={selectionDisabled}
               onClick={() => {
                 setSelectionState({ key: filterKey, selected: EMPTY_SELECTION, selectAllMatching: true });
               }}
@@ -224,7 +233,7 @@ export function ArchivedMediaTable({ author = "", search: initialSearch = "", tw
           )}
           {selectionMode && (
             <>
-              <Button size="small" type="primary" icon={<Download size={14} />} disabled={selectedCount === 0 || download.isPending} loading={download.isPending} onClick={handleDownload}>{t("下载选中媒体")}</Button>
+              <Button size="small" type="primary" icon={<Download size={14} />} disabled={selectedCount === 0 || selectionDisabled} loading={download.isPending} onClick={handleDownload}>{t("下载选中媒体")}</Button>
               <IconButton size="small" theme="borderless" type="tertiary" icon={<X size={14} />} aria-label={t("取消选择")} onClick={clearSelection} />
             </>
           )}

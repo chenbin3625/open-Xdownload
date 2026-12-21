@@ -15,6 +15,7 @@
   }
 
   body {
+    --app-header-height: 76px;
     font-size: 15px;
     line-height: 22px;
   }
@@ -185,6 +186,7 @@
   }
 
   body {
+    --app-header-height: 84px;
     font-size: 17px;
     line-height: 25px;
   }

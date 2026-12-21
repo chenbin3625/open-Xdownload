@@ -2,11 +2,41 @@ package fsutil
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
-	"syscall"
 	"testing"
 )
+
+func TestRenameNoReplace(t *testing.T) {
+	dir := t.TempDir()
+	src := filepath.Join(dir, "src.part")
+	dst := filepath.Join(dir, "dst.txt")
+	if err := os.WriteFile(src, []byte("first"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	err := RenameNoReplace(src, dst)
+	if errors.Is(err, ErrNoReplaceUnsupported) {
+		t.Skip("RenameNoReplace unsupported on this platform/filesystem")
+	}
+	if err != nil {
+		t.Fatalf("RenameNoReplace = %v, want nil", err)
+	}
+	if got, err := os.ReadFile(dst); err != nil || string(got) != "first" {
+		t.Fatalf("dst = %q, err=%v", got, err)
+	}
+
+	src2 := filepath.Join(dir, "src2.part")
+	if err := os.WriteFile(src2, []byte("second"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := RenameNoReplace(src2, dst); !os.IsExist(err) {
+		t.Fatalf("RenameNoReplace existing = %v, want os.IsExist", err)
+	}
+	if got, err := os.ReadFile(dst); err != nil || string(got) != "first" {
+		t.Fatalf("existing dst overwritten: %q, err=%v", got, err)
+	}
+}
 
 func TestPublishNoReplace(t *testing.T) {
 	dir := t.TempDir()
@@ -39,14 +69,18 @@ func TestPublishNoReplace(t *testing.T) {
 	}
 }
 
-func TestIsHardLinkUnsupported(t *testing.T) {
-	for _, err := range []error{syscall.EPERM, syscall.EOPNOTSUPP, syscall.ENOTSUP, syscall.ENOSYS, syscall.EXDEV} {
-		if !IsHardLinkUnsupported(err) {
-			t.Fatalf("expected %v to be unsupported", err)
-		}
+func TestIsHardLinkUnsupportedGeneric(t *testing.T) {
+	if !IsHardLinkUnsupported(errors.ErrUnsupported) {
+		t.Fatal("expected errors.ErrUnsupported to be unsupported")
 	}
-	if IsHardLinkUnsupported(errors.New("other")) || IsHardLinkUnsupported(os.ErrExist) {
+	if !IsHardLinkUnsupported(fmt.Errorf("wrapped: %w", errors.ErrUnsupported)) {
+		t.Fatal("expected wrapped errors.ErrUnsupported to be unsupported")
+	}
+	if IsHardLinkUnsupported(nil) || IsHardLinkUnsupported(errors.New("other")) || IsHardLinkUnsupported(os.ErrExist) {
 		t.Fatal("unexpected true for non-hardlink error")
+	}
+	if IsCrossDevice(nil) || IsCrossDevice(errors.New("other")) || IsCrossDevice(os.ErrExist) {
+		t.Fatal("unexpected true for non-cross-device error")
 	}
 }
 

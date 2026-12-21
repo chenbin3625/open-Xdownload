@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"time"
@@ -17,6 +18,10 @@ import (
 	"github.com/chenbin3625/open-Xdownload/internal/config"
 	"github.com/go-chi/chi/v5"
 )
+
+// thumbnailFailures 记住无法生成缩略图的永久性失败（WebP/GIF 等未注册解码器、
+// 超过像素上限、文件损坏），避免每次请求都重复打开源文件（S3 场景重复 GET）并解码。
+var thumbnailFailures = &posterFailureCache{}
 
 const maxThumbnailPixels = 40_000_000
 
@@ -113,21 +118,59 @@ func serveThumbnailFile(w http.ResponseWriter, r *http.Request, thumbDir, thumbN
 	return true
 }
 
-func (s *Server) openThumbnailSource(ctx context.Context, recordFilePath string, assets map[config.AssetKind]string) (io.ReadSeekCloser, error) {
+// thumbnailSource 是一次打开得到的缩略图源文件及其原始响应元数据。
+// 解码失败时可直接复用同一文件回退原文件，避免本地二次打开与 S3 二次 GET。
+type thumbnailSource struct {
+	file        io.ReadSeekCloser
+	name        string
+	modTime     time.Time
+	contentType string
+	etag        string
+}
+
+func (s *Server) openThumbnailSource(ctx context.Context, recordFilePath string, assets map[config.AssetKind]string) (thumbnailSource, error) {
 	if assetID := assets[config.AssetImage]; assetID != "" {
-		if _, file, _, err := s.openAssetByID(ctx, assetID); err == nil {
-			return file, nil
+		a, file, _, err := s.openAssetByID(ctx, assetID)
+		if err == nil {
+			etag := ""
+			if contentHash := strings.TrimSpace(a.ContentHash); contentHash != "" && !strings.ContainsAny(contentHash, "\"\r\n") {
+				etag = `"` + contentHash + `"`
+			}
+			return thumbnailSource{
+				file:        file,
+				name:        path.Base(a.Key),
+				modTime:     a.CreatedAt,
+				contentType: strings.TrimSpace(a.ContentType),
+				etag:        etag,
+			}, nil
 		}
 	}
 	cfg, err := s.store.GetConfig(ctx)
 	if err != nil {
-		return nil, err
+		return thumbnailSource{}, err
 	}
-	archive, srcFile, _, _, err := s.openDownloadFileInfo(ctx, cfg.DownloadDir, recordFilePath)
+	archive, srcFile, info, rel, err := s.openDownloadFileInfo(ctx, cfg.DownloadDir, recordFilePath)
 	if err != nil {
-		return nil, err
+		return thumbnailSource{}, err
 	}
-	return rootFileReadCloser{file: srcFile, root: archive}, nil
+	return thumbnailSource{
+		file:    rootFileReadCloser{file: srcFile, root: archive},
+		name:    filepath.Base(rel),
+		modTime: info.ModTime(),
+	}, nil
+}
+
+func serveThumbnailSource(w http.ResponseWriter, r *http.Request, src thumbnailSource) {
+	if src.contentType != "" {
+		w.Header().Set("Content-Type", src.contentType)
+	}
+	if src.etag != "" {
+		w.Header().Set("ETag", src.etag)
+	}
+	w.Header().Set("Content-Disposition", "inline")
+	w.Header().Set("Cache-Control", "private, max-age=3600")
+	setMediaSecurityHeaders(w)
+	http.ServeContent(w, r, src.name, src.modTime, src.file)
 }
 
 // serveDownloadThumbnail 返回本地生成并缓存的 JPEG 缩略图（最大边 480px），
@@ -168,10 +211,16 @@ func (s *Server) serveDownloadThumbnail(w http.ResponseWriter, r *http.Request) 
 		s.serveDownloadFileWithRecord(w, r, record, assets)
 		return
 	}
+	if _, failed := thumbnailFailures.lookup(thumbPath); failed {
+		// 已知该源文件无法生成缩略图（WebP/GIF/超大像素/损坏），直接回退原文件。
+		s.serveDownloadFileWithRecord(w, r, record, assets)
+		return
+	}
 
 	genCtx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 20*time.Second)
 	defer cancel()
-	genErr := s.thumbnailGroup().Do(r.Context(), thumbPath, func() error {
+	var leaderSource *thumbnailSource
+	leader, genErr := s.thumbnailGroup().do(r.Context(), thumbPath, func() error {
 		if info, statErr := os.Stat(thumbPath); statErr == nil && info.Mode().IsRegular() && info.Size() > 0 {
 			return nil
 		}
@@ -181,24 +230,38 @@ func (s *Server) serveDownloadThumbnail(w http.ResponseWriter, r *http.Request) 
 		}
 		defer limiter.release()
 
-		srcFile, err := s.openThumbnailSource(genCtx, record.FilePath, assets)
+		src, err := s.openThumbnailSource(genCtx, record.FilePath, assets)
 		if err != nil {
 			return err
 		}
-		defer srcFile.Close()
+		keepSource := false
+		defer func() {
+			if !keepSource {
+				_ = src.file.Close()
+			}
+		}()
 
-		imgCfg, _, cfgErr := image.DecodeConfig(srcFile)
+		imgCfg, _, cfgErr := image.DecodeConfig(src.file)
 		if cfgErr != nil {
+			thumbnailFailures.store(thumbPath, http.StatusUnsupportedMediaType, "源图片无法生成缩略图")
+			keepSource = true
+			leaderSource = &src
 			return cfgErr
 		}
 		if imgCfg.Width <= 0 || imgCfg.Height <= 0 || int64(imgCfg.Width)*int64(imgCfg.Height) > maxThumbnailPixels {
+			thumbnailFailures.store(thumbPath, http.StatusUnsupportedMediaType, "源图片尺寸超过缩略图上限")
+			keepSource = true
+			leaderSource = &src
 			return fmt.Errorf("image dimensions exceed thumbnail limit: %dx%d", imgCfg.Width, imgCfg.Height)
 		}
-		if _, seekErr := srcFile.Seek(0, io.SeekStart); seekErr != nil {
+		if _, seekErr := src.file.Seek(0, io.SeekStart); seekErr != nil {
 			return seekErr
 		}
-		img, _, decodeErr := image.Decode(srcFile)
+		img, _, decodeErr := image.Decode(src.file)
 		if decodeErr != nil {
+			thumbnailFailures.store(thumbPath, http.StatusUnsupportedMediaType, "源图片无法生成缩略图")
+			keepSource = true
+			leaderSource = &src
 			return decodeErr
 		}
 		thumb := resizeDownMaxDim(img, 480)
@@ -225,8 +288,30 @@ func (s *Server) serveDownloadThumbnail(w http.ResponseWriter, r *http.Request) 
 		}
 		return nil
 	})
-	if genErr == nil && serveThumbnailFile(w, r, thumbDir, thumbName) {
+	if genErr == nil {
+		thumbnailFailures.remove(thumbPath)
+		if serveThumbnailFile(w, r, thumbDir, thumbName) {
+			return
+		}
+		if r.Context().Err() != nil {
+			return
+		}
+		s.serveDownloadFileWithRecord(w, r, record, assets)
 		return
+	}
+	if r.Context().Err() != nil {
+		// 等待者自身已取消：不再回退打开原图（避免无意义的 S3 双 GET / 后端读取）。
+		if leaderSource != nil {
+			_ = leaderSource.file.Close()
+		}
+		return
+	}
+	if leader && leaderSource != nil {
+		defer leaderSource.file.Close()
+		if _, seekErr := leaderSource.file.Seek(0, io.SeekStart); seekErr == nil {
+			serveThumbnailSource(w, r, *leaderSource)
+			return
+		}
 	}
 	s.serveDownloadFileWithRecord(w, r, record, assets)
 }

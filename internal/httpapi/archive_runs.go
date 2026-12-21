@@ -55,6 +55,14 @@ func (s *Server) listJobArchiveUserHistory(w http.ResponseWriter, r *http.Reques
 		writeError(w, http.StatusBadRequest, err)
 		return
 	}
+	if _, err := s.store.GetVisibleJob(r.Context(), id); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			writeError(w, http.StatusNotFound, storage.ErrNotFound("任务不存在", err))
+		} else {
+			writeError(w, http.StatusInternalServerError, err)
+		}
+		return
+	}
 	userID := strings.TrimSpace(chi.URLParam(r, "userID"))
 	if userID == "" {
 		writeError(w, http.StatusBadRequest, storage.ErrValidation("无效的用户 ID"))

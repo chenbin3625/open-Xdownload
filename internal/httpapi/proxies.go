@@ -2,15 +2,69 @@ package httpapi
 
 import (
 	"context"
+	"errors"
 	"log"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
 	"github.com/chenbin3625/open-Xdownload/internal/config"
+	"github.com/chenbin3625/open-Xdownload/internal/httpx"
 	"github.com/chenbin3625/open-Xdownload/internal/proxy"
 	"github.com/chenbin3625/open-Xdownload/internal/storage"
 )
+
+func urlHasMaskedUserinfo(raw string) bool {
+	if !strings.Contains(raw, config.SecretPlaceholder) {
+		return false
+	}
+	parsed, err := url.Parse(raw)
+	if err != nil {
+		return true
+	}
+	if parsed.User == nil {
+		return false
+	}
+	if strings.Contains(parsed.User.Username(), config.SecretPlaceholder) {
+		return true
+	}
+	if pass, ok := parsed.User.Password(); ok && strings.Contains(pass, config.SecretPlaceholder) {
+		return true
+	}
+	return false
+}
+
+// resolveProxyURLSubmission 还原编辑页回传的脱敏代理地址并校验。
+// 遇到脱敏占位符时必须与库内当前代理同源且能还原出完整凭据，匹配失败直接报错，
+// 绝不静默剥离 userinfo 生成无密代理。该函数供更新代理与账号绑定在事务内调用。
+func resolveProxyURLSubmission(submitted, stored string) (string, error) {
+	submitted = strings.TrimSpace(submitted)
+	if submitted == "" {
+		return "", storage.ErrValidation("代理地址不能为空")
+	}
+	restored := config.RestoreURLUserinfo(submitted, stored)
+	if urlHasMaskedUserinfo(submitted) {
+		if !config.SameURLAuthority(submitted, stored) {
+			return "", storage.ErrValidation("代理地址包含脱敏占位符，与当前代理不匹配，请填写完整地址")
+		}
+		parsedStored, err := url.Parse(stored)
+		if err != nil || parsedStored.User == nil {
+			return "", storage.ErrValidation("代理地址包含脱敏占位符，请填写完整凭据")
+		}
+		if strings.Contains(restored, config.SecretPlaceholder) {
+			return "", storage.ErrValidation("代理地址包含脱敏占位符，请填写完整凭据")
+		}
+	}
+	if err := httpx.ValidateProxyURL(restored); err != nil {
+		var urlErr *url.Error
+		if errors.As(err, &urlErr) {
+			return "", storage.ErrValidation("代理地址无效")
+		}
+		return "", storage.ErrValidation(err.Error())
+	}
+	return restored, nil
+}
 
 // proxyView 是代理的对外视图。URL 始终是脱敏值（密码替换为占位符）。
 type proxyView struct {
@@ -170,14 +224,11 @@ func (s *Server) updateProxy(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, storage.ErrValidation("代理地址不能为空"))
 			return
 		}
-		current, err := s.store.GetProxy(r.Context(), id)
-		if err != nil {
-			writeError(w, http.StatusInternalServerError, err)
-			return
+		// 编辑页回传的是脱敏地址：在 UpdateProxy 的同一 SQLite 写事务内基于当前
+		// 持久化地址还原 userinfo，避免先读后写 TOCTOU 用旧密码覆盖并发轮换的新密码。
+		patch.URLResolver = func(currentURL string) (string, error) {
+			return resolveProxyURLSubmission(submitted, currentURL)
 		}
-		// 编辑页回传的是脱敏地址：还原库内 userinfo，避免把 *** 写成新密码。
-		restored := config.RestoreURLUserinfo(submitted, current.URL)
-		patch.URL = &restored
 	}
 	updated, err := s.store.UpdateProxy(r.Context(), id, patch)
 	if err != nil {

@@ -772,8 +772,11 @@ func normalizeLibraryFilter(filter LibraryFilter) LibraryFilter {
 		filter.Kind = libraryKindAll
 	}
 	filter.User = strings.TrimSpace(filter.User)
-	if filter.User == "" {
+	switch {
+	case filter.User == "", strings.EqualFold(filter.User, libraryKindAll):
 		filter.User = libraryKindAll
+	case strings.EqualFold(filter.User, libraryUserUnknown):
+		filter.User = libraryUserUnknown
 	}
 	filter.Search = strings.ToLower(strings.TrimSpace(filter.Search))
 	return filter
@@ -949,11 +952,16 @@ func filterLibraryOrphans(orphans []DownloadRecord, filter LibraryFilter) []Down
 		if (filter.MinBytes != nil && item.Bytes < *filter.MinBytes) || (filter.MaxBytes != nil && item.Bytes > *filter.MaxBytes) {
 			continue
 		}
-		if filter.User == libraryUserUnknown && item.UserScreenName != "" {
-			continue
-		}
-		if user != "" && !strings.EqualFold(item.UserScreenName, user) {
-			continue
+		switch filter.User {
+		case libraryKindAll:
+		case libraryUserUnknown:
+			if item.UserScreenName != "" {
+				continue
+			}
+		default:
+			if !strings.EqualFold(item.UserScreenName, user) {
+				continue
+			}
 		}
 		if !libraryKindMatches(item.FilePath, filter.Kind) {
 			continue
@@ -1261,7 +1269,7 @@ ORDER BY ue.id`); err != nil {
 			return
 		}
 		value := screen
-		if value == libraryKindAll || value == libraryUserUnknown {
+		if strings.EqualFold(value, libraryKindAll) || strings.EqualFold(value, libraryUserUnknown) {
 			value = "@" + value
 		}
 		key := strings.ToLower(value)
@@ -1591,7 +1599,7 @@ ORDER BY ue.id`); err != nil {
 	}
 
 	if root != "" {
-		hiddenPaths, err := s.hiddenLibraryPaths(ctx, root)
+		hiddenPaths, hiddenFolded, err := s.hiddenLibraryPaths(ctx, root)
 		if err != nil {
 			return nil, err
 		}
@@ -1602,7 +1610,7 @@ ORDER BY ue.id`); err != nil {
 			}
 		}
 		for _, f := range orphanFiles {
-			if _, hidden := hiddenPaths[f.filePath]; hidden {
+			if _, hidden := hiddenPaths[pathMatchKey(f.filePath, hiddenFolded)]; hidden {
 				continue
 			}
 			if _, recorded := known[f.filePath]; recorded {
@@ -1766,11 +1774,29 @@ func (s *Store) loadAssetKnownPaths(ctx context.Context, root string) map[string
 	if err != nil || len(documents) == 0 {
 		return nil
 	}
+	cleanRoot := filepath.Clean(root)
+	resolvedRoot := ""
+	if eval, evalErr := filepath.EvalSymlinks(cleanRoot); evalErr == nil {
+		if cleanEval := filepath.Clean(eval); cleanEval != cleanRoot {
+			resolvedRoot = cleanEval
+		}
+	}
 	type targetKey struct {
 		id      string
 		version int64
 	}
 	rootsByTarget := make(map[targetKey][]string)
+	seenByTarget := make(map[targetKey]map[string]struct{})
+	addTargetRoot := func(tk targetKey, candidate string) {
+		if seenByTarget[tk] == nil {
+			seenByTarget[tk] = make(map[string]struct{}, 2)
+		}
+		if _, dup := seenByTarget[tk][candidate]; dup {
+			return
+		}
+		seenByTarget[tk][candidate] = struct{}{}
+		rootsByTarget[tk] = append(rootsByTarget[tk], candidate)
+	}
 	for _, doc := range documents {
 		for _, target := range doc.Targets {
 			if target.Type == "s3" || strings.TrimSpace(target.Root) == "" {
@@ -1780,15 +1806,14 @@ func (s *Store) loadAssetKnownPaths(ctx context.Context, root string) map[string
 			if absErr != nil {
 				continue
 			}
-			cleanRoot := filepath.Clean(absRoot)
+			cleanTargetRoot := filepath.Clean(absRoot)
 			tk := targetKey{id: target.ID, version: target.Version}
-			roots := []string{cleanRoot}
-			if resolved, resolveErr := filepath.EvalSymlinks(cleanRoot); resolveErr == nil {
-				if cleanResolved := filepath.Clean(resolved); cleanResolved != cleanRoot {
-					roots = append(roots, cleanResolved)
+			addTargetRoot(tk, cleanTargetRoot)
+			if resolved, resolveErr := filepath.EvalSymlinks(cleanTargetRoot); resolveErr == nil {
+				if cleanResolved := filepath.Clean(resolved); cleanResolved != cleanTargetRoot {
+					addTargetRoot(tk, cleanResolved)
 				}
 			}
-			rootsByTarget[tk] = append(rootsByTarget[tk], roots...)
 		}
 	}
 	if len(rootsByTarget) == 0 {
@@ -1807,6 +1832,12 @@ func (s *Store) loadAssetKnownPaths(ctx context.Context, root string) map[string
 		return nil
 	}
 	assetKnown := make(map[string]struct{}, len(rows))
+	caseInsensitive := isPathCaseInsensitive(cleanRoot)
+	cleanRootFold := strings.TrimRight(libraryMatchPath(cleanRoot), "/") + "/"
+	resolvedRootFold := ""
+	if resolvedRoot != "" {
+		resolvedRootFold = strings.TrimRight(libraryMatchPath(resolvedRoot), "/") + "/"
+	}
 	for _, row := range rows {
 		roots, ok := rootsByTarget[targetKey{id: row.TargetID, version: row.TargetVersion}]
 		if !ok {
@@ -1815,8 +1846,20 @@ func (s *Store) loadAssetKnownPaths(ctx context.Context, root string) map[string
 		rel := filepath.FromSlash(row.ObjectKey)
 		for _, targetRoot := range roots {
 			candidate := filepath.Clean(filepath.Join(targetRoot, rel))
-			if relToRoot, relErr := filepath.Rel(root, candidate); relErr == nil && filepath.IsLocal(relToRoot) {
+			if relToRoot, relErr := filepath.Rel(cleanRoot, candidate); relErr == nil && filepath.IsLocal(relToRoot) {
 				assetKnown[candidate] = struct{}{}
+			}
+			if resolvedRoot != "" {
+				if relToResolved, relErr := filepath.Rel(resolvedRoot, candidate); relErr == nil && filepath.IsLocal(relToResolved) {
+					assetKnown[filepath.Clean(filepath.Join(cleanRoot, relToResolved))] = struct{}{}
+					assetKnown[candidate] = struct{}{}
+				}
+			}
+			if caseInsensitive {
+				candidateFold := libraryMatchPath(candidate)
+				if strings.HasPrefix(candidateFold, cleanRootFold) || (resolvedRootFold != "" && strings.HasPrefix(candidateFold, resolvedRootFold)) {
+					assetKnown[candidate] = struct{}{}
+				}
 			}
 		}
 	}
@@ -1825,8 +1868,21 @@ func (s *Store) loadAssetKnownPaths(ctx context.Context, root string) map[string
 
 func (s *Store) scanOrphanDiskFiles(ctx context.Context, root string, known map[string]struct{}, singleVariant map[string]string, pathVariants map[string][]string, gen uint64) ([]orphanDiskFile, error) {
 	assetKnown := s.loadAssetKnownPaths(ctx, root)
+	cleanRoot := filepath.Clean(root)
+	caseInsensitive := isPathCaseInsensitive(cleanRoot)
+	var assetKnownFolded map[string]struct{}
+	if caseInsensitive {
+		assetKnownFolded = make(map[string]struct{}, len(assetKnown))
+		for p := range assetKnown {
+			assetKnownFolded[libraryMatchPath(p)] = struct{}{}
+		}
+	}
+	walkRoot := cleanRoot
+	if resolved, err := filepath.EvalSymlinks(cleanRoot); err == nil {
+		walkRoot = filepath.Clean(resolved)
+	}
 	files := []orphanDiskFile{}
-	walkErr := filepath.WalkDir(root, func(path string, entry os.DirEntry, walkErr error) error {
+	walkErr := filepath.WalkDir(walkRoot, func(path string, entry os.DirEntry, walkErr error) error {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return ctxErr
 		}
@@ -1834,7 +1890,7 @@ func (s *Store) scanOrphanDiskFiles(ctx context.Context, root string, known map[
 			return nil
 		}
 		if entry.IsDir() {
-			if path != root && strings.HasPrefix(entry.Name(), ".") {
+			if path != walkRoot && strings.HasPrefix(entry.Name(), ".") {
 				return filepath.SkipDir
 			}
 			return nil
@@ -1846,17 +1902,38 @@ func (s *Store) scanOrphanDiskFiles(ctx context.Context, root string, known map[
 			return nil
 		}
 		cleaned := filepath.Clean(path)
+		displayPath := cleaned
+		if walkRoot != cleanRoot {
+			if rel, relErr := filepath.Rel(walkRoot, cleaned); relErr == nil && filepath.IsLocal(rel) && rel != "." {
+				displayPath = filepath.Clean(filepath.Join(cleanRoot, rel))
+			}
+		}
+		if _, recorded := known[displayPath]; recorded {
+			return nil
+		}
 		if _, recorded := known[cleaned]; recorded {
+			return nil
+		}
+		if _, recorded := assetKnown[displayPath]; recorded {
 			return nil
 		}
 		if _, recorded := assetKnown[cleaned]; recorded {
 			return nil
 		}
+		if caseInsensitive {
+			key := libraryMatchPath(displayPath)
+			if _, recorded := assetKnownFolded[key]; recorded {
+				return nil
+			}
+			if _, recorded := assetKnownFolded[libraryMatchPath(cleaned)]; recorded {
+				return nil
+			}
+		}
 		info, infoErr := entry.Info()
 		if infoErr != nil || !info.Mode().IsRegular() {
 			return nil
 		}
-		key := libraryMatchPath(cleaned)
+		key := libraryMatchPath(displayPath)
 		if singleVariant != nil || pathVariants != nil {
 			variants, hasMulti := pathVariants[key]
 			if hasMulti {
@@ -1872,7 +1949,7 @@ func (s *Store) scanOrphanDiskFiles(ctx context.Context, root string, known map[
 			}
 		}
 		files = append(files, orphanDiskFile{
-			filePath: cleaned,
+			filePath: displayPath,
 			bytes:    info.Size(),
 			modTime:  info.ModTime().UTC(),
 		})

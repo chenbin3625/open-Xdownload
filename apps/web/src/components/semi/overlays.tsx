@@ -6,7 +6,7 @@ import SideSheet from "@douyinfe/semi-ui/lib/es/sideSheet";
 import STooltip from "@douyinfe/semi-ui/lib/es/tooltip";
 import { X } from "lucide-react";
 import { cn } from "../../lib/cn";
-import { t } from "../../lib/i18n";
+import { t, useTranslation } from "../../lib/i18n";
 
 const FOCUSABLE_SELECTOR = [
   "a[href]",
@@ -82,7 +82,7 @@ function OverlayCloseIcon({ label }: { label: string }) {
   useEffect(() => {
     const button = ref.current?.closest<HTMLButtonElement>("button");
     if (!button) return;
-    if (!button.hasAttribute("aria-label")) button.setAttribute("aria-label", label);
+    button.setAttribute("aria-label", label);
     button.setAttribute("title", label);
   }, [label]);
   return <span ref={ref} aria-hidden="true" className="inline-flex"><X size={16} /></span>;
@@ -90,6 +90,7 @@ function OverlayCloseIcon({ label }: { label: string }) {
 
 interface OverlayProps { open: boolean; onClose: () => void; title?: React.ReactNode; children?: React.ReactNode; className?: string }
 export function Modal({ open, onClose, description, footer, bodyClassName, width = "min(94vw, 672px)", children, ...props }: OverlayProps & { description?: React.ReactNode; footer?: React.ReactNode; bodyClassName?: string; width?: string | number }) {
+  useTranslation();
   return <SModal {...props} visible={open} onCancel={onClose} footer={footer ?? null} width={width} closeIcon={<OverlayCloseIcon label={t("关闭")} />} closeOnEsc motion={false} keepDOM={false} maskClosable={false}><div className={bodyClassName} onKeyDownCapture={event => {
     const target = event.target as HTMLElement;
     const dialog = event.currentTarget.closest('[role="dialog"]');
@@ -99,8 +100,9 @@ export function Modal({ open, onClose, description, footer, bodyClassName, width
     }
   }}>{description && <p className="mb-4 text-fg-muted">{description}</p>}{children}</div></SModal>;
 }
-export function MediaModal({ open, onClose, ...props }: OverlayProps) { return <SModal {...props} visible={open} onCancel={onClose} footer={null} width="min(96vw, 1088px)" closeIcon={<OverlayCloseIcon label={t("关闭")} />} closeOnEsc motion={false} keepDOM={false} />; }
+export function MediaModal({ open, onClose, ...props }: OverlayProps) { useTranslation(); return <SModal {...props} visible={open} onCancel={onClose} footer={null} width="min(96vw, 1088px)" closeIcon={<OverlayCloseIcon label={t("关闭")} />} closeOnEsc motion={false} keepDOM={false} />; }
 export function Drawer({ open, onClose, side = "right", width = "28rem", title, ...props }: OverlayProps & { side?: "left" | "right"; width?: string }) {
+  useTranslation();
   const id = useId(); const heading = useRef<HTMLSpanElement>(null);
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
@@ -156,6 +158,7 @@ export function Drawer({ open, onClose, side = "right", width = "28rem", title, 
 }
 export function Tooltip({ title, content, children, side = "top" }: { title?: React.ReactNode; content?: React.ReactNode; children: React.ReactNode; side?: "top" | "right" | "bottom" | "left" }) { return <STooltip content={title ?? content} position={side} zIndex={1400}>{children}</STooltip>; }
 export function Popconfirm({ title, description, okText, cancelText, danger, disabled, children, onConfirm }: { title: React.ReactNode; description?: React.ReactNode; okText?: string; cancelText?: string; danger?: boolean; disabled?: boolean; children: React.ReactNode; onConfirm: () => void }) {
+  useTranslation();
   const id = useId(); const [visible, setVisible] = useState(false); const triggerRef = useRef<HTMLElement | null>(null);
   const effectiveVisible = !disabled && visible;
   useEffect(() => { if (disabled) setVisible(false); }, [disabled]);

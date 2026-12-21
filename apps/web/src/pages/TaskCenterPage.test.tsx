@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import React from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -1201,5 +1201,255 @@ describe("TaskCenterPage 目标用户采集记录", () => {
     expect(dialog.getAllByText("推文阶段：已完成").length).toBe(2);
     expect(dialog.getByText("媒体阶段：进行中")).toBeTruthy();
     expect(dialog.getByText("媒体阶段：已完成")).toBeTruthy();
+  });
+
+  it("H35.1: 详情抽屉仅在 tableLoading 期间暂留快照，任务离开列表后自动关闭", async () => {
+    const user = userEvent.setup();
+    vi.mocked(api.getJobFiles).mockResolvedValue({ downloads: mockDownloads, failed: [] });
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } });
+    const makePage = (jobs: Job[], tableLoading = false) => (
+      <QueryClientProvider client={client}>
+        <TooltipProvider>
+          <TaskCenterPage
+            jobs={jobs}
+            tableLoading={tableLoading}
+            failedTweetCount={0}
+            pagination={{ page: 1, pageSize: 20, total: jobs.length, totalPages: 1 }}
+            onPageChange={vi.fn()}
+            onPageSizeChange={vi.fn()}
+            onOpenCreateModal={vi.fn()}
+            onOpenFailedDrawer={vi.fn()}
+          />
+        </TooltipProvider>
+      </QueryClientProvider>
+    );
+
+    const { rerender } = render(makePage([mockJobs[0], mockJobs[1]], false));
+    await user.click(screen.getAllByRole("button", { name: "查看任务详情" })[0]);
+    expect(await screen.findByRole("dialog")).toBeTruthy();
+
+    // tableLoading 期间列表暂时不含该任务，抽屉平滑保持打开
+    rerender(makePage([], true));
+    expect(screen.getByRole("dialog")).toBeTruthy();
+
+    // tableLoading 结束且该任务仍不在列表中（已删除或已翻页），抽屉应自动关闭
+    rerender(makePage([mockJobs[1]], false));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  });
+
+  it("H35.2: 运行中任务变为终态时，文件清单与目标用户面板各执行一次最终刷新", async () => {
+    const user = userEvent.setup();
+    let filesPhase = "mid";
+    let runsPhase = "mid";
+    vi.mocked(api.getJobFiles).mockImplementation(async () => ({
+      downloads: filesPhase === "final" ? mockDownloads : [mockDownloads[0]],
+      failed: [],
+    }));
+    vi.mocked(api.getJobArchiveRuns).mockImplementation(async () => ({
+      items: [
+        {
+          jobId: 40, userId: "1", screenName: "alice", name: "Alice", pipeline: "tweets",
+          incremental: false, prior: false, status: runsPhase === "final" ? "completed" : "running",
+          tweets: runsPhase === "final" ? 20 : 5, media: runsPhase === "final" ? 8 : 1, existing: 0, failed: 0,
+          startedAt: "2026-12-18T08:00:00Z",
+        },
+      ],
+      page: 1, pageSize: 20, total: 1,
+      summary: {
+        users: 1, completed: runsPhase === "final" ? 1 : 0, running: runsPhase === "final" ? 0 : 1,
+        failed: 0, skipped: 0, incremental: 0, firstDone: runsPhase === "final" ? 1 : 0, firstZero: 0,
+        tweets: runsPhase === "final" ? 20 : 5, media: runsPhase === "final" ? 8 : 1, existing: 0,
+      },
+    }));
+
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } });
+    const runningJob: Job = { ...mockJobs[0], id: 40, kind: "following", input: "owner", title: "关注 owner", status: "downloading", archiveMode: undefined };
+    const makePage = (job: Job) => (
+      <QueryClientProvider client={client}>
+        <TooltipProvider>
+          <TaskCenterPage
+            jobs={[job]}
+            failedTweetCount={0}
+            pagination={{ page: 1, pageSize: 20, total: 1, totalPages: 1 }}
+            onPageChange={vi.fn()}
+            onPageSizeChange={vi.fn()}
+            onOpenCreateModal={vi.fn()}
+            onOpenFailedDrawer={vi.fn()}
+          />
+        </TooltipProvider>
+      </QueryClientProvider>
+    );
+
+    const { rerender } = render(makePage(runningJob));
+    await user.click(screen.getByRole("button", { name: "查看任务详情" }));
+    const dialog = within(await screen.findByRole("dialog"));
+    expect((await dialog.findAllByText(/推文 5/)).length).toBeGreaterThan(0);
+    await waitFor(() => expect(api.getJobFiles).toHaveBeenCalledTimes(1));
+    const runsCallsBefore = vi.mocked(api.getJobArchiveRuns).mock.calls.length;
+
+    filesPhase = "final";
+    runsPhase = "final";
+    rerender(makePage({ ...runningJob, status: "completed", progress: 1 }));
+
+    await waitFor(() => expect(api.getJobFiles).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(api.getJobArchiveRuns).toHaveBeenCalledTimes(runsCallsBefore + 1));
+    expect((await dialog.findAllByText(/推文 20/)).length).toBeGreaterThan(0);
+    expect(dialog.getByText("成功 2")).toBeTruthy();
+  });
+
+  it("M31: ExpandedJobDetails 正确呈现文件加载与失败态、无扩展名 FILE 徽标与 SPA 链接", async () => {
+    const user = userEvent.setup();
+    let rejectFiles!: (err: Error) => void;
+    vi.mocked(api.getJobFiles).mockImplementationOnce(() => new Promise((_, reject) => { rejectFiles = reject; }));
+
+    renderWithClient(
+      <TaskCenterPage
+        jobs={[mockJobs[0]]}
+        failedTweetCount={0}
+        pagination={{ page: 1, pageSize: 20, total: 1, totalPages: 1 }}
+        onPageChange={vi.fn()}
+        onPageSizeChange={vi.fn()}
+        onOpenCreateModal={vi.fn()}
+        onOpenFailedDrawer={vi.fn()}
+      />,
+    );
+
+    await user.click(screen.getByRole("button", { name: "查看任务详情" }));
+    const dialog = within(await screen.findByRole("dialog"));
+    // 加载态展示“加载中”而非“成功 0”
+    expect(dialog.getByText("加载中")).toBeTruthy();
+    expect(dialog.queryByText("成功 0")).toBeNull();
+
+    // 错误态下，摘要徽标和“错误与日志”标签均展示读取失败
+    await act(async () => rejectFiles(new Error("files boom")));
+    await waitFor(() => expect(dialog.getAllByText("读取文件清单失败").length).toBeGreaterThan(0));
+    await user.click(dialog.getByRole("tab", { name: /错误与日志/ }));
+    expect(dialog.getByText("files boom")).toBeTruthy();
+    expect(dialog.queryByText("暂无错误与日志")).toBeNull();
+
+    // 点击重试后返回无扩展名文件，徽标应为 FILE 而非整段文件名
+    vi.mocked(api.getJobFiles).mockResolvedValueOnce({
+      downloads: [{ ...mockDownloads[0], id: 501, filePath: "/downloads/user/README" }],
+      failed: [],
+    });
+    await user.click(dialog.getByRole("button", { name: "重试" }));
+    await user.click(dialog.getByRole("tab", { name: /文件/ }));
+    expect(await dialog.findByText("README")).toBeTruthy();
+    expect(dialog.getByText("FILE")).toBeTruthy();
+
+    // 详情里的归档链接走 SPA 导航（pushState）
+    const pushStateSpy = vi.spyOn(window.history, "pushState");
+    const archiveLink = dialog.getByRole("link", { name: /推文归档/ });
+    await user.click(archiveLink);
+    expect(pushStateSpy).toHaveBeenCalledWith(null, "", "/tweets?jobId=1");
+    pushStateSpy.mockRestore();
+  });
+
+  it("M31: ArchiveRunsPanel 缓存后刷新失败展示内联错误、总数缩小时夹紧页码，且 Select Escape 不关闭抽屉", async () => {
+    const user = userEvent.setup();
+    vi.mocked(api.getJobFiles).mockResolvedValue({ downloads: [], failed: [] });
+    const makeRuns = (count: number, page: number) => ({
+      items: Array.from({ length: Math.min(20, count) }, (_, i) => ({
+        jobId: 50, userId: `${page}-${i}`, screenName: `user_${page}_${i}`, name: `User ${i}`,
+        pipeline: "tweets" as const, incremental: false, prior: false, status: "completed" as const,
+        tweets: 3, media: 1, existing: 0, failed: 0,
+        startedAt: "2026-12-18T08:00:00Z", finishedAt: "2026-12-18T08:01:00Z",
+      })),
+      page, pageSize: 20, total: count,
+      summary: { users: count, completed: count, running: 0, failed: 0, skipped: 0, incremental: 0, firstDone: count, firstZero: 0, tweets: count * 3, media: count, existing: 0 },
+    });
+
+    vi.mocked(api.getJobArchiveRuns)
+      .mockResolvedValueOnce(makeRuns(25, 1))
+      .mockResolvedValueOnce(makeRuns(25, 2))
+      .mockResolvedValueOnce(makeRuns(5, 1));
+
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } });
+    const job: Job = { ...mockJobs[0], id: 50, kind: "following", input: "owner", title: "关注 owner", status: "completed", archiveMode: "media" };
+    render(
+      <QueryClientProvider client={client}>
+        <TooltipProvider>
+          <TaskCenterPage
+            jobs={[job]}
+            failedTweetCount={0}
+            pagination={{ page: 1, pageSize: 20, total: 1, totalPages: 1 }}
+            onPageChange={vi.fn()}
+            onPageSizeChange={vi.fn()}
+            onOpenCreateModal={vi.fn()}
+            onOpenFailedDrawer={vi.fn()}
+          />
+        </TooltipProvider>
+      </QueryClientProvider>,
+    );
+
+    await user.click(screen.getByRole("button", { name: "查看任务详情" }));
+    const dialog = within(await screen.findByRole("dialog"));
+    // archiveMode === "media" 但 summary.tweets > 0 时仍展示推文数
+    expect(await dialog.findByText(/推文 75/)).toBeTruthy();
+
+    // 打开筛选 Select 后按 Escape，应只关闭下拉而不关闭抽屉
+    await user.click(dialog.getByRole("combobox", { name: "筛选目标用户" }));
+    await user.keyboard("{Escape}");
+    expect(screen.getByRole("dialog")).toBeTruthy();
+
+    // 翻到第 2 页后总数缩小到 5，应自动夹紧回第 1 页
+    await user.click(dialog.getByRole("button", { name: "第 2 页" }));
+    await waitFor(() => expect(api.getJobArchiveRuns).toHaveBeenCalledWith(50, expect.objectContaining({ page: 2 })));
+    await act(async () => {
+      await client.invalidateQueries({ queryKey: [...api.jobArchiveRunsQueryRoot, 50] });
+    });
+    await waitFor(() => expect(api.getJobArchiveRuns).toHaveBeenLastCalledWith(50, expect.objectContaining({ page: 1 })));
+
+    // 已有数据时后续刷新失败应展示内联错误横幅与重试按钮
+    vi.mocked(api.getJobArchiveRuns).mockRejectedValueOnce(new Error("refresh failed"));
+    await act(async () => {
+      await client.invalidateQueries({ queryKey: [...api.jobArchiveRunsQueryRoot, 50] });
+    });
+    expect(await dialog.findByText("读取目标用户记录失败")).toBeTruthy();
+    expect(dialog.getByText("refresh failed")).toBeTruthy();
+  });
+
+  it("M31: 同步双击防护阻止同一 tick 重复触发重试、批量重试与重试失败推文，且复制卸载后不更新状态", async () => {
+    let resolveRetry!: (job: Job) => void;
+    let resolveRetryFailed!: (job: Job) => void;
+    let resolveClip!: (ok: boolean) => void;
+    vi.mocked(api.getJobFiles).mockResolvedValue({ downloads: [], failed: [] });
+    vi.mocked(api.retryJob).mockImplementation(() => new Promise<Job>(r => { resolveRetry = r; }));
+    vi.mocked(api.retryFailedTweets).mockImplementation(() => new Promise<Job>(r => { resolveRetryFailed = r; }));
+    vi.mocked(commonUI.writeClipboard).mockImplementation(() => new Promise<boolean>(r => { resolveClip = r; }));
+
+    const view = renderWithClient(
+      <TaskCenterPage
+        jobs={[mockJobs[1], mockJobs[2]]}
+        failedTweetCount={4}
+        pagination={{ page: 1, pageSize: 20, total: 2, totalPages: 1 }}
+        onPageChange={vi.fn()}
+        onPageSizeChange={vi.fn()}
+        onOpenCreateModal={vi.fn()}
+        onOpenFailedDrawer={vi.fn()}
+      />,
+    );
+
+    // 同一 tick 连续触发两次 retryAllFailed
+    const retryFailedBtn = screen.getByRole("button", { name: "重试失败推文" });
+    fireEvent.click(retryFailedBtn);
+    fireEvent.click(retryFailedBtn);
+    await waitFor(() => expect(api.retryFailedTweets).toHaveBeenCalledTimes(1));
+    await act(async () => resolveRetryFailed({ ...mockJobs[0], id: 88, kind: "failed_retry" }));
+
+    // 同一 tick 连续触发两次单行重试
+    const retryBtn = screen.getAllByRole("button", { name: "重试" })[0];
+    fireEvent.click(retryBtn);
+    fireEvent.click(retryBtn);
+    await waitFor(() => expect(api.retryJob).toHaveBeenCalledTimes(1));
+    await act(async () => resolveRetry({ ...mockJobs[1], id: 89, status: "pending" }));
+
+    // 展开失败详情点击复制后立即卸载，resolve 不应报错或泄露定时器
+    const user = userEvent.setup();
+    await user.click(screen.getAllByRole("button", { name: "查看任务详情" })[0]);
+    const copyBtn = await screen.findByRole("button", { name: "复制错误信息" });
+    await user.click(copyBtn);
+    view.unmount();
+    await act(async () => resolveClip(true));
   });
 });

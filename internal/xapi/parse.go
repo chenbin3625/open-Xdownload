@@ -71,14 +71,14 @@ func IsFatalAPIErrorCode(code int) bool {
 // ParseAPIError 检查 GraphQL 响应体里的 errors，返回需要上报的第一个错误。
 func ParseAPIError(payload []byte) error {
 	errorsResult := gjson.GetBytes(payload, "errors")
-	if !errorsResult.Exists() {
+	if !errorsResult.Exists() || errorsResult.Type == gjson.Null {
 		return nil
 	}
 	// errors 不是数组（对象/字符串）时不能静默当成功：X 正常都是数组，出现异常形态
 	// 说明响应不符合预期，按未知 API 错误上报。
 	if !errorsResult.IsArray() {
 		code := -1
-		if value := errorsResult.Get("code"); value.Exists() {
+		if value := errorsResult.Get("code"); value.Type == gjson.Number {
 			code = int(value.Int())
 		}
 		return &APIError{Code: code, Raw: LimitedErrorPayload(payload)}
@@ -96,7 +96,7 @@ func ParseAPIError(payload []byte) error {
 	}
 	for _, entry := range errorsResult.Array() {
 		code := -1
-		if value := entry.Get("code"); value.Exists() {
+		if value := entry.Get("code"); value.Type == gjson.Number {
 			code = int(value.Int())
 		}
 		err := &APIError{Code: code}
@@ -126,29 +126,34 @@ func hasUsableData(data gjson.Result) bool {
 	if !data.IsObject() {
 		return false
 	}
-	usable := false
-	data.ForEach(func(_, value gjson.Result) bool {
-		switch value.Type {
-		case gjson.Null:
-			return true
-		case gjson.String:
-			if value.String() != "" {
-				usable = true
-				return false
+	return hasUsableValue(data, 0)
+}
+
+func hasUsableValue(value gjson.Result, depth int) bool {
+	switch value.Type {
+	case gjson.Null:
+		return false
+	case gjson.String:
+		return value.String() != ""
+	case gjson.JSON:
+		if value.IsObject() || value.IsArray() {
+			if depth >= 32 {
+				return hasEntries(value)
 			}
-		case gjson.JSON:
-			if (value.IsObject() || value.IsArray()) && !hasEntries(value) {
+			usable := false
+			value.ForEach(func(_, child gjson.Result) bool {
+				if hasUsableValue(child, depth+1) {
+					usable = true
+					return false
+				}
 				return true
-			}
-			usable = true
-			return false
-		default:
-			usable = true
-			return false
+			})
+			return usable
 		}
 		return true
-	})
-	return usable
+	default:
+		return true
+	}
 }
 
 // isTolerablePartialError 判定 data 非空响应中的单条 GraphQL 错误能否忽略。
@@ -600,6 +605,9 @@ func TweetResultID(result gjson.Result) string {
 	const maxDepth = 8
 	for depth := 0; depth < maxDepth && result.Exists(); depth++ {
 		if id := result.Get("rest_id").String(); id != "" {
+			return id
+		}
+		if id := result.Get("legacy.id_str").String(); id != "" {
 			return id
 		}
 		if result.Get("__typename").String() == "TweetWithVisibilityResults" && result.Get("tweet").Exists() {

@@ -10,6 +10,10 @@ import (
 	"github.com/chenbin3625/open-Xdownload/internal/xapi"
 )
 
+// rateLimitEntryTTL 是缺少 reset 头的限流配额观测条目的最长保留时间（X 常规窗口约 15 分钟），
+// 防止零 reset 条目永不过期导致主账号被永久低配额排除或诊断陈旧。
+const rateLimitEntryTTL = 15 * time.Minute
+
 type rateLimitKey struct {
 	accountID int64
 	queue     string
@@ -86,16 +90,30 @@ func (t *rateLimitTracker) markExhausted(accountID int64, queue string, header h
 	t.mu.Unlock()
 }
 
+// rateLimitMetaExpired 报告配额观测条目是否已过期：有 reset 时按 reset 判断；
+// 缺少 reset 头的条目按 updatedAt 超过 rateLimitEntryTTL 过期。
+func rateLimitMetaExpired(meta rateLimitMeta, now time.Time) bool {
+	if !meta.reset.IsZero() {
+		return !meta.reset.After(now)
+	}
+	if meta.updatedAt.IsZero() {
+		return true
+	}
+	return now.Sub(meta.updatedAt) >= rateLimitEntryTTL
+}
+
 // isLowQuota 报告某账号在指定 queue 上剩余配额是否偏低（主账号预留保护用）。
 // 未收到过限流头或重置时间已过时返回 false，不影响正常 LRU 轮换。
 func (t *rateLimitTracker) isLowQuota(accountID int64, queue string, now time.Time) bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	meta, ok := t.entries[rateLimitKey{accountID: accountID, queue: queue}]
+	key := rateLimitKey{accountID: accountID, queue: queue}
+	meta, ok := t.entries[key]
 	if !ok || meta.limit <= 0 {
 		return false
 	}
-	if !meta.reset.IsZero() && !meta.reset.After(now) {
+	if rateLimitMetaExpired(meta, now) {
+		delete(t.entries, key)
 		return false
 	}
 	reserve := max(3, meta.limit/5)
@@ -113,11 +131,11 @@ func (t *rateLimitTracker) snapshot(accountID int64, now time.Time) map[string]x
 	}
 	out := map[string]xapi.RateLimitSnapshot{}
 	for key, meta := range t.entries {
-		if key.accountID != accountID {
+		if rateLimitMetaExpired(meta, now) {
+			delete(t.entries, key)
 			continue
 		}
-		if !meta.reset.IsZero() && !meta.reset.After(now) {
-			delete(t.entries, key)
+		if key.accountID != accountID {
 			continue
 		}
 		out[key.queue] = xapi.RateLimitSnapshot{
@@ -138,7 +156,7 @@ func (t *rateLimitTracker) snapshotAll(now time.Time) map[int64]map[string]xapi.
 	}
 	out := map[int64]map[string]xapi.RateLimitSnapshot{}
 	for key, meta := range t.entries {
-		if !meta.reset.IsZero() && !meta.reset.After(now) {
+		if rateLimitMetaExpired(meta, now) {
 			delete(t.entries, key)
 			continue
 		}

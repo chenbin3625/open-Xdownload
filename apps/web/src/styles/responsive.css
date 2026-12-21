@@ -14,9 +14,9 @@
     padding: 14px;
   }
 
+  .task-detail-drawer .task-details-meta,
   .task-details-meta {
-    flex-basis: 100%;
-    gap: 12px 20px;
+    gap: 8px;
   }
 
   .task-center .page-toolbar {
@@ -205,6 +205,11 @@
   .archive-runs-select {
     width: 100%;
     flex-basis: 100%;
+  }
+
+  .task-detail-drawer .task-details-meta,
+  .task-details-meta {
+    grid-template-columns: minmax(0, 1fr);
   }
 
   .semi-description-grid.semi-descriptions-double tbody {

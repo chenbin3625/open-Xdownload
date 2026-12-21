@@ -28,6 +28,10 @@ const script = `
     ['+(.a"*a")b', '.a"a"'.repeat(32) + '!'],
     ['+(a+)b', 'a'.repeat(64) + '!'],
     ['+([a]+)b', 'a'.repeat(64) + '!'],
+    ['+(!(a))b', 'a'.repeat(64) + '!'],
+    ['+(?(a)a)b', 'a'.repeat(64) + '!'],
+    ['+({a,aa})b', 'a'.repeat(64) + '!'],
+    ['+(@(a|aa))b', 'a'.repeat(64) + '!'],
   ];
   for (const [pattern, input] of riskyCases) {
     assert.equal(pico(pattern)(input), false, pattern);

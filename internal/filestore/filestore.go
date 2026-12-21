@@ -78,8 +78,14 @@ func targetExistsError(oldPath, newPath string) error {
 	return &os.LinkError{Op: "rename", Old: oldPath, New: newPath, Err: fmt.Errorf("%w: %w", ErrTargetExists, fs.ErrExist)}
 }
 
+var (
+	renameNoReplaceFn   = fsutil.RenameNoReplace
+	linkPathFn          = os.Link
+	renameNoOverwriteFn = renameNoOverwrite
+)
+
 func renameNoOverwrite(oldPath, newPath string, isDir bool) error {
-	err := fsutil.RenameNoReplace(oldPath, newPath)
+	err := renameNoReplaceFn(oldPath, newPath)
 	if err == nil {
 		return nil
 	}
@@ -87,7 +93,7 @@ func renameNoOverwrite(oldPath, newPath string, isDir bool) error {
 		return err
 	}
 	if !isDir {
-		linkErr := os.Link(oldPath, newPath)
+		linkErr := linkPathFn(oldPath, newPath)
 		if linkErr == nil {
 			if rmErr := os.Remove(oldPath); rmErr != nil && !os.IsNotExist(rmErr) {
 				_ = os.Remove(newPath)
@@ -98,6 +104,14 @@ func renameNoOverwrite(oldPath, newPath string, isDir bool) error {
 		if os.IsExist(linkErr) || os.IsNotExist(linkErr) || !fsutil.IsHardLinkUnsupported(linkErr) {
 			return linkErr
 		}
+		handled, pubErr := fsutil.PublishNoReplace(oldPath, newPath)
+		if pubErr != nil {
+			return pubErr
+		}
+		if !handled {
+			return &os.LinkError{Op: "rename", Old: oldPath, New: newPath, Err: fs.ErrExist}
+		}
+		return nil
 	}
 	return os.Rename(oldPath, newPath)
 }
@@ -136,11 +150,14 @@ func renameCaseVariant(cleanOld, cleanNew, origOld, origNew string, isDir bool) 
 		return true, fmt.Errorf("rename %s -> %s: %w", origOld, origNew, err)
 	}
 	tmpPath := filepath.Join(dir, ".rename-"+hex.EncodeToString(nonce[:]))
-	if err := renameNoOverwrite(cleanOld, tmpPath, isDir); err != nil {
+	if err := renameNoOverwriteFn(cleanOld, tmpPath, isDir); err != nil {
 		return true, fmt.Errorf("rename %s -> %s: %w", origOld, origNew, err)
 	}
-	if err := renameNoOverwrite(tmpPath, cleanNew, isDir); err != nil {
-		_ = renameNoOverwrite(tmpPath, cleanOld, isDir)
+	if err := renameNoOverwriteFn(tmpPath, cleanNew, isDir); err != nil {
+		if rollbackErr := renameNoOverwriteFn(tmpPath, cleanOld, isDir); rollbackErr != nil {
+			// 回滚失败时源已滞留在 tmpPath，绝不能返回 ErrTargetExists（否则调用方会误判原路径完好）。
+			return true, fmt.Errorf("rename %s -> %s failed (%v); rollback from %s to %s failed (%v)", origOld, origNew, err, tmpPath, cleanOld, rollbackErr)
+		}
 		if os.IsExist(err) {
 			return true, targetExistsError(origOld, origNew)
 		}

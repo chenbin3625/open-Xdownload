@@ -1,4 +1,4 @@
-import { t } from "./i18n";
+import i18n, { t } from "./i18n";
 import type { Job } from "./api";
 
 export interface AggregatedErrorGroup {
@@ -105,8 +105,11 @@ export function parseAggregatedErrors(errorText?: string): AggregatedErrorGroup[
     let target: string | undefined;
     let reason = chunk;
 
-    const colonIdx = chunk.indexOf(": ") !== -1 ? chunk.indexOf(": ") : chunk.indexOf("：");
-    if (colonIdx !== -1) {
+    const asciiColonIdx = chunk.indexOf(": ");
+    const cjkColonIdx = chunk.indexOf("：");
+    const colonCandidates = [asciiColonIdx, cjkColonIdx].filter((idx) => idx > 0);
+    const colonIdx = colonCandidates.length > 0 ? Math.min(...colonCandidates) : -1;
+    if (colonIdx > 0) {
       const prefix = chunk.slice(0, colonIdx).trim();
       reason = chunk.slice(colonIdx + (chunk[colonIdx] === "：" ? 1 : 2)).trim();
 
@@ -150,12 +153,13 @@ export function parseAggregatedErrors(errorText?: string): AggregatedErrorGroup[
     groups.push({ id: `err-${groups.length + 1}`, reason: t("其他异常"), targets: [], count: distinctTrailerCount, countUnit: "kinds" });
   }
   if (trailerCount > 0) {
-    if (groups.length > 0) {
-      // 归入第一个（通常也是唯一的主原因）组
-      groups[0].count += trailerCount;
+    const primaryGroup = groups.find((group) => group.countUnit !== "kinds");
+    if (primaryGroup) {
+      // 归入第一个非“异常种类汇总”的主原因组
+      primaryGroup.count += trailerCount;
     } else {
       groups.push({
-        id: "err-1",
+        id: `err-${groups.length + 1}`,
         reason: t("其他未明确原因异常"),
         targets: [],
         count: trailerCount,
@@ -226,10 +230,11 @@ export function getJobProgressDisplay(job: Job): {
   if (job.message) {
     tooltipLines.push(job.message);
   }
+  const targetSeparator = i18n.resolvedLanguage === "en" ? ", " : "、";
   for (const g of groups) {
     const targetsStr =
       g.targets.length > 0
-        ? ` (${g.targets.slice(0, 5).join("、")}${g.targets.length > 5 ? t(" 等") : ""})`
+        ? ` (${g.targets.slice(0, 5).join(targetSeparator)}${g.targets.length > 5 ? t(" 等") : ""})`
         : "";
     tooltipLines.push(`• ${g.reason} [${g.count}${g.countUnit ? t("种") : t("项")}]${targetsStr}`);
   }

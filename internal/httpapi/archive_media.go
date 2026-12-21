@@ -5,7 +5,6 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/chenbin3625/open-Xdownload/internal/jobs"
 	"github.com/chenbin3625/open-Xdownload/internal/storage"
 )
 
@@ -62,9 +61,7 @@ func (s *Server) downloadArchivedMedia(w http.ResponseWriter, r *http.Request) {
 			if s.manager != nil {
 				s.manager.Notify()
 			}
-			if s.eventBus != nil && s.eventBus.HasSubscribers() {
-				s.publish(s.withMeta(r.Context(), jobs.Event{Type: "jobs.created", Payload: result.Jobs}))
-			}
+			s.publishJobsCreated(r.Context(), result.Jobs)
 		}
 		writeJSON(w, http.StatusCreated, result)
 		return
@@ -78,9 +75,7 @@ func (s *Server) downloadArchivedMedia(w http.ResponseWriter, r *http.Request) {
 		if s.manager != nil {
 			s.manager.Notify()
 		}
-		if s.eventBus != nil && s.eventBus.HasSubscribers() {
-			s.publish(s.withMeta(r.Context(), jobs.Event{Type: "jobs.created", Payload: created}))
-		}
+		s.publishJobsCreated(r.Context(), created)
 	}
 	writeJSON(w, http.StatusCreated, map[string]any{"jobs": created})
 }

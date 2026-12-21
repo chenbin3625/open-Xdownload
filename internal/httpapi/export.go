@@ -111,20 +111,18 @@ func (s *Server) exportMediaZIP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// 响应头延迟到第一个条目成功打开后再写：全部条目都取不到时返回 404，
-	// 而不是一个零条目的 200 压缩包。
+	// 而不是一个零条目的 200 压缩包。写头之后任何错误都必须中断响应
+	// （panic(http.ErrAbortHandler) 关闭连接），绝不能调用 zw.Close 写出完整
+	// Central Directory 让客户端把截断包当成合法 ZIP。
 	var zw *zip.Writer
-	closed := false
-	defer func() {
-		if zw != nil && !closed {
-			if err := zw.Close(); err != nil {
-				log.Printf("exportMediaZIP: close zip: %v", err)
-			}
-		}
-	}()
 	usedNames := map[string]int{}
 	var totalWritten int64
+	sawOversize := false
 	for _, rec := range records {
 		if r.Context().Err() != nil {
+			if zw != nil {
+				panic(http.ErrAbortHandler)
+			}
 			return
 		}
 		remaining := maxExportZIPBytes - totalWritten
@@ -135,9 +133,11 @@ func (s *Server) exportMediaZIP(w http.ResponseWriter, r *http.Request) {
 		if !ok {
 			continue
 		}
-		if entry.size > remaining && totalWritten > 0 {
+		if entry.size > remaining {
+			// 超限文件直接跳过，绝不通过 LimitReader 截断成看似完整的条目。
 			_ = entry.file.Close()
-			break
+			sawOversize = true
+			continue
 		}
 		if zw == nil {
 			filename := fmt.Sprintf("open-xdownload-media-%s.zip", time.Now().UTC().Format("2006-01-02"))
@@ -162,23 +162,35 @@ func (s *Server) exportMediaZIP(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			_ = entry.file.Close()
 			log.Printf("exportMediaZIP: create header %q: %v", hdr.Name, err)
-			return
+			panic(http.ErrAbortHandler)
 		}
-		n, copyErr := io.Copy(entryWriter, io.LimitReader(entry.file, remaining))
+		// 多读 1 字节用于发现实际内容大于剩余配额（元数据与实际不一致）的情况。
+		n, copyErr := io.Copy(entryWriter, io.LimitReader(entry.file, remaining+1))
 		_ = entry.file.Close()
 		totalWritten += n
 		if copyErr != nil {
 			log.Printf("exportMediaZIP: write entry %q: %v", hdr.Name, copyErr)
-			return
+			panic(http.ErrAbortHandler)
+		}
+		if n > remaining {
+			log.Printf("exportMediaZIP: entry %q exceeded remaining zip budget", hdr.Name)
+			panic(http.ErrAbortHandler)
 		}
 	}
 	if zw == nil {
+		if sawOversize {
+			writeError(w, http.StatusRequestEntityTooLarge, &storage.UserFacingError{
+				Status:  http.StatusRequestEntityTooLarge,
+				Message: "单个媒体文件超过 2 GiB 导出上限",
+			})
+			return
+		}
 		writeError(w, http.StatusNotFound, storage.ErrNotFound("所选媒体文件均不可读取", nil))
 		return
 	}
-	closed = true
 	if err := zw.Close(); err != nil {
 		log.Printf("exportMediaZIP: close zip: %v", err)
+		panic(http.ErrAbortHandler)
 	}
 }
 
@@ -240,13 +252,15 @@ func sanitizeZIPPathSegment(raw string) string {
 	var b strings.Builder
 	b.Grow(len(raw))
 	for _, r := range raw {
-		if unicode.IsControl(r) || r == '/' || r == '\\' || r == 0 {
+		if unicode.IsControl(r) || r == '/' || r == '\\' || r == 0 || strings.ContainsRune(`<>:"|?*`, r) {
 			b.WriteByte('_')
 			continue
 		}
 		b.WriteRune(r)
 	}
 	seg := strings.TrimSpace(b.String())
+	// Windows 资源管理器/BUILTIN 解压拒绝尾随空格与点。
+	seg = strings.TrimRight(seg, ". ")
 	if seg == "" || seg == "." || seg == ".." {
 		return ""
 	}
@@ -272,6 +286,19 @@ func uniqueZIPEntryName(name string, used map[string]int) string {
 			return candidate
 		}
 	}
+}
+
+// byteCountWriter 记录是否已有字节真正写到 ResponseWriter，用于判断出错时
+// 是否还能返回干净的 HTTP 错误响应，或必须中断连接。
+type byteCountWriter struct {
+	w       io.Writer
+	written int64
+}
+
+func (w *byteCountWriter) Write(p []byte) (int, error) {
+	n, err := w.w.Write(p)
+	w.written += int64(n)
+	return n, err
 }
 
 type stickyStringWriter struct {
@@ -348,8 +375,17 @@ func (s *Server) exportTweets(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="open-xdownload-tweets-%s.html"`, stamp))
 	}
 
-	bw := bufio.NewWriterSize(w, 32<<10)
+	tracker := &byteCountWriter{w: w}
+	bw := bufio.NewWriterSize(tracker, 32<<10)
 	sw := &stickyStringWriter{bw: bw}
+
+	// abortOnMidStreamError 在已经向客户端写出部分响应时中断连接，避免输出
+	// 看起来完整（闭合 JSON 数组 / </html>）但实际被截断的 200 响应。
+	abortOnMidStreamError := func() {
+		if tracker.written > 0 {
+			panic(http.ErrAbortHandler)
+		}
+	}
 
 	exportedCount := min(page.Pagination.Total, maxExportTweets)
 	switch format {
@@ -379,6 +415,7 @@ func (s *Server) exportTweets(w http.ResponseWriter, r *http.Request) {
 	written := 0
 	for {
 		if r.Context().Err() != nil {
+			abortOnMidStreamError()
 			return
 		}
 		items := page.Items
@@ -391,6 +428,7 @@ func (s *Server) exportTweets(w http.ResponseWriter, r *http.Request) {
 			}
 			for _, tw := range items {
 				if r.Context().Err() != nil {
+					abortOnMidStreamError()
 					return
 				}
 				switch format {
@@ -424,7 +462,15 @@ func (s *Server) exportTweets(w http.ResponseWriter, r *http.Request) {
 		nextPage, nextErr := s.store.ListTweets(r.Context(), filter)
 		if nextErr != nil {
 			log.Printf("exportTweets: list next page: %v", nextErr)
-			break
+			// 不能静默 break 后补上闭合符返回 200：已写出的部分响应直接中断，
+			// 尚未写出任何字节时返回干净的 500。
+			if tracker.written > 0 {
+				panic(http.ErrAbortHandler)
+			}
+			w.Header().Del("Content-Disposition")
+			w.Header().Del("Content-Type")
+			writeError(w, http.StatusInternalServerError, nextErr)
+			return
 		}
 		page = nextPage
 	}

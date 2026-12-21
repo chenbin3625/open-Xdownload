@@ -181,4 +181,65 @@ describe("Tree", () => {
     await waitFor(() => expect(onLoadError).toHaveBeenCalledTimes(1));
     expect(item.getAttribute("aria-expanded")).toBe("false");
   });
+
+  it("prunes empty lazy-loaded directories from expandedKeys and lets ArrowLeft jump to parent", async () => {
+    const user = userEvent.setup();
+    let currentExpanded: string[] = ["root"];
+    let markEmpty!: () => void;
+
+    function EmptyDirHarness() {
+      const [nodes, setNodes] = useState<TreeNode[]>([
+        { key: "root", title: "root", children: [{ key: "root/empty", title: "empty" }] },
+      ]);
+      const [expandedKeys, setExpandedKeys] = useState<string[]>(["root"]);
+      const [selectedKey, setSelectedKey] = useState<string>();
+      currentExpanded = expandedKeys;
+      markEmpty = () => {
+        setNodes((current) =>
+          current.map((item) =>
+            item.key === "root"
+              ? {
+                  ...item,
+                  children: item.children?.map((child) =>
+                    child.key === "root/empty" ? { ...child, children: [] } : child,
+                  ),
+                }
+              : item,
+          ),
+        );
+      };
+
+      return (
+        <Tree
+          nodes={nodes}
+          expandedKeys={expandedKeys}
+          selectedKey={selectedKey}
+          onExpandedChange={setExpandedKeys}
+          onSelect={(node) => setSelectedKey(node.key)}
+          loadChildren={async () => {
+            // Simulate loadChildren resolving before React commits the empty children update
+            queueMicrotask(markEmpty);
+          }}
+        />
+      );
+    }
+
+    render(<EmptyDirHarness />);
+    const emptyItem = screen.getAllByRole("treeitem")[1]!;
+    expect(emptyItem.getAttribute("data-key")).toBe("root/empty");
+
+    emptyItem.focus();
+    await user.keyboard("{ArrowRight}");
+
+    await waitFor(() => {
+      const updatedEmpty = screen.getAllByRole("treeitem")[1]!;
+      expect(updatedEmpty.hasAttribute("aria-expanded")).toBe(false);
+      expect(currentExpanded).toEqual(["root"]);
+    });
+
+    const updatedEmpty = screen.getAllByRole("treeitem")[1]!;
+    updatedEmpty.focus();
+    await user.keyboard("{ArrowLeft}");
+    expect(document.activeElement?.getAttribute("data-key")).toBe("root");
+  });
 });

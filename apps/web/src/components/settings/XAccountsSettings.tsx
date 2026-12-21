@@ -717,6 +717,7 @@ export const XAccountsSettings = React.memo(function XAccountsSettings() {
     onSuccess: (result) => {
       setImportResult(result);
       void refresh();
+      void queryClient.invalidateQueries({ queryKey: proxiesQueryRoot });
     },
     onError: notifyError(t("导入账号失败")),
   });
@@ -782,10 +783,13 @@ export const XAccountsSettings = React.memo(function XAccountsSettings() {
   const editMutation = useMutation({
     mutationFn: ({ id, patch }: { id: number; patch: XAccountPatch }) =>
       updateXAccount(id, patch),
-    onSuccess: () => {
+    onSuccess: (_data, variables) => {
       setEditing(null);
       toast.success({ message: t("账号已更新") });
       void refresh();
+      if (variables.patch.proxyId !== undefined) {
+        void queryClient.invalidateQueries({ queryKey: proxiesQueryRoot });
+      }
     },
     onError: notifyError(t("更新账号失败")),
   });
@@ -797,6 +801,7 @@ export const XAccountsSettings = React.memo(function XAccountsSettings() {
     onSuccess: () => {
       toast.success({ message: t("账号已删除") });
       void refresh();
+      void queryClient.invalidateQueries({ queryKey: proxiesQueryRoot });
     },
     onError: notifyError(t("删除账号失败")),
   });

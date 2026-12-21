@@ -4,23 +4,12 @@ import (
 	"errors"
 	"os"
 	"strings"
-	"syscall"
 	"unicode/utf8"
 )
 
 // ErrNoReplaceUnsupported reports that the platform or filesystem does not support
 // atomic no-replace renames (renameat2 with RENAME_NOREPLACE).
 var ErrNoReplaceUnsupported = errors.New("RENAME_NOREPLACE unsupported")
-
-// IsHardLinkUnsupported reports whether err indicates that the filesystem does not
-// support creating hard links (e.g. exFAT/FAT32, some FUSE/network mounts, or EXDEV).
-func IsHardLinkUnsupported(err error) bool {
-	return errors.Is(err, syscall.EPERM) ||
-		errors.Is(err, syscall.EOPNOTSUPP) ||
-		errors.Is(err, syscall.ENOTSUP) ||
-		errors.Is(err, syscall.ENOSYS) ||
-		errors.Is(err, syscall.EXDEV)
-}
 
 // PublishNoReplace attempts to move tempPath to candidate without overwriting an
 // existing file. It tries RenameNoReplace first and falls back to reserving

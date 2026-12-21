@@ -50,7 +50,16 @@ func (f *ArchiveFilter) IsEmpty() bool {
 
 // NormalizeAndValidate 规范化并校验过滤规则。
 func (f *ArchiveFilter) NormalizeAndValidate() (*ArchiveFilter, error) {
-	if f == nil || f.IsEmpty() {
+	if f == nil {
+		return nil, nil
+	}
+	if f.MinBytes < 0 {
+		return nil, fmt.Errorf("最小文件体积不能为负数")
+	}
+	if f.MinWidth < 0 || f.MinHeight < 0 {
+		return nil, fmt.Errorf("最小分辨率不能为负数")
+	}
+	if f.IsEmpty() {
 		return nil, nil
 	}
 	out := &ArchiveFilter{
@@ -62,12 +71,6 @@ func (f *ArchiveFilter) NormalizeAndValidate() (*ArchiveFilter, error) {
 		SinceDate:            strings.TrimSpace(f.SinceDate),
 		UntilDate:            strings.TrimSpace(f.UntilDate),
 		SkipFollowingOverlap: f.SkipFollowingOverlap,
-	}
-	if out.MinBytes < 0 {
-		return nil, fmt.Errorf("最小文件体积不能为负数")
-	}
-	if out.MinWidth < 0 || out.MinHeight < 0 {
-		return nil, fmt.Errorf("最小分辨率不能为负数")
 	}
 	seenTypes := map[string]bool{}
 	for _, raw := range f.MediaTypes {

@@ -416,7 +416,9 @@ func (c *Client) GetSelfScreenName(ctx context.Context) (string, error) {
 	}
 	c.setCookieHeaders(request)
 	request.Header.Set("Authorization", "Bearer "+xapi.GuestBearer())
-	request.Header.Set("X-Csrf-Token", c.csrfToken)
+	if c.csrfToken != "" {
+		request.Header.Set("X-Csrf-Token", c.csrfToken)
+	}
 	request.Header.Set("User-Agent", c.requestUserAgent())
 	request.Header.Set("Accept", "application/json")
 	request.Header.Set("X-Twitter-Auth-Type", "OAuth2Session")
@@ -440,7 +442,12 @@ func (c *Client) GetSelfScreenName(ctx context.Context) (string, error) {
 		c.limiter.after(homeCheckPath, response.Header)
 	}
 	// 先读 body 再判断状态：需解析 API 错误码并区分 WAF 挑战页与真正凭证失效。
-	payload, readErr := io.ReadAll(io.LimitReader(response.Body, 4<<20))
+	const maxProbeBodyBytes = 4 << 20
+	payload, readErr := io.ReadAll(io.LimitReader(response.Body, maxProbeBodyBytes+1))
+	if readErr == nil && len(payload) > maxProbeBodyBytes {
+		readErr = httpx.ErrBodyTooLarge
+		payload = payload[:maxProbeBodyBytes]
+	}
 	code, message := probeErrorCode(payload)
 
 	if response.StatusCode == http.StatusUnauthorized {
@@ -481,6 +488,9 @@ func (c *Client) GetSelfScreenName(ctx context.Context) (string, error) {
 				httpx.SlowXRequestsForScope(c.proxyURL)
 				return "", fmt.Errorf("%w: HTTP 403", ErrWAFChallenge)
 			}
+			if readErr != nil {
+				return "", readErr
+			}
 			err := fmt.Errorf("X 登录校验失败: HTTP %d", response.StatusCode)
 			c.disableFor(err, clientForbiddenDisableCooldown)
 			return "", err
@@ -491,6 +501,9 @@ func (c *Client) GetSelfScreenName(ctx context.Context) (string, error) {
 			}
 			httpx.SlowXRequestsForScope(c.proxyURL)
 			return "", fmt.Errorf("%w: HTTP %d", ErrWAFChallenge, response.StatusCode)
+		}
+		if readErr != nil {
+			return "", readErr
 		}
 		return "", fmt.Errorf("X 登录校验失败: HTTP %d", response.StatusCode)
 	}
@@ -741,13 +754,14 @@ func (p *Pool) FollowUser(ctx context.Context, user User) error {
 		}
 		order = append(order, client)
 	}
+	followCtx := withYieldOnRateLimit(ctx)
 	var lastErr error
 	for _, client := range order {
 		if client.isDisabled() {
 			lastErr = ErrClientDisabled
 			continue
 		}
-		err := client.FollowUser(ctx, user)
+		err := client.FollowUser(followCtx, user)
 		if err == nil {
 			return nil
 		}
@@ -758,9 +772,9 @@ func (p *Pool) FollowUser(ctx context.Context, user User) error {
 		if errors.Is(err, context.Canceled) {
 			return err
 		}
-		// 凭证失效/账号锁定/限流/WAF/代理不可用/代理拨号超时都交给下一个 client 重试；只有非此类的
-		// 确定性业务错误（如用户不存在/参数错误）才直接返回，换 Cookie 也不会改变结果。
-		if errors.Is(err, ErrClientDisabled) || isYieldableError(err) || isPermanentClientError(err) || isProxyUnavailableError(err) || isFailoverNetworkError(ctx, err) {
+		// 凭证失效/账号锁定/限流/WAF/代理不可用/代理拨号超时/瞬时网络错误都交给下一个 client 重试；
+		// 只有非此类的确定性业务错误（如用户不存在/参数错误）才直接返回，换 Cookie 也不会改变结果。
+		if errors.Is(err, ErrClientDisabled) || isYieldableError(err) || isPermanentClientError(err) || isProxyUnavailableError(err) || isFailoverNetworkError(ctx, err) || isTransientError(err) {
 			continue
 		}
 		return err
@@ -853,6 +867,9 @@ func (p *Pool) graphQL(ctx context.Context, path string, values url.Values) ([]b
 }
 
 func (p *Pool) graphQLWithClient(ctx context.Context, path string, values url.Values) ([]byte, *Client, error) {
+	if p == nil || len(p.clients) == 0 {
+		return nil, nil, errors.New("没有可用 X 客户端")
+	}
 	var lastErr error
 	excluded := make(map[*Client]bool)
 	for client := range excludedClients(ctx) {
@@ -881,8 +898,9 @@ func (p *Pool) graphQLWithClient(ctx context.Context, path string, values url.Va
 			}
 			// "全部限流"必须原样上抛（保留最后一次失败作上下文）：manager 靠这个分类中止
 			// 批量归档，被 lastErr（通常是一个 429）覆盖后会继续对后面每个用户撞限流。
+			// 主动匀速（Pacing）不能用 %w 包进上一账号的失败，防止污染全池限流/日预算分类。
 			if _, limited := RateLimitRetryAt(err); limited {
-				if lastErr != nil {
+				if lastErr != nil && !xapi.IsPacingRateLimit(err) {
 					return nil, nil, fmt.Errorf("%w: %w", err, lastErr)
 				}
 				return nil, nil, err
@@ -920,7 +938,6 @@ func (p *Pool) graphQLWithClient(ctx context.Context, path string, values url.Va
 			}
 			return nil, nil, err
 		}
-		var dialTimeout *proxyDialTimeoutError
 		if IsUnauthorized(err) {
 			if !client.isDisabled() {
 				confirmedAuth401s++
@@ -930,10 +947,10 @@ func (p *Pool) graphQLWithClient(ctx context.Context, path string, values url.Va
 			}
 			excluded[client] = true
 			ctx = withExcludedClients(ctx, excluded)
-		} else if errors.As(err, &dialTimeout) || isProxyUnavailableError(err) {
+		} else if isFailoverNetworkError(ctx, err) || isProxyUnavailableError(err) {
 			excluded[client] = true
 			ctx = withExcludedClients(ctx, excluded)
-		} else if !client.isDisabled() && !isTransientError(err) && !isFailoverNetworkError(ctx, err) {
+		} else if !client.isDisabled() && !isTransientError(err) {
 			return nil, nil, err
 		}
 		failures++
@@ -1068,7 +1085,9 @@ func (c *Client) doOnce(ctx context.Context, method string, path string, query u
 	}
 	c.setCookieHeaders(request)
 	request.Header.Set("Authorization", "Bearer "+xapi.GuestBearer())
-	request.Header.Set("X-Csrf-Token", c.csrfToken)
+	if c.csrfToken != "" {
+		request.Header.Set("X-Csrf-Token", c.csrfToken)
+	}
 	request.Header.Set("User-Agent", c.requestUserAgent())
 	request.Header.Set("Accept", "application/json")
 	// 真实 GraphQL 路径由 graphQLPath 构造为 /i/api/graphql/...，只匹配
@@ -1094,7 +1113,11 @@ func (c *Client) doOnce(ctx context.Context, method string, path string, query u
 			return nil, err
 		}
 		if !block.Until.IsZero() {
-			return nil, &RateLimitedError{Path: path, RetryAt: block.Until, PoolExhausted: !yieldsOnRateLimit(ctx), DailyBudget: block.Daily}
+			var cause error
+			if yieldsOnRateLimit(ctx) {
+				cause = errRateLimitBusyWait
+			}
+			return nil, &RateLimitedError{Path: path, RetryAt: block.Until, Cause: cause, PoolExhausted: !yieldsOnRateLimit(ctx), DailyBudget: block.Daily}
 		}
 	}
 	release, err := c.beginRequest(ctx, path)
@@ -1115,7 +1138,11 @@ func (c *Client) doOnce(ctx context.Context, method string, path string, query u
 			if err != nil {
 				return nil, err
 			}
-			return nil, &RateLimitedError{Path: path, RetryAt: block.Until, PoolExhausted: !yieldsOnRateLimit(ctx), DailyBudget: block.Daily}
+			var cause error
+			if yieldsOnRateLimit(ctx) {
+				cause = errRateLimitBusyWait
+			}
+			return nil, &RateLimitedError{Path: path, RetryAt: block.Until, Cause: cause, PoolExhausted: !yieldsOnRateLimit(ctx), DailyBudget: block.Daily}
 		}
 	}
 	c.requestCount.Add(1)
@@ -1278,6 +1305,9 @@ func (c *Client) disableFor(err error, cooldown time.Duration) {
 // 不可见等都会返回 401，单凭接口响应禁用 Cookie 会让所有任务误报"Cookie 不可用"。
 // 只有登录校验接口也明确拒绝才按失效禁用（GetSelfScreenName 内部完成）。
 func (c *Client) handleUnauthorized(ctx context.Context, err error) {
+	if c.authToken == "" {
+		return
+	}
 	c.mu.Lock()
 	recentlyVerified := !c.homeVerifiedAt.IsZero() && time.Since(c.homeVerifiedAt) < homeVerifiedTTL
 	c.mu.Unlock()
@@ -1302,11 +1332,12 @@ func (c *Client) enable() {
 }
 
 func (c *Client) recordError(err error) {
+	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, ErrClientDisabled) {
+		return
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if err != nil {
-		c.lastError = err.Error()
-	}
+	c.lastError = err.Error()
 }
 
 func (c *Client) clearError() {

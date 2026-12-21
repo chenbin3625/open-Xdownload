@@ -25,6 +25,9 @@ import {
   libraryDownloadsQueryRoot,
   libraryUsersQueryRoot,
   maintenanceStatsQueryRoot,
+  proxiesQueryRoot,
+  xAccountsQueryRoot,
+  type ConfigImportResult,
 } from "../../lib/api";
 import { tweetAuthorsQueryKey, tweetsFeedQueryRoot, tweetsQueryKey } from "../../lib/archive";
 import { t, useTranslation } from "../../lib/i18n";
@@ -32,9 +35,33 @@ import { cn } from "../../lib/cn";
 import { getErrorMessage, notifyError } from "../common/CommonUI";
 import { Tag } from "../semi/data";
 import { Alert, ListSkeleton } from "../semi/feedback";
+import { Modal } from "../semi/overlays";
 import { toast } from "../semi/toast";
 import { SettingsSection, SettingsStat, downloadUrl } from "./SettingsSection";
 import { StorageCleanupPanel, type CleanupPreset } from "./StorageCleanupPanel";
+
+const MAX_IMPORT_FILE_BYTES = 2 * 1024 * 1024;
+
+type ExtendedConfigImportResult = ConfigImportResult & {
+  createdProxies?: number;
+  updatedProxies?: number;
+  skippedProxies?: number;
+  scheduleErrors?: string[];
+};
+
+interface PendingConfigImport {
+  fileName: string;
+  bundle: Record<string, unknown>;
+  hasGlobalFilter: boolean;
+  hasDownloadFlags: boolean;
+  proxyCount: number;
+  scheduleCount: number;
+}
+
+interface ConfigImportWarnings {
+  skippedProxies: number;
+  scheduleErrors: string[];
+}
 
 export const MaintenanceSettings = React.memo(function MaintenanceSettings() {
   useTranslation();
@@ -42,6 +69,8 @@ export const MaintenanceSettings = React.memo(function MaintenanceSettings() {
   const sectionRef = useRef<HTMLElement>(null);
   const [statsEnabled, setStatsEnabled] = useState(() => typeof IntersectionObserver === "undefined");
   const [cleanupPreset, setCleanupPreset] = useState<CleanupPreset | null>(null);
+  const [pendingImport, setPendingImport] = useState<PendingConfigImport | null>(null);
+  const [importWarnings, setImportWarnings] = useState<ConfigImportWarnings | null>(null);
   const applyCleanupPreset = (preset: CleanupPreset) => setCleanupPreset({ ...preset });
   const handleCleaned = () => {
     void queryClient.invalidateQueries({ queryKey: maintenanceStatsQueryRoot });
@@ -86,29 +115,115 @@ export const MaintenanceSettings = React.memo(function MaintenanceSettings() {
 
   const importMutation = useMutation({
     mutationFn: importConfigBundle,
-    onSuccess: (res) => {
+    onSuccess: (rawRes) => {
+      const res = rawRes as ExtendedConfigImportResult;
+      setPendingImport(null);
       void queryClient.invalidateQueries({ queryKey: configQueryRoot });
       void queryClient.invalidateQueries({ queryKey: archiveScheduleQueryRoot });
-      toast.success({
-        message: t("配置包已导入"),
-        description: t("已新增 {{value0}} 个计划", {
-          value0: res.createdSchedules,
-        }),
-      });
+      void queryClient.invalidateQueries({ queryKey: proxiesQueryRoot });
+      void queryClient.invalidateQueries({ queryKey: xAccountsQueryRoot });
+
+      const createdSchedules = res.createdSchedules ?? 0;
+      const createdProxies = res.createdProxies ?? 0;
+      const updatedProxies = res.updatedProxies ?? 0;
+      const skippedProxies = res.skippedProxies ?? 0;
+      const scheduleErrors = Array.isArray(res.scheduleErrors) ? res.scheduleErrors : [];
+      const hasWarnings = skippedProxies > 0 || scheduleErrors.length > 0;
+
+      const summaryParts = [
+        t("已新增 {{value0}} 个计划", { value0: createdSchedules }),
+      ];
+      if (createdProxies > 0 || updatedProxies > 0) {
+        summaryParts.push(
+          t("代理新增 {{value0}} 个、更新 {{value1}} 个", {
+            value0: createdProxies,
+            value1: updatedProxies,
+          }),
+        );
+      }
+      if (skippedProxies > 0) {
+        summaryParts.push(
+          t("跳过 {{value0}} 个代理（含脱敏凭据或地址无效）", { value0: skippedProxies }),
+        );
+      }
+      if (scheduleErrors.length > 0) {
+        summaryParts.push(
+          t("{{value0}} 个计划导入失败", { value0: scheduleErrors.length }),
+        );
+      }
+
+      if (hasWarnings) {
+        setImportWarnings({ skippedProxies, scheduleErrors });
+        toast.warning({
+          message: t("配置包已部分导入"),
+          description: summaryParts.join("；"),
+        });
+      } else {
+        setImportWarnings(null);
+        toast.success({
+          message: t("配置包已导入"),
+          description: summaryParts.join("；"),
+        });
+      }
     },
     onError: notifyError(t("导入失败")),
   });
 
   const handleImportFile = async (file: File) => {
     if (importMutation.isPending) return;
+    if (file.size > MAX_IMPORT_FILE_BYTES) {
+      toast.error({
+        message: t("导入失败"),
+        description: t("配置包文件大小不能超过 2 MB"),
+      });
+      return;
+    }
     try {
       const text = await file.text();
+      if (new Blob([text]).size > MAX_IMPORT_FILE_BYTES) {
+        toast.error({
+          message: t("导入失败"),
+          description: t("配置包文件大小不能超过 2 MB"),
+        });
+        return;
+      }
       const parsed: unknown = JSON.parse(text);
       if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
         toast.error({ message: t("导入失败"), description: t("JSON 文件格式无效") });
         return;
       }
-      importMutation.mutate(parsed as Record<string, unknown>);
+      const record = parsed as Record<string, unknown>;
+      if (record.proxies !== undefined && !Array.isArray(record.proxies)) {
+        toast.error({ message: t("导入失败"), description: t("JSON 文件格式无效") });
+        return;
+      }
+      if (record.schedules !== undefined && !Array.isArray(record.schedules)) {
+        toast.error({ message: t("导入失败"), description: t("JSON 文件格式无效") });
+        return;
+      }
+      if (
+        record.archiveFilter !== undefined &&
+        record.archiveFilter !== null &&
+        (typeof record.archiveFilter !== "object" || Array.isArray(record.archiveFilter))
+      ) {
+        toast.error({ message: t("导入失败"), description: t("JSON 文件格式无效") });
+        return;
+      }
+      const hasWriteSidecar = "writeMetadataSidecar" in record;
+      const hasOfflineThumbnails = "offlineThumbnails" in record;
+      const hasGlobalFilter =
+        ("archiveFilter" in record && record.archiveFilter !== undefined) ||
+        (hasWriteSidecar && hasOfflineThumbnails);
+      const proxyCount = Array.isArray(record.proxies) ? record.proxies.length : 0;
+      const scheduleCount = Array.isArray(record.schedules) ? record.schedules.length : 0;
+      setPendingImport({
+        fileName: file.name,
+        bundle: record,
+        hasGlobalFilter,
+        hasDownloadFlags: hasWriteSidecar || hasOfflineThumbnails,
+        proxyCount,
+        scheduleCount,
+      });
     } catch {
       toast.error({ message: t("导入失败"), description: t("JSON 文件格式无效") });
     }
@@ -360,7 +475,95 @@ export const MaintenanceSettings = React.memo(function MaintenanceSettings() {
             </Button>
           </SemiUpload>
         </div>
+        {importWarnings && (importWarnings.skippedProxies > 0 || importWarnings.scheduleErrors.length > 0) && (
+          <div className="mt-3">
+            <Alert
+              type="warning"
+              message={t("部分配置项未导入")}
+              description={
+                <div className="flex flex-col gap-1 text-xs">
+                  {importWarnings.skippedProxies > 0 && (
+                    <div>
+                      {t("已跳过 {{value0}} 个代理（包含脱敏凭据或地址无效，需手动补充）", {
+                        value0: importWarnings.skippedProxies,
+                      })}
+                    </div>
+                  )}
+                  {importWarnings.scheduleErrors.length > 0 && (
+                    <ul className="m-0 list-disc pl-4">
+                      {importWarnings.scheduleErrors.map((errMsg, index) => (
+                        <li key={`${index}-${errMsg}`}>{errMsg}</li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+              }
+            />
+          </div>
+        )}
       </Card>
+
+      <Modal
+        open={pendingImport !== null}
+        onClose={() => {
+          if (!importMutation.isPending) setPendingImport(null);
+        }}
+        title={t("确认导入配置包")}
+        footer={
+          <div className="flex justify-end gap-2">
+            <Button
+              type="tertiary"
+              disabled={importMutation.isPending}
+              onClick={() => setPendingImport(null)}
+            >
+              {t("取消")}
+            </Button>
+            <Button
+              theme="solid"
+              loading={importMutation.isPending}
+              disabled={importMutation.isPending}
+              onClick={() => {
+                if (!pendingImport || importMutation.isPending) return;
+                importMutation.mutate(pendingImport.bundle);
+              }}
+            >
+              {t("确认导入")}
+            </Button>
+          </div>
+        }
+      >
+        {pendingImport && (
+          <div className="flex flex-col gap-3 text-sm text-fg">
+            <div className="text-xs text-fg-muted">
+              {t("配置文件")}：<span className="font-mono text-fg">{pendingImport.fileName}</span>
+            </div>
+            <ul className="m-0 flex list-disc flex-col gap-1.5 pl-5 text-sm">
+              <li>
+                {pendingImport.hasGlobalFilter
+                  ? t("全局归档过滤规则：将被配置包内容覆盖")
+                  : t("全局归档过滤规则：保持不变")}
+              </li>
+              {pendingImport.hasDownloadFlags && (
+                <li>{t("元信息 Sidecar / 离线缩略图开关：将被配置包内容覆盖")}</li>
+              )}
+              <li>
+                {t("代理配置：包含 {{value0}} 条（匹配已有脱敏地址将更新，其余新增）", {
+                  value0: pendingImport.proxyCount,
+                })}
+              </li>
+              <li>
+                {t("定时计划：将新增 {{value0}} 个计划", {
+                  value0: pendingImport.scheduleCount,
+                })}
+              </li>
+            </ul>
+            <Alert
+              type="warning"
+              message={t("导入将覆盖全局过滤配置并追加定时计划，确定继续吗？")}
+            />
+          </div>
+        )}
+      </Modal>
     </SettingsSection>
   );
 });

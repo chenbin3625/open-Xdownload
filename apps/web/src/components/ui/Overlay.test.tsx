@@ -1,10 +1,19 @@
 // @vitest-environment jsdom
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import React, { useEffect, useState } from "react";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { Button } from "@douyinfe/semi-ui";
+import i18n from "../../lib/i18n";
 import { Drawer, Modal, Popconfirm, SearchSelect, Select, SimplePopover } from "../semi";
+
+afterEach(async () => {
+  if (i18n.resolvedLanguage !== "zh-CN") {
+    await act(async () => {
+      await i18n.changeLanguage("zh-CN");
+    });
+  }
+});
 
 describe("Modal", () => {
   it("焦点被限制在弹窗内，Tab 不会跑到背景元素上", async () => {
@@ -97,26 +106,44 @@ describe("Modal", () => {
     expect(screen.queryByRole("dialog")).toBeNull();
   });
 
-  it("关闭按钮提供本地化悬浮说明", async () => {
+  it("关闭按钮提供本地化 aria-label 与悬浮说明，并响应语言切换", async () => {
     render(
       <Modal open onClose={() => {}} title="标题">
         内容
       </Modal>,
     );
-    const close = await screen.findByRole("button", { name: "close" });
+    const close = await screen.findByRole("button", { name: "关闭" });
+    expect(close.getAttribute("aria-label")).toBe("关闭");
     expect(close.getAttribute("title")).toBe("关闭");
+
+    await act(async () => {
+      await i18n.changeLanguage("en");
+    });
+    await waitFor(() => {
+      expect(close.getAttribute("aria-label")).toBe("Close");
+      expect(close.getAttribute("title")).toBe("Close");
+    });
   });
 });
 
 describe("Drawer", () => {
-  it("关闭按钮提供本地化悬浮说明", async () => {
+  it("关闭按钮提供本地化悬浮说明并响应语言切换", async () => {
     render(
       <Drawer open onClose={() => {}} title="菜单">
         内容
       </Drawer>,
     );
     const close = await screen.findByRole("button", { name: "关闭" });
+    expect(close.getAttribute("aria-label")).toBe("关闭");
     expect(close.getAttribute("title")).toBe("关闭");
+
+    await act(async () => {
+      await i18n.changeLanguage("en");
+    });
+    await waitFor(() => {
+      expect(close.getAttribute("aria-label")).toBe("Close");
+      expect(close.getAttribute("title")).toBe("Close");
+    });
   });
 
   it("无可见标题时提供 sr-only 标题供读屏定位", () => {

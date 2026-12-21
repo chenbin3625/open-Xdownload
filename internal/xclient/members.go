@@ -20,6 +20,9 @@ func viewerKeyForClient(client *Client) string {
 }
 
 func (p *Pool) clientByViewerKey(viewerKey string) *Client {
+	if p == nil || viewerKey == "" {
+		return nil
+	}
 	for _, candidate := range p.clients {
 		if viewerKeyForClient(candidate) == viewerKey {
 			return candidate

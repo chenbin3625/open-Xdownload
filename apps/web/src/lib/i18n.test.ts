@@ -101,6 +101,8 @@ it("keeps distinct keys for file media kind and task files tab without duplicate
   expect(en["文件列表"]).toBe("Files");
   expect(zh["文件列表"]).toBe("文件");
   expect(en["网络代理 (Proxy)"]).toBe("Network proxy");
+  expect(en["处理失败"]).toBe("Review failures");
+  expect(en["收藏"]).toBe("Star");
 });
 
 it("uses singular and plural English variants for count keys and resets session preference", async () => {

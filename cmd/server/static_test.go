@@ -788,3 +788,212 @@ func TestServeInjectedHTMLPooledCompression(t *testing.T) {
 		}
 	}
 }
+
+func brotliBytes(t *testing.T, payload []byte) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	writer := brotli.NewWriter(&buf)
+	if _, err := writer.Write(payload); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+type readCountingFile struct {
+	http.File
+	reads *atomic.Int64
+}
+
+func (f *readCountingFile) Read(p []byte) (int, error) {
+	f.reads.Add(1)
+	return f.File.Read(p)
+}
+
+type readCountingFS struct {
+	base  http.FileSystem
+	reads atomic.Int64
+}
+
+func (f *readCountingFS) Open(name string) (http.File, error) {
+	file, err := f.base.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	return &readCountingFile{File: file, reads: &f.reads}, nil
+}
+
+// 回归测试 [C1]：并发请求同一个带 sidecar 的可变资源（同时触发 getMutable 校验与
+// body() 惰性压缩/解压及 onGrow），不得出现 cachedAsset.mu <-> assetCache.mu 死锁或竞态。
+func TestGetMutableConcurrentGzipBrotliNoDeadlock(t *testing.T) {
+	payload := []byte(strings.Repeat("console.log('concurrent-static-asset');", 64))
+	gzSidecar := gzipBytes(t, payload)
+	brSidecar := brotliBytes(t, payload)
+
+	for iter := range 25 {
+		fsys := http.FS(fstest.MapFS{
+			"index.html":        {Data: []byte("<!doctype html><html></html>")},
+			"assets/both.js":    {Data: payload},
+			"assets/both.js.gz": {Data: gzSidecar},
+			"assets/both.js.br": {Data: brSidecar},
+			// 只有 .gz sidecar：br 与 identity 请求会惰性解压/压缩并触发 onGrow，
+			// 在修复前会与 getMutable -> mutableHitValid 形成 AB-BA 死锁。
+			"assets/gzonly.js":    {Data: payload},
+			"assets/gzonly.js.gz": {Data: gzSidecar},
+			"assets/pure.js.gz":   {Data: gzSidecar},
+		})
+		cache := newAssetCacheWithMode(fsys, false)
+
+		const workers = 12
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		for w := range workers {
+			wg.Add(1)
+			go func(id int) {
+				defer wg.Done()
+				<-start
+				targets := []string{"assets/both.js", "assets/gzonly.js", "assets/pure.js"}
+				encs := []string{"br", "gzip", ""}
+				for step := range 20 {
+					name := targets[(id+step)%len(targets)]
+					enc := encs[(id+step)%len(encs)]
+					item, ok := cache.getWithEncoding(name, enc, true, nil)
+					if !ok || item == nil {
+						t.Errorf("iter=%d worker=%d name=%s enc=%s: cache miss", iter, id, name, enc)
+						return
+					}
+					body, etag := item.bodyAndETag(enc)
+					if len(body) == 0 || etag == "" {
+						t.Errorf("iter=%d worker=%d name=%s enc=%s: empty body/etag", iter, id, name, enc)
+						return
+					}
+				}
+			}(w)
+		}
+		close(start)
+		wg.Wait()
+	}
+}
+
+// 回归测试 [M3]：交替请求 br / gzip / identity 时，canonical sources 应把两个 sidecar
+// 一次装入同一个 cachedAsset，交替请求全部命中缓存，不发生颠簸重载。
+func TestMutableCacheAlternatingSidecarsNoThrashing(t *testing.T) {
+	gzSidecar := gzipWithComment(jsBody, "prebuilt-gz")
+	brSidecar := brotliBytes(t, []byte(jsBody))
+	rcfs := &readCountingFS{
+		base: http.FS(fstest.MapFS{
+			"index.html":       {Data: []byte("<!doctype html><html></html>")},
+			"assets/app.js":    {Data: []byte(jsBody)},
+			"assets/app.js.gz": {Data: gzSidecar},
+			"assets/app.js.br": {Data: brSidecar},
+		}),
+	}
+	cache := newAssetCacheWithMode(rcfs, false)
+
+	first, ok := cache.getWithEncoding("assets/app.js", "br", true, nil)
+	if !ok {
+		t.Fatal("initial br load failed")
+	}
+	readsAfterInitial := rcfs.reads.Load()
+	if readsAfterInitial == 0 {
+		t.Fatal("expected initial load to read files")
+	}
+	if !first.hasGzipSidecar || !first.hasBrotliSidecar {
+		t.Fatalf("expected both sidecars loaded: hasGz=%v hasBr=%v", first.hasGzipSidecar, first.hasBrotliSidecar)
+	}
+
+	for _, enc := range []string{"gzip", "br", "", "gzip", "br", ""} {
+		got, ok := cache.getWithEncoding("assets/app.js", enc, true, nil)
+		if !ok {
+			t.Fatalf("enc=%q returned !ok", enc)
+		}
+		if got != first {
+			t.Fatalf("enc=%q thrashed cache and created a new cachedAsset", enc)
+		}
+	}
+	if after := rcfs.reads.Load(); after != readsAfterInitial {
+		t.Fatalf("alternating encodings performed %d extra Read calls, want 0", after-readsAfterInitial)
+	}
+	if !bytes.Equal(first.body("gzip"), gzSidecar) {
+		t.Fatal("gzip representation did not use prebuilt .gz sidecar")
+	}
+	if !bytes.Equal(first.body("br"), brSidecar) {
+		t.Fatal("br representation did not use prebuilt .br sidecar")
+	}
+}
+
+// 回归测试：HEAD / 在启用 HTML 注入时应与 GET / 返回一致的响应头（no-store、无 ETag、
+// 相同 Content-Length 与 Content-Encoding），且不发送响应体。
+func TestHeadIndexHTMLMatchesInjectedGETHeaders(t *testing.T) {
+	inject := func(_ *http.Request, html []byte) []byte {
+		return append(html, []byte(`<script type="application/json" id="app-bootstrap">{"ready":true}</script>`)...)
+	}
+	handler := webAppHandler(http.NotFoundHandler(), testWebFS(), inject)
+
+	for _, acceptEncoding := range []string{"", "gzip", "br"} {
+		t.Run("enc="+acceptEncoding, func(t *testing.T) {
+			getReq := httptest.NewRequest(http.MethodGet, "/", nil)
+			if acceptEncoding != "" {
+				getReq.Header.Set("Accept-Encoding", acceptEncoding)
+			}
+			getRes := httptest.NewRecorder()
+			handler.ServeHTTP(getRes, getReq)
+
+			headReq := httptest.NewRequest(http.MethodHead, "/", nil)
+			if acceptEncoding != "" {
+				headReq.Header.Set("Accept-Encoding", acceptEncoding)
+			}
+			headRes := httptest.NewRecorder()
+			handler.ServeHTTP(headRes, headReq)
+
+			if headRes.Code != http.StatusOK || getRes.Code != http.StatusOK {
+				t.Fatalf("status GET=%d HEAD=%d, want 200", getRes.Code, headRes.Code)
+			}
+			if headRes.Body.Len() != 0 {
+				t.Fatalf("HEAD response must have empty body, got %d bytes", headRes.Body.Len())
+			}
+			if got := headRes.Header().Get("Cache-Control"); got != "no-store" {
+				t.Fatalf("HEAD Cache-Control = %q, want no-store", got)
+			}
+			if etag := headRes.Header().Get("ETag"); etag != "" {
+				t.Fatalf("HEAD injected HTML must omit ETag, got %q", etag)
+			}
+			for _, hdr := range []string{"Cache-Control", "Content-Type", "Content-Encoding", "Content-Length"} {
+				if headRes.Header().Get(hdr) != getRes.Header().Get(hdr) {
+					t.Fatalf("header %s mismatch: HEAD=%q GET=%q", hdr, headRes.Header().Get(hdr), getRes.Header().Get(hdr))
+				}
+			}
+			if !stringsVaryIncludes(headRes.Header().Values("Vary"), "Accept-Encoding") {
+				t.Fatalf("HEAD Vary = %v, want Accept-Encoding", headRes.Header().Values("Vary"))
+			}
+		})
+	}
+}
+
+// 回归测试：Range 旁路路径对可压缩扩展名也应设置 Vary: Accept-Encoding，二进制资源不设置。
+func TestRangeRequestSetsVaryOnCompressibleAssets(t *testing.T) {
+	handler := webAppHandler(http.NotFoundHandler(), testWebFS(), nil)
+
+	jsReq := httptest.NewRequest(http.MethodGet, "/assets/app.js", nil)
+	jsReq.Header.Set("Accept-Encoding", "gzip")
+	jsReq.Header.Set("Range", "bytes=0-4")
+	jsRes := httptest.NewRecorder()
+	handler.ServeHTTP(jsRes, jsReq)
+	if jsRes.Header().Get("Content-Encoding") != "" {
+		t.Fatalf("Range Content-Encoding = %q, want empty", jsRes.Header().Get("Content-Encoding"))
+	}
+	if !stringsVaryIncludes(jsRes.Header().Values("Vary"), "Accept-Encoding") {
+		t.Fatalf("Range on compressible asset missing Vary: Accept-Encoding, got %v", jsRes.Header().Values("Vary"))
+	}
+
+	pngReq := httptest.NewRequest(http.MethodGet, "/assets/image.png", nil)
+	pngReq.Header.Set("Accept-Encoding", "gzip")
+	pngReq.Header.Set("Range", "bytes=0-4")
+	pngRes := httptest.NewRecorder()
+	handler.ServeHTTP(pngRes, pngReq)
+	if stringsVaryIncludes(pngRes.Header().Values("Vary"), "Accept-Encoding") {
+		t.Fatalf("Range on binary asset should not set Vary: Accept-Encoding, got %v", pngRes.Header().Values("Vary"))
+	}
+}

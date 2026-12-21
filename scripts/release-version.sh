@@ -30,6 +30,7 @@ PY
     python3 - "$2" "$root_pkg" "$web_pkg" "$web_lock" <<'PY'
 import json
 import os
+import shutil
 import sys
 import tempfile
 
@@ -47,6 +48,7 @@ for path in sys.argv[2:]:
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             handle.write(json.dumps(data, indent=2, ensure_ascii=False) + "\n")
+        shutil.copymode(path, tmp_path)
         os.replace(tmp_path, path)
     except Exception:
         try:

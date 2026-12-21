@@ -514,3 +514,48 @@ func TestStatAssetPrefixValidationAndCollisionExtensionGuard(t *testing.T) {
 		t.Fatalf("collision candidate base len = %d (>255): %q", len(filepath.Base(cand)), cand)
 	}
 }
+
+func TestAssetHashRegularFileSizeAndRemoveAssetEdgeCases(t *testing.T) {
+	dir := t.TempDir()
+	// AssetHash must return ("", 0, err) on context cancellation rather than partial hash.
+	src := filepath.Join(dir, "sample.bin")
+	if err := os.WriteFile(src, []byte("some-bytes"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	hashHex, size, err := AssetHash(canceledCtx, src)
+	if err == nil {
+		t.Fatal("AssetHash with canceled ctx returned nil error")
+	}
+	if hashHex != "" || size != 0 {
+		t.Fatalf("AssetHash on error returned partial (%q, %d), want (\"\", 0)", hashHex, size)
+	}
+
+	// RegularFileSize must require info.Size() > 0 even when expectedSize <= 0.
+	emptyFile := filepath.Join(dir, "empty.jpg")
+	if err := os.WriteFile(emptyFile, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if sz, ok, err := RegularFileSize(emptyFile, 0); err != nil || ok || sz != 0 {
+		t.Fatalf("RegularFileSize(empty, 0) = (%d, %v, %v), want (0, false, nil)", sz, ok, err)
+	}
+	if sz, ok, err := RegularFileSize(src, 0); err != nil || !ok || sz != 10 {
+		t.Fatalf("RegularFileSize(non-empty, 0) = (%d, %v, %v), want (10, true, nil)", sz, ok, err)
+	}
+
+	// RemoveAsset must validate asset keys on S3 targets too.
+	s3Target := config.StorageTarget{Type: "s3", Endpoint: "https://s3.example.com", Bucket: "bkt", AccessKey: "ak", SecretKey: "sk"}
+	for _, badKey := range []string{"", "   ", "../escape.jpg", "/leading.jpg", `a\b.jpg`} {
+		if err := RemoveAsset(context.Background(), s3Target, badKey); err == nil {
+			t.Fatalf("RemoveAsset(s3, %q) = nil, want invalid key error", badKey)
+		}
+	}
+
+	// RemoveAsset on local target whose root does not exist must return nil (idempotent).
+	missingRoot := filepath.Join(dir, "does-not-exist")
+	localTarget := config.StorageTarget{ID: "local", Type: "local", Root: missingRoot}
+	if err := RemoveAsset(context.Background(), localTarget, "image/alice/photo.jpg"); err != nil {
+		t.Fatalf("RemoveAsset on missing local root returned err = %v, want nil", err)
+	}
+}

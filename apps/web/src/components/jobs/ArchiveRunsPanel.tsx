@@ -1,9 +1,8 @@
 import { t, useTranslation } from "../../lib/i18n";
 import { AlertTriangle, Download, History, X } from "lucide-react";
 import { keepPreviousData, useQuery } from "@tanstack/react-query";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import Button from "@douyinfe/semi-ui/lib/es/button";
-import Select from "@douyinfe/semi-ui/lib/es/select";
 import {
   getJobArchiveRuns,
   getJobArchiveUserHistory,
@@ -19,6 +18,7 @@ import { isJobTerminal } from "../../lib/jobStatus";
 import { handleSPALinkClick } from "../../lib/navigation";
 import { useDebouncedValue } from "../../lib/useDebouncedValue";
 import { AppPagination, LoadingSurface } from "../common/CommonUI";
+import { Select } from "../semi/controls";
 import { Tag, type Tone } from "../semi/data";
 import { Alert, Empty, ListSkeleton, Spinner } from "../semi/feedback";
 import { Input } from "../semi/field";
@@ -108,7 +108,7 @@ function ArchiveUserHistory({ jobId, userId }: { jobId: number; userId: string }
       {items.map(item => {
         const tone = statusMeta[item.status]?.tone ?? "default";
         return (
-          <li key={item.jobId} className="archive-run-history-item flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs">
+          <li key={`${item.jobId}-${item.pipeline}-${item.startedAt}`} className="archive-run-history-item flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs">
             <span className={cn("archive-run-history-dot", `archive-run-history-dot--${tone}`)} aria-hidden="true" />
             <span className="tabular-nums text-fg-muted">{formatDateTime(item.finishedAt ?? item.startedAt)}</span>
             <Tag tone={item.incremental ? "info" : "default"} size="sm">{runModeLabel(item)}</Tag>
@@ -192,10 +192,25 @@ function ArchiveRunsPanelContent({ job }: { job: Job }) {
     staleTime: active ? 0 : 60_000,
     refetchInterval: active ? 5_000 : false,
   });
+  const prevActiveRef = useRef(active);
+  useEffect(() => {
+    const wasActive = prevActiveRef.current;
+    prevActiveRef.current = active;
+    if (wasActive && !active) {
+      void query.refetch();
+    }
+  }, [active, query.refetch]);
   const summary = query.data?.summary;
   const items = query.data?.items ?? [];
   const total = query.data?.total ?? 0;
-  const showTweets = job.archiveMode === "tweets" || job.archiveMode === "both";
+  useEffect(() => {
+    if (!query.data || query.isPlaceholderData) return;
+    const maxPage = Math.max(1, Math.ceil(total / pageSize));
+    if (page > maxPage) {
+      setPage(maxPage);
+    }
+  }, [page, pageSize, total, query.data, query.isPlaceholderData]);
+  const showTweets = job.archiveMode !== "media" || (summary?.tweets ?? 0) > 0;
   const changeShow = (value: ArchiveRunShow) => { setShow(value); setPage(1); };
 
   const hasFilter = show !== "all" || search.trim() !== "";
@@ -210,6 +225,14 @@ function ArchiveRunsPanelContent({ job }: { job: Job }) {
   }
   return (
     <div className="archive-runs-panel">
+      {query.isError && (
+        <Alert
+          type="error"
+          message={t("读取目标用户记录失败")}
+          description={getErrorMessage(query.error)}
+          action={<Button type="tertiary" onClick={() => void query.refetch()}>{t("重试")}</Button>}
+        />
+      )}
       <div className="archive-runs-summary">
         <div className="archive-runs-summary-tags">
           <Tag tone="default" className="tabular-nums">{t("目标用户 {{value0}}", { value0: summary.users })}</Tag>
@@ -248,15 +271,15 @@ function ArchiveRunsPanelContent({ job }: { job: Job }) {
         </div>
         <div className="archive-runs-select">
           <Select
-            size="small"
-            aria-label={t("筛选目标用户")}
+            size="sm"
+            ariaLabel={t("筛选目标用户")}
             value={show}
-            onChange={value => changeShow(String(value) as ArchiveRunShow)}
-            optionList={[
-              { value: "all", label: t("全部用户"), showTick: false },
-              { value: "zero", label: t("首次采集为 0"), showTick: false },
-              { value: "no_first", label: t("首次未完成"), showTick: false },
-              { value: "failed", label: t("失败或封禁"), showTick: false },
+            onChange={value => changeShow(value as ArchiveRunShow)}
+            options={[
+              { value: "all", label: t("全部用户") },
+              { value: "zero", label: t("首次采集为 0") },
+              { value: "no_first", label: t("首次未完成") },
+              { value: "failed", label: t("失败或封禁") },
             ]}
           />
         </div>

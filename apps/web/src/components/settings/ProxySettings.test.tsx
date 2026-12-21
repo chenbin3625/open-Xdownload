@@ -10,7 +10,7 @@ import {
   type ProxyView,
 } from "../../lib/api";
 import { fireEvent, renderWithProviders, screen, waitFor } from "../../test/render";
-import { ProxySettings } from "./ProxySettings";
+import { ProxySettings, proxyHostname } from "./ProxySettings";
 
 vi.mock("../../lib/api", async (importOriginal) => ({
   ...await importOriginal<typeof import("../../lib/api")>(),
@@ -269,4 +269,86 @@ it("validates the proxy url and purpose before allowing submission", async () =>
   await user.click(screen.getByRole("checkbox", { name: "媒体下载" }));
   expect(screen.getByText("至少选择一个用途")).toBeTruthy();
   expect(saveButton.hasAttribute("disabled")).toBe(true);
+});
+
+it("sanitizes malformed proxy URLs in proxyHostname so credentials are never leaked", () => {
+  expect(proxyHostname("http://alice:s3cret@127.0.0.1:7890")).toBe("127.0.0.1:7890");
+  expect(proxyHostname("socks5://alice:s3cret@proxy.local:99999")).toBe("proxy.local:99999");
+  expect(proxyHostname("http://alice:s3cret@proxy.local:badport")).toBe("");
+  expect(proxyHostname("http://alice:s3cret@")).toBe("");
+  expect(proxyHostname("alice:s3cret")).toBe("");
+  expect(proxyHostname("http://alice:s3cret")).toBe("");
+  expect(proxyHostname("http://alice:s3cret@bad host:7890")).toBe("");
+});
+
+it("sends empty name when creating without custom label so backend derives host label", async () => {
+  vi.mocked(createProxy).mockResolvedValue(makeProxy({ id: 5, name: "127.0.0.1:7890" }));
+  const user = userEvent.setup();
+  renderProxySettings();
+  await screen.findByText("尚未配置代理");
+
+  await user.click(screen.getByRole("button", { name: "添加代理" }));
+  await user.type(
+    screen.getByRole("textbox", { name: "代理地址" }),
+    "http://alice:s3cret@127.0.0.1:7890",
+  );
+  await user.click(screen.getByRole("button", { name: "保存" }));
+
+  await waitFor(() =>
+    expect(createProxy).toHaveBeenCalledWith({
+      name: "",
+      url: "http://alice:s3cret@127.0.0.1:7890",
+      api: true,
+      media: true,
+      isDefault: false,
+      enabled: true,
+      trafficLimitBytes: 0,
+      resetDay: 1,
+    }),
+  );
+});
+
+it("preserves sub-5 MB traffic limits with high precision and omits trafficLimitBytes when untouched on edit", async () => {
+  const twoMbBytes = 2 * 1024 * 1024;
+  vi.mocked(getProxies).mockResolvedValue({
+    envOverridden: false,
+    proxies: [
+      makeProxy({
+        id: 7,
+        name: "小额度代理",
+        trafficLimitBytes: twoMbBytes,
+        resetDay: 3,
+      }),
+    ],
+  });
+  vi.mocked(updateProxy).mockResolvedValue(
+    makeProxy({ id: 7, name: "改名后代理", trafficLimitBytes: twoMbBytes, resetDay: 3 }),
+  );
+  const user = userEvent.setup();
+  renderProxySettings();
+  await screen.findByText("小额度代理");
+
+  await user.click(screen.getByRole("button", { name: "编辑代理 小额度代理" }));
+  const limitInput = screen.getByRole("spinbutton", { name: "流量上限（GB）" }) as HTMLInputElement;
+  expect(Number(limitInput.value)).toBeGreaterThan(0);
+  expect(limitInput.value).toBe("0.002");
+
+  const nameInput = screen.getByRole("textbox", { name: "代理名称" });
+  await user.clear(nameInput);
+  await user.type(nameInput, "改名后代理");
+  await user.click(screen.getByRole("button", { name: "保存" }));
+
+  await waitFor(() => expect(updateProxy).toHaveBeenCalledTimes(1));
+  const [calledId, calledPatch] = vi.mocked(updateProxy).mock.calls[0];
+  expect(calledId).toBe(7);
+  expect(calledPatch).toEqual({
+    name: "改名后代理",
+    url: "http://***@127.0.0.1:7890",
+    api: true,
+    media: true,
+    isDefault: false,
+    enabled: true,
+    resetDay: 3,
+  });
+  expect("trafficLimitBytes" in calledPatch).toBe(false);
 });

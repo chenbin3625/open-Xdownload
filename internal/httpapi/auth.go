@@ -130,8 +130,24 @@ func (s *Server) isCachedSessionValid(tokenHash [sha256.Size]byte, now time.Time
 	return ok && now.Before(expiresAt)
 }
 
+func (s *Server) sessionCacheGeneration() uint64 {
+	s.sessionCacheMu.RLock()
+	defer s.sessionCacheMu.RUnlock()
+	return s.sessionCacheGen
+}
+
 func (s *Server) cacheValidSession(tokenHash [sha256.Size]byte, now time.Time) {
+	s.cacheValidSessionForGen(tokenHash, now, s.sessionCacheGeneration())
+}
+
+// cacheValidSessionForGen 仅在缓存代数未变化时写入，防止注销/改密清缓存后，
+// 并发复检的旧结果把已注销会话重新写回缓存（30 秒“复活”窗口）。
+func (s *Server) cacheValidSessionForGen(tokenHash [sha256.Size]byte, now time.Time, gen uint64) {
 	s.sessionCacheMu.Lock()
+	if s.sessionCacheGen != gen {
+		s.sessionCacheMu.Unlock()
+		return
+	}
 	if s.sessionCache == nil {
 		s.sessionCache = make(map[[sha256.Size]byte]time.Time)
 	}
@@ -156,12 +172,14 @@ func (s *Server) invalidateSessionToken(token string) {
 	tokenHash := sha256.Sum256([]byte(token))
 	s.sessionCacheMu.Lock()
 	delete(s.sessionCache, tokenHash)
+	s.sessionCacheGen++
 	s.sessionCacheMu.Unlock()
 }
 
 func (s *Server) invalidateSessionCache() {
 	s.sessionCacheMu.Lock()
 	clear(s.sessionCache)
+	s.sessionCacheGen++
 	s.sessionCacheMu.Unlock()
 }
 
@@ -178,6 +196,8 @@ func (s *Server) authenticateAccount(r *http.Request, account *storage.Account, 
 	if s.isCachedSessionValid(tokenHash, now) {
 		return account, nil
 	}
+	// 记录复检开始前的缓存代数；若期间发生注销/改密使代数递增，则丢弃回填。
+	gen := s.sessionCacheGeneration()
 	var (
 		active bool
 		err    error
@@ -185,12 +205,15 @@ func (s *Server) authenticateAccount(r *http.Request, account *storage.Account, 
 	if touch {
 		active, err = s.store.SessionValid(r.Context(), token, now)
 	} else {
+		// 只读复检（如 SSE 心跳）绝不回填会话缓存，避免注销后旧结果复活会话。
 		active, err = s.store.SessionValidReadOnly(r.Context(), token, now)
 	}
 	if err != nil || !active {
 		return nil, err
 	}
-	s.cacheValidSession(tokenHash, now)
+	if touch {
+		s.cacheValidSessionForGen(tokenHash, now, gen)
+	}
 	return account, nil
 }
 
@@ -208,12 +231,25 @@ func setSessionCookie(w http.ResponseWriter, r *http.Request, token string) {
 	if token == "" {
 		maxAge = -1
 	}
-	proto, _, _ := strings.Cut(r.Header.Get("X-Forwarded-Proto"), ",")
-	secure := r.TLS != nil || strings.EqualFold(strings.TrimSpace(proto), "https")
+	secure := r.TLS != nil || requestForwardedProtoHTTPS(r)
 	http.SetCookie(w, &http.Cookie{
 		Name: sessionCookieName, Value: token, Path: "/", MaxAge: maxAge,
 		HttpOnly: true, Secure: secure, SameSite: http.SameSiteStrictMode,
 	})
+}
+
+func (s *Server) authChangedSnapshot() <-chan struct{} {
+	s.authMu.RLock()
+	changed := s.authChanged
+	s.authMu.RUnlock()
+	return changed
+}
+
+func (s *Server) rotateAuthChanged() {
+	s.authMu.Lock()
+	close(s.authChanged)
+	s.authChanged = make(chan struct{})
+	s.authMu.Unlock()
 }
 
 func (s *Server) requireLogin(next http.Handler) http.Handler {
@@ -224,10 +260,8 @@ func (s *Server) requireLogin(next http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 			return
 		}
-		s.authMu.RLock()
+		revoked := s.authChangedSnapshot()
 		account, err := s.requestAccount(r)
-		revoked := s.authChanged
-		s.authMu.RUnlock()
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, err)
 			return
@@ -235,6 +269,12 @@ func (s *Server) requireLogin(next http.Handler) http.Handler {
 		if account == nil {
 			writeError(w, http.StatusUnauthorized, errors.New("请先登录"))
 			return
+		}
+		select {
+		case <-revoked:
+			writeError(w, http.StatusUnauthorized, errors.New("请先登录"))
+			return
+		default:
 		}
 		_, bearer := requestToken(r)
 		// Cookie-authenticated mutations require a non-simple header. No host or
@@ -249,7 +289,6 @@ func (s *Server) requireLogin(next http.Handler) http.Handler {
 }
 
 func (s *Server) sessionStatus(w http.ResponseWriter, r *http.Request) {
-	s.authMu.RLock()
 	account, err := s.getAccountCached(r.Context())
 	var authenticated bool
 	if err == nil && account != nil {
@@ -257,7 +296,6 @@ func (s *Server) sessionStatus(w http.ResponseWriter, r *http.Request) {
 		current, err = s.authenticateAccount(r, account, true)
 		authenticated = current != nil && err == nil
 	}
-	s.authMu.RUnlock()
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err)
 		return
@@ -318,25 +356,25 @@ func (s *Server) setupAccount(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	account := storage.Account{Username: req.Username, PasswordHash: hash, SessionKey: randomSessionKey()}
-	s.authMu.Lock()
+	s.authWriteMu.Lock()
 	if existing, err := s.getAccountCached(r.Context()); err != nil {
-		s.authMu.Unlock()
+		s.authWriteMu.Unlock()
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	} else if existing != nil {
-		s.authMu.Unlock()
+		s.authWriteMu.Unlock()
 		writeError(w, http.StatusConflict, errors.New("账号已创建，请登录"))
 		return
 	}
 	if err := s.store.CreateAccount(r.Context(), account); err != nil {
-		s.authMu.Unlock()
+		s.authWriteMu.Unlock()
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
 	s.invalidateAccountCache()
 	s.invalidateSessionCache()
 	token, createErr := s.createLoginSession(r.Context(), account)
-	s.authMu.Unlock()
+	s.authWriteMu.Unlock()
 	if createErr != nil {
 		writeError(w, http.StatusInternalServerError, createErr)
 		return
@@ -382,20 +420,20 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnauthorized, errors.New("用户名或密码错误"))
 		return
 	}
-	s.authMu.RLock()
+	s.authWriteMu.Lock()
 	current, err := s.getAccountCached(r.Context())
 	if err != nil {
-		s.authMu.RUnlock()
+		s.authWriteMu.Unlock()
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
 	if current == nil || !hmac.Equal(current.SessionKey, account.SessionKey) {
-		s.authMu.RUnlock()
+		s.authWriteMu.Unlock()
 		writeError(w, http.StatusUnauthorized, errors.New("用户名或密码错误"))
 		return
 	}
 	token, createErr := s.createLoginSession(r.Context(), *current)
-	s.authMu.RUnlock()
+	s.authWriteMu.Unlock()
 	if createErr != nil {
 		writeError(w, http.StatusInternalServerError, createErr)
 		return
@@ -423,14 +461,13 @@ func (s *Server) writeLoginResponse(w http.ResponseWriter, r *http.Request, acco
 
 func (s *Server) logout(w http.ResponseWriter, r *http.Request) {
 	token, _ := requestToken(r)
-	s.authMu.Lock()
+	s.authWriteMu.Lock()
 	err := s.store.DeleteSession(r.Context(), token)
 	if err == nil {
 		s.invalidateSessionToken(token)
-		close(s.authChanged)
-		s.authChanged = make(chan struct{})
+		s.rotateAuthChanged()
 	}
-	s.authMu.Unlock()
+	s.authWriteMu.Unlock()
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err)
 		return
@@ -479,15 +516,14 @@ func (s *Server) changePassword(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
-	s.authMu.Lock()
+	s.authWriteMu.Lock()
 	err = s.store.UpdateAccountPassword(r.Context(), session.account.SessionKey, hash, randomSessionKey())
 	if err == nil {
 		s.invalidateAccountCache()
 		s.invalidateSessionCache()
-		close(s.authChanged)
-		s.authChanged = make(chan struct{})
+		s.rotateAuthChanged()
 	}
-	s.authMu.Unlock()
+	s.authWriteMu.Unlock()
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err)
 		return
@@ -569,10 +605,13 @@ func isTrustedLoginProxy(ip net.IP) bool {
 		return false
 	}
 	envSet, raw, cidrs, ips := getTrustedProxies()
-	if !envSet || raw == "" {
-		// Retain loopback proxy trust when OPEN_XDOWNLOAD_TRUSTED_PROXIES is unset
-		// for backwards compatibility with existing local reverse proxy setups/tests.
+	if !envSet {
+		// OPEN_XDOWNLOAD_TRUSTED_PROXIES 未设置时保留本地回环代理信任（向后兼容）。
 		return ip.IsLoopback()
+	}
+	if raw == "" {
+		// 显式设置为空串表示不信任任何代理，包括回环地址。
+		return false
 	}
 	for _, cidr := range cidrs {
 		if cidr.Contains(ip) {
@@ -615,11 +654,13 @@ func loginClientKey(r *http.Request) string {
 	// 采信 X-Forwarded-For / X-Real-IP，并从右向左跳过受信任代理跳点取真实对端地址，
 	// 避免客户端伪造左侧头绕过限速，同时防止反代后所有用户共享同一个代理桶而相互锁死或误清他人失败记录。
 	if isTrustedLoginProxy(ip) {
-		if forwarded := forwardedClientIP(r.Header.Values("X-Forwarded-For")); forwarded != "" {
-			return forwarded
-		}
+		// X-Real-IP 由反向代理直接覆盖为真实对端地址，优先于可能保留客户端原始
+		// 伪造值的 X-Forwarded-For，避免攻击者用 XFF 绕过限速或锁定管理员 IP。
 		if realIP := parseForwardedIP(r.Header.Get("X-Real-IP")); realIP != nil {
 			return realIP.String()
+		}
+		if forwarded := forwardedClientIP(r.Header.Values("X-Forwarded-For")); forwarded != "" {
+			return forwarded
 		}
 	}
 	return ip.String()

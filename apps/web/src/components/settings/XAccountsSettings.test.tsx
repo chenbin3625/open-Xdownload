@@ -9,6 +9,7 @@ import {
   getProxies,
   getXAccounts,
   importXAccounts,
+  proxiesQueryRoot,
   unlockXAccount,
   updateXAccount,
   updateXAccountDailyLimits,
@@ -82,11 +83,14 @@ function makeProxy(overrides: Partial<ProxyView> = {}): ProxyView {
 
 function renderAccounts() {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-  return renderWithProviders(
-    <QueryClientProvider client={client}>
-      <XAccountsSettings />
-    </QueryClientProvider>,
-  );
+  return {
+    client,
+    ...renderWithProviders(
+      <QueryClientProvider client={client}>
+        <XAccountsSettings />
+      </QueryClientProvider>,
+    ),
+  };
 }
 
 const dailyLimits = { userTweets: 1000, http429: 10 };
@@ -442,7 +446,7 @@ it("clears importText after import and editCookie after edit modal closes, and t
   await user.type(importBox, "auth_token=secret; ct0=token");
   await user.click(screen.getByRole("button", { name: "导入" }));
   await waitFor(() => expect(importBox.value).toBe(""));
-  await user.click(screen.getByRole("button", { name: "关闭" }));
+  await user.click(screen.getAllByRole("button", { name: "关闭" }).at(-1)!);
 
   // Edit modal clears editCookie on close
   await user.click(screen.getByRole("button", { name: "编辑 @alice" }));
@@ -462,4 +466,51 @@ it("clears importText after import and editCookie after edit modal closes, and t
   expect(updateXAccount).toHaveBeenCalledTimes(2);
   resolveRow1(makeAccount({ id: 1, screenName: "alice", active: false }));
   resolveRow2(makeAccount({ id: 2, screenName: "bob", isPrimary: false, active: false }));
+});
+
+it("invalidates proxiesQueryRoot on proxyId edit, account deletion, and account import", async () => {
+  vi.mocked(getProxies).mockResolvedValue({
+    proxies: [makeProxy({ id: 1, name: "主代理", isDefault: true })],
+    envOverridden: false,
+  });
+  vi.mocked(updateXAccount).mockResolvedValue(makeAccount({ proxyId: 1 }));
+  vi.mocked(deleteXAccount).mockResolvedValue(undefined);
+  vi.mocked(importXAccounts).mockResolvedValue({
+    created: [makeAccount({ id: 9, screenName: "carol" })],
+    issues: [],
+  });
+  const user = userEvent.setup();
+  const { client } = renderAccounts();
+  const invalidateSpy = vi.spyOn(client, "invalidateQueries");
+  await screen.findByText("@alice");
+
+  // 1. Edit only userAgent -> does NOT invalidate proxiesQueryRoot
+  await user.click(screen.getByRole("button", { name: "编辑 @alice" }));
+  await user.type(screen.getByRole("textbox", { name: "User-Agent" }), "CustomUA/1.0");
+  await user.click(screen.getByRole("button", { name: "保存" }));
+  await waitFor(() => expect(updateXAccount).toHaveBeenCalledWith(1, { userAgent: "CustomUA/1.0" }));
+  expect(invalidateSpy).not.toHaveBeenCalledWith({ queryKey: proxiesQueryRoot });
+
+  // 2. Edit proxyId -> invalidates proxiesQueryRoot
+  await user.click(screen.getByRole("button", { name: "编辑 @alice" }));
+  await user.click(screen.getByRole("combobox", { name: "代理" }));
+  await user.click(screen.getByRole("option", { name: /主代理/ }));
+  await user.click(screen.getByRole("button", { name: "保存" }));
+  await waitFor(() => expect(updateXAccount).toHaveBeenCalledWith(1, { proxyId: 1 }));
+  await waitFor(() => expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: proxiesQueryRoot }));
+
+  // 3. Delete account -> invalidates proxiesQueryRoot
+  invalidateSpy.mockClear();
+  await user.click(screen.getByRole("button", { name: "删除 @alice" }));
+  await user.click(screen.getByRole("button", { name: "删除" }));
+  await waitFor(() => expect(deleteXAccount).toHaveBeenCalledWith(1, expect.anything()));
+  await waitFor(() => expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: proxiesQueryRoot }));
+
+  // 4. Import accounts -> invalidates proxiesQueryRoot
+  invalidateSpy.mockClear();
+  await user.click(screen.getByRole("button", { name: "导入账号" }));
+  await user.type(screen.getByRole("textbox", { name: "账号导入内容" }), "auth_token=a; ct0=b");
+  await user.click(screen.getByRole("button", { name: "导入" }));
+  await waitFor(() => expect(importXAccounts).toHaveBeenCalledTimes(1));
+  await waitFor(() => expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: proxiesQueryRoot }));
 });

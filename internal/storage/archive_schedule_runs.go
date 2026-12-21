@@ -301,7 +301,7 @@ FROM archive_schedule_run_jobs WHERE run_id = ?`, current.RunID); err != nil {
 	if err := tx.GetContext(ctx, &runMessage, `
 SELECT COALESCE(NULLIF(error, ''), message)
 FROM archive_schedule_run_jobs
-WHERE run_id = ?
+WHERE run_id = ? AND (error <> '' OR message <> '')
 ORDER BY CASE WHEN status IN (`+failedJobStatusesSQL+`) THEN 0 ELSE 1 END, position, id
 LIMIT 1`, current.RunID); err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return err
@@ -682,7 +682,8 @@ RETURNING id`,
 INSERT INTO archive_schedule_run_jobs (
 	run_id, schedule_id, job_id, position, kind, input, title, archive_mode, status,
 	tweets, media, message, error, created_at, updated_at, finished_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(job_id) DO NOTHING`,
 				runID, schedule.ID, job.ID, position, job.Kind, job.Input, job.Title, job.ArchiveMode.Normalized(),
 				job.Status, jobTweets[position], jobMedia[position], job.Message, job.Error,
 				job.CreatedAt.UTC(), job.UpdatedAt.UTC(), jobFinishedAt); err != nil {

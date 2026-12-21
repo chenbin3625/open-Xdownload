@@ -66,9 +66,12 @@ export function AuthGate({ children, initialSession = null }: { children: React.
       );
     } catch (error) {
       if (check !== sessionCheck.current || controller.signal.aborted) return;
-      if (error instanceof DOMException && error.name === "AbortError") return;
       if (!sessionRef.current) {
-        setLoadError(error instanceof Error ? error.message : t("无法连接服务器"));
+        const message =
+          (error instanceof Error || error instanceof DOMException) && error.message
+            ? error.message
+            : t("无法连接服务器");
+        setLoadError(message);
       }
     } finally {
       if (checkAbortRef.current === controller) {

@@ -14,10 +14,31 @@ import (
 )
 
 var (
-	webhookHTTPStatusPrefixRe = regexp.MustCompile(`^HTTP\s+(\d{3})\b`)
+	webhookHTTPStatusPrefixRe = regexp.MustCompile(`^(?:上游返回\s*)?HTTP\s+(\d{3})\b`)
 	webhookURLRe              = regexp.MustCompile(`[a-zA-Z][a-zA-Z0-9+.-]*://[^\s"'<>]+`)
 	webhookSecretParamRe      = regexp.MustCompile(`(?i)\b(token|key|secret|password|sig|sign|authorization|bearer)([=:\s]+)[^\s&"',;]+`)
 )
+
+// sanitizeWebhookPublicError 对历史遗留或外部写入的 last_error 做输出侧兜底：
+// 只保留状态码摘要，剥离可能回显的上游响应体，其余错误沿用测试接口的脱敏规则。
+func sanitizeWebhookPublicError(lastError string) string {
+	msg := strings.TrimSpace(lastError)
+	if msg == "" {
+		return ""
+	}
+	if matches := webhookHTTPStatusPrefixRe.FindStringSubmatch(msg); len(matches) == 2 {
+		return "上游返回 HTTP " + matches[1]
+	}
+	return sanitizeWebhookTestError(errors.New(msg))
+}
+
+func redactedWebhookForAPI(w storage.Webhook) storage.Webhook {
+	redacted := w.Redacted()
+	if redacted.LastError != "" {
+		redacted.LastError = sanitizeWebhookPublicError(redacted.LastError)
+	}
+	return redacted
+}
 
 func sanitizeWebhookTestError(err error) string {
 	if err == nil {
@@ -74,7 +95,7 @@ func (s *Server) listWebhooks(w http.ResponseWriter, r *http.Request) {
 	}
 	out := make([]storage.Webhook, len(items))
 	for i, item := range items {
-		out[i] = item.Redacted()
+		out[i] = redactedWebhookForAPI(item)
 	}
 	writeJSON(w, http.StatusOK, out)
 }
@@ -90,7 +111,7 @@ func (s *Server) createWebhook(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
-	writeJSON(w, http.StatusCreated, created.Redacted())
+	writeJSON(w, http.StatusCreated, redactedWebhookForAPI(created))
 }
 
 func (s *Server) updateWebhook(w http.ResponseWriter, r *http.Request) {
@@ -109,7 +130,7 @@ func (s *Server) updateWebhook(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, updated.Redacted())
+	writeJSON(w, http.StatusOK, redactedWebhookForAPI(updated))
 }
 
 func (s *Server) deleteWebhook(w http.ResponseWriter, r *http.Request) {
@@ -154,5 +175,5 @@ func (s *Server) testWebhook(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "webhook": updated.Redacted()})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "webhook": redactedWebhookForAPI(updated)})
 }

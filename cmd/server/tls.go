@@ -46,12 +46,32 @@ func ensureDevTLS(dir string, hosts ...string) (certFile string, keyFile string,
 		DNSNames:     []string{"localhost"},
 		IPAddresses:  []net.IP{net.IPv4(127, 0, 0, 1), net.IPv6loopback},
 	}
+	hasIP := func(ip net.IP) bool {
+		for _, existing := range template.IPAddresses {
+			if existing.Equal(ip) {
+				return true
+			}
+		}
+		return false
+	}
+	hasDNS := func(name string) bool {
+		for _, existing := range template.DNSNames {
+			if strings.EqualFold(existing, name) {
+				return true
+			}
+		}
+		return false
+	}
 	for _, host := range hosts {
+		host = strings.TrimSpace(host)
+		if host == "" {
+			continue
+		}
 		if ip := net.ParseIP(host); ip != nil {
-			if !ip.IsUnspecified() {
+			if !ip.IsUnspecified() && !hasIP(ip) {
 				template.IPAddresses = append(template.IPAddresses, ip)
 			}
-		} else if host != "" && host != "localhost" {
+		} else if !hasDNS(host) {
 			template.DNSNames = append(template.DNSNames, host)
 		}
 	}
@@ -63,16 +83,48 @@ func ensureDevTLS(dir string, hosts ...string) (certFile string, keyFile string,
 	if err != nil {
 		return "", "", err
 	}
-	if err := os.WriteFile(certFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0o600); err != nil {
+	if err := writeFileAtomic0600(certFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})); err != nil {
 		return "", "", err
 	}
-	if err := os.WriteFile(keyFile, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyBytes}), 0o600); err != nil {
-		return "", "", err
-	}
-	if err := os.Chmod(keyFile, 0o600); err != nil {
+	if err := writeFileAtomic0600(keyFile, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyBytes})); err != nil {
 		return "", "", err
 	}
 	return certFile, keyFile, nil
+}
+
+func writeFileAtomic0600(path string, data []byte) error {
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, "."+filepath.Base(path)+".tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
 }
 
 func validDevTLS(certFile, keyFile string, hosts ...string) bool {

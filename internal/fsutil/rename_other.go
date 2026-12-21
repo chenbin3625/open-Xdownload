@@ -1,8 +1,8 @@
-//go:build !linux
+//go:build !linux && !darwin
 
 package fsutil
 
-// RenameNoReplace is unavailable on non-Linux platforms and always returns ErrNoReplaceUnsupported.
+// RenameNoReplace is unavailable on this platform and always returns ErrNoReplaceUnsupported.
 func RenameNoReplace(string, string) error {
 	return ErrNoReplaceUnsupported
 }

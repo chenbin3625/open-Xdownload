@@ -36,6 +36,7 @@ import {
   notifyError,
 } from "../components/common/CommonUI";
 import { invalidateWorkbenchQueries } from "../lib/useDashboardEvents";
+import { handleSPALinkClick } from "../lib/navigation";
 import { Alert, Empty, ListSkeleton } from "../components/semi/feedback";
 import { Popconfirm, Tooltip } from "../components/semi/overlays";
 import { Tag } from "../components/semi/data";
@@ -182,6 +183,10 @@ export function SchedulesPage({
   }, [schedules, status, search]);
 
   const hasActiveFilter = Boolean(search.trim() || status !== "all");
+  const runPendingRef = useRef(false);
+  const savePendingRef = useRef(false);
+  const togglePendingRef = useRef(false);
+  const removePendingRef = useRef(false);
 
   const toggle = useMutation({
     mutationFn: (schedule: ArchiveSchedule) =>
@@ -196,6 +201,9 @@ export function SchedulesPage({
       void invalidateWorkbenchQueries(queryClient);
     },
     onError: notifyError(t("更新失败")),
+    onSettled: () => {
+      togglePendingRef.current = false;
+    },
   });
 
   const save = useMutation({
@@ -231,10 +239,15 @@ export function SchedulesPage({
         throw new Error(t("请填写完整的计划名称和目标"));
       }
       const effectiveInterval = isValidIntervalMinutes(intervalMinutes) ? intervalMinutes : 360;
+      const cronPayload = cronExpr
+        ? { cronExpr, timezone: timezone || timeZone }
+        : schedule.hadCron
+          ? { cronExpr: "", timezone: "" }
+          : {};
       return updateArchiveSchedule(schedule.id, {
         name: trimmedName,
         intervalMinutes: effectiveInterval,
-        ...(cronExpr || schedule.hadCron ? { cronExpr, ...(timezone ? { timezone } : {}) } : {}),
+        ...cronPayload,
         enabled: schedule.enabled,
         items: trimmedItems,
       });
@@ -245,6 +258,9 @@ export function SchedulesPage({
       toast.success({ message: t("计划已更新") });
     },
     onError: notifyError(t("更新失败")),
+    onSettled: () => {
+      savePendingRef.current = false;
+    },
   });
 
   const run = useMutation({
@@ -255,6 +271,9 @@ export function SchedulesPage({
       toast.success({ message: t("计划运行已触发") });
     },
     onError: notifyError(t("执行失败")),
+    onSettled: () => {
+      runPendingRef.current = false;
+    },
   });
 
   const remove = useMutation({
@@ -267,6 +286,9 @@ export function SchedulesPage({
       toast.success({ message: t("计划已删除") });
     },
     onError: notifyError(t("删除失败")),
+    onSettled: () => {
+      removePendingRef.current = false;
+    },
   });
 
   const handleCloseDetail = useCallback(() => setDetailId(null), []);
@@ -275,12 +297,26 @@ export function SchedulesPage({
     setEditingSchedule(schedule);
     setDetailId(null);
   }, []);
-  const handleRun = useCallback((id: number) => run.mutate(id), [run.mutate]);
-  const handleSave = useCallback((editing: EditingSchedule) => save.mutate(editing), [save.mutate]);
-  const handleToggle = useCallback((schedule: ArchiveSchedule) => toggle.mutate(schedule), [toggle.mutate]);
+  const handleRun = useCallback((id: number) => {
+    if (runPendingRef.current) return;
+    runPendingRef.current = true;
+    run.mutate(id);
+  }, [run.mutate]);
+  const handleSave = useCallback((editing: EditingSchedule) => {
+    if (savePendingRef.current || togglePendingRef.current) return;
+    savePendingRef.current = true;
+    save.mutate(editing);
+  }, [save.mutate]);
+  const handleToggle = useCallback((schedule: ArchiveSchedule) => {
+    if (togglePendingRef.current || savePendingRef.current) return;
+    togglePendingRef.current = true;
+    toggle.mutate(schedule);
+  }, [toggle.mutate]);
   const handleRemove = useCallback((id: number) => {
-    if (!remove.isPending) remove.mutate(id);
-  }, [remove.isPending, remove.mutate]);
+    if (removePendingRef.current) return;
+    removePendingRef.current = true;
+    remove.mutate(id);
+  }, [remove.mutate]);
 
   const handleKpiClick = useCallback((target: ScheduleStatusFilter) => {
     setStatus((current) => (target !== "all" && current === target ? "all" : target));
@@ -586,8 +622,9 @@ export function SchedulesPage({
           type="success"
           message={
             <span>
-              {t("计划运行已触发")} · {lastRun.map((id) => `#${id}`).join(", ")}{" "}
-              <a className="text-brand-600" href="/tasks">
+              {t("计划运行已触发")}
+              {lastRun.length > 0 && ` · ${lastRun.map((id) => `#${id}`).join(", ")}`}{" "}
+              <a className="text-brand-600" href="/tasks" onClick={handleSPALinkClick("/tasks")}>
                 {t("查看任务")}
               </a>
             </span>

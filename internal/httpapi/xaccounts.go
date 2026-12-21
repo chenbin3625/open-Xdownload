@@ -17,7 +17,6 @@ import (
 	"unicode/utf8"
 
 	"github.com/chenbin3625/open-Xdownload/internal/config"
-	"github.com/chenbin3625/open-Xdownload/internal/httpx"
 	"github.com/chenbin3625/open-Xdownload/internal/jobs"
 	"github.com/chenbin3625/open-Xdownload/internal/storage"
 	"github.com/chenbin3625/open-Xdownload/internal/xapi"
@@ -204,29 +203,28 @@ func (s *Server) createXAccount(w http.ResponseWriter, r *http.Request) {
 	}
 	account.UserAgent = userAgent
 	account.IsPrimary = req.IsPrimary
+	legacyProxy := ""
 	if req.ProxyID != nil {
 		if *req.ProxyID < 0 {
 			writeError(w, http.StatusBadRequest, storage.ErrValidation("代理 ID 无效"))
 			return
 		}
 		account.ProxyID = *req.ProxyID
-	} else if strings.TrimSpace(req.Proxy) != "" {
-		// 旧接口：直接提交代理地址。映射到代理列表（复用或新建 API 用途代理）。
-		bound, resolveErr := s.store.ResolveOrCreateAPIProxy(r.Context(), req.Proxy, "")
-		if resolveErr != nil {
-			writeError(w, http.StatusInternalServerError, resolveErr)
-			return
-		}
-		account.ProxyID = bound.ID
-		account.Proxy = bound.URL
-		s.afterProxyChange(r.Context())
+	} else if legacyProxy = strings.TrimSpace(req.Proxy); legacyProxy != "" {
+		// 旧接口：直接提交代理地址。交给 CreateXAccount 在同一事务内复用或新建
+		// API 用途代理，账号创建失败（如重复 Cookie）时不会遗留孤儿代理。
+		account.Proxy = legacyProxy
 	}
 	created, err := s.store.CreateXAccount(r.Context(), account)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
-	s.invalidateXSource()
+	if legacyProxy != "" && req.ProxyID == nil {
+		s.afterProxyChange(r.Context())
+	} else {
+		s.invalidateXSource()
+	}
 	s.writeXAccountView(w, r, http.StatusCreated, created)
 }
 
@@ -461,6 +459,15 @@ func (s *Server) checkAllXAccounts(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, errXAccountProberUnavailable)
 		return
 	}
+	// 跨请求互斥：并发的 check-all 会成倍放大探活请求并互相覆盖写回结果。
+	if !s.xAccountCheckAllMu.TryLock() {
+		writeError(w, http.StatusConflict, &storage.UserFacingError{
+			Status:  http.StatusConflict,
+			Message: "账号检测正在进行中，请稍后再试",
+		})
+		return
+	}
+	defer s.xAccountCheckAllMu.Unlock()
 	ctx := r.Context()
 	accounts, err := s.store.ListXAccounts(ctx)
 	if err != nil {
@@ -616,8 +623,20 @@ func xAccountProbeMessage(err error, fallback string, creds xapi.AccountCredenti
 		}
 		if proxy, parseErr := url.Parse(creds.Proxy); parseErr == nil && proxy.User != nil {
 			message = strings.ReplaceAll(message, proxy.String(), redactedProxy)
-			message = strings.ReplaceAll(message, proxy.User.String()+"@", config.SecretPlaceholder+"@")
-			if _, encodedPassword, hasPassword := strings.Cut(proxy.User.String(), ":"); hasPassword && encodedPassword != "" {
+			rawUserinfo := proxy.User.String()
+			username := proxy.User.Username()
+			if rawUserinfo != "" {
+				message = strings.ReplaceAll(message, rawUserinfo+"@", config.SecretPlaceholder+"@")
+				message = strings.ReplaceAll(message, rawUserinfo, config.SecretPlaceholder)
+			}
+			if username != "" && username != config.SecretPlaceholder {
+				// 仅含 username 的代理 token（如 socks5://token@host）同样属于凭据。
+				message = strings.ReplaceAll(message, username, config.SecretPlaceholder)
+				if escaped := url.User(username).String(); escaped != username && !strings.Contains(escaped, ":") {
+					message = strings.ReplaceAll(message, escaped, config.SecretPlaceholder)
+				}
+			}
+			if _, encodedPassword, hasPassword := strings.Cut(rawUserinfo, ":"); hasPassword && encodedPassword != "" {
 				message = strings.ReplaceAll(message, encodedPassword, config.SecretPlaceholder)
 			}
 			if password, ok := proxy.User.Password(); ok && password != "" {
@@ -812,17 +831,9 @@ func encodeXAccountExtraCookies(extra map[string]string) (string, error) {
 }
 
 // normalizeXAccountProxy 还原打码的代理（同一 scheme/主机时换回库内的 userinfo）并校验格式。
-// 解析错误的原文会带出整段地址（可能含密码），因此只返回通用提示。
+// 脱敏地址与当前绑定代理不匹配时直接报错，不静默剥离凭据。
 func normalizeXAccountProxy(submitted, stored string) (string, error) {
-	proxy := config.RestoreURLUserinfo(strings.TrimSpace(submitted), stored)
-	if err := httpx.ValidateProxyURL(proxy); err != nil {
-		var urlErr *url.Error
-		if errors.As(err, &urlErr) {
-			return "", storage.ErrValidation("代理地址无效")
-		}
-		return "", storage.ErrValidation(err.Error())
-	}
-	return proxy, nil
+	return resolveProxyURLSubmission(submitted, stored)
 }
 
 // normalizeXAccountUserAgent 去掉首尾空白并拒绝控制字符：User-Agent 会原样写进请求头，

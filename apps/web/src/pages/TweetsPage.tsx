@@ -13,9 +13,11 @@ import {
 import Button from "@douyinfe/semi-ui/lib/es/button";
 import RadioGroup from "@douyinfe/semi-ui/lib/es/radio/radioGroup";
 import {
+  archivedMediaQueryRoot,
   configQueryRoot,
   getConfig,
   libraryDownloadsQueryRoot,
+  libraryUsersQueryRoot,
   type AppConfig,
   type DeleteResult,
   type TweetData,
@@ -38,6 +40,7 @@ import {
   type TweetPage,
 } from "../lib/archive";
 import { t, useTranslation } from "../lib/i18n";
+import { handleSPALinkClick } from "../lib/navigation";
 import { useDebouncedValue } from "../lib/useDebouncedValue";
 import { getErrorMessage, notifyError } from "../components/common/CommonUI";
 import { IconButton } from "../components/semi/button";
@@ -56,6 +59,7 @@ import {
 import { anchorMonthOf, anchorPageParam, findMonthIndex, tweetMonthOf } from "../lib/tweetMonths";
 import { mediaOfRecord, resolveTweetDisplay } from "../lib/tweetDisplay";
 import { isKeyboardOwnedTarget } from "../lib/keyboard";
+import { resolveSafeDownloadUrl } from "../components/tweets/mediaUrl";
 
 const VALID_SORTS = new Set(["desc", "asc", "likes_desc", "retweets_desc", "views_desc"]);
 const FEED_PAGE_SIZE = 30;
@@ -79,20 +83,21 @@ function patchFeedItems(
 ): { data: FeedData | undefined; removed: number } {
   if (!data) return { data, removed: 0 };
   let changed = false;
-  let removed = 0;
+  const removedIds = new Set<string>();
   const pages = data.pages.map((page) => {
     let pageChanged = false;
     const items: ArchivedTweet[] = [];
     for (const item of page.items) {
       const next = patch(item);
       if (next !== item) pageChanged = true;
-      if (next === null) removed += 1;
+      if (next === null) removedIds.add(item.id);
       else items.push(next);
     }
     if (!pageChanged) return page;
     changed = true;
     return { ...page, items };
   });
+  const removed = removedIds.size;
   if (!changed) return { data, removed: 0 };
   if (removed > 0 && pages[0]) {
     pages[0] = { ...pages[0], pagination: { ...pages[0].pagination, total: Math.max(0, pages[0].pagination.total - removed) } };
@@ -207,7 +212,7 @@ export function TweetsPage({ realtimeConnected = true }: { realtimeConnected?: b
     enabled: false,
     select: (cfg) => Boolean(cfg?.offlineThumbnails),
   });
-  const offlineThumbnails = configQuery.data ?? (configQuery.isLoading || configQuery.isError);
+  const offlineThumbnails = configQuery.data ?? true;
 
   useEffect(() => {
     function restore() {
@@ -495,6 +500,7 @@ export function TweetsPage({ realtimeConnected = true }: { realtimeConnected?: b
       );
       const isStarredFilter = parseStarred(readFilters()) !== undefined;
       void client.invalidateQueries({ queryKey: tweetsQueryKey, refetchType: isStarredFilter ? "active" : "none" });
+      void client.invalidateQueries({ queryKey: ["tweet-thread"] });
     },
     onError: notifyError(t("操作失败")),
   });
@@ -542,6 +548,8 @@ export function TweetsPage({ realtimeConnected = true }: { realtimeConnected?: b
           const removed = new Set(ids);
           headRemoved += patchExactHeadRemoved((item) => (removed.has(item.id) ? null : item), activeHeadKey);
           setDetailId((id) => (id && removed.has(id) ? null : id));
+          setThreadId((id) => (id && removed.has(id) ? null : id));
+          setPreview((current) => (current && removed.has(current.tweet.id) ? null : current));
         }
         return { result: total, headRemoved };
       }
@@ -553,15 +561,17 @@ export function TweetsPage({ realtimeConnected = true }: { realtimeConnected?: b
       setDeleteLocalFiles(false);
       setSelectedIds(new Set());
       setSelectAllMatching(false);
-      if (detailId) {
-        if (
-          target.kind === "filter" ||
-          (target.kind === "single" && target.tweetId === detailId) ||
-          (target.kind === "ids" && target.ids.includes(detailId))
-        ) {
-          setDetailId(null);
-        }
-      }
+      const matchesDeleted = (id: string | null) =>
+        Boolean(
+          id && (
+            target.kind === "filter" ||
+            (target.kind === "single" && target.tweetId === id) ||
+            (target.kind === "ids" && target.ids.includes(id))
+          ),
+        );
+      setDetailId((current) => (matchesDeleted(current) ? null : current));
+      setThreadId((current) => (matchesDeleted(current) ? null : current));
+      setPreview((current) => (current && matchesDeleted(current.tweet.id) ? null : current));
       if (target.kind === "filter") {
         void client.resetQueries({ queryKey: tweetsFeedQueryRoot });
       } else {
@@ -579,6 +589,9 @@ export function TweetsPage({ realtimeConnected = true }: { realtimeConnected?: b
       }
       void client.invalidateQueries({ queryKey: tweetsQueryKey });
       void client.invalidateQueries({ queryKey: tweetAuthorsQueryKey });
+      void client.invalidateQueries({ queryKey: ["tweet-thread"] });
+      void client.invalidateQueries({ queryKey: archivedMediaQueryRoot });
+      void client.invalidateQueries({ queryKey: libraryUsersQueryRoot });
       if (removeFiles || res.deletedFiles > 0) {
         void client.invalidateQueries({ queryKey: libraryDownloadsQueryRoot });
       }
@@ -595,6 +608,9 @@ export function TweetsPage({ realtimeConnected = true }: { realtimeConnected?: b
         setDeleteTarget({ kind: "ids", ids: error.remaining });
         void client.invalidateQueries({ queryKey: tweetsQueryKey });
         void client.invalidateQueries({ queryKey: tweetAuthorsQueryKey });
+        void client.invalidateQueries({ queryKey: ["tweet-thread"] });
+        void client.invalidateQueries({ queryKey: archivedMediaQueryRoot });
+        void client.invalidateQueries({ queryKey: libraryUsersQueryRoot });
         if (error.removeFiles || error.deletedFiles > 0) {
           void client.invalidateQueries({ queryKey: libraryDownloadsQueryRoot });
         }
@@ -700,15 +716,37 @@ export function TweetsPage({ realtimeConnected = true }: { realtimeConnected?: b
     scrollContainerTo(scrollElementRef.current, 0);
   }, [queryIdentity]);
 
+  const [jumpingMonth, setJumpingMonth] = useState("");
+  const jumpSeqRef = useRef(0);
+  const refreshSeqRef = useRef(0);
+  const jumpAbortRef = useRef<AbortController | null>(null);
+  const pendingScrollIndexRef = useRef<number | null>(null);
+
+  const syncHeadFromRefresh = useCallback((key: QueryKey, headK: QueryKey, refreshSeq: number) => {
+    if (refreshSeq !== refreshSeqRef.current) return;
+    if (client.getQueryState(key)?.status !== "success") return;
+    const data = client.getQueryData<FeedData>(key);
+    if (!data || anchorMonthOf(data.pageParams[0])) return;
+    const first = data.pages[0];
+    if (first) client.setQueryData<TweetPage>(headK, first);
+  }, [client]);
+
   const refreshFeed = useCallback(() => {
     const key = feedKey;
     const headK = headKey;
+    jumpSeqRef.current += 1;
+    jumpAbortRef.current?.abort();
+    jumpAbortRef.current = null;
+    setJumpingMonth("");
+    const refreshSeq = ++refreshSeqRef.current;
     scrollContainerTo(scrollElementRef.current, 0);
     const current = client.getQueryData<FeedData>(key);
     const latest = client.getQueryData<TweetPage>(headK);
     if (current && anchorMonthOf(current.pageParams[0])) {
       if (!latest) {
-        void client.resetQueries({ queryKey: key, exact: true });
+        void client.resetQueries({ queryKey: key, exact: true }).then(() => {
+          syncHeadFromRefresh(key, headK, refreshSeq);
+        });
         return;
       }
       client.setQueryData<FeedData>(key, { pages: [latest], pageParams: [""] });
@@ -718,12 +756,16 @@ export function TweetsPage({ realtimeConnected = true }: { realtimeConnected?: b
       );
     }
     void client.refetchQueries({ queryKey: key, exact: true }).then(() => {
-      const first = client.getQueryData<FeedData>(key)?.pages[0];
-      if (first) client.setQueryData<TweetPage>(headK, first);
+      syncHeadFromRefresh(key, headK, refreshSeq);
     });
-  }, [client, feedKey, headKey]);
+  }, [client, feedKey, headKey, syncHeadFromRefresh]);
 
   const showNewRecords = useCallback(() => {
+    jumpSeqRef.current += 1;
+    refreshSeqRef.current += 1;
+    jumpAbortRef.current?.abort();
+    jumpAbortRef.current = null;
+    setJumpingMonth("");
     const headPage = client.getQueryData<TweetPage>(headKey);
     if (headPage) client.setQueryData<FeedData>(feedKey, { pages: [headPage], pageParams: [""] });
     else void client.resetQueries({ queryKey: feedKey, exact: true });
@@ -731,11 +773,6 @@ export function TweetsPage({ realtimeConnected = true }: { realtimeConnected?: b
   }, [client, feedKey, headKey]);
 
   const feedRefreshing = feed.isFetching && !feed.isFetchingNextPage;
-
-  const [jumpingMonth, setJumpingMonth] = useState("");
-  const jumpSeqRef = useRef(0);
-  const jumpAbortRef = useRef<AbortController | null>(null);
-  const pendingScrollIndexRef = useRef<number | null>(null);
 
   useEffect(() => {
     const index = pendingScrollIndexRef.current;
@@ -749,6 +786,7 @@ export function TweetsPage({ realtimeConnected = true }: { realtimeConnected?: b
 
   useEffect(() => {
     jumpSeqRef.current += 1;
+    refreshSeqRef.current += 1;
     jumpAbortRef.current?.abort();
     jumpAbortRef.current = null;
     setJumpingMonth("");
@@ -756,6 +794,7 @@ export function TweetsPage({ realtimeConnected = true }: { realtimeConnected?: b
 
   useEffect(() => () => {
     jumpSeqRef.current += 1;
+    refreshSeqRef.current += 1;
     jumpAbortRef.current?.abort();
     jumpAbortRef.current = null;
   }, []);
@@ -778,6 +817,7 @@ export function TweetsPage({ realtimeConnected = true }: { realtimeConnected?: b
         return;
       }
       const seq = ++jumpSeqRef.current;
+      refreshSeqRef.current += 1;
       jumpAbortRef.current?.abort();
       const controller = new AbortController();
       jumpAbortRef.current = controller;
@@ -914,7 +954,19 @@ export function TweetsPage({ realtimeConnected = true }: { realtimeConnected?: b
 
   const previewRecord = preview?.tweet.downloads[preview.index];
   const previewVideo = previewRecord ? /\.(mp4|webm|mov|m4v|ogv)$/i.test(previewRecord.filePath) : false;
-  const previewAltText = preview && previewRecord ? mediaOfRecord(preview.tweet, previewRecord)?.altText?.trim() || "" : "";
+  const previewMediaSrc = previewRecord ? resolveSafeDownloadUrl(previewRecord) : undefined;
+  const previewPosterSrc = previewRecord && previewRecord.id > 0 ? `/api/library/downloads/${previewRecord.id}/preview` : undefined;
+  const previewAltText = useMemo(() => {
+    if (!preview || !previewRecord) return "";
+    const display = resolveTweetDisplay(preview.tweet);
+    const direct = mediaOfRecord(display.tweet, previewRecord)?.altText?.trim();
+    if (direct) return direct;
+    for (const quote of display.quotes) {
+      const quoted = mediaOfRecord(quote, previewRecord)?.altText?.trim();
+      if (quoted) return quoted;
+    }
+    return mediaOfRecord(preview.tweet, previewRecord)?.altText?.trim() || "";
+  }, [preview, previewRecord]);
   const threadItems = useMemo(() => (threadQuery.data?.items ?? []).map(normalizeArchivedTweet), [threadQuery.data]);
   const visibleSelectedIds = useMemo(
     () => (selectAllMatching ? feedItems.map((item) => item.id) : feedItems.filter((item) => selectedIds.has(item.id)).map((item) => item.id)),
@@ -1053,6 +1105,7 @@ export function TweetsPage({ realtimeConnected = true }: { realtimeConnected?: b
           virtualizerRef={virtualizerRef}
           scrollElementRef={scrollElementRef}
           feedItems={feedItems}
+          feedPageCount={feed.data?.pages.length ?? 0}
           feedReady={feedReady}
           feedHasData={Boolean(feed.data)}
           feedIsLoading={feed.isLoading}
@@ -1208,12 +1261,16 @@ export function TweetsPage({ realtimeConnected = true }: { realtimeConnected?: b
                 onClick={() => setPreview((current) => (current && current.index > 0 ? { ...current, index: current.index - 1 } : current))}
                 className="gallery-preview-nav tweet-lightbox-nav tweet-lightbox-nav-prev"
               />
-              {previewVideo ? (
+              {!previewMediaSrc ? (
+                <div className="tweet-lightbox-media flex items-center justify-center text-xs text-fg-subtle">
+                  {t("预览不可用")}
+                </div>
+              ) : previewVideo ? (
                 <video
                   key={previewRecord.id}
                   className="tweet-lightbox-media"
-                  src={previewRecord.fileUrl ?? `/api/library/downloads/${previewRecord.id}/file`}
-                  poster={`/api/library/downloads/${previewRecord.id}/preview`}
+                  src={previewMediaSrc.url}
+                  poster={previewPosterSrc}
                   controls
                   autoPlay
                   playsInline
@@ -1222,7 +1279,8 @@ export function TweetsPage({ realtimeConnected = true }: { realtimeConnected?: b
                 <img
                   decoding="async"
                   className="tweet-lightbox-media"
-                  src={previewRecord.fileUrl ?? `/api/library/downloads/${previewRecord.id}/file`}
+                  src={previewMediaSrc.url}
+                  referrerPolicy={previewMediaSrc.remote ? "no-referrer" : undefined}
                   alt={`@${preview.tweet.author?.screenName ?? ""} · ${preview.tweet.id}`}
                 />
               )}
@@ -1246,8 +1304,15 @@ export function TweetsPage({ realtimeConnected = true }: { realtimeConnected?: b
               <span className="tweet-lightbox-counter">{preview.index + 1} / {preview.tweet.downloads.length}</span>
               {preview.tweet.downloads.length > 1 && <span className="text-fg-subtle">{t("按 ← / → 切换")}</span>}
               <div className="tweet-lightbox-links">
-                <a className="text-brand-600" href={previewRecord.fileUrl ?? `/api/library/downloads/${previewRecord.id}/file`} download>{t("下载原文件")}</a>
-                <a className="text-brand-600" href={`/gallery?q=${encodeURIComponent(previewRecord.filePath.split(/[\\/]/).pop() || "")}`}>{t("定位媒体库")}</a>
+                {previewMediaSrc && (
+                  <a className="text-brand-600" href={previewMediaSrc.url} download>{t("下载原文件")}</a>
+                )}
+                {(() => {
+                  const galleryHref = `/gallery?q=${encodeURIComponent(previewRecord.filePath.split(/[\\/]/).pop() || "")}`;
+                  return (
+                    <a className="text-brand-600" href={galleryHref} onClick={handleSPALinkClick(galleryHref)}>{t("定位媒体库")}</a>
+                  );
+                })()}
               </div>
             </div>
           </div>

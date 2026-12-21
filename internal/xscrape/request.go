@@ -106,7 +106,7 @@ func (s *source) graphQLWithAccount(ctx context.Context, path string, values url
 			failed[account.ID] = true
 			// 若接口返回 401 但 confirmUnauthorized 已确认该账号 Cookie 有效，
 			// 说明大概率是目标/游标级 401；最多允许换 1 个账号确认视角，避免 N 账号池整池风暴。
-			if xapi.IsUnauthorized(err) && s.engine.probes.recent(account.ID, s.engine.now()) {
+			if xapi.IsUnauthorized(err) && s.engine.probes.recentFor(account.ID, accountCredentialKey(account), s.engine.now()) {
 				validAccount401s++
 				if validAccount401s >= 2 {
 					return nil, account, err
@@ -129,6 +129,91 @@ func isDeactivatingAPICode(code int) bool {
 // isProxyUnavailableError 报告 err 是否为代理停用/流量超限（不是账号自身或目标的问题）。
 func isProxyUnavailableError(err error) bool {
 	return errors.Is(err, httpx.ErrProxyQuotaExceeded) || errors.Is(err, httpx.ErrProxyDisabled)
+}
+
+// isProxyBlockReason 报告账号锁原因是否由代理不可用（流量超限/停用）写入。
+func isProxyBlockReason(reason string) bool {
+	switch strings.TrimSpace(reason) {
+	case storage.ProxyQuotaLockReason, storage.ProxyDisabledLockReason:
+		return true
+	default:
+		return false
+	}
+}
+
+// proxyLockError 把账号上的代理超限/停用锁还原成可分类的代理错误，
+// 避免被当成全池限流或进入长达 15 分钟的限流等待。
+type proxyLockError struct {
+	reason string
+	until  time.Time
+}
+
+func (e *proxyLockError) Error() string {
+	reason := strings.TrimSpace(e.reason)
+	if reason == "" {
+		reason = "代理不可用"
+	}
+	if !e.until.IsZero() {
+		return fmt.Sprintf("没有可用 X 账号：%s（账号锁最早将于 %s 解除）", reason, e.until.Local().Format("2006-01-02 15:04"))
+	}
+	return fmt.Sprintf("没有可用 X 账号：%s", reason)
+}
+
+func (e *proxyLockError) Unwrap() error {
+	if strings.TrimSpace(e.reason) == storage.ProxyQuotaLockReason {
+		return httpx.ErrProxyQuotaExceeded
+	}
+	return httpx.ErrProxyDisabled
+}
+
+func (e *proxyLockError) RetryAt() time.Time { return e.until }
+
+// blockLockedError 把 XAccountRequestBlock 转换成对应语义的错误：代理锁还原为代理错误，
+// 其余（限流/日预算）仍为结构化限流错误。
+func blockLockedError(queue string, block storage.XAccountRequestBlock, poolExhausted bool) error {
+	if isProxyBlockReason(block.Reason) {
+		return &proxyLockError{reason: block.Reason, until: block.Until}
+	}
+	return &xapi.RateLimitedError{
+		Path:          queue,
+		RetryAt:       block.Until,
+		PoolExhausted: poolExhausted,
+		DailyBudget:   block.Daily,
+	}
+}
+
+// mapAccountUnavailable 把账号已停用/删除/更换凭据的错误统一映射为 ErrClientDisabled。
+func mapAccountUnavailable(err error) error {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, storage.ErrXAccountUnavailable) || errors.Is(err, sql.ErrNoRows) {
+		return xapi.ErrClientDisabled
+	}
+	return err
+}
+
+// isProxyTransportError 报告请求错误是否为传输/代理层失败（而非 HTTP 状态或调用方取消），
+// 用于决定是否清退指向该代理的粘性 xtid 生成器。
+func isProxyTransportError(ctx context.Context, err error) bool {
+	if err == nil {
+		return false
+	}
+	if isProxyUnavailableError(err) {
+		return true
+	}
+	var dialTimeout *proxyDialTimeoutError
+	if errors.As(err, &dialTimeout) {
+		return true
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return false
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, httpx.ErrBodyTooLarge) ||
+		errors.Is(err, xapi.ErrRedirectBlocked) || httpx.IsBlockedTargetError(err) {
+		return false
+	}
+	return true
 }
 
 // pauseAccountForProxy 在账号所用代理停用或流量超限时锁定该账号，避免后续请求反复撞同一个
@@ -216,6 +301,7 @@ func (e *Engine) allHealthyAccountsRateLimited(ctx context.Context, queue string
 		return storage.XAccountRequestBlock{}, false
 	}
 	var earliest storage.XAccountRequestBlock
+	hasEarliest := false
 	rateLimitedHealthy := 0
 	for _, acc := range accounts {
 		if !acc.Active || excluded[acc.ID] {
@@ -228,11 +314,13 @@ func (e *Engine) allHealthyAccountsRateLimited(ctx context.Context, queue string
 		if !locked {
 			return storage.XAccountRequestBlock{}, false
 		}
-		if !dialLocked[acc.ID] {
-			rateLimitedHealthy++
+		if dialLocked[acc.ID] || isProxyBlockReason(block.Reason) {
+			continue
 		}
-		if earliest.Until.IsZero() || block.Until.Before(earliest.Until) || (block.Until.Equal(earliest.Until) && block.Daily) {
+		rateLimitedHealthy++
+		if !hasEarliest || block.Until.Before(earliest.Until) || (block.Until.Equal(earliest.Until) && block.Daily) {
 			earliest = block
+			hasEarliest = true
 		}
 	}
 	if rateLimitedHealthy == 0 {
@@ -266,13 +354,24 @@ func (e *Engine) nextAccount(ctx context.Context, queue string, excluded map[int
 		}
 		pickExclusions := append([]int64(nil), excludeIDs...)
 		var earliest storage.XAccountRequestBlock
+		hasRateBlock := false
+		var proxyBlock storage.XAccountRequestBlock
+		hasProxyBlock := false
 		for id, block := range blocks {
 			if excluded[id] {
 				continue
 			}
 			pickExclusions = append(pickExclusions, id)
-			if earliest.Until.IsZero() || block.Until.Before(earliest.Until) || (block.Until.Equal(earliest.Until) && block.Daily) {
+			if isProxyBlockReason(block.Reason) {
+				if !hasProxyBlock || block.Until.Before(proxyBlock.Until) {
+					proxyBlock = block
+					hasProxyBlock = true
+				}
+				continue
+			}
+			if !hasRateBlock || block.Until.Before(earliest.Until) || (block.Until.Equal(earliest.Until) && block.Daily) {
 				earliest = block
+				hasRateBlock = true
 			}
 		}
 		accounts, accountsErr := e.store.ListXAccounts(ctx)
@@ -341,7 +440,10 @@ func (e *Engine) nextAccount(ctx context.Context, queue string, excluded map[int
 			return storage.XAccount{}, nil, errors.New("没有可用于本次请求的 X Cookie")
 		}
 		until := earliest.Until
-		if until.IsZero() {
+		if !hasRateBlock || until.IsZero() {
+			if !hasRateBlock && hasProxyBlock {
+				return storage.XAccount{}, nil, &proxyLockError{reason: proxyBlock.Reason, until: proxyBlock.Until}
+			}
 			// 读取限制与选号之间可能刚加锁，重新读取限制后再选。
 			if toctouRetries < maxTOCTOURetries {
 				toctouRetries++
@@ -446,7 +548,7 @@ func (s *source) executeAccountRequest(ctx context.Context, account storage.XAcc
 		}
 	}()
 	e := s.engine
-	metaProxy := e.metaProxyFor(account.Proxy)
+	metaProxy := e.metaProxyForContext(ctx, account.Proxy)
 	if !e.opts.DisablePacing {
 		if _, _, ok := splitGraphQLPath(path); ok {
 			e.queryIDs.ensureFresh(ctx, e, metaProxy)
@@ -458,11 +560,17 @@ func (s *source) executeAccountRequest(ctx context.Context, account storage.XAcc
 	proxy := e.proxyFor(account.Proxy)
 	if err := httpx.CheckProxy(proxy); err != nil {
 		// 代理停用或流量超限：固定走绑定代理的账号不切换出口，锁定该账号并由池子改选其他账号。
+		if strings.TrimSpace(metaProxy) == strings.TrimSpace(proxy) {
+			e.evictTidProxy(metaProxy)
+		}
 		e.pauseAccountForProxy(ctx, account, err, pinned)
 		return nil, err
 	}
 	transport, err := e.transport(proxy)
 	if err != nil {
+		if strings.TrimSpace(metaProxy) == strings.TrimSpace(proxy) {
+			e.evictTidProxy(metaProxy)
+		}
 		return nil, err
 	}
 	client := newHTTPClient(transport)
@@ -500,7 +608,7 @@ func (s *source) executeAccountRequest(ctx context.Context, account storage.XAcc
 			return nil, err
 		}
 		if !block.Until.IsZero() {
-			return nil, &xapi.RateLimitedError{Path: queue, RetryAt: block.Until, PoolExhausted: pinned, DailyBudget: block.Daily}
+			return nil, blockLockedError(queue, block, pinned)
 		}
 		raw, err := client.Do(request)
 		reply := &response{err: err}
@@ -515,6 +623,9 @@ func (s *source) executeAccountRequest(ctx context.Context, account storage.XAcc
 		}
 
 		if reply.err != nil {
+			if isProxyTransportError(ctx, reply.err) && strings.TrimSpace(metaProxy) == strings.TrimSpace(proxy) {
+				e.evictTidProxy(metaProxy)
+			}
 			if isProxyUnavailableError(reply.err) {
 				e.pauseAccountForProxy(ctx, account, reply.err, pinned)
 				return nil, reply.err
@@ -617,39 +728,47 @@ func (s *source) executeAccountRequest(ctx context.Context, account storage.XAcc
 				retried404 = true
 				if tidInvalidated || refreshed || e.queryIDs.rewrite(path) != rewritten {
 					if wasHoldingSlot {
-						_, reRelease, waited, acqErr := e.slots.acquire(ctx, account.ID)
+						_, reRelease, _, acqErr := e.slots.acquire(ctx, account.ID)
 						if acqErr != nil {
 							return nil, acqErr
 						}
 						release = reRelease
-						if waited {
-							current, err := e.store.GetXAccount(ctx, account.ID)
-							if err != nil {
-								return nil, err
-							}
-							if !current.Active {
-								return nil, xapi.ErrClientDisabled
-							}
-							if block, err := e.store.XAccountRequestBlock(ctx, current.ID, queue, e.now()); err != nil {
-								return nil, err
-							} else if !block.Until.IsZero() {
-								return nil, &xapi.RateLimitedError{Path: queue, RetryAt: block.Until, PoolExhausted: pinned, DailyBudget: block.Daily}
-							}
-							account = current
-							extra, _ = account.ExtraCookieMap()
-							proxy = e.proxyFor(account.Proxy)
-							metaProxy = e.metaProxyFor(account.Proxy)
-							if err := httpx.CheckProxy(proxy); err != nil {
-								e.pauseAccountForProxy(ctx, account, err, pinned)
-								return nil, err
-							}
-							transport, err = e.transport(proxy)
-							if err != nil {
-								return nil, err
-							}
-							client = newHTTPClient(transport)
-						}
 					}
+					// 释放执行槽期间账号可能已被停用、删除、更换 Cookie/代理或加锁；
+					// 无论重新占槽时是否等待过都必须重载最新状态后再重试。
+					current, err := e.store.GetXAccount(ctx, account.ID)
+					if err != nil {
+						return nil, mapAccountUnavailable(err)
+					}
+					if !current.Active {
+						return nil, xapi.ErrClientDisabled
+					}
+					block, err := e.store.XAccountRequestBlock(ctx, current.ID, queue, e.now())
+					if err != nil {
+						return nil, mapAccountUnavailable(err)
+					}
+					if !block.Until.IsZero() {
+						return nil, blockLockedError(queue, block, pinned)
+					}
+					account = current
+					extra, _ = account.ExtraCookieMap()
+					proxy = e.proxyFor(account.Proxy)
+					metaProxy = e.metaProxyForContext(ctx, account.Proxy)
+					if err := httpx.CheckProxy(proxy); err != nil {
+						if strings.TrimSpace(metaProxy) == strings.TrimSpace(proxy) {
+							e.evictTidProxy(metaProxy)
+						}
+						e.pauseAccountForProxy(ctx, account, err, pinned)
+						return nil, err
+					}
+					transport, err = e.transport(proxy)
+					if err != nil {
+						if strings.TrimSpace(metaProxy) == strings.TrimSpace(proxy) {
+							e.evictTidProxy(metaProxy)
+						}
+						return nil, err
+					}
+					client = newHTTPClient(transport)
 					continue
 				}
 			}
@@ -784,7 +903,8 @@ func (e *Engine) hasOtherUnlockedAccountOnProxy(ctx context.Context, excludeID i
 
 // confirmUnauthorized 在接口 401 后用登录校验区分"Cookie 失效"与"目标/接口级 401"。
 func (e *Engine) confirmUnauthorized(ctx context.Context, account storage.XAccount, proxy string, extra map[string]string) {
-	if e.probes.recent(account.ID, e.now()) {
+	credential := accountCredentialKey(account)
+	if e.probes.recentFor(account.ID, credential, e.now()) {
 		return
 	}
 	result := e.probe(ctx, xapi.AccountCredentials{
@@ -810,15 +930,19 @@ func (e *Engine) confirmUnauthorized(ctx context.Context, account storage.XAccou
 		}
 	case result.Err == nil:
 		if current, err := e.store.GetXAccount(ctx, account.ID); err == nil && sameAccountCredentials(account, current) {
-			e.probes.mark(account.ID, e.now())
+			e.probes.markFor(account.ID, credential, e.now())
 		}
 	default:
 		reason := "401 无法确认"
 		if message := result.Err.Error(); message != "" {
 			reason += ": " + message
 		}
-		_ = e.store.SetXAccountError(ctx, account.ID, reason)
-		_ = e.store.LockXAccount(ctx, account.ID, "*", e.now().Add(forbiddenLock), reason)
+		// 探测期间账号凭据可能已被轮换/删除；只有凭据未变时才写入错误并短冷却，
+		// 避免陈旧探测把刚换入的新 Cookie 锁死。
+		check := storage.XAccountCheck{Err: reason}
+		if _, applied, err := e.store.ApplyXAccountCheckIfUnchanged(ctx, account, check, e.now()); err == nil && applied {
+			_ = e.store.LockXAccount(ctx, account.ID, "*", e.now().Add(forbiddenLock), reason)
+		}
 	}
 }
 

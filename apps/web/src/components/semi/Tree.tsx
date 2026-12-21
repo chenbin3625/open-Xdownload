@@ -41,17 +41,23 @@ export function Tree({ nodes, expandedKeys, selectedKey, onExpandedChange, onSel
     };
   }, []);
 
-  const { normalizedNodes, visible, visibleByKey, parents, expandedSet } = useMemo(() => {
-    const nextExpandedSet = new Set(expandedKeys);
+  const { normalizedNodes, visible, visibleByKey, parents, expandedSet, leafKeys, effectiveExpandedKeys } = useMemo(() => {
+    const nextLeafKeys = new Set<string>();
     function treeData(items: TreeNode[]): TreeNode[] {
-      return items.map(node => ({
-        ...node,
-        isLeaf: node.isLeaf ?? (node.children ? node.children.length === 0 : !hasLoadChildren),
-        children: node.children ? treeData(node.children) : undefined,
-      }));
+      return items.map(node => {
+        const isLeaf = node.isLeaf ?? (node.children ? node.children.length === 0 : !hasLoadChildren);
+        if (isLeaf) nextLeafKeys.add(node.key);
+        return {
+          ...node,
+          isLeaf,
+          children: node.children ? treeData(node.children) : undefined,
+        };
+      });
     }
 
     const nextNormalized = treeData(nodes);
+    const nextEffectiveExpandedKeys = expandedKeys.filter(key => !nextLeafKeys.has(key));
+    const nextExpandedSet = new Set(nextEffectiveExpandedKeys);
     const nextVisible: TreeNode[] = [];
     const nextVisibleByKey = new Map<string, TreeNode>();
     const nextParents = new Map<string, string>();
@@ -72,8 +78,19 @@ export function Tree({ nodes, expandedKeys, selectedKey, onExpandedChange, onSel
       visibleByKey: nextVisibleByKey,
       parents: nextParents,
       expandedSet: nextExpandedSet,
+      leafKeys: nextLeafKeys,
+      effectiveExpandedKeys: nextEffectiveExpandedKeys,
     };
   }, [nodes, expandedKeys, hasLoadChildren]);
+
+  const onExpandedChangeRef = useRef(onExpandedChange);
+  onExpandedChangeRef.current = onExpandedChange;
+  useEffect(() => {
+    if (effectiveExpandedKeys.length !== expandedKeys.length) {
+      expanded.current = effectiveExpandedKeys;
+      onExpandedChangeRef.current(effectiveExpandedKeys);
+    }
+  }, [effectiveExpandedKeys, expandedKeys.length, leafKeys]);
 
   const activeKey = focused && visibleByKey.has(focused) ? focused : visible[0]?.key;
 
@@ -143,7 +160,7 @@ export function Tree({ nodes, expandedKeys, selectedKey, onExpandedChange, onSel
       if (expandedSet.has(node.key)) next = node.children?.[0]?.key;
       else void expand(node, true);
     } else if (e.key === "ArrowLeft") {
-      if (expandedSet.has(node.key)) void expand(node, false);
+      if (!node.isLeaf && expandedSet.has(node.key)) void expand(node, false);
       else next = parents.get(node.key);
     } else if (e.key === "Enter" || e.key === " ") onSelect(node);
     else return;
@@ -159,7 +176,7 @@ export function Tree({ nodes, expandedKeys, selectedKey, onExpandedChange, onSel
       keyMaps={{ label: "title", value: "key" }}
       loadData={loadChildren ? async () => {} : undefined}
       expandAction="doubleClick"
-      expandedKeys={expandedKeys}
+      expandedKeys={effectiveExpandedKeys}
       value={selectedKey}
       onExpand={(_keys, data) => {
         const node = data.node as TreeNode;

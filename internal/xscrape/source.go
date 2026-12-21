@@ -72,16 +72,16 @@ type pageViewerRequester interface {
 func (s *source) doPinned(ctx context.Context, account storage.XAccount, method, path string, query, form url.Values) ([]byte, error) {
 	current, err := s.engine.store.GetXAccount(ctx, account.ID)
 	if err != nil {
-		return nil, err
+		return nil, mapAccountUnavailable(err)
 	}
 	if !current.Active {
 		return nil, xapi.ErrClientDisabled
 	}
 	queue := xapi.RequestQueue(path)
 	if block, err := s.engine.store.XAccountRequestBlock(ctx, current.ID, queue, s.engine.now()); err != nil {
-		return nil, err
+		return nil, mapAccountUnavailable(err)
 	} else if !block.Until.IsZero() {
-		return nil, &xapi.RateLimitedError{Path: queue, RetryAt: block.Until, PoolExhausted: true, DailyBudget: block.Daily}
+		return nil, blockLockedError(queue, block, true)
 	}
 	_, release, waited, err := s.engine.slots.acquire(ctx, current.ID)
 	if err != nil {
@@ -91,7 +91,7 @@ func (s *source) doPinned(ctx context.Context, account storage.XAccount, method,
 		current, err = s.engine.store.GetXAccount(ctx, current.ID)
 		if err != nil {
 			release()
-			return nil, err
+			return nil, mapAccountUnavailable(err)
 		}
 		if !current.Active {
 			release()
@@ -99,10 +99,10 @@ func (s *source) doPinned(ctx context.Context, account storage.XAccount, method,
 		}
 		if block, err := s.engine.store.XAccountRequestBlock(ctx, current.ID, queue, s.engine.now()); err != nil {
 			release()
-			return nil, err
+			return nil, mapAccountUnavailable(err)
 		} else if !block.Until.IsZero() {
 			release()
-			return nil, &xapi.RateLimitedError{Path: queue, RetryAt: block.Until, PoolExhausted: true, DailyBudget: block.Daily}
+			return nil, blockLockedError(queue, block, true)
 		}
 	}
 	return s.executeAccountRequest(ctx, current, release, queue, method, path, query, form, true, nil)
@@ -439,7 +439,7 @@ func (s *source) checkAccount(ctx context.Context, account storage.XAccount) {
 		case result.Unauthorized:
 			s.engine.probes.forget(account.ID)
 		case result.Err == nil:
-			s.engine.probes.mark(account.ID, now)
+			s.engine.probes.markFor(account.ID, accountCredentialKey(account), now)
 		}
 	}
 }

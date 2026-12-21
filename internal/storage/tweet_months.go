@@ -150,7 +150,8 @@ func decodeHexMonth(encoded string) (string, bool) {
 		return "", false
 	}
 	month := string(raw)
-	if _, err := time.Parse("2006-01", month); err != nil {
+	parsed, err := time.Parse("2006-01", month)
+	if err != nil || parsed.Year() <= 1 {
 		return "", false
 	}
 	return month, true

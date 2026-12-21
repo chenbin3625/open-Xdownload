@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 
 	"github.com/chenbin3625/open-Xdownload/internal/config"
@@ -59,11 +60,6 @@ func (s *Store) DeleteLibraryItems(ctx context.Context, ids []int64, orphanPaths
 			}
 			seenDownloadIDs[d.ID] = struct{}{}
 			downloadIDs = append(downloadIDs, d.ID)
-			if !deleteFiles && IsLibraryMediaPath(d.Path) {
-				if path, err := filepath.Abs(d.Path); err == nil {
-					localPaths[path] = struct{}{}
-				}
-			}
 		}
 		for start := 0; start < len(ids); start += deleteChunkSize {
 			chunk := ids[start:min(start+deleteChunkSize, len(ids))]
@@ -103,7 +99,7 @@ func (s *Store) DeleteLibraryItems(ctx context.Context, ids []int64, orphanPaths
 			}
 		}
 	}
-	result, safeToRemove, err := deleteDownloadsTx(ctx, tx, downloadIDs, deleteFiles)
+	result, safeToRemove, remoteAssets, err := deleteDownloadsTx(ctx, tx, downloadIDs, deleteFiles)
 	if err != nil {
 		return result, err
 	}
@@ -133,12 +129,15 @@ func (s *Store) DeleteLibraryItems(ctx context.Context, ids []int64, orphanPaths
 		return result, err
 	}
 	s.removeDeletedDownloadFiles(ctx, safeToRemove, &result)
+	s.removeDeletedRemoteAssets(ctx, remoteAssets, &result)
 	if deleteFiles && len(localPaths) > 0 {
 		s.removeLibraryOrphanFiles(ctx, root, localPaths, &result)
 	}
 	s.invalidateLibraryDownloadsCache()
 	return result, nil
 }
+
+const orphanDeleteBatchSize = 25
 
 func (s *Store) removeLibraryOrphanFiles(ctx context.Context, root string, paths map[string]struct{}, result *DeleteResult) {
 	dir, err := os.OpenRoot(root)
@@ -152,58 +151,105 @@ func (s *Store) removeLibraryOrphanFiles(ctx context.Context, root string, paths
 		result.SkippedFiles += len(paths)
 		return
 	}
-	// 磁盘扫描和用户确认之间可能已登记新下载。持有写事务，直到引用核验和磁盘删除结束。
-	tx, err := s.db.BeginTxx(ctx, nil)
-	if err != nil {
-		result.SkippedFiles += len(paths)
-		return
+	resolvedRoot = filepath.Clean(resolvedRoot)
+
+	pathList := make([]string, 0, len(paths))
+	for p := range paths {
+		pathList = append(pathList, p)
 	}
-	defer tx.Rollback()
-	documents, err := loadStorageDocumentsWith(ctx, tx)
-	if err != nil {
-		result.SkippedFiles += len(paths)
-		return
+	sort.Strings(pathList)
+
+	// 在事务外预校验相对路径与软链接目标，避免把耗时的目录解析和批量磁盘删除塞进同一个写事务。
+	type readyOrphan struct {
+		path string
+		rel  string
 	}
-	remaining := len(paths)
-	for path := range paths {
+	ready := make([]readyOrphan, 0, len(pathList))
+	for i, path := range pathList {
 		if ctx.Err() != nil {
-			result.SkippedFiles += remaining
-			break
+			result.SkippedFiles += len(pathList) - i
+			return
 		}
-		remaining--
-		rel, _ := filepath.Rel(root, path)
-		info, err := dir.Lstat(rel)
-		if errors.Is(err, os.ErrNotExist) {
+		rel, relErr := filepath.Rel(root, path)
+		if relErr != nil || !filepath.IsLocal(rel) || rel == "." {
+			result.SkippedFiles++
+			continue
+		}
+		info, statErr := dir.Lstat(rel)
+		if errors.Is(statErr, os.ErrNotExist) {
 			continue
 		}
 		resolved, resolveErr := filepath.EvalSymlinks(path)
-		if err != nil || !info.Mode().IsRegular() || resolveErr != nil || resolved != filepath.Join(resolvedRoot, rel) {
+		if statErr != nil || !info.Mode().IsRegular() || resolveErr != nil || filepath.Clean(resolved) != filepath.Join(resolvedRoot, rel) {
 			result.SkippedFiles++
 			continue
 		}
-		referenced, err := pathStillReferencedWith(ctx, tx, documents, path)
-		if err != nil || referenced || dir.Remove(rel) != nil {
-			result.SkippedFiles++
+		ready = append(ready, readyOrphan{path: path, rel: rel})
+	}
+
+	// 小批次持写锁核验引用并删除，既防止并发新下载竞态误删，又不阻塞 SQLite 写入者。
+	for start := 0; start < len(ready); start += orphanDeleteBatchSize {
+		if ctx.Err() != nil {
+			result.SkippedFiles += len(ready) - start
+			break
+		}
+		batch := ready[start:min(start+orphanDeleteBatchSize, len(ready))]
+		tx, err := s.db.BeginTxx(ctx, nil)
+		if err != nil {
+			result.SkippedFiles += len(batch)
 			continue
 		}
-		result.DeletedFiles++
-		for _, sidecar := range []string{rel + ".json", rel + videoPosterSuffix} {
-			if info, err := dir.Lstat(sidecar); err == nil && info.Mode().IsRegular() {
-				_ = dir.Remove(sidecar)
+		documents, docErr := loadStorageDocumentsWith(ctx, tx)
+		if docErr != nil {
+			_ = tx.Rollback()
+			result.SkippedFiles += len(batch)
+			continue
+		}
+		aliases := collectReferenceRootAliases(ctx, tx, documents, []string{root})
+		for j, item := range batch {
+			if ctx.Err() != nil {
+				result.SkippedFiles += len(batch) - j
+				break
+			}
+			info, statErr := dir.Lstat(item.rel)
+			if errors.Is(statErr, os.ErrNotExist) {
+				continue
+			}
+			if statErr != nil || !info.Mode().IsRegular() {
+				result.SkippedFiles++
+				continue
+			}
+			referenced, refErr := pathStillReferencedWithAliases(ctx, tx, documents, aliases, item.path)
+			if refErr != nil || referenced || dir.Remove(item.rel) != nil {
+				result.SkippedFiles++
+				continue
+			}
+			result.DeletedFiles++
+			for _, sidecar := range []string{item.rel + ".json", item.rel + videoPosterSuffix} {
+				sidePath := filepath.Join(root, sidecar)
+				if sideRef, sideErr := pathStillReferencedWithAliases(ctx, tx, documents, aliases, sidePath); sideErr != nil || sideRef {
+					continue
+				}
+				if sideInfo, sideErr := dir.Lstat(sidecar); sideErr == nil && sideInfo.Mode().IsRegular() {
+					_ = dir.Remove(sidecar)
+				}
 			}
 		}
+		_ = tx.Rollback()
 	}
 }
 
-func (s *Store) hiddenLibraryPaths(ctx context.Context, root string) (map[string]struct{}, error) {
-	prefix, upper := pathPrefixRange(root)
+func (s *Store) hiddenLibraryPaths(ctx context.Context, root string) (map[string]struct{}, bool, error) {
+	caseInsensitive := isPathCaseInsensitive(root)
+	prefix, upper := pathPrefixRangeFor(root, caseInsensitive)
+	query := `SELECT file_path FROM library_hidden_files WHERE ` + pathPrefixMatchSQL("file_path", caseInsensitive)
 	var paths []string
-	if err := s.reader().SelectContext(ctx, &paths, `SELECT file_path FROM library_hidden_files WHERE file_path >= ? AND file_path < ?`, prefix, upper); err != nil {
-		return nil, err
+	if err := s.reader().SelectContext(ctx, &paths, query, prefix, upper); err != nil {
+		return nil, caseInsensitive, err
 	}
 	hidden := make(map[string]struct{}, len(paths))
 	for _, path := range paths {
-		hidden[path] = struct{}{}
+		hidden[pathMatchKey(path, caseInsensitive)] = struct{}{}
 	}
-	return hidden, nil
+	return hidden, caseInsensitive, nil
 }

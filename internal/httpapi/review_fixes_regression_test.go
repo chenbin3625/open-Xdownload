@@ -623,17 +623,18 @@ func TestEventsConnectionHeaderOnlyOnHTTP1(t *testing.T) {
 }
 
 func TestLoginVsChangePasswordRaceAndXForwardedProto(t *testing.T) {
-	t.Run("X-Forwarded-Proto_leftmost_token", func(t *testing.T) {
+	t.Run("X-Forwarded-Proto_rightmost_token", func(t *testing.T) {
 		for _, tc := range []struct {
 			header string
 			secure bool
 		}{
-			{"https, http", true},
-			{" https , http ", true},
-			{"http, https", false},
+			{"https, http", false},
+			{" https , http ", false},
+			{"http, https", true},
 			{"", false},
 		} {
 			req := httptest.NewRequest(http.MethodGet, "http://backend.internal", nil)
+			req.RemoteAddr = "127.0.0.1:43210"
 			if tc.header != "" {
 				req.Header.Set("X-Forwarded-Proto", tc.header)
 			}

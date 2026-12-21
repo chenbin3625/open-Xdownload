@@ -49,6 +49,13 @@ type avatarTarget struct {
 
 const maxConcurrentAvatarFetches = 4
 
+const (
+	// mediaWorkUnavailable 表示媒体结构上没有可用下载地址。
+	mediaWorkUnavailable = -1
+	// mediaWorkFiltered 表示媒体被过滤规则排除，仅不下载，不记为失败。
+	mediaWorkFiltered = -2
+)
+
 func (m *Manager) cacheAuthorAvatarsAsync(parentCtx context.Context, cfg config.AppConfig, targets []avatarTarget) {
 	if len(targets) == 0 {
 		return
@@ -84,6 +91,23 @@ func (m *Manager) cacheAuthorAvatarsAsync(parentCtx context.Context, cfg config.
 
 func (p *preparedTweetMediaBatch) hasMediaWork() bool {
 	return p != nil && len(p.works) > 0
+}
+
+// preparedBatchHasMedia 表示批次中的推文是否带媒体（即使全部被过滤规则排除，
+// 也属于已进入媒体阶段，应记录 not_requested 的媒体阶段结果）。
+func preparedBatchHasMedia(p *preparedTweetMediaBatch) bool {
+	if p == nil {
+		return false
+	}
+	if len(p.works) > 0 {
+		return true
+	}
+	for _, tweet := range p.tweets {
+		if len(tweet.Media) > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 // prepareTweetMediaBatch 负责推文过滤、作者头像缓存、推文正文落库并生成媒体下载清单。
@@ -172,9 +196,13 @@ func (m *Manager) prepareTweetMediaBatch(ctx, saveCtx context.Context, job stora
 		}
 		workIndexByPos[tweetIdx] = make([]int, len(tweet.Media))
 		for mediaIndex, media := range tweet.Media {
+			if !mediaAllowedByFilter(filter, media) {
+				workIndexByPos[tweetIdx][mediaIndex] = mediaWorkFiltered
+				continue
+			}
 			mediaURL := bestMediaURL(media)
 			if mediaURL == "" {
-				workIndexByPos[tweetIdx][mediaIndex] = -1
+				workIndexByPos[tweetIdx][mediaIndex] = mediaWorkUnavailable
 				continue
 			}
 			workIndexByPos[tweetIdx][mediaIndex] = len(works)
@@ -242,7 +270,9 @@ func (m *Manager) downloadPreparedTweetMediaBatch(ctx, saveCtx context.Context, 
 		if len(works) == 1 || workers == 1 {
 			for i, work := range works {
 				if ctx.Err() != nil {
-					outcomes[i].err = context.Canceled
+					for j := i; j < len(works); j++ {
+						outcomes[j].err = context.Canceled
+					}
 					break
 				}
 				tweet := tweets[work.tweetIdx]
@@ -252,6 +282,9 @@ func (m *Manager) downloadPreparedTweetMediaBatch(ctx, saveCtx context.Context, 
 					var databaseError interface{ Code() int }
 					if isCancellation(ctx, dlErr) || errors.As(dlErr, &databaseError) || isFatalMediaError(dlErr) {
 						batchFatalErr = dlErr
+						for j := i + 1; j < len(works); j++ {
+							outcomes[j].err = context.Canceled
+						}
 						break
 					}
 				}
@@ -309,20 +342,51 @@ func (m *Manager) downloadPreparedTweetMediaBatch(ctx, saveCtx context.Context, 
 		pendingResults = pendingResults[:0]
 		return err
 	}
+	fatalMediaErr := func(err error) error {
+		if isProxyFatalError(err) {
+			return fmt.Errorf("媒体下载代理不可用，中止归档: %w", err)
+		}
+		if isDiskFatalError(err) {
+			return fmt.Errorf("磁盘写入失败，中止归档: %w", err)
+		}
+		return err
+	}
 	for tweetIdx, tweet := range tweets {
 		if job.ArchiveMode == storage.ArchiveTweets {
 			continue
 		}
-		if ctx.Err() != nil {
-			_ = flushResults()
-			return stats, context.Canceled
+		// 媒体在下载阶段被取消时，先落库前面已经完整处理好的推文结果，再停止；
+		// 这样被取消任务的 tweet_media 不会一直停留在 pending 状态。
+		if ctx.Err() != nil || batchFatalErr != nil {
+			canceled := false
+			for mediaIndex := range tweet.Media {
+				workIdx := workIndexByPos[tweetIdx][mediaIndex]
+				if workIdx >= 0 && workIdx < len(outcomes) && errors.Is(outcomes[workIdx].err, context.Canceled) {
+					canceled = true
+					break
+				}
+			}
+			if canceled {
+				if err := flushResults(); err != nil {
+					return stats, err
+				}
+				if batchFatalErr != nil {
+					return stats, fatalMediaErr(batchFatalErr)
+				}
+				return stats, context.Canceled
+			}
 		}
 		succeeded := 0
+		selected := 0
 		hasRetryableFailure := false
 		rememberedFailed := false
 		tweetErrors := []string{}
 		for mediaIndex, media := range tweet.Media {
 			workIdx := workIndexByPos[tweetIdx][mediaIndex]
+			if workIdx == mediaWorkFiltered {
+				continue
+			}
+			selected++
 			if workIdx < 0 {
 				// 结构上不可解析（例如只有缩略图、没有 mp4 变体的视频）：重试同一 payload
 				// 永远不会成功，因此只记失败与 Issue，不写失败队列（否则条目会按 24h
@@ -354,13 +418,7 @@ func (m *Manager) downloadPreparedTweetMediaBatch(ctx, saveCtx context.Context, 
 				// 不把被连带取消的正常媒体记入失败队列。
 				if errors.Is(out.err, context.Canceled) && batchFatalErr != nil {
 					_ = flushResults()
-					if isProxyFatalError(batchFatalErr) {
-						return stats, fmt.Errorf("媒体下载代理不可用，中止归档: %w", batchFatalErr)
-					}
-					if isDiskFatalError(batchFatalErr) {
-						return stats, fmt.Errorf("磁盘写入失败，中止归档: %w", batchFatalErr)
-					}
-					return stats, batchFatalErr
+					return stats, fatalMediaErr(batchFatalErr)
 				}
 				if errors.Is(out.err, httpx.ErrBodyTooLarge) {
 					stats.SkippedOversized++
@@ -414,7 +472,7 @@ func (m *Manager) downloadPreparedTweetMediaBatch(ctx, saveCtx context.Context, 
 				status = "partial"
 			}
 		}
-		if len(tweet.Media) == 0 {
+		if len(tweet.Media) == 0 || selected == 0 {
 			status = "not_requested"
 		}
 		pendingResults = append(pendingResults, storage.TweetMediaResultItem{
@@ -426,6 +484,9 @@ func (m *Manager) downloadPreparedTweetMediaBatch(ctx, saveCtx context.Context, 
 	}
 	if err := flushResults(); err != nil {
 		return stats, err
+	}
+	if ctx.Err() != nil && len(works) > 0 {
+		return stats, context.Canceled
 	}
 	return stats, nil
 }

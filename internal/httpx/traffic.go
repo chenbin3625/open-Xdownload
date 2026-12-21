@@ -88,6 +88,47 @@ func PruneProxies(activeURLs []string) {
 		return true
 	})
 	pruneTransports(active)
+	runProxyPruneHooks(active)
+}
+
+var proxyPruneHooks = struct {
+	sync.Mutex
+	next  uint64
+	hooks map[uint64]func(active map[string]struct{})
+}{}
+
+// RegisterProxyPruneHook 注册代理剪枝回调，返回取消注册函数。
+// PruneProxies 删除计数器与共享 Transport 后调用回调；active 是仍保留的代理 URL 集合，
+// 回调只应读取，不能修改。
+func RegisterProxyPruneHook(fn func(active map[string]struct{})) func() {
+	if fn == nil {
+		return func() {}
+	}
+	proxyPruneHooks.Lock()
+	if proxyPruneHooks.hooks == nil {
+		proxyPruneHooks.hooks = map[uint64]func(active map[string]struct{}){}
+	}
+	proxyPruneHooks.next++
+	id := proxyPruneHooks.next
+	proxyPruneHooks.hooks[id] = fn
+	proxyPruneHooks.Unlock()
+	return func() {
+		proxyPruneHooks.Lock()
+		delete(proxyPruneHooks.hooks, id)
+		proxyPruneHooks.Unlock()
+	}
+}
+
+func runProxyPruneHooks(active map[string]struct{}) {
+	proxyPruneHooks.Lock()
+	hooks := make([]func(active map[string]struct{}), 0, len(proxyPruneHooks.hooks))
+	for _, fn := range proxyPruneHooks.hooks {
+		hooks = append(hooks, fn)
+	}
+	proxyPruneHooks.Unlock()
+	for _, fn := range hooks {
+		fn(active)
+	}
 }
 
 // meteredConn 把经代理连接上收发的字节数计入 trafficCounter。计数发生在拨号层：
@@ -145,7 +186,6 @@ func CheckProxy(proxyURL string) error {
 // meteredDialContext 返回带代理闸门与流量计数的拨号函数。
 func meteredDialContext(proxyURL string) func(ctx context.Context, network, addr string) (net.Conn, error) {
 	proxyURL = strings.TrimSpace(proxyURL)
-	counter := trafficCounterFor(proxyURL)
 	return func(ctx context.Context, network, addr string) (net.Conn, error) {
 		if err := CheckProxy(proxyURL); err != nil {
 			return nil, err
@@ -154,7 +194,7 @@ func meteredDialContext(proxyURL string) func(ctx context.Context, network, addr
 		if err != nil {
 			return nil, err
 		}
-		return &meteredConn{Conn: conn, counter: counter}, nil
+		return &meteredConn{Conn: conn, counter: trafficCounterFor(proxyURL)}, nil
 	}
 }
 

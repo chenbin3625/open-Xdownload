@@ -1,4 +1,4 @@
-import { useId } from "react";
+import { useId, useState } from "react";
 import { t, useTranslation } from "../../lib/i18n";
 import type { ArchiveFilter } from "../../lib/api";
 import { Checkbox, Field, Input, NumberInput } from "../semi/controls";
@@ -78,9 +78,12 @@ export function ArchiveFilterFields({
     patch({ mediaTypes: next.length > 0 ? next : undefined });
   }
 
-  const minMiB = current.minBytes && current.minBytes > 0
+  const derivedMinMiB = current.minBytes && current.minBytes > 0
     ? Number((current.minBytes / 1048576).toFixed(2))
     : null;
+  const [minMiBFocused, setMinMiBFocused] = useState(false);
+  const [minMiBDraft, setMinMiBDraft] = useState<number | null>(derivedMinMiB);
+  const minMiB = minMiBFocused ? minMiBDraft : derivedMinMiB;
 
   const numericFields = (
     <>
@@ -91,7 +94,15 @@ export function ArchiveFilterFields({
           max={10240}
           value={minMiB}
           placeholder={t("不限")}
-          onChange={(val) => patch({ minBytes: val && val > 0 ? Math.round(val * 1048576) : undefined })}
+          onFocus={() => {
+            setMinMiBFocused(true);
+            setMinMiBDraft(derivedMinMiB);
+          }}
+          onBlur={() => setMinMiBFocused(false)}
+          onChange={(val) => {
+            setMinMiBDraft(val);
+            patch({ minBytes: val && val > 0 ? Math.round(val * 1048576) : undefined });
+          }}
           addonAfter="MiB"
         />
       </Field>
@@ -126,6 +137,7 @@ export function ArchiveFilterFields({
         <Input
           id={sinceId}
           type="date"
+          max={current.untilDate || undefined}
           value={current.sinceDate ?? ""}
           onChange={(e) => patch({ sinceDate: e.target.value || undefined })}
         />
@@ -134,6 +146,7 @@ export function ArchiveFilterFields({
         <Input
           id={untilId}
           type="date"
+          min={current.sinceDate || undefined}
           value={current.untilDate ?? ""}
           onChange={(e) => patch({ untilDate: e.target.value || undefined })}
         />

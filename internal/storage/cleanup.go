@@ -144,6 +144,7 @@ type CleanupResult struct {
 
 type cleanupQueryer interface {
 	SelectContext(ctx context.Context, dest any, query string, args ...any) error
+	QueryxContext(ctx context.Context, query string, args ...any) (*sqlx.Rows, error)
 }
 
 // ---------------------------------------------------------------------------
@@ -696,8 +697,9 @@ func loadCleanupDataset(ctx context.Context, q cleanupQueryer) (*cleanupDataset,
 		TweetStarred     bool   `db:"tweet_starred"`
 		HasTweet         bool   `db:"has_tweet"`
 	}
-	rows := []downloadRow{}
-	if err := q.SelectContext(ctx, &rows, `
+	// 流式扫描，避免先把全部原表行复制进中间切片再转换；仍然按下载记录构建
+	// 清理计划所需的索引，但显著降低大库清理时的峰值内存。
+	downloadRows, err := q.QueryxContext(ctx, `
 SELECT d.id AS id,
        COALESCE(d.tweet_id, '') AS tweet_id,
        COALESCE(d.file_path, '') AS file_path,
@@ -711,10 +713,20 @@ SELECT d.id AS id,
        t.id IS NOT NULL AS has_tweet
 FROM downloads d
 LEFT JOIN tweets t ON t.id = d.tweet_id AND d.tweet_id <> ''
-ORDER BY d.id ASC`); err != nil {
+ORDER BY d.id ASC`)
+	if err != nil {
 		return nil, err
 	}
-	for _, row := range rows {
+	for downloadRows.Next() {
+		if err := ctx.Err(); err != nil {
+			downloadRows.Close()
+			return nil, err
+		}
+		var row downloadRow
+		if err := downloadRows.StructScan(&row); err != nil {
+			downloadRows.Close()
+			return nil, err
+		}
 		dl := &cleanupDownload{
 			ID:              row.ID,
 			TweetID:         strings.TrimSpace(row.TweetID),
@@ -736,6 +748,11 @@ ORDER BY d.id ASC`); err != nil {
 		ds.downloads = append(ds.downloads, dl)
 		ds.byID[dl.ID] = dl
 	}
+	if err := downloadRows.Err(); err != nil {
+		downloadRows.Close()
+		return nil, err
+	}
+	downloadRows.Close()
 	type assetLinkRow struct {
 		DownloadID    int64  `db:"download_id"`
 		ID            string `db:"id"`
@@ -747,8 +764,7 @@ ORDER BY d.id ASC`); err != nil {
 		ContentHash   string `db:"content_hash"`
 		Size          int64  `db:"size"`
 	}
-	links := []assetLinkRow{}
-	if err := q.SelectContext(ctx, &links, `
+	linkRows, err := q.QueryxContext(ctx, `
 SELECT da.download_id AS download_id,
        a.id AS id,
        a.kind AS kind,
@@ -760,10 +776,20 @@ SELECT da.download_id AS download_id,
        a.size AS size
 FROM download_assets da
 JOIN assets a ON a.id = da.asset_id
-ORDER BY da.download_id ASC, da.kind ASC`); err != nil {
+ORDER BY da.download_id ASC, da.kind ASC`)
+	if err != nil {
 		return nil, err
 	}
-	for _, link := range links {
+	for linkRows.Next() {
+		if err := ctx.Err(); err != nil {
+			linkRows.Close()
+			return nil, err
+		}
+		var link assetLinkRow
+		if err := linkRows.StructScan(&link); err != nil {
+			linkRows.Close()
+			return nil, err
+		}
 		dl := ds.byID[link.DownloadID]
 		if dl == nil {
 			continue
@@ -787,6 +813,13 @@ ORDER BY da.download_id ASC, da.kind ASC`); err != nil {
 		}
 		dl.Assets = append(dl.Assets, asset)
 	}
+	if err := linkRows.Err(); err != nil {
+		linkRows.Close()
+		return nil, err
+	}
+	linkRows.Close()
+	// 关联表加载完毕，后续规划阶段不再使用 ID 索引，释放映射内存。
+	ds.byID = nil
 	return ds, nil
 }
 
@@ -1514,14 +1547,15 @@ func buildDuplicatePlan(ctx context.Context, ds *cleanupDataset, filter cleanupF
 				keptCopyIDs[copy.Identity] = true
 			}
 		}
-		// 若组内其他成员持有 keeper 缺少的辅助资产类型（如 poster/preview），由 keeper 接收保留而非解绑删除。
+		// 若组内其他成员持有 keeper 缺少的辅助资产类型（仅限 thumbnail / video_cover / poster），
+		// 由 keeper 接收保留而非解绑删除；主资产（image / video）不跨传统本地 keeper 接收，避免分裂。
 		adoptedByKind := map[string]duplicateCopy{}
 		for _, dl := range members {
 			if dl.ID == keeper.ID {
 				continue
 			}
 			for _, copy := range copiesByDownload[dl.ID] {
-				if copy.Asset == nil {
+				if copy.Asset == nil || !isAuxiliaryAssetKind(copy.Asset.Kind) {
 					continue
 				}
 				k := string(copy.Asset.Kind)
@@ -1595,14 +1629,24 @@ func buildDuplicatePlan(ctx context.Context, ds *cleanupDataset, filter cleanupF
 			}
 			sort.Strings(kinds)
 			for _, kind := range kinds {
-				if keptAssetID := keptAssetsByKind[kind]; keptAssetID != "" && links[kind] != keptAssetID {
-					plan.linkUpdates = append(plan.linkUpdates, duplicateLinkUpdate{
+				if keptAssetID := keptAssetsByKind[kind]; keptAssetID != "" {
+					if links[kind] != keptAssetID {
+						plan.linkUpdates = append(plan.linkUpdates, duplicateLinkUpdate{
+							DownloadID: dl.ID,
+							Kind:       kind,
+							AssetID:    keptAssetID,
+							GroupHash:  hash,
+						})
+						links[kind] = keptAssetID
+						changed = true
+					}
+				} else if links[kind] != "" {
+					plan.linkDeletes = append(plan.linkDeletes, duplicateLinkDelete{
 						DownloadID: dl.ID,
 						Kind:       kind,
-						AssetID:    keptAssetID,
 						GroupHash:  hash,
 					})
-					links[kind] = keptAssetID
+					delete(links, kind)
 					changed = true
 				}
 			}
@@ -1632,7 +1676,11 @@ func buildDuplicatePlan(ctx context.Context, ds *cleanupDataset, filter cleanupF
 				var resKey string
 				if copy.LocalPath != "" {
 					resKey = "local:" + copy.LocalPath
-					addLocalCleanupResource(&plan.resourceOrder, plan.resources, copy.LocalPath, copy.Bytes, kind, copy.TargetID, copy.Asset)
+					reclaimBytes := copy.Bytes
+					if !copy.Exists {
+						reclaimBytes = 0
+					}
+					addLocalCleanupResource(&plan.resourceOrder, plan.resources, copy.LocalPath, reclaimBytes, kind, copy.TargetID, copy.Asset)
 				} else if copy.Asset != nil {
 					resKey = "asset:" + copy.Asset.ID
 					addRemoteCleanupResource(&plan.resourceOrder, plan.resources, copy.Asset)
@@ -1988,42 +2036,100 @@ func loadCleanupKnownPaths(ctx context.Context, q cleanupQueryer, documents map[
 			}
 		}
 	}
-	paths := []string{}
-	if err := q.SelectContext(ctx, &paths, `SELECT DISTINCT file_path FROM downloads WHERE file_path <> '' AND substr(file_path, 1, 6) <> 'asset:'`); err != nil {
+	pathRows, err := q.QueryxContext(ctx, `SELECT DISTINCT file_path FROM downloads WHERE file_path <> '' AND substr(file_path, 1, 6) <> 'asset:'`)
+	if err != nil {
 		return nil, err
 	}
-	for _, path := range paths {
+	for pathRows.Next() {
+		if err := ctx.Err(); err != nil {
+			pathRows.Close()
+			return nil, err
+		}
+		var path string
+		if err := pathRows.Scan(&path); err != nil {
+			pathRows.Close()
+			return nil, err
+		}
 		add(path)
 	}
+	if err := pathRows.Err(); err != nil {
+		pathRows.Close()
+		return nil, err
+	}
+	pathRows.Close()
 	type assetRow struct {
 		TargetID      string `db:"target_id"`
 		TargetVersion int64  `db:"target_version"`
 		PolicyVersion int64  `db:"policy_version"`
 		ObjectKey     string `db:"object_key"`
 	}
-	assets := []assetRow{}
-	if err := q.SelectContext(ctx, &assets, `SELECT target_id, target_version, policy_version, object_key FROM assets`); err != nil {
+	assetRows, err := q.QueryxContext(ctx, `SELECT target_id, target_version, policy_version, object_key FROM assets`)
+	if err != nil {
 		return nil, err
 	}
-	for _, asset := range assets {
+	for assetRows.Next() {
+		if err := ctx.Err(); err != nil {
+			assetRows.Close()
+			return nil, err
+		}
+		var asset assetRow
+		if err := assetRows.StructScan(&asset); err != nil {
+			assetRows.Close()
+			return nil, err
+		}
 		target, ok := targetIdx.resolve(asset.PolicyVersion, asset.TargetID, asset.TargetVersion)
 		if !ok || (target.Type != "local" && target.Type != "nas") || strings.TrimSpace(target.Root) == "" {
 			continue
 		}
 		add(filepath.Join(target.Root, filepath.FromSlash(asset.ObjectKey)))
 	}
+	if err := assetRows.Err(); err != nil {
+		assetRows.Close()
+		return nil, err
+	}
+	assetRows.Close()
 	return known, nil
 }
 
+func isAuxiliaryAssetKind(kind config.AssetKind) bool {
+	switch kind {
+	case config.AssetThumbnail, config.AssetVideoCover, config.AssetKind("poster"):
+		return true
+	default:
+		return false
+	}
+}
+
 func pruneNestedWalkRoots(roots []string) []string {
-	sorted := append([]string(nil), roots...)
-	sort.SliceStable(sorted, func(i, j int) bool { return len(sorted[i]) < len(sorted[j]) })
-	walkRoots := make([]string, 0, len(sorted))
-	seenResolved := map[string]bool{}
-	for _, root := range sorted {
+	type resolvedRoot struct {
+		raw      string
+		resolved string
+	}
+	entries := make([]resolvedRoot, 0, len(roots))
+	for _, root := range roots {
+		clean := filepath.Clean(root)
+		resolved := clean
+		if eval, err := filepath.EvalSymlinks(clean); err == nil {
+			resolved = filepath.Clean(eval)
+		}
+		entries = append(entries, resolvedRoot{raw: clean, resolved: resolved})
+	}
+	sort.SliceStable(entries, func(i, j int) bool {
+		if len(entries[i].resolved) != len(entries[j].resolved) {
+			return len(entries[i].resolved) < len(entries[j].resolved)
+		}
+		return len(entries[i].raw) < len(entries[j].raw)
+	})
+	kept := make([]resolvedRoot, 0, len(entries))
+	walkRoots := make([]string, 0, len(entries))
+	for _, cand := range entries {
 		nested := false
-		for _, parent := range walkRoots {
-			if rel, err := filepath.Rel(parent, root); err == nil && filepath.IsLocal(rel) {
+		for _, parent := range kept {
+			if rel, err := filepath.Rel(parent.raw, cand.raw); err == nil && filepath.IsLocal(rel) {
+				nested = true
+				break
+			}
+			if rel, err := filepath.Rel(parent.resolved, cand.resolved); err == nil && filepath.IsLocal(rel) {
 				nested = true
 				break
 			}
@@ -2031,15 +2137,8 @@ func pruneNestedWalkRoots(roots []string) []string {
 		if nested {
 			continue
 		}
-		resolved, err := filepath.EvalSymlinks(root)
-		if err == nil {
-			resolved = filepath.Clean(resolved)
-			if seenResolved[resolved] {
-				continue
-			}
-			seenResolved[resolved] = true
-		}
-		walkRoots = append(walkRoots, root)
+		kept = append(kept, cand)
+		walkRoots = append(walkRoots, cand.raw)
 	}
 	return walkRoots
 }
@@ -2162,14 +2261,17 @@ type cleanupDirFile struct {
 	size int64
 }
 
-func summarizeCleanupDir(ctx context.Context, dir string, sortFiles bool) (int, int64, []cleanupDirFile) {
+func summarizeCleanupDir(ctx context.Context, dir string, sortFiles bool) (int, int64, []cleanupDirFile, error) {
 	files := []cleanupDirFile{}
 	var count int
 	var bytes int64
-	if strings.TrimSpace(dir) == "" {
-		return 0, 0, files
+	if err := ctx.Err(); err != nil {
+		return 0, 0, nil, err
 	}
-	_ = filepath.WalkDir(dir, func(path string, entry os.DirEntry, walkErr error) error {
+	if strings.TrimSpace(dir) == "" {
+		return 0, 0, files, nil
+	}
+	walkErr := filepath.WalkDir(dir, func(path string, entry os.DirEntry, walkErr error) error {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
@@ -2192,14 +2294,23 @@ func summarizeCleanupDir(ctx context.Context, dir string, sortFiles bool) (int, 
 		files = append(files, cleanupDirFile{path: path, size: size})
 		return nil
 	})
+	if err := ctx.Err(); err != nil {
+		return 0, 0, nil, err
+	}
+	if walkErr != nil && !errors.Is(walkErr, os.ErrNotExist) {
+		return 0, 0, nil, walkErr
+	}
 	if sortFiles {
 		sort.Slice(files, func(i, j int) bool { return files[i].path < files[j].path })
 	}
-	return count, bytes, files
+	return count, bytes, files, nil
 }
 
 func cleanCleanupDir(ctx context.Context, dir string) (int, int64, []string, error) {
-	count, _, files := summarizeCleanupDir(ctx, dir, false)
+	count, _, files, err := summarizeCleanupDir(ctx, dir, false)
+	if err != nil {
+		return 0, 0, nil, err
+	}
 	if count == 0 {
 		return 0, 0, nil, nil
 	}
@@ -2240,6 +2351,9 @@ func cleanCleanupDir(ctx context.Context, dir string) (int, int64, []string, err
 }
 
 func (s *Store) databaseFilePath(ctx context.Context) string {
+	if strings.TrimSpace(s.dbPath) != "" {
+		return s.dbPath
+	}
 	type row struct {
 		Seq  int    `db:"seq"`
 		Name string `db:"name"`
@@ -2248,43 +2362,53 @@ func (s *Store) databaseFilePath(ctx context.Context) string {
 	rows := []row{}
 	if err := s.reader().SelectContext(ctx, &rows, `PRAGMA database_list`); err == nil {
 		for _, r := range rows {
-			if r.Name == "main" && strings.TrimSpace(r.File) != "" {
-				return r.File
+			if r.Name == "main" {
+				return strings.TrimSpace(r.File)
 			}
 		}
 	}
-	return filepath.Join(s.dataDir, "open-xdownload.db")
+	return ""
 }
 
 func databaseBytesAt(dbPath string) int64 {
-	var total int64
-	if info, err := os.Stat(dbPath); err == nil {
-		total += info.Size()
+	if strings.TrimSpace(dbPath) == "" {
+		return 0
 	}
-	if info, err := os.Stat(dbPath + "-wal"); err == nil {
-		total += info.Size()
+	var total int64
+	for _, path := range []string{dbPath, dbPath + "-wal", dbPath + "-shm"} {
+		if info, err := os.Stat(path); err == nil {
+			total += info.Size()
+		}
 	}
 	return total
 }
 
-func (s *Store) cleanupDatabaseMetrics(ctx context.Context) (dbBytes, reclaimable int64) {
-	dbPath := s.databaseFilePath(ctx)
-	var walBytes int64
-	if info, err := os.Stat(dbPath); err == nil {
-		dbBytes += info.Size()
+func (s *Store) cleanupDatabaseMetrics(ctx context.Context) (dbBytes, reclaimable int64, err error) {
+	if err := ctx.Err(); err != nil {
+		return 0, 0, err
 	}
-	if info, err := os.Stat(dbPath + "-wal"); err == nil {
-		walBytes = info.Size()
-		dbBytes += walBytes
+	dbPath := s.databaseFilePath(ctx)
+	dbBytes = databaseBytesAt(dbPath)
+	var walBytes int64
+	if dbPath != "" {
+		if info, statErr := os.Stat(dbPath + "-wal"); statErr == nil {
+			walBytes = info.Size()
+		}
 	}
 	var pageSize, freePages int64
-	if err := s.reader().GetContext(ctx, &pageSize, `PRAGMA page_size`); err == nil && pageSize > 0 {
-		if err := s.reader().GetContext(ctx, &freePages, `PRAGMA freelist_count`); err == nil && freePages > 0 {
+	if err := s.reader().GetContext(ctx, &pageSize, `PRAGMA page_size`); err != nil {
+		return 0, 0, err
+	}
+	if pageSize > 0 {
+		if err := s.reader().GetContext(ctx, &freePages, `PRAGMA freelist_count`); err != nil {
+			return 0, 0, err
+		}
+		if freePages > 0 {
 			reclaimable += freePages * pageSize
 		}
 	}
 	reclaimable += walBytes
-	return dbBytes, reclaimable
+	return dbBytes, reclaimable, nil
 }
 
 // ---------------------------------------------------------------------------
@@ -2406,7 +2530,10 @@ GROUP BY target_id`); err != nil {
 	if err := s.reader().QueryRowContext(ctx, `
 SELECT COUNT(*), COALESCE(SUM(d.bytes), 0)
 FROM downloads d
-WHERE NOT EXISTS (SELECT 1 FROM download_assets da WHERE da.download_id = d.id)`).Scan(&legacyCount, &legacyBytes); err == nil && legacyCount > 0 {
+WHERE NOT EXISTS (SELECT 1 FROM download_assets da WHERE da.download_id = d.id)`).Scan(&legacyCount, &legacyBytes); err != nil {
+		return options, err
+	}
+	if legacyCount > 0 {
 		options.Targets = append(options.Targets, CleanupTargetStat{
 			ID:    LegacyLocalTargetID,
 			Name:  names[LegacyLocalTargetID],
@@ -2416,21 +2543,31 @@ WHERE NOT EXISTS (SELECT 1 FROM download_assets da WHERE da.download_id = d.id)`
 		})
 	}
 	users, err := s.ListLibraryUsers(ctx)
-	if err == nil {
-		sort.Slice(users, func(i, j int) bool {
-			if users[i].TotalBytes != users[j].TotalBytes {
-				return users[i].TotalBytes > users[j].TotalBytes
-			}
-			if users[i].MediaCount != users[j].MediaCount {
-				return users[i].MediaCount > users[j].MediaCount
-			}
-			return users[i].ScreenName < users[j].ScreenName
-		})
-		options.Users = users
+	if err != nil {
+		return options, err
 	}
-	thumbCount, thumbBytes, _ := summarizeCleanupDir(ctx, s.ThumbnailDir(), false)
-	avatarCount, avatarBytes, _ := summarizeCleanupDir(ctx, s.AvatarDir(), false)
-	dbBytes, reclaimable := s.cleanupDatabaseMetrics(ctx)
+	sort.Slice(users, func(i, j int) bool {
+		if users[i].TotalBytes != users[j].TotalBytes {
+			return users[i].TotalBytes > users[j].TotalBytes
+		}
+		if users[i].MediaCount != users[j].MediaCount {
+			return users[i].MediaCount > users[j].MediaCount
+		}
+		return users[i].ScreenName < users[j].ScreenName
+	})
+	options.Users = users
+	thumbCount, thumbBytes, _, err := summarizeCleanupDir(ctx, s.ThumbnailDir(), false)
+	if err != nil {
+		return options, err
+	}
+	avatarCount, avatarBytes, _, err := summarizeCleanupDir(ctx, s.AvatarDir(), false)
+	if err != nil {
+		return options, err
+	}
+	dbBytes, reclaimable, err := s.cleanupDatabaseMetrics(ctx)
+	if err != nil {
+		return options, err
+	}
 	options.Cache = CleanupCacheSummary{
 		ThumbnailsCount:          thumbCount,
 		ThumbnailsBytes:          thumbBytes,
@@ -2456,11 +2593,12 @@ WHERE content_hash <> '' AND file_path <> ''
     HAVING MIN(file_path) <> MAX(file_path)
   )
 GROUP BY content_hash
-HAVING COUNT(DISTINCT file_path) > 1`); err == nil {
-		options.DuplicateGroups = len(dups)
-		for _, d := range dups {
-			options.DuplicateBytes += d.Bytes * int64(d.Paths-1)
-		}
+HAVING COUNT(DISTINCT file_path) > 1`); err != nil {
+		return options, err
+	}
+	options.DuplicateGroups = len(dups)
+	for _, d := range dups {
+		options.DuplicateBytes += d.Bytes * int64(d.Paths-1)
 	}
 	return options, nil
 }
@@ -2486,7 +2624,7 @@ func (s *Store) PreviewStorageCleanup(ctx context.Context, raw CleanupRequest) (
 	case CleanupModeOrphans:
 		return s.previewOrphanCleanup(ctx, req, filter)
 	case CleanupModeCache:
-		return s.previewCacheCleanup(ctx, req, filter), nil
+		return s.previewCacheCleanup(ctx, req, filter)
 	}
 	return preview, nil
 }
@@ -2611,7 +2749,7 @@ func buildOrphanPreview(candidates []orphanCandidate, latest config.StorageDocum
 	return preview
 }
 
-func (s *Store) previewCacheCleanup(ctx context.Context, req CleanupRequest, filter cleanupFilter) CleanupPreview {
+func (s *Store) previewCacheCleanup(ctx context.Context, req CleanupRequest, filter cleanupFilter) (CleanupPreview, error) {
 	preview := CleanupPreview{
 		Mode:     CleanupModeCache,
 		ByKind:   map[string]CleanupBreakdown{},
@@ -2633,7 +2771,10 @@ func (s *Store) previewCacheCleanup(ctx context.Context, req CleanupRequest, fil
 		}
 	}
 	if selected["thumbnails"] {
-		count, bytes, files := summarizeCleanupDir(ctx, s.ThumbnailDir(), true)
+		count, bytes, files, err := summarizeCleanupDir(ctx, s.ThumbnailDir(), true)
+		if err != nil {
+			return CleanupPreview{}, err
+		}
 		preview.FileCount += count
 		preview.RecordCount += count
 		preview.ReclaimableBytes += bytes
@@ -2641,7 +2782,10 @@ func (s *Store) previewCacheCleanup(ctx context.Context, req CleanupRequest, fil
 		appendSamples("thumbnails", files)
 	}
 	if selected["avatars"] {
-		count, bytes, files := summarizeCleanupDir(ctx, s.AvatarDir(), true)
+		count, bytes, files, err := summarizeCleanupDir(ctx, s.AvatarDir(), true)
+		if err != nil {
+			return CleanupPreview{}, err
+		}
 		preview.FileCount += count
 		preview.RecordCount += count
 		preview.ReclaimableBytes += bytes
@@ -2649,13 +2793,16 @@ func (s *Store) previewCacheCleanup(ctx context.Context, req CleanupRequest, fil
 		appendSamples("avatars", files)
 	}
 	if selected["vacuum"] {
-		_, reclaimable := s.cleanupDatabaseMetrics(ctx)
+		_, reclaimable, err := s.cleanupDatabaseMetrics(ctx)
+		if err != nil {
+			return CleanupPreview{}, err
+		}
 		preview.DatabaseReclaimableBytes = reclaimable
 		preview.ReclaimableBytes += reclaimable
 		preview.ByKind["vacuum"] = CleanupBreakdown{Count: 1, Bytes: reclaimable}
 	}
 	_ = filter
-	return preview
+	return preview, nil
 }
 
 // ExecuteStorageCleanup 执行清理：数据库事务提交后再删除物理文件/对象。
@@ -2760,6 +2907,8 @@ func (s *Store) deleteCleanupResources(ctx context.Context, resources map[string
 			addRoot(target.Root)
 		}
 	}
+	sort.SliceStable(roots, func(i, j int) bool { return len(roots[i]) > len(roots[j]) })
+	aliases := collectReferenceRootAliases(delCtx, s.reader(), documents, roots)
 
 	assetTasks := []*cleanupResource{}
 	legacyPaths := []string{}
@@ -2774,6 +2923,7 @@ func (s *Store) deleteCleanupResources(ctx context.Context, resources map[string
 			legacyPaths = append(legacyPaths, res.LocalPath)
 		}
 	}
+	aborted := false
 	// 多目标资产（Local / NAS / S3）有界并发删除。
 	if len(assetTasks) > 0 {
 		jobs := make(chan *cleanupResource)
@@ -2784,31 +2934,54 @@ func (s *Store) deleteCleanupResources(ctx context.Context, resources map[string
 			go func() {
 				defer wg.Done()
 				for res := range jobs {
-					s.deleteCleanupAssetResource(delCtx, documents, res, roots, &counts)
+					s.deleteCleanupAssetResource(delCtx, documents, aliases, res, roots, &counts)
 				}
 			}()
 		}
-		for _, res := range assetTasks {
+		for i, res := range assetTasks {
+			if delCtx.Err() != nil {
+				aborted = true
+				for range assetTasks[i:] {
+					counts.addSkipped()
+				}
+				break
+			}
 			jobs <- res
 		}
 		close(jobs)
 		wg.Wait()
 	}
 	// 历史本地文件（无 assets 记录）：删除前再次核实无人引用。
-	for _, path := range legacyPaths {
-		referenced, refErr := pathStillReferencedWith(delCtx, s.reader(), documents, path)
+	for i, path := range legacyPaths {
+		if delCtx.Err() != nil {
+			aborted = true
+			for range legacyPaths[i:] {
+				counts.addSkipped()
+			}
+			break
+		}
+		referenced, refErr := pathStillReferencedWithAliases(delCtx, s.reader(), documents, aliases, path)
 		if refErr != nil || referenced {
+			if delCtx.Err() != nil {
+				aborted = true
+			}
 			counts.addSkipped()
 			continue
 		}
 		size := localFileSize(path, 0)
 		if removeFileWithinRoots(path, roots) {
-			_ = removeFileWithinRoots(path+".json", roots)
-			_ = removeFileWithinRoots(path+videoPosterSuffix, roots)
+			for _, sidecar := range []string{path + ".json", path + videoPosterSuffix} {
+				if sideRef, sideErr := pathStillReferencedWithAliases(delCtx, s.reader(), documents, aliases, sidecar); sideErr == nil && !sideRef {
+					_ = removeFileWithinRoots(sidecar, roots)
+				}
+			}
 			counts.addDeleted(size)
 		} else {
 			counts.addSkipped()
 		}
+	}
+	if aborted || delCtx.Err() != nil {
+		counts.addWarning(fmt.Sprintf("物理文件清理因超时或取消而提前中止: %v", delCtx.Err()))
 	}
 	counts.mu.Lock()
 	defer counts.mu.Unlock()
@@ -2820,7 +2993,11 @@ func (s *Store) deleteCleanupResources(ctx context.Context, resources map[string
 	}
 }
 
-func (s *Store) deleteCleanupAssetResource(ctx context.Context, documents map[int64]config.StorageDocument, res *cleanupResource, roots []string, counts *cleanupDeleteCounts) {
+func (s *Store) deleteCleanupAssetResource(ctx context.Context, documents map[int64]config.StorageDocument, aliases []cleanupRootAlias, res *cleanupResource, roots []string, counts *cleanupDeleteCounts) {
+	if ctx.Err() != nil {
+		counts.addSkipped()
+		return
+	}
 	var asset *cleanupAsset
 	if res.RemoteAsset != nil {
 		asset = res.RemoteAsset
@@ -2847,7 +3024,7 @@ func (s *Store) deleteCleanupAssetResource(ctx context.Context, documents map[in
 		}
 	}
 	if res.LocalPath != "" {
-		if referenced, refErr := pathStillReferencedWith(ctx, s.reader(), documents, res.LocalPath); refErr != nil || referenced {
+		if referenced, refErr := pathStillReferencedWithAliases(ctx, s.reader(), documents, aliases, res.LocalPath); refErr != nil || referenced {
 			counts.addSkipped()
 			return
 		}
@@ -2867,9 +3044,17 @@ func (s *Store) deleteCleanupAssetResource(ctx context.Context, documents map[in
 		return
 	}
 	if res.LocalPath != "" && asset.HasTarget && (asset.Target.Type == "local" || asset.Target.Type == "nas") && strings.TrimSpace(asset.Target.Root) != "" {
-		assetRoots := append([]string{asset.Target.Root}, roots...)
-		_ = removeFileWithinRoots(res.LocalPath+".json", assetRoots)
-		_ = removeFileWithinRoots(res.LocalPath+videoPosterSuffix, assetRoots)
+		assetRoots := make([]string, 0, len(roots)+1)
+		if absAssetRoot, absErr := filepath.Abs(asset.Target.Root); absErr == nil {
+			assetRoots = append(assetRoots, filepath.Clean(absAssetRoot))
+		}
+		assetRoots = append(assetRoots, roots...)
+		sort.SliceStable(assetRoots, func(i, j int) bool { return len(assetRoots[i]) > len(assetRoots[j]) })
+		for _, sidecar := range []string{res.LocalPath + ".json", res.LocalPath + videoPosterSuffix} {
+			if sideRef, sideErr := pathStillReferencedWithAliases(ctx, s.reader(), documents, aliases, sidecar); sideErr == nil && !sideRef {
+				_ = removeFileWithinRoots(sidecar, assetRoots)
+			}
+		}
 	}
 	counts.addDeleted(size)
 }
@@ -3247,6 +3432,9 @@ func (s *Store) executeDuplicateCleanup(ctx context.Context, req CleanupRequest,
 				_ = delStmt.Close()
 				return result, err
 			}
+			if check, ok := plan.groupChecks[del.GroupHash]; ok && del.DownloadID != check.KeeperID {
+				dedupedIDs[del.DownloadID] = true
+			}
 		}
 		if err := delStmt.Close(); err != nil {
 			return result, err
@@ -3342,6 +3530,11 @@ type openCleanupRoot struct {
 
 func (s *Store) executeOrphanCleanup(ctx context.Context, req CleanupRequest, filter cleanupFilter) (CleanupResult, error) {
 	result := CleanupResult{Mode: req.Mode, Warnings: []string{}}
+	defer func() {
+		if result.DeletedFiles > 0 {
+			s.invalidateLibraryDownloadsCache()
+		}
+	}()
 	cfg, err := s.GetConfig(ctx)
 	if err != nil {
 		return result, err
@@ -3370,16 +3563,8 @@ func (s *Store) executeOrphanCleanup(ctx context.Context, req CleanupRequest, fi
 	if len(candidates) == 0 {
 		return result, nil
 	}
-	// 删除前开启写事务并重新加载存储策略文档，防 TOCTOU：扫描和删除之间新写入的下载绝不误删。
-	tx, err := s.db.BeginTxx(ctx, nil)
-	if err != nil {
-		return result, err
-	}
-	defer tx.Rollback()
-	documents, _, err := loadCleanupDocuments(ctx, tx)
-	if err != nil {
-		return result, err
-	}
+
+	// 在写事务外预先打开并解析目标根目录，以及预过滤符号链接/非法路径。
 	rootHandles := map[string]*openCleanupRoot{}
 	defer func() {
 		for _, handle := range rootHandles {
@@ -3388,6 +3573,12 @@ func (s *Store) executeOrphanCleanup(ctx context.Context, req CleanupRequest, fi
 			}
 		}
 	}()
+	type readyOrphanCandidate struct {
+		candidate orphanCandidate
+		handle    *openCleanupRoot
+		rel       string
+	}
+	ready := make([]readyOrphanCandidate, 0, len(candidates))
 	for _, candidate := range candidates {
 		if err := ctx.Err(); err != nil {
 			return result, err
@@ -3407,9 +3598,8 @@ func (s *Store) executeOrphanCleanup(ctx context.Context, req CleanupRequest, fi
 				result.SkippedFiles++
 				continue
 			}
-			handle = &openCleanupRoot{dir: dir, resolvedRoot: resolvedRoot}
+			handle = &openCleanupRoot{dir: dir, resolvedRoot: filepath.Clean(resolvedRoot)}
 			rootHandles[candidate.Root] = handle
-			ok = true
 		}
 		if handle == nil || handle.dir == nil {
 			result.SkippedFiles++
@@ -3420,43 +3610,80 @@ func (s *Store) executeOrphanCleanup(ctx context.Context, req CleanupRequest, fi
 			result.SkippedFiles++
 			continue
 		}
-		info, err := handle.dir.Lstat(rel)
-		if errors.Is(err, os.ErrNotExist) {
+		info, statErr := handle.dir.Lstat(rel)
+		if errors.Is(statErr, os.ErrNotExist) {
 			continue
 		}
 		resolved, resolveErr := filepath.EvalSymlinks(candidate.Path)
-		if err != nil || !info.Mode().IsRegular() || resolveErr != nil || resolved != filepath.Join(handle.resolvedRoot, rel) {
+		if statErr != nil || !info.Mode().IsRegular() || resolveErr != nil || filepath.Clean(resolved) != filepath.Join(handle.resolvedRoot, rel) {
 			result.SkippedFiles++
 			continue
 		}
-		referenced, refErr := pathStillReferencedWith(ctx, tx, documents, candidate.Path)
-		if refErr != nil {
-			if errors.Is(refErr, context.Canceled) || errors.Is(refErr, context.DeadlineExceeded) {
-				return result, refErr
+		ready = append(ready, readyOrphanCandidate{candidate: candidate, handle: handle, rel: rel})
+	}
+
+	// 按小批次开写事务核验引用并删除，防止扫描与删除之间并发新写入误删，同时不长时间独占 SQLite 写锁。
+	for start := 0; start < len(ready); start += orphanDeleteBatchSize {
+		if err := ctx.Err(); err != nil {
+			return result, err
+		}
+		batch := ready[start:min(start+orphanDeleteBatchSize, len(ready))]
+		tx, err := s.db.BeginTxx(ctx, nil)
+		if err != nil {
+			return result, err
+		}
+		documents, _, docErr := loadCleanupDocuments(ctx, tx)
+		if docErr != nil {
+			_ = tx.Rollback()
+			return result, docErr
+		}
+		aliases := collectReferenceRootAliases(ctx, tx, documents, roots)
+		for _, item := range batch {
+			if err := ctx.Err(); err != nil {
+				_ = tx.Rollback()
+				return result, err
 			}
-			result.SkippedFiles++
-			continue
-		}
-		if referenced {
-			result.SkippedFiles++
-			continue
-		}
-		if err := handle.dir.Remove(rel); err != nil {
-			result.SkippedFiles++
-			continue
-		}
-		result.DeletedFiles++
-		result.ReclaimedBytes += info.Size()
-		for _, sidecar := range []string{rel + ".json", rel + videoPosterSuffix} {
-			if sideInfo, sideErr := handle.dir.Lstat(sidecar); sideErr == nil && sideInfo.Mode().IsRegular() {
-				_ = handle.dir.Remove(sidecar)
+			info, statErr := item.handle.dir.Lstat(item.rel)
+			if errors.Is(statErr, os.ErrNotExist) {
+				continue
 			}
+			if statErr != nil || !info.Mode().IsRegular() {
+				result.SkippedFiles++
+				continue
+			}
+			referenced, refErr := pathStillReferencedWithAliases(ctx, tx, documents, aliases, item.candidate.Path)
+			if refErr != nil {
+				if errors.Is(refErr, context.Canceled) || errors.Is(refErr, context.DeadlineExceeded) {
+					_ = tx.Rollback()
+					return result, refErr
+				}
+				result.SkippedFiles++
+				continue
+			}
+			if referenced {
+				result.SkippedFiles++
+				continue
+			}
+			if err := item.handle.dir.Remove(item.rel); err != nil {
+				result.SkippedFiles++
+				continue
+			}
+			result.DeletedFiles++
+			result.ReclaimedBytes += info.Size()
+			for _, sidecar := range []string{item.rel + ".json", item.rel + videoPosterSuffix} {
+				sidePath := filepath.Join(item.candidate.Root, sidecar)
+				if sideRef, sideRefErr := pathStillReferencedWithAliases(ctx, tx, documents, aliases, sidePath); sideRefErr != nil || sideRef {
+					continue
+				}
+				if sideInfo, sideErr := item.handle.dir.Lstat(sidecar); sideErr == nil && sideInfo.Mode().IsRegular() {
+					_ = item.handle.dir.Remove(sidecar)
+				}
+			}
+		}
+		if err := tx.Commit(); err != nil {
+			return result, err
 		}
 	}
-	if err := tx.Commit(); err != nil {
-		return result, err
-	}
-	s.invalidateLibraryDownloadsCache()
 	return result, nil
 }
 
@@ -3468,25 +3695,35 @@ func (s *Store) executeCacheCleanup(ctx context.Context, req CleanupRequest, fil
 	}
 	if selected["thumbnails"] {
 		deleted, bytes, warnings, err := cleanCleanupDir(ctx, s.ThumbnailDir())
-		if err != nil {
-			result.Warnings = append(result.Warnings, fmt.Sprintf("清理缩略图缓存失败: %v", err))
-		}
 		result.DeletedFiles += deleted
 		result.ReclaimedBytes += bytes
 		result.Warnings = append(result.Warnings, warnings...)
+		if err != nil {
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				return result, err
+			}
+			result.Warnings = append(result.Warnings, fmt.Sprintf("清理缩略图缓存失败: %v", err))
+		}
 	}
 	if selected["avatars"] {
 		deleted, bytes, warnings, err := cleanCleanupDir(ctx, s.AvatarDir())
-		if err != nil {
-			result.Warnings = append(result.Warnings, fmt.Sprintf("清理头像缓存失败: %v", err))
-		}
 		result.DeletedFiles += deleted
 		result.ReclaimedBytes += bytes
 		result.Warnings = append(result.Warnings, warnings...)
-		if res, err := s.db.ExecContext(ctx, `DELETE FROM avatar_cache`); err != nil {
-			result.Warnings = append(result.Warnings, fmt.Sprintf("清空头像缓存记录失败: %v", err))
-		} else if n, err := res.RowsAffected(); err == nil {
-			result.DeletedRecords += int(n)
+		if err != nil {
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				return result, err
+			}
+			result.Warnings = append(result.Warnings, fmt.Sprintf("清理头像缓存失败: %v", err))
+		} else if len(warnings) == 0 {
+			if res, err := s.db.ExecContext(ctx, `DELETE FROM avatar_cache`); err != nil {
+				if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+					return result, err
+				}
+				result.Warnings = append(result.Warnings, fmt.Sprintf("清空头像缓存记录失败: %v", err))
+			} else if n, err := res.RowsAffected(); err == nil {
+				result.DeletedRecords += int(n)
+			}
 		}
 	}
 	if selected["vacuum"] {

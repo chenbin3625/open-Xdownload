@@ -18,7 +18,7 @@ const sampleJobs: Job[] = [
     title: "用户 @alice",
     input: "alice",
     status: "completed",
-    progress: 100,
+    progress: 1,
     message: "已完成",
     error: "",
     createdAt: "2026-11-20T10:00:00Z",
@@ -30,7 +30,7 @@ const sampleJobs: Job[] = [
     title: "自动重试失败推文",
     input: "failed_tweets",
     status: "downloading",
-    progress: 40,
+    progress: 0.4,
     message: "重试中",
     error: "",
     createdAt: "2026-11-20T09:00:00Z",
@@ -66,6 +66,10 @@ describe("Issue #25 features", () => {
       "https://x.com/b/status/222222",
       "https://x.com/c/status/333333",
     ]);
+
+    const plainHandles = parseBatchInput("elonmusk sama", "user");
+    expect(plainHandles.items.map((item) => item.input)).toEqual(["elonmusk", "sama"]);
+    expect(plainHandles.invalid).toBe(0);
   });
 
   it("FilenameStrategy supports [{date}]{text}-{index}.{ext} preset and custom {date} field", () => {

@@ -442,6 +442,10 @@ export interface CleanupResult {
 export interface ConfigImportResult {
   ok: boolean;
   createdSchedules: number;
+  createdProxies?: number;
+  updatedProxies?: number;
+  skippedProxies?: number;
+  scheduleErrors?: string[];
 }
 
 export interface DownloadRecord {
@@ -865,7 +869,13 @@ function createRequestSignal(
       timeoutSignal = AbortSignal.timeout(timeoutMs);
     } else if (canCreateController) {
       const controller = new AbortController();
-      timer = setTimeout(() => controller.abort(), timeoutMs);
+      timer = setTimeout(() => {
+        const timeoutError =
+          typeof DOMException === "function"
+            ? new DOMException("The operation timed out.", "TimeoutError")
+            : Object.assign(new Error("The operation timed out."), { name: "TimeoutError" });
+        controller.abort(timeoutError);
+      }, timeoutMs);
       timeoutSignal = controller.signal;
     }
   }
@@ -907,6 +917,13 @@ function createRequestSignal(
   };
 }
 
+const auth401ExcludedPaths = new Set([
+  "/api/auth/login",
+  "/api/auth/session",
+  "/api/auth/setup",
+  "/api/auth/logout",
+]);
+
 async function apiFetch<T>(
   path: string,
   init: ApiInit | undefined,
@@ -930,7 +947,8 @@ async function apiFetch<T>(
       headers,
     });
     if (!response.ok) {
-      if (response.status === 401 && path !== "/api/auth/login" && revision === sessionRevision()) {
+      const pathname = path.split(/[?#]/, 1)[0];
+      if (response.status === 401 && !auth401ExcludedPaths.has(pathname) && revision === sessionRevision()) {
         invalidateSession();
       }
       const payload: { error?: string } | null = await response.json().catch(() => null);

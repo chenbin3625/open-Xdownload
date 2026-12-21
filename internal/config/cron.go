@@ -199,8 +199,9 @@ func parseCronField(raw string, minVal, maxVal int, wrapSunday bool, target []bo
 				return fmt.Errorf("步长语法无效: %s", part)
 			}
 			parsedStep, err := strconv.Atoi(pieces[1])
-			if err != nil || parsedStep <= 0 {
-				return fmt.Errorf("步长必须为正整数: %s", part)
+			maxStep := maxVal - minVal + 1
+			if err != nil || parsedStep <= 0 || parsedStep > maxStep {
+				return fmt.Errorf("步长超出有效范围 [1-%d]: %s", maxStep, part)
 			}
 			step = parsedStep
 			rangePart = pieces[0]
@@ -250,7 +251,7 @@ func parseCronField(raw string, minVal, maxVal int, wrapSunday bool, target []bo
 				end = v
 			}
 		}
-		for v := start; v <= end; v += step {
+		for v := start; v <= end; {
 			idx := v
 			if wrapSunday && idx == 7 {
 				idx = 0
@@ -258,6 +259,10 @@ func parseCronField(raw string, minVal, maxVal int, wrapSunday bool, target []bo
 			if idx >= 0 && idx < len(target) {
 				target[idx] = true
 			}
+			if v > end-step {
+				break
+			}
+			v += step
 		}
 	}
 	anySet := false

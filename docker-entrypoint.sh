@@ -42,6 +42,18 @@ validate_dir() {
     echo "data and download directories must not be empty" >&2
     exit 1
   fi
+  case "$dir" in
+    -)
+      echo "data and download directories must not be '-': $dir" >&2
+      exit 1
+      ;;
+  esac
+  case "/$dir/" in
+    */../*)
+      echo "data and download directories must not contain '..' segments: $dir" >&2
+      exit 1
+      ;;
+  esac
   if [ -L "$dir" ]; then
     echo "data and download directories must not be symlinks: $dir" >&2
     exit 1

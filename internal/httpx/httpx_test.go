@@ -3,6 +3,7 @@ package httpx
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"sync/atomic"
@@ -266,5 +267,86 @@ func TestGuardedDialPrimarySuccessDoesNotTriggerFallbackDial(t *testing.T) {
 	}
 	if v6Accepts.Load() != 0 {
 		t.Fatalf("fallback accepts = %d, want 0 when primary succeeds", v6Accepts.Load())
+	}
+}
+
+func TestGuardedDialEnforcesTimeoutDuringDNSLookup(t *testing.T) {
+	origLookup := lookupHostIPAddrs
+	t.Cleanup(func() { lookupHostIPAddrs = origLookup })
+
+	lookupHostIPAddrs = func(ctx context.Context, host string) ([]net.IPAddr, error) {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+
+	start := time.Now()
+	_, err := guardedDial(context.Background(), "tcp", "slow-dns.example:80", 80*time.Millisecond)
+	elapsed := time.Since(start)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("guardedDial err = %v, want context.DeadlineExceeded", err)
+	}
+	if elapsed > time.Second {
+		t.Fatalf("guardedDial DNS timeout took too long: %v", elapsed)
+	}
+}
+
+func TestBlockedIMDSHostnamesAndThisNetworkPrefix(t *testing.T) {
+	imdsHosts := []string{
+		"metadata.google.internal",
+		"METADATA.GOOGLE.INTERNAL.",
+		"metadata.goog",
+		"Metadata.Goog.",
+		"metadata.tencentyun.com",
+		"metadata.tencentyun.com.",
+		"instance-data",
+		"INSTANCE-DATA.",
+		"instance-data.ec2.internal",
+		"Instance-Data.EC2.Internal.",
+		"0.0.0.1",
+		"0.1.2.3",
+		"::ffff:0.1.2.3",
+	}
+	rt := GuardedRoundTripper(roundTripperFunc(func(*http.Request) (*http.Response, error) {
+		return nil, errors.New("should not delegate")
+	}))
+	for _, host := range imdsHosts {
+		if !BlockedHost(host) {
+			t.Errorf("BlockedHost(%q) = false, want true", host)
+		}
+		urlHost := host
+		if net.ParseIP(host) != nil && host[0] == ':' {
+			urlHost = "[" + host + "]"
+		}
+		req, err := http.NewRequest(http.MethodGet, "http://"+urlHost+"/latest/meta-data/", nil)
+		if err != nil {
+			t.Fatalf("NewRequest(%q): %v", host, err)
+		}
+		if _, err := rt.RoundTrip(req); !IsBlockedTargetError(err) {
+			t.Errorf("GuardedRoundTripper(%q) err = %v, want blockedTargetError", host, err)
+		}
+		if _, err := guardedDial(context.Background(), "tcp", net.JoinHostPort(host, "80"), 200*time.Millisecond); !IsBlockedTargetError(err) {
+			t.Errorf("guardedDial(%q) err = %v, want blockedTargetError", host, err)
+		}
+	}
+	for _, allowed := range []string{"example.com", "metadata.example.com", "127.0.0.1", "10.0.0.1"} {
+		if BlockedHost(allowed) {
+			t.Errorf("BlockedHost(%q) = true, want false", allowed)
+		}
+	}
+}
+
+func TestTransportLRUEvictionBoundsCacheSize(t *testing.T) {
+	t.Cleanup(func() { PruneProxies(nil) })
+	PruneProxies(nil)
+	for i := 0; i < maxProxyTransports+5; i++ {
+		if _, err := Transport(fmt.Sprintf("http://127.0.0.1:%d", 20000+i)); err != nil {
+			t.Fatalf("Transport(%d): %v", i, err)
+		}
+	}
+	transportsMu.RLock()
+	count := len(transports)
+	transportsMu.RUnlock()
+	if count > maxProxyTransports {
+		t.Fatalf("transport cache size = %d, want <= %d", count, maxProxyTransports)
 	}
 }

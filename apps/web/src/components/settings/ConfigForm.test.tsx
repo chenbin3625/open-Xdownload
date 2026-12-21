@@ -282,3 +282,75 @@ it("shows the unsaved-changes banner with discard and Ctrl+S save support", asyn
     expect(api.updateConfig).toHaveBeenCalledWith({ autoFollowProtected: true }, expect.anything()),
   );
 });
+
+it("ignores global Ctrl+S when a dialog or alertdialog is open and marks settings-form dirty", async () => {
+  const config = baseConfig();
+  vi.mocked(api.updateConfig).mockReset().mockResolvedValue({ ...config, autoFollowProtected: true });
+  const user = userEvent.setup();
+
+  const { container } = renderWithProviders(
+    <QueryClientProvider client={new QueryClient()}>
+      <ConfigForm config={config} />
+    </QueryClientProvider>,
+  );
+
+  const formEl = container.querySelector(".settings-form");
+  expect(formEl?.classList.contains("is-dirty")).toBe(false);
+
+  const toggle = screen.getByRole("switch", { name: "切换保护账号自动关注" });
+  await user.click(toggle);
+  expect(formEl?.classList.contains("is-dirty")).toBe(true);
+
+  const dialog = document.createElement("div");
+  dialog.setAttribute("role", "dialog");
+  document.body.appendChild(dialog);
+  try {
+    await user.keyboard("{Control>}s{/Control}");
+    expect(api.updateConfig).not.toHaveBeenCalled();
+
+    dialog.setAttribute("role", "alertdialog");
+    await user.keyboard("{Meta>}s{/Meta}");
+    expect(api.updateConfig).not.toHaveBeenCalled();
+  } finally {
+    dialog.remove();
+  }
+
+  // Once dialogs close, Ctrl+S saves normally
+  await user.keyboard("{Control>}s{/Control}");
+  await waitFor(() =>
+    expect(api.updateConfig).toHaveBeenCalledWith({ autoFollowProtected: true }, expect.anything()),
+  );
+});
+
+it("uses .app-main as the SettingsJumpNav IntersectionObserver root when present", () => {
+  const observedRoots: Array<Element | Document | null | undefined> = [];
+  const OriginalIO = globalThis.IntersectionObserver;
+  class MockIO {
+    constructor(_cb: IntersectionObserverCallback, options?: IntersectionObserverInit) {
+      observedRoots.push(options?.root);
+    }
+    observe() {}
+    unobserve() {}
+    disconnect() {}
+    takeRecords() { return []; }
+    root = null;
+    rootMargin = "";
+    thresholds = [];
+  }
+  globalThis.IntersectionObserver = MockIO as unknown as typeof IntersectionObserver;
+
+  const appMain = document.createElement("main");
+  appMain.className = "app-main";
+  document.body.appendChild(appMain);
+  try {
+    renderWithProviders(
+      <QueryClientProvider client={new QueryClient()}>
+        <ConfigForm config={baseConfig()} />
+      </QueryClientProvider>,
+    );
+    expect(observedRoots).toContain(appMain);
+  } finally {
+    appMain.remove();
+    globalThis.IntersectionObserver = OriginalIO;
+  }
+});

@@ -18,7 +18,7 @@ type LookupFetcher func(ctx context.Context, path string, values url.Values, las
 
 // GetUserByInput 按 ID 或 @screen_name 查询用户。
 func GetUserByInput(ctx context.Context, requester Requester, input string, fetch LookupFetcher) (User, error) {
-	input = strings.TrimSpace(strings.TrimPrefix(input, "@"))
+	input = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(input), "@"))
 	if input == "" {
 		return User{}, errors.New("用户不能为空")
 	}

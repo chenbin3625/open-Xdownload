@@ -192,4 +192,45 @@ describe("api error handling", () => {
     controller.abort();
     expect(init.signal?.aborted).toBe(true);
   });
+
+  it("aborts with TimeoutError DOMException when AbortSignal.timeout is unavailable", async () => {
+    vi.useFakeTimers();
+    const originalTimeout = Object.getOwnPropertyDescriptor(AbortSignal, "timeout");
+    Object.defineProperty(AbortSignal, "timeout", { value: undefined, configurable: true });
+    let observedSignal: AbortSignal | null | undefined;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((_path: string, init?: RequestInit) => {
+        observedSignal = init?.signal;
+        return new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => reject(init.signal?.reason));
+        });
+      }),
+    );
+    try {
+      const pending = api("/api/jobs", { timeoutMs: 500 });
+      const assertion = expect(pending).rejects.toMatchObject({
+        name: "TimeoutError",
+        message: "The operation timed out.",
+      });
+      await vi.advanceTimersByTimeAsync(500);
+      await assertion;
+      expect(observedSignal?.aborted).toBe(true);
+      expect(observedSignal?.reason).toBeInstanceOf(DOMException);
+      expect((observedSignal?.reason as DOMException).name).toBe("TimeoutError");
+    } finally {
+      if (originalTimeout) Object.defineProperty(AbortSignal, "timeout", originalTimeout);
+      vi.useRealTimers();
+    }
+  });
+
+  it.each(["/api/auth/login", "/api/auth/session", "/api/auth/setup", "/api/auth/logout"])(
+    "does not invalidate session on 401 from %s",
+    async (authPath) => {
+      stubResponse(JSON.stringify({ error: "unauthorized" }), { status: 401 });
+      const before = sessionRevision();
+      await expect(api(authPath, { method: "POST" })).rejects.toBeInstanceOf(ApiError);
+      expect(sessionRevision()).toBe(before);
+    },
+  );
 });

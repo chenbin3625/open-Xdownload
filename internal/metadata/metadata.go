@@ -221,11 +221,14 @@ func (hw *hashCountWriter) sum() (string, int64) {
 	return hex.EncodeToString(hw.hasher.Sum(nil)), hw.size
 }
 
-const jpegXMPHeader = "http://ns.adobe.com/xap/1.0/\x00"
+const (
+	jpegXMPHeader  = "http://ns.adobe.com/xap/1.0/\x00"
+	jpegExifHeader = "Exif\x00\x00"
+)
 
 const xmpStreamBufSize = 64 * 1024
 
-// embedJPEGXMP 在 JPEG SOI(FFD8)（及前导 APP0/JFIF 段）后流式插入或替换 XMP APP1 段（不重编码像素，完全无损，恒定内存）。
+// embedJPEGXMP 在 JPEG SOI(FFD8)（及前导 APP0/JFIF、APP1/Exif 段）后流式插入或替换 XMP APP1 段（不重编码像素，完全无损，恒定内存）。
 func embedJPEGXMP(filePath string, xmp []byte, modTime time.Time) (string, int64, bool, error) {
 	payloadLen := len(jpegXMPHeader) + len(xmp)
 	if payloadLen+2 > 0xFFFF {
@@ -314,69 +317,41 @@ func embedJPEGXMP(filePath string, xmp []byte, modTime time.Time) (string, int64
 		return nil
 	}
 
-	// 流式拷贝段：保留前导 APP0(JFIF) 段后再插入新 XMP APP1，并跳过已有旧 XMP APP1 段；
-	// 填充 0xFF 字节缓冲到确认后续段保留后再写出。
+	// 流式拷贝段：保留前导 APP0(JFIF) 与 APP1(Exif) 段后再插入新 XMP APP1，并跳过已有旧 XMP APP1 段；
+	// 填充 0xFF 字节缓冲到确认后续段保留后再写出。任何畸形/截断结构均放弃临时文件并保留原文件。
+	reachedTerminator := false
 	for {
 		b, err := br.ReadByte()
 		if err != nil {
 			if errors.Is(err, io.EOF) {
-				if err := writeXMP(); err != nil {
-					return "", 0, false, err
-				}
-				break
+				return "", 0, false, nil
 			}
 			return "", 0, false, err
 		}
 		if b != 0xFF {
-			if err := writeXMP(); err != nil {
-				return "", 0, false, err
-			}
-			if err := out.WriteByte(b); err != nil {
-				return "", 0, false, err
-			}
-			if _, err := io.Copy(out, br); err != nil {
-				return "", 0, false, err
-			}
-			break
+			return "", 0, false, nil
 		}
 		marker, err := br.ReadByte()
 		if err != nil {
 			if errors.Is(err, io.EOF) {
-				if err := writeXMP(); err != nil {
-					return "", 0, false, err
-				}
-				if wErr := out.WriteByte(0xFF); wErr != nil {
-					return "", 0, false, wErr
-				}
-				break
+				return "", 0, false, nil
 			}
 			return "", 0, false, err
 		}
 		// 缓冲填充 0xFF 字节，等待确认后续 marker 是否保留。
 		ffFill = 0
-		eofAfterFill := false
 		for marker == 0xFF {
 			ffFill++
 			marker, err = br.ReadByte()
 			if err != nil {
 				if errors.Is(err, io.EOF) {
-					eofAfterFill = true
-					break
+					return "", 0, false, nil
 				}
 				return "", 0, false, err
 			}
 		}
-		if eofAfterFill {
-			if err := writeXMP(); err != nil {
-				return "", 0, false, err
-			}
-			if err := flushFill(); err != nil {
-				return "", 0, false, err
-			}
-			if wErr := out.WriteByte(0xFF); wErr != nil {
-				return "", 0, false, wErr
-			}
-			break
+		if marker == 0x00 {
+			return "", 0, false, nil
 		}
 		// SOS(DA) / EOI(D9) 之后是熵编码图像数据，先确保 XMP 已写入再流式拷贝。
 		if marker == 0xDA || marker == 0xD9 {
@@ -392,6 +367,7 @@ func embedJPEGXMP(filePath string, xmp []byte, modTime time.Time) (string, int64
 			if _, err := io.Copy(out, br); err != nil {
 				return "", 0, false, err
 			}
+			reachedTerminator = true
 			break
 		}
 		// 无长度参数的独立标记（RST0-7 / TEM）
@@ -408,42 +384,15 @@ func embedJPEGXMP(filePath string, xmp []byte, modTime time.Time) (string, int64
 			continue
 		}
 		var lenBuf [2]byte
-		n, err := io.ReadFull(br, lenBuf[:])
-		if err != nil {
+		if _, err := io.ReadFull(br, lenBuf[:]); err != nil {
 			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
-				if err := writeXMP(); err != nil {
-					return "", 0, false, err
-				}
-				if err := flushFill(); err != nil {
-					return "", 0, false, err
-				}
-				if _, wErr := out.Write([]byte{0xFF, marker}); wErr != nil {
-					return "", 0, false, wErr
-				}
-				if n > 0 {
-					if _, wErr := out.Write(lenBuf[:n]); wErr != nil {
-						return "", 0, false, wErr
-					}
-				}
-				break
+				return "", 0, false, nil
 			}
 			return "", 0, false, err
 		}
 		length := int(binary.BigEndian.Uint16(lenBuf[:]))
 		if length < 2 {
-			if err := writeXMP(); err != nil {
-				return "", 0, false, err
-			}
-			if err := flushFill(); err != nil {
-				return "", 0, false, err
-			}
-			if _, err := out.Write([]byte{0xFF, marker, lenBuf[0], lenBuf[1]}); err != nil {
-				return "", 0, false, err
-			}
-			if _, err := io.Copy(out, br); err != nil {
-				return "", 0, false, err
-			}
-			break
+			return "", 0, false, nil
 		}
 		segPayloadLen := length - 2
 		if marker == 0xE0 && !xmpInserted {
@@ -459,40 +408,38 @@ func embedJPEGXMP(filePath string, xmp []byte, modTime time.Time) (string, int64
 					return "", 0, false, out.err
 				}
 				if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
-					break
+					return "", 0, false, nil
 				}
 				return "", 0, false, err
 			}
 			continue
 		}
-		if marker == 0xE1 && segPayloadLen >= len(jpegXMPHeader) {
-			// 仅 APP1 段需要识别并跳过旧 XMP（最大 64KB）
+		if marker == 0xE1 && segPayloadLen >= len(jpegExifHeader) {
+			// APP1 段：保留前导 Exif APP1 在 XMP 之前，识别并跳过已有旧 XMP（最大 64KB）。
 			segBuf := make([]byte, segPayloadLen)
-			readN, readErr := io.ReadFull(br, segBuf)
-			if readErr != nil {
+			if _, readErr := io.ReadFull(br, segBuf); readErr != nil {
 				if errors.Is(readErr, io.EOF) || errors.Is(readErr, io.ErrUnexpectedEOF) {
-					if err := writeXMP(); err != nil {
-						return "", 0, false, err
-					}
-					if err := flushFill(); err != nil {
-						return "", 0, false, err
-					}
-					if _, wErr := out.Write([]byte{0xFF, marker, lenBuf[0], lenBuf[1]}); wErr != nil {
-						return "", 0, false, wErr
-					}
-					if readN > 0 {
-						if _, wErr := out.Write(segBuf[:readN]); wErr != nil {
-							return "", 0, false, wErr
-						}
-					}
-					break
+					return "", 0, false, nil
 				}
 				return "", 0, false, readErr
 			}
-			if string(segBuf[:len(jpegXMPHeader)]) == jpegXMPHeader {
+			if len(segBuf) >= len(jpegXMPHeader) && string(segBuf[:len(jpegXMPHeader)]) == jpegXMPHeader {
 				// 丢弃旧 XMP APP1 及其前导填充 0xFF。
 				ffFill = 0
 				if err := writeXMP(); err != nil {
+					return "", 0, false, err
+				}
+				continue
+			}
+			if !xmpInserted && bytes.HasPrefix(segBuf, []byte(jpegExifHeader)) {
+				// 保留前导 Exif APP1 段在 XMP APP1 之前。
+				if err := flushFill(); err != nil {
+					return "", 0, false, err
+				}
+				if _, err := out.Write([]byte{0xFF, marker, lenBuf[0], lenBuf[1]}); err != nil {
+					return "", 0, false, err
+				}
+				if _, err := out.Write(segBuf); err != nil {
 					return "", 0, false, err
 				}
 				continue
@@ -525,10 +472,13 @@ func embedJPEGXMP(filePath string, xmp []byte, modTime time.Time) (string, int64
 				return "", 0, false, out.err
 			}
 			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
-				break
+				return "", 0, false, nil
 			}
 			return "", 0, false, err
 		}
+	}
+	if !xmpInserted || !reachedTerminator {
+		return "", 0, false, nil
 	}
 
 	if err := bw.Flush(); err != nil {
@@ -623,10 +573,12 @@ func embedPNGXMP(filePath string, xmp []byte, modTime time.Time) (string, int64,
 	var hdr [8]byte
 	consumed := int64(8)
 	inserted := false
+	seenIEND := false
+	chunkIndex := 0
 	for consumed+12 <= fileSize {
 		if _, err := io.ReadFull(br, hdr[:]); err != nil {
 			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
-				break
+				return "", 0, false, nil
 			}
 			return "", 0, false, err
 		}
@@ -635,6 +587,13 @@ func embedPNGXMP(filePath string, xmp []byte, modTime time.Time) (string, int64,
 			return "", 0, false, nil // 文件结构异常，保持原文件不动
 		}
 		chunkType := string(hdr[4:8])
+		if chunkIndex == 0 && chunkType != "IHDR" {
+			return "", 0, false, nil // 首块必须为 IHDR
+		}
+		chunkIndex++
+		if chunkType == "IEND" && length != 0 {
+			return "", 0, false, nil // IEND 长度必须为 0
+		}
 		if chunkType == "iTXt" && length >= int64(len(xmpPrefix)) {
 			if _, err := io.ReadFull(br, prefixBuf); err != nil {
 				if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
@@ -689,11 +648,18 @@ func embedPNGXMP(filePath string, xmp []byte, modTime time.Time) (string, int64,
 			inserted = true
 		}
 		if chunkType == "IEND" {
+			seenIEND = true
 			break
 		}
 	}
-	if !inserted {
+	if !inserted || !seenIEND || consumed != fileSize {
 		return "", 0, false, nil
+	}
+	if _, extraErr := br.ReadByte(); !errors.Is(extraErr, io.EOF) {
+		if extraErr == nil {
+			return "", 0, false, nil
+		}
+		return "", 0, false, extraErr
 	}
 	if err := bw.Flush(); err != nil {
 		return "", 0, false, err

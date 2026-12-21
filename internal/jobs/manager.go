@@ -74,6 +74,9 @@ type Manager struct {
 	// 未能写入的终态或重排操作，等待锁释放后由 runOnce 优先补写。
 	pendingTerminal *storage.Job
 	pendingRequeue  *pendingJobRequeue
+	// autoRetryMu 串行化自动重试任务的保留/取消，避免 CancelJob 写入 canceled 后
+	// 调度器立即 ReserveAutomaticRetryJob 把同一行重置复活。
+	autoRetryMu sync.Mutex
 	// autoRetryPausedUntil：用户取消自动重试任务后的暂停窗口，避免 rollOnce 每 2s
 	// 把它重建出来（尊重"取消"语义，直到下个调度周期/窗口结束）。
 	autoRetryPausedUntil time.Time
@@ -349,10 +352,24 @@ func (m *Manager) flushPendingOnStop() {
 	flushCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	if pending != nil {
-		m.save(flushCtx, *pending)
+		if err := m.saveJob(flushCtx, *pending, false); err != nil {
+			m.mu.Lock()
+			if m.pendingTerminal == nil {
+				saved := *pending
+				m.pendingTerminal = &saved
+			}
+			m.mu.Unlock()
+			log.Printf("stop flush terminal job %d: %v", pending.ID, err)
+		}
 	}
 	if requeue != nil {
 		if err := m.requeueOrDefer(flushCtx, *requeue); err != nil {
+			m.mu.Lock()
+			if m.pendingRequeue == nil {
+				saved := *requeue
+				m.pendingRequeue = &saved
+			}
+			m.mu.Unlock()
 			log.Printf("stop flush requeue job %d: %v", requeue.job.ID, err)
 		}
 	}
@@ -418,6 +435,10 @@ func (m *Manager) publishJobsCreated(ctx context.Context, created []storage.Job)
 }
 
 func (m *Manager) CancelJob(ctx context.Context, id int64) (storage.Job, error) {
+	// 在 autoRetryMu 内完成取消与暂停判定，避免并发 ReserveAutomaticRetryJob 在
+	// 取消提交与暂停窗口之间把自动重试任务行重置复活。
+	m.autoRetryMu.Lock()
+	defer m.autoRetryMu.Unlock()
 	job, err := m.store.CancelJob(ctx, id)
 	if err != nil {
 		return storage.Job{}, err
@@ -425,20 +446,22 @@ func (m *Manager) CancelJob(ctx context.Context, id int64) (storage.Job, error) 
 	if job.Status != storage.JobCanceled {
 		return job, nil
 	}
-	m.mu.Lock()
-	cancel := m.active[id]
-	m.mu.Unlock()
 	if job.Kind == storage.JobKindFailedRetry && job.Input == automaticRetryJobInput {
 		// 取消后调度器立刻重建会让"取消"形同虚设，并不断新增任务行。
 		m.pauseAutomaticRetry()
 	}
+	m.clearCheckpointTasksCache(id)
+	m.mu.Lock()
+	cancel := m.active[id]
+	m.mu.Unlock()
 	if cancel != nil {
-		// Let the unwinding worker emit the final terminal event and metrics log once.
+		// 立即发布 canceled 状态，避免 worker 卡在不可中断 IO 时前端一直显示旧状态；
+		// worker 收尾时的终态保存会清理指标并幂等更新。
+		m.publishJob(ctx, "job.updated", job)
 		cancel()
 		return job, nil
 	}
 	_ = m.store.DeleteJobCheckpoint(ctx, id)
-	m.clearCheckpointTasksCache(id)
 	m.publishJob(ctx, "job.updated", job)
 	m.logJobMetrics(job)
 	return job, nil
@@ -530,6 +553,11 @@ func (m *Manager) runOnce(ctx context.Context) {
 			log.Printf("scheduler panic: %v\n%s", value, debug.Stack())
 		}
 	}()
+	// 先补写上次退出遗留的终态/重排：它们不依赖本轮配置与调度领取，且补写使用
+	// 独立超时上下文，即使 runCtx 已因停机取消也必须落库或回填。
+	if m.flushPendingOnce(ctx) {
+		return
+	}
 	m.enqueueDueArchiveSchedules(ctx)
 
 	cfg, err := m.store.GetConfig(ctx)
@@ -538,59 +566,17 @@ func (m *Manager) runOnce(ctx context.Context) {
 		return
 	}
 	createdAutoRetry := false
-	if cfg.AutoRetryFailed && m.shouldCheckAutomaticRetry() {
-		// Reserve 复用同一条自动重试任务行（终态行重置为 pending），避免每批重试都
-		// 新建 jobs 行导致任务中心/dashboard 被历史行刷屏。
-		if due, err := m.store.ListFailedTweetsForRetry(ctx, 1, false); err != nil {
-			log.Printf("check failed retries: %v", err)
-		} else if len(due) > 0 {
-			if job, err := m.store.ReserveAutomaticRetryJob(ctx); err != nil {
-				log.Printf("schedule failed retry: %v", err)
-			} else if job != nil {
-				createdAutoRetry = true
-				m.publishJob(ctx, "job.created", *job)
-			}
-		}
+	if cfg.AutoRetryFailed {
+		createdAutoRetry = m.reserveAutomaticRetryIfDue(ctx)
 	}
 	available := m.availableSlots(cfg.MaxConcurrency)
 	if available <= 0 {
 		return
 	}
-	// 只有一个执行槽。每次 tick 最多补写一项（terminal 优先于 requeue），避免同时弹出导致另一项丢失。
-	m.mu.Lock()
-	pending := m.pendingTerminal
-	var requeue *pendingJobRequeue
-	if pending != nil {
-		m.pendingTerminal = nil
-	} else {
-		requeue = m.pendingRequeue
-		m.pendingRequeue = nil
-	}
-	m.mu.Unlock()
-	if pending != nil {
-		m.save(ctx, *pending)
-		m.mu.Lock()
-		flushed := m.pendingTerminal == nil
-		m.mu.Unlock()
-		if flushed {
-			m.Notify()
-		}
-		return
-	}
-	if requeue != nil {
-		if err := m.requeueOrDefer(ctx, *requeue); err != nil && ctx.Err() == nil {
-			m.fail(ctx, requeue.job, "", fmt.Errorf("任务重新入队失败: %w", err))
-		}
-		m.mu.Lock()
-		flushed := m.pendingRequeue == nil
-		m.mu.Unlock()
-		if flushed {
-			m.Notify()
-		}
-		return
-	}
 	if !createdAutoRetry {
-		if stats, _, metaErr := m.store.DashboardMeta(ctx); metaErr == nil && stats.Active == 0 {
+		// 隐藏的媒体库任务（history_cleared=1, source=media_library）不计入
+		// DashboardMeta.Active，但仍是可领取任务；只看 Active 会让它们永久饥饿。
+		if claimable, checkErr := m.store.HasClaimablePendingJobs(ctx); checkErr == nil && !claimable {
 			return
 		}
 	}
@@ -604,6 +590,72 @@ func (m *Manager) runOnce(ctx context.Context) {
 	for _, job := range jobs {
 		m.startJob(ctx, job)
 	}
+}
+
+// flushPendingOnce 弹出并补写上一次执行槽退出时因锁冲突/取消未能写入的终态或重排。
+// 返回 true 表示本轮已处理 pending 项。底层写入使用独立超时上下文，不继承调度循环
+// 可被 Stop/取消的 parentCtx；失败时回填原字段，避免优雅停机丢失终态或退避时间。
+func (m *Manager) flushPendingOnce(parentCtx context.Context) bool {
+	m.mu.Lock()
+	pending := m.pendingTerminal
+	var requeue *pendingJobRequeue
+	if pending != nil {
+		m.pendingTerminal = nil
+	} else {
+		requeue = m.pendingRequeue
+		m.pendingRequeue = nil
+	}
+	m.mu.Unlock()
+	if pending == nil && requeue == nil {
+		return false
+	}
+	if pending != nil {
+		flushCtx, cancelFlush := context.WithTimeout(context.Background(), 3*time.Second)
+		err := m.saveJob(flushCtx, *pending, false)
+		cancelFlush()
+		if err != nil {
+			m.mu.Lock()
+			if m.pendingTerminal == nil {
+				saved := *pending
+				m.pendingTerminal = &saved
+			}
+			m.mu.Unlock()
+			log.Printf("flush pending terminal job %d: %v", pending.ID, err)
+			return true
+		}
+		m.mu.Lock()
+		flushed := m.pendingTerminal == nil
+		m.mu.Unlock()
+		if flushed {
+			m.Notify()
+		}
+		return true
+	}
+	flushCtx, cancelFlush := context.WithTimeout(context.Background(), 3*time.Second)
+	err := m.requeueOrDefer(flushCtx, *requeue)
+	cancelFlush()
+	if err != nil {
+		if parentCtx.Err() != nil || storage.IsSQLiteBusyError(err) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			m.mu.Lock()
+			if m.pendingRequeue == nil {
+				saved := *requeue
+				m.pendingRequeue = &saved
+			}
+			m.mu.Unlock()
+			log.Printf("refill pending requeue job %d: %v", requeue.job.ID, err)
+			return true
+		}
+		if parentCtx.Err() == nil {
+			m.fail(parentCtx, requeue.job, "", fmt.Errorf("任务重新入队失败: %w", err))
+		}
+	}
+	m.mu.Lock()
+	flushed := m.pendingRequeue == nil
+	m.mu.Unlock()
+	if flushed {
+		m.Notify()
+	}
+	return true
 }
 
 func (m *Manager) enqueueDueArchiveSchedules(ctx context.Context) {
@@ -678,6 +730,36 @@ func (m *Manager) shouldCheckAutomaticRetry() bool {
 		return false
 	}
 	m.lastAutoRetryCheck = now
+	return true
+}
+
+// reserveAutomaticRetryIfDue 在 autoRetryMu 内完成检查与保留，确保与 CancelJob
+// 的“取消 + 暂停”互斥：要么取消先生效，要么新保留的任务随后被取消。
+func (m *Manager) reserveAutomaticRetryIfDue(ctx context.Context) bool {
+	m.autoRetryMu.Lock()
+	defer m.autoRetryMu.Unlock()
+	if !m.shouldCheckAutomaticRetry() {
+		return false
+	}
+	due, err := m.store.ListFailedTweetsForRetry(ctx, 1, false)
+	if err != nil {
+		log.Printf("check failed retries: %v", err)
+		return false
+	}
+	if len(due) == 0 {
+		return false
+	}
+	// Reserve 复用同一条自动重试任务行（终态行重置为 pending），避免每批重试都
+	// 新建 jobs 行导致任务中心/dashboard 被历史行刷屏。
+	job, err := m.store.ReserveAutomaticRetryJob(ctx)
+	if err != nil {
+		log.Printf("schedule failed retry: %v", err)
+		return false
+	}
+	if job == nil {
+		return false
+	}
+	m.publishJob(ctx, "job.created", *job)
 	return true
 }
 
@@ -999,7 +1081,7 @@ func (m *Manager) processTweetLink(ctx context.Context, saveCtx context.Context,
 		m.save(saveCtx, job)
 		return
 	}
-	downloaded, unavailable, unresolved := 0, 0, 0
+	downloaded, unavailable, unresolved, filtered := 0, 0, 0, 0
 	manualRetry := archiveErr == nil && isManualMediaRetry(job)
 	var retryErrors []error
 	lastProgressSave := time.Time{}
@@ -1044,7 +1126,9 @@ func (m *Manager) processTweetLink(ctx context.Context, saveCtx context.Context,
 			m.fail(saveCtx, job, mediaURL, err)
 			return
 		}
-		if result.unavailable {
+		if result.filtered {
+			filtered++
+		} else if result.unavailable {
 			unavailable++
 		} else {
 			downloaded++
@@ -1064,6 +1148,13 @@ func (m *Manager) processTweetLink(ctx context.Context, saveCtx context.Context,
 	if unavailable > 0 {
 		job.Message = fmt.Sprintf("下载完成：永久不可用 %d 个，已跳过", unavailable)
 	}
+	if filtered > 0 {
+		if downloaded == 0 && unavailable == 0 {
+			job.Message = fmt.Sprintf("媒体均小于最小大小限制，已跳过 %d 个", filtered)
+		} else {
+			job.Message = fmt.Sprintf("下载完成：已按大小过滤 %d 个", filtered)
+		}
+	}
 	job.Error = ""
 	failedDownloads := len(retryErrors)
 	if unresolved > 0 {
@@ -1076,7 +1167,9 @@ func (m *Manager) processTweetLink(ctx context.Context, saveCtx context.Context,
 		job.Message = "下载部分完成：" + job.Error
 	}
 	mediaStatus := "completed"
-	if mediaErr != nil || unavailable > 0 {
+	if filtered > 0 && downloaded == 0 && unavailable == 0 && mediaErr == nil {
+		mediaStatus = "not_requested"
+	} else if mediaErr != nil || unavailable > 0 || filtered > 0 {
 		mediaStatus = "partial"
 		if downloaded == 0 {
 			mediaStatus = "failed"
@@ -1266,6 +1359,9 @@ func (m *Manager) processList(ctx context.Context, saveCtx context.Context, job 
 	var list xapi.List
 	if cpOK && cp.TargetList != nil && cp.TargetList.ID != "" {
 		list = *cp.TargetList
+		if list.ViewerKey == "" {
+			list.ViewerKey = cp.TargetListViewerKey
+		}
 	} else {
 		list, err = pool.GetListByID(ctx, strings.TrimSpace(job.Input))
 		if err != nil {
@@ -1281,8 +1377,10 @@ func (m *Manager) processList(ctx context.Context, saveCtx context.Context, job 
 			return
 		}
 		resolved := list
+		viewerKey := list.ViewerKey
 		_ = m.updateArchiveCheckpointProgress(saveCtx, job.ID, func(target *archiveCheckpoint) {
 			target.TargetList = &resolved
+			target.TargetListViewerKey = viewerKey
 		})
 	}
 	listEntity, err := m.ensureListEntity(saveCtx, cfg, "lists", list.ID, fmt.Sprintf("%s(%s)", list.Name, list.ID))
@@ -1447,6 +1545,8 @@ func (m *Manager) download(ctx context.Context, saveCtx context.Context, job sto
 type mediaDownloadResult struct {
 	skipped     bool
 	unavailable bool
+	// filtered 表示因最小文件大小限制（MinBytes）被过滤删除。
+	filtered bool
 	// skipReason 是 unavailable_media 中记录的原因，用于区分永久失效和自动重试
 	// 耗尽的持续失败。为空表示未知原因，按永久不可用统计。
 	skipReason string
@@ -1543,7 +1643,7 @@ func (m *Manager) downloadMediaWithContext(ctx context.Context, saveCtx context.
 	}
 	var result mediaDownloadResult
 	if document.Enabled {
-		result, err = m.downloadAssetMediaWithTweet(ctx, saveCtx, job, cfg, document, opts.tweet, existing, skipRemote, mediaKey, mediaURL, tweetID, largePhoto, modTime, previewURLs...)
+		result, err = m.downloadAssetMediaWithTweet(ctx, saveCtx, job, cfg, document, opts.tweet, existing, skipRemote, opts.skipForbiddenRefresh, mediaKey, mediaURL, tweetID, largePhoto, modTime, previewURLs...)
 	} else {
 		previewURL := ""
 		if len(previewURLs) > 0 {
@@ -1665,7 +1765,7 @@ func (m *Manager) downloadLegacyMedia(ctx, saveCtx context.Context, job storage.
 		if result.Path != "" {
 			_ = os.Remove(result.Path)
 		}
-		return mediaDownloadResult{skipped: true}, nil
+		return mediaDownloadResult{skipped: true, filtered: true}, nil
 	}
 	var releaseContent func()
 	releaseContentLock := func() {
@@ -1851,7 +1951,11 @@ func (m *Manager) skipSameContentMedia(ctx context.Context, saveCtx context.Cont
 			if os.SameFile(resultInfo, copyInfo) {
 				continue
 			}
-			actual, _, err := filestore.AssetHash(ctx, path)
+			hashCtx := saveCtx
+			if hashCtx == nil {
+				hashCtx = ctx
+			}
+			actual, _, err := filestore.AssetHash(hashCtx, path)
 			if err != nil || actual != contentHash {
 				continue
 			}
@@ -1996,6 +2100,9 @@ type archiveStats struct {
 	runPrior  bool
 	runStatus storage.ArchiveRunStatus
 	runNote   string
+	// mediaWork 表示该用户在拆分执行中已进入过媒体阶段/重放（全部媒体被过滤时
+	// 仍应记为 not_requested 而不是漏记媒体运行）。
+	mediaWork bool
 }
 
 // maxArchiveStatsIssues 限制持久化到检查点的 Issue 条数上限，避免超大批量任务中
@@ -2108,6 +2215,9 @@ func (s *archiveStats) mergeNoUsers(delta archiveStats) {
 	s.mergeIssues(delta.Issues, delta.DroppedIssues)
 	if s.runStatus == "" {
 		s.runStatus, s.runNote = delta.runStatus, delta.runNote
+	}
+	if delta.mediaWork {
+		s.mediaWork = true
 	}
 }
 
@@ -2483,10 +2593,30 @@ type stagedUserStats struct {
 	SkippedOversized   int      `json:"skippedOversized,omitempty"`
 	SkippedPersistent  int      `json:"skippedPersistent,omitempty"`
 	Failed             int      `json:"failed,omitempty"`
+	SkippedUsers       int      `json:"skippedUsers,omitempty"`
+	IncrementalUsers   int      `json:"incrementalUsers,omitempty"`
 	Issues             []string `json:"issues,omitempty"`
 	DroppedIssues      int      `json:"droppedIssues,omitempty"`
 	RunPrior           bool     `json:"runPrior,omitempty"`
 	RunIncremental     bool     `json:"runIncremental,omitempty"`
+	// 以下记录已经合并进 archiveCheckpoint.Stats 的计数，用于跨切片只合并
+	// 尚未合并的增量，避免任务总计随片段重复累加。
+	MergedTweets             int `json:"mergedTweets,omitempty"`
+	MergedDownloaded         int `json:"mergedDownloaded,omitempty"`
+	MergedSkippedMedia       int `json:"mergedSkippedMedia,omitempty"`
+	MergedSkippedUnavailable int `json:"mergedSkippedUnavailable,omitempty"`
+	MergedSkippedOversized   int `json:"mergedSkippedOversized,omitempty"`
+	MergedSkippedPersistent  int `json:"mergedSkippedPersistent,omitempty"`
+	MergedFailed             int `json:"mergedFailed,omitempty"`
+	MergedSkippedUsers       int `json:"mergedSkippedUsers,omitempty"`
+	MergedIncrementalUsers   int `json:"mergedIncrementalUsers,omitempty"`
+	MergedIssues             int `json:"mergedIssues,omitempty"`
+	MergedDroppedIssues      int `json:"mergedDroppedIssues,omitempty"`
+	// RunStatus/RunNote 记录推文阶段最终结果，供媒体阶段完成时写回 archive_user_runs。
+	RunStatus storage.ArchiveRunStatus `json:"runStatus,omitempty"`
+	RunNote   string                   `json:"runNote,omitempty"`
+	// MediaWork 表示该用户已进入媒体下载/重放阶段。
+	MediaWork bool `json:"mediaWork,omitempty"`
 }
 
 func (s *stagedUserStats) toArchiveStats() archiveStats {
@@ -2501,11 +2631,74 @@ func (s *stagedUserStats) toArchiveStats() archiveStats {
 		SkippedOversized:   s.SkippedOversized,
 		SkippedPersistent:  s.SkippedPersistent,
 		Failed:             s.Failed,
+		SkippedUsers:       s.SkippedUsers,
+		IncrementalUsers:   s.IncrementalUsers,
 		Issues:             append([]string(nil), s.Issues...),
 		DroppedIssues:      s.DroppedIssues,
 		runPrior:           s.RunPrior,
 		runIncremental:     s.RunIncremental,
+		runStatus:          s.RunStatus,
+		runNote:            s.RunNote,
+		mediaWork:          s.MediaWork,
 	}
+}
+
+// unmergedCounters 返回尚未合并进任务总计的计数增量。
+func (s *stagedUserStats) unmergedCounters() archiveStats {
+	if s == nil {
+		return archiveStats{}
+	}
+	return archiveStats{
+		Tweets:             max(0, s.Tweets-s.MergedTweets),
+		Downloaded:         max(0, s.Downloaded-s.MergedDownloaded),
+		SkippedMedia:       max(0, s.SkippedMedia-s.MergedSkippedMedia),
+		SkippedUnavailable: max(0, s.SkippedUnavailable-s.MergedSkippedUnavailable),
+		SkippedOversized:   max(0, s.SkippedOversized-s.MergedSkippedOversized),
+		SkippedPersistent:  max(0, s.SkippedPersistent-s.MergedSkippedPersistent),
+		Failed:             max(0, s.Failed-s.MergedFailed),
+		SkippedUsers:       max(0, s.SkippedUsers-s.MergedSkippedUsers),
+		IncrementalUsers:   max(0, s.IncrementalUsers-s.MergedIncrementalUsers),
+	}
+}
+
+// unmergedIssues 返回尚未合并进任务总计的 Issues 增量。
+func (s *stagedUserStats) unmergedIssues() ([]string, int) {
+	if s == nil {
+		return nil, 0
+	}
+	start := s.MergedIssues
+	if start < 0 {
+		start = 0
+	}
+	if start > len(s.Issues) {
+		start = len(s.Issues)
+	}
+	dropped := max(0, s.DroppedIssues-s.MergedDroppedIssues)
+	return s.Issues[start:], dropped
+}
+
+func (s *stagedUserStats) markIssuesMerged() {
+	if s == nil {
+		return
+	}
+	s.MergedIssues = len(s.Issues)
+	s.MergedDroppedIssues = s.DroppedIssues
+}
+
+// markCountersMerged 记录当前计数已全部进入任务总计。
+func (s *stagedUserStats) markCountersMerged() {
+	if s == nil {
+		return
+	}
+	s.MergedTweets = s.Tweets
+	s.MergedDownloaded = s.Downloaded
+	s.MergedSkippedMedia = s.SkippedMedia
+	s.MergedSkippedUnavailable = s.SkippedUnavailable
+	s.MergedSkippedOversized = s.SkippedOversized
+	s.MergedSkippedPersistent = s.SkippedPersistent
+	s.MergedFailed = s.Failed
+	s.MergedSkippedUsers = s.SkippedUsers
+	s.MergedIncrementalUsers = s.IncrementalUsers
 }
 
 func (cp *archiveCheckpoint) addUserStats(userID string, delta archiveStats, runPrior, runIncremental, setMeta bool) {
@@ -2527,6 +2720,8 @@ func (cp *archiveCheckpoint) addUserStats(userID string, delta archiveStats, run
 	cur.SkippedOversized += delta.SkippedOversized
 	cur.SkippedPersistent += delta.SkippedPersistent
 	cur.Failed += delta.Failed
+	cur.SkippedUsers += delta.SkippedUsers
+	cur.IncrementalUsers += delta.IncrementalUsers
 	merged := archiveStats{Issues: cur.Issues, DroppedIssues: cur.DroppedIssues}
 	merged.mergeIssues(delta.Issues, delta.DroppedIssues)
 	cur.Issues = merged.Issues
@@ -2535,6 +2730,36 @@ func (cp *archiveCheckpoint) addUserStats(userID string, delta archiveStats, run
 		cur.RunPrior = runPrior
 		cur.RunIncremental = runIncremental
 	}
+}
+
+func (cp *archiveCheckpoint) setUserRunMeta(userID string, status storage.ArchiveRunStatus, note string) {
+	if userID == "" || (status == "" && note == "") {
+		return
+	}
+	if cp.UserStats == nil {
+		cp.UserStats = make(map[string]*stagedUserStats)
+	}
+	cur := cp.UserStats[userID]
+	if cur == nil {
+		cur = &stagedUserStats{}
+		cp.UserStats[userID] = cur
+	}
+	cur.RunStatus, cur.RunNote = status, note
+}
+
+func (cp *archiveCheckpoint) markUserMediaWork(userID string) {
+	if userID == "" {
+		return
+	}
+	if cp.UserStats == nil {
+		cp.UserStats = make(map[string]*stagedUserStats)
+	}
+	cur := cp.UserStats[userID]
+	if cur == nil {
+		cur = &stagedUserStats{}
+		cp.UserStats[userID] = cur
+	}
+	cur.MediaWork = true
 }
 
 // archiveCheckpoint 保存列表/关注归档的分段进度。Tasks 只在首次建立时排序一次，
@@ -2549,6 +2774,9 @@ type archiveCheckpoint struct {
 	Replay     *tweetMediaReplay       `json:"replay,omitempty"`
 	TargetUser *xapi.User              `json:"targetUser,omitempty"`
 	TargetList *xapi.List              `json:"targetList,omitempty"`
+	// TargetListViewerKey 单独持久化 xapi.List.ViewerKey（该字段 json:"-"，随
+	// TargetList 序列化会丢失，导致私有列表恢复后成员游标失效）。
+	TargetListViewerKey string `json:"targetListViewerKey,omitempty"`
 	// Replays 是按用户保留的重放状态；拆分执行允许不同目标的媒体子任务并发更新。
 	// 旧字段 Replay 保留为最近一个状态的兼容镜像。
 	Replays   map[string]*tweetMediaReplay `json:"replays,omitempty"`
@@ -2558,26 +2786,28 @@ type archiveCheckpoint struct {
 // archiveCheckpointProgress 是每个用户边界写入的进度部分（完整检查点状态的全部
 // 可变字段，不含任务表）。
 type archiveCheckpointProgress struct {
-	Next       int                          `json:"next"`
-	Stats      archiveStats                 `json:"stats"`
-	Members    *memberCheckpoint            `json:"members,omitempty"`
-	Replay     *tweetMediaReplay            `json:"replay,omitempty"`
-	TargetUser *xapi.User                   `json:"targetUser,omitempty"`
-	TargetList *xapi.List                   `json:"targetList,omitempty"`
-	Replays    map[string]*tweetMediaReplay `json:"replays,omitempty"`
-	UserStats  map[string]*stagedUserStats  `json:"userStats,omitempty"`
+	Next                int                          `json:"next"`
+	Stats               archiveStats                 `json:"stats"`
+	Members             *memberCheckpoint            `json:"members,omitempty"`
+	Replay              *tweetMediaReplay            `json:"replay,omitempty"`
+	TargetUser          *xapi.User                   `json:"targetUser,omitempty"`
+	TargetList          *xapi.List                   `json:"targetList,omitempty"`
+	TargetListViewerKey string                       `json:"targetListViewerKey,omitempty"`
+	Replays             map[string]*tweetMediaReplay `json:"replays,omitempty"`
+	UserStats           map[string]*stagedUserStats  `json:"userStats,omitempty"`
 }
 
 func (cp archiveCheckpoint) progress() archiveCheckpointProgress {
 	return archiveCheckpointProgress{
-		Next:       cp.Next,
-		Stats:      cp.Stats,
-		Members:    cp.Members,
-		Replay:     cp.Replay,
-		TargetUser: cp.TargetUser,
-		TargetList: cp.TargetList,
-		Replays:    cp.Replays,
-		UserStats:  cp.UserStats,
+		Next:                cp.Next,
+		Stats:               cp.Stats,
+		Members:             cp.Members,
+		Replay:              cp.Replay,
+		TargetUser:          cp.TargetUser,
+		TargetList:          cp.TargetList,
+		TargetListViewerKey: cp.TargetListViewerKey,
+		Replays:             cp.Replays,
+		UserStats:           cp.UserStats,
 	}
 }
 
@@ -2704,7 +2934,22 @@ func (m *Manager) clearCheckpointTasksCache(jobID int64) {
 	m.checkpointTasksMu.Unlock()
 }
 
+type stagedMerge struct {
+	syncAll      bool
+	userID       string
+	extraFailed  int
+	extraIssue   string
+	includeIssue bool
+}
+
 func (m *Manager) saveArchiveCheckpoint(ctx context.Context, jobID int64, tasks []archiveUserTask, next int, stats archiveStats) error {
+	_, err := m.saveArchiveCheckpointMerged(ctx, jobID, tasks, next, stats, stagedMerge{})
+	return err
+}
+
+// saveArchiveCheckpointMerged 在同一检查点写事务内合并尚未计入任务总计的
+// stagedUserStats 计数（syncAll 或指定已定稿用户），并更新 Next/Stats。
+func (m *Manager) saveArchiveCheckpointMerged(ctx context.Context, jobID int64, tasks []archiveUserTask, next int, stats archiveStats, merge stagedMerge) (archiveStats, error) {
 	if next < 0 {
 		next = 0
 	}
@@ -2715,7 +2960,38 @@ func (m *Manager) saveArchiveCheckpoint(ctx context.Context, jobID int64, tasks 
 	defer m.checkpointWriteMu.Unlock()
 	cp, _, err := m.loadArchiveCheckpointProgress(ctx, jobID)
 	if err != nil {
-		return err
+		return stats, err
+	}
+	if merge.syncAll {
+		for _, staged := range cp.UserStats {
+			if staged == nil {
+				continue
+			}
+			delta := staged.unmergedCounters()
+			stats.mergeNoUsers(delta)
+			staged.markCountersMerged()
+			issues, dropped := staged.unmergedIssues()
+			stats.mergeIssues(issues, dropped)
+			staged.markIssuesMerged()
+		}
+	}
+	if merge.userID != "" {
+		if staged := cp.UserStats[merge.userID]; staged != nil {
+			delta := staged.unmergedCounters()
+			stats.mergeNoUsers(delta)
+			staged.markCountersMerged()
+			if merge.includeIssue {
+				issues, dropped := staged.unmergedIssues()
+				stats.mergeIssues(issues, dropped)
+				staged.markIssuesMerged()
+			}
+		}
+	}
+	if merge.extraFailed != 0 {
+		stats.Failed += merge.extraFailed
+	}
+	if merge.extraIssue != "" {
+		stats.addIssue(merge.extraIssue)
 	}
 	cp.Next, cp.Stats = next, stats
 	cp.Members = nil
@@ -2743,13 +3019,16 @@ func (m *Manager) saveArchiveCheckpoint(ctx context.Context, jobID int64, tasks 
 		}
 	}
 	if err := m.persistCheckpointTasks(ctx, jobID, tasks); err != nil {
-		return err
+		return stats, err
 	}
 	payload, err := json.Marshal(cp.progress())
 	if err != nil {
-		return err
+		return stats, err
 	}
-	return m.store.SaveJobCheckpoint(ctx, jobID, payload)
+	if err := m.store.SaveJobCheckpoint(ctx, jobID, payload); err != nil {
+		return stats, err
+	}
+	return stats, nil
 }
 
 // updateArchiveCheckpointProgress 在写锁内读改写检查点进度部分，供拆分执行中
@@ -2860,7 +3139,10 @@ retryLoop:
 	if updated != nil {
 		m.addJobMetrics(job.ID, jobMetrics{Segments: 1})
 		m.publishJob(ctx, "job.updated", *updated)
+		return
 	}
+	// 任务在让出前已被取消/终态：清理缓存并发布当前终态，不能静默丢掉 canceled 事件。
+	m.reconcileTerminalJob(ctx, job.ID)
 }
 
 type archiveProgress struct {
@@ -2926,6 +3208,7 @@ func (m *Manager) archiveUsers(ctx context.Context, saveCtx context.Context, job
 			}
 			// 先排除重叠目标，否则未同步的重叠用户会在每一轮占用批次名额。
 			overlapIDs = make(map[string]bool)
+			skipOverlap := followingSkipOverlap(cfg, job)
 			eligible := make([]xapi.User, 0, len(users))
 			for _, user := range users {
 				if targets[user.ID] || targets[strings.ToLower(user.ScreenName)] {
@@ -2936,7 +3219,7 @@ func (m *Manager) archiveUsers(ctx context.Context, saveCtx context.Context, job
 							stats.OverlapNames = append(stats.OverlapNames, "@"+fallbackUserName(user))
 						}
 					}
-					if job.Filter != nil && job.Filter.SkipFollowingOverlap {
+					if skipOverlap {
 						stats.SkippedUsers++
 						continue
 					}
@@ -3571,7 +3854,7 @@ func (m *Manager) archiveUserWithBudget(ctx context.Context, saveCtx context.Con
 	if err := m.syncUserMediaCount(saveCtx, entity.ID, user.MediaCount); err != nil {
 		return stats, err
 	}
-	if fullScan {
+	if fullScan && !hasContentFilter(effectiveFilter(cfg, job)) {
 		scannedAt := time.Now().UTC()
 		if !entity.LastFullScanAt.Valid {
 			// 首次全量扫描（升级或新用户）完成后，把基准时间按 user ID 确定性地
@@ -3611,18 +3894,32 @@ func mediaFullScanStagger(userID string) time.Duration {
 // archiveMediaTimeline 按页抓取 UserMedia 时间线：每页媒体处理完（可重试失败已写入
 // 失败队列）才保存下一页游标；整轮成功结束后才推进 user_entities.last_seen_tweet_id。
 // 限流/分段让出最多丢掉尚未处理的那一页，恢复时从保存的页继续。
+// mediaSyncKey 按任务隔离媒体时间线游标。media_sync 表只以 user_id 为主键，
+// 多个任务（手动/定时/不同过滤规则）交错处理同一用户时若共用 user.ID 会互相覆盖
+// 未完成游标，导致大账号反复从头重扫。使用确定性任务前缀实现多任务独立恢复。
+func mediaSyncKey(jobID int64, userID string) string {
+	if jobID <= 0 {
+		return userID
+	}
+	return fmt.Sprintf("job:%d:%s", jobID, userID)
+}
+
 func (m *Manager) archiveMediaTimeline(ctx context.Context, saveCtx context.Context, job storage.Job, cfg config.AppConfig, pool xapi.Source, user xapi.User, entity storage.UserEntity, dir string, opts parser.ParseOptions, progress *archiveProgress, shouldYield func() bool) (archiveStats, error) {
 	stats := archiveStats{}
 	if progress == nil {
 		progress = &archiveProgress{}
 	}
-	state, err := m.store.GetMediaSync(saveCtx, user.ID)
+	filter := effectiveFilter(cfg, job)
+	filteredJob := hasContentFilter(filter)
+	syncKey := mediaSyncKey(job.ID, user.ID)
+	state, err := m.store.GetMediaSync(saveCtx, syncKey)
 	if err != nil {
 		return stats, err
 	}
+	state.UserID = syncKey
 	incrementalStopID := opts.StopAtTweetID
 	// 过滤起始日期之前的推文反正会被丢弃：作为早停边界可省掉更早页面的请求。
-	stopID := archiveStopID(incrementalStopID, effectiveFilter(cfg, job))
+	stopID := archiveStopID(incrementalStopID, filter)
 	if state.StopID != stopID || state.Status == "completed" {
 		// 全量/增量边界变化或上一轮已完成时，新一轮从顶部重新计数并清空待提交水位线。
 		state.Cursor = ""
@@ -3723,8 +4020,12 @@ func (m *Manager) archiveMediaTimeline(ctx context.Context, saveCtx context.Cont
 			if newerTweetID(pageNewest, cursor) {
 				cursor = pageNewest
 			}
-			if err := m.advanceUserCursor(saveCtx, entity.ID, cursor); err != nil {
-				return stats, err
+			// 带内容过滤的任务只归档部分推文，不能推进共享的全量水位线，
+			// 否则后续未过滤任务/定时任务会以该水位线早停并永久漏抓被过滤掉的旧内容。
+			if !filteredJob {
+				if err := m.advanceUserCursor(saveCtx, entity.ID, cursor); err != nil {
+					return stats, err
+				}
 			}
 			if job.Kind == storage.JobKindFollowing && incrementalStopID != "" {
 				stats.IncrementalUsers = 1
@@ -3972,6 +4273,7 @@ func (m *Manager) retryFailedTweets(ctx context.Context, saveCtx context.Context
 		if err := m.store.SaveJobCheckpoint(saveCtx, job.ID, payload); err != nil {
 			return err
 		}
+		m.markProgress(job.ID)
 		unsavedItems = 0
 		lastFlush = time.Now()
 		return nil
@@ -3995,7 +4297,9 @@ func (m *Manager) retryFailedTweets(ctx context.Context, saveCtx context.Context
 	lastCompletedID := state.AfterID
 	defer func() {
 		if force && unsavedItems > 0 {
-			_ = saveProgress(lastCompletedID)
+			if saveProgress(lastCompletedID) == nil {
+				m.markProgress(job.ID)
+			}
 		}
 	}()
 	for index := 0; ; index++ {
@@ -4041,6 +4345,7 @@ func (m *Manager) retryFailedTweets(ctx context.Context, saveCtx context.Context
 				if touchErr := m.store.TouchFailedTweet(saveCtx, item.ID, err.Error()); touchErr != nil {
 					return retried, touchErr
 				}
+				m.markProgress(job.ID)
 				continue
 			}
 			entityCache[item.EntityID] = entity
@@ -4050,6 +4355,7 @@ func (m *Manager) retryFailedTweets(ctx context.Context, saveCtx context.Context
 			if touchErr := m.store.TouchFailedTweet(saveCtx, item.ID, err.Error()); touchErr != nil {
 				return retried, touchErr
 			}
+			m.markProgress(job.ID)
 			continue
 		}
 		original, cachedJob := jobCache[item.JobID]
@@ -4061,6 +4367,7 @@ func (m *Manager) retryFailedTweets(ctx context.Context, saveCtx context.Context
 					if delErr := m.store.DeleteFailedTweet(saveCtx, item.ID); delErr != nil {
 						return retried, delErr
 					}
+					m.markProgress(job.ID)
 					continue
 				}
 				return retried, err
@@ -4070,15 +4377,26 @@ func (m *Manager) retryFailedTweets(ctx context.Context, saveCtx context.Context
 		retryJob := job
 		retryJob.Filter, retryJob.FilterJSON = original.Filter, original.FilterJSON
 		filter := effectiveFilter(cfg, retryJob)
-		if filter != nil && !filter.IsEmpty() {
-			hadMedia := len(tweet.Media) > 0
-			kept, ok := filterTweetByRules(tweet, filter)
-			if !ok || (hadMedia && len(kept.Media) == 0) {
-				if err := m.store.DeleteFailedTweet(saveCtx, item.ID); err != nil {
-					return retried, err
-				}
-				continue
+		filterRetryTweet := func(candidate parser.TweetData) (parser.TweetData, bool) {
+			if filter == nil || filter.IsEmpty() {
+				return candidate, true
 			}
+			kept, ok := filterTweetByRules(candidate, filter)
+			if !ok {
+				return candidate, false
+			}
+			if len(kept.Media) > 0 && !filterAllowsAnyMedia(filter, kept) {
+				return kept, false
+			}
+			return kept, true
+		}
+		if kept, ok := filterRetryTweet(tweet); !ok {
+			if err := m.store.DeleteFailedTweet(saveCtx, item.ID); err != nil {
+				return retried, err
+			}
+			m.markProgress(job.ID)
+			continue
+		} else {
 			tweet = kept
 		}
 		refreshedMedia := false
@@ -4105,15 +4423,13 @@ func (m *Manager) retryFailedTweets(ctx context.Context, saveCtx context.Context
 		if ctx.Err() != nil {
 			return retried, ctx.Err()
 		}
-		if filter != nil && !filter.IsEmpty() {
-			hadMedia := len(tweet.Media) > 0
-			kept, ok := filterTweetByRules(tweet, filter)
-			if !ok || (hadMedia && len(kept.Media) == 0) {
-				if err := m.store.DeleteFailedTweet(saveCtx, item.ID); err != nil {
-					return retried, err
-				}
-				continue
+		if kept, ok := filterRetryTweet(tweet); !ok {
+			if err := m.store.DeleteFailedTweet(saveCtx, item.ID); err != nil {
+				return retried, err
 			}
+			m.markProgress(job.ID)
+			continue
+		} else {
 			tweet = kept
 		}
 		if err := m.store.RememberMediaContext(saveCtx, tweet); err != nil {
@@ -4126,6 +4442,7 @@ func (m *Manager) retryFailedTweets(ctx context.Context, saveCtx context.Context
 				if touchErr := m.store.TouchFailedTweet(saveCtx, item.ID, err.Error()); touchErr != nil {
 					return retried, touchErr
 				}
+				m.markProgress(job.ID)
 				continue
 			}
 			sharedStore, storeErr = target, nil
@@ -4143,7 +4460,10 @@ func (m *Manager) retryFailedTweets(ctx context.Context, saveCtx context.Context
 		succeeded := 0
 		var mediaErrors []string
 		var lastErr error
-		for index, media := range tweet.Media {
+		for mediaIndex, media := range tweet.Media {
+			if !mediaAllowedByFilter(filter, media) {
+				continue
+			}
 			mediaURL := bestMediaURL(media)
 			if mediaURL == "" {
 				// 该媒体不可解析，跳过它继续处理同一推文的其它媒体；若整条推文都没有
@@ -4153,7 +4473,7 @@ func (m *Manager) retryFailedTweets(ctx context.Context, saveCtx context.Context
 			}
 			downloadable = true
 			// 跳过已下载的媒体，避免重试时把之前已成功的部分再下一遍。
-			result, err := m.downloadMediaWithContext(ctx, saveCtx, retryJob, cfg, opts, mediaURL, tweet.ID, dir, tweetFilename(cfg, tweet, index), media.Type == parser.MediaPhoto, tweet.CreatedAt, media.PreviewURL)
+			result, err := m.downloadMediaWithContext(ctx, saveCtx, retryJob, cfg, opts, mediaURL, tweet.ID, dir, tweetFilename(cfg, tweet, mediaIndex), media.Type == parser.MediaPhoto, tweet.CreatedAt, media.PreviewURL)
 			if err != nil {
 				var databaseError interface{ Code() int }
 				if isCancellation(ctx, err) || errors.As(err, &databaseError) {
@@ -4200,6 +4520,7 @@ func (m *Manager) retryFailedTweets(ctx context.Context, saveCtx context.Context
 		if err := m.store.SetTweetMediaResult(saveCtx, item.JobID, tweet.ID, status, strings.Join(mediaErrors, "; ")); err != nil {
 			return retried, err
 		}
+		m.markProgress(job.ID)
 		if !downloadable {
 			// 没有任何可下载地址：写一条失败媒体记录留痕后删除队列条目，避免它按
 			// 24h 退避被永久重试（历史版本已可能留下这类条目）。
@@ -4209,12 +4530,14 @@ func (m *Manager) retryFailedTweets(ctx context.Context, saveCtx context.Context
 			if err := m.store.DeleteFailedTweet(saveCtx, item.ID); err != nil {
 				return retried, err
 			}
+			m.markProgress(job.ID)
 			continue
 		}
 		if lastErr == nil {
 			if err := m.store.DeleteFailedTweet(saveCtx, item.ID); err != nil {
 				return retried, err
 			}
+			m.markProgress(job.ID)
 			if len(mediaErrors) == 0 {
 				retried++
 			}
@@ -4223,6 +4546,7 @@ func (m *Manager) retryFailedTweets(ctx context.Context, saveCtx context.Context
 			if err := m.store.TouchFailedTweet(saveCtx, item.ID, lastErr.Error()); err != nil {
 				return retried, err
 			}
+			m.markProgress(job.ID)
 		}
 	}
 	return retried, nil
@@ -4981,17 +5305,58 @@ func (m *Manager) requeueOrDefer(ctx context.Context, req pendingJobRequeue) err
 			m.addJobMetrics(req.job.ID, jobMetrics{RateLimitYields: 1})
 		}
 		m.publishJob(ctx, "job.updated", *updated)
+		return nil
 	}
+	// requeueJobAt 只更新活动状态；updated == nil 表示任务已被取消或完成，不能复活。
+	m.reconcileTerminalJob(ctx, req.job.ID)
 	return nil
 }
 
+// reconcileTerminalJob 在重排/让出被存储层拒绝（updated == nil）后同步当前终态，
+// 清理检查点缓存与指标并补发终态事件。
+func (m *Manager) reconcileTerminalJob(ctx context.Context, jobID int64) {
+	current, err := m.store.GetJob(ctx, jobID)
+	if err != nil {
+		if !errors.Is(err, sql.ErrNoRows) {
+			log.Printf("load terminal job %d after rejected requeue: %v", jobID, err)
+		}
+		return
+	}
+	if !storage.IsTerminalJobStatus(current.Status) {
+		return
+	}
+	_ = m.store.DeleteJobCheckpoint(ctx, jobID)
+	m.clearCheckpointTasksCache(jobID)
+	m.publishJob(ctx, "job.updated", current)
+	m.logJobMetrics(current)
+}
+
 func (m *Manager) save(ctx context.Context, job storage.Job) {
+	_ = m.saveJob(ctx, job, true)
+}
+
+// saveJob 保存任务状态并返回最终错误。deferBusy 为 true 时终态写入遇到
+// SQLITE_BUSY/上下文取消会登记到 pendingTerminal，等待调度循环用独立上下文补写。
+func (m *Manager) saveJob(ctx context.Context, job storage.Job, deferBusy bool) error {
 	terminal := storage.IsTerminalJobStatus(job.Status)
 	// SQLite 锁冲突已等过 busy_timeout，交还调度器，避免占着执行槽反复等待。
 	// 其他终态写入错误短退避重试最多 3 次，进度更新只尝试一次。
 	maxAttempts := 1
 	if terminal {
 		maxAttempts = 3
+	}
+	deferTerminal := func(err error) {
+		if !terminal || !deferBusy {
+			return
+		}
+		if storage.IsSQLiteBusyError(err) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			m.mu.Lock()
+			if m.pendingTerminal == nil {
+				saved := job
+				m.pendingTerminal = &saved
+			}
+			m.mu.Unlock()
+		}
 	}
 	var lastErr error
 	for attempt := 0; attempt < maxAttempts; attempt++ {
@@ -5000,34 +5365,47 @@ func (m *Manager) save(ctx context.Context, job storage.Job) {
 			select {
 			case <-ctx.Done():
 				timer.Stop()
+				deferTerminal(lastErr)
 				log.Printf("save job %d canceled during retry: %v", job.ID, lastErr)
-				return
+				return lastErr
 			case <-timer.C:
 			}
 		}
 		updated, err := m.store.UpdateJobAndGet(ctx, job)
 		if err != nil {
 			if terminal && storage.IsSQLiteBusyError(err) {
-				m.mu.Lock()
-				m.pendingTerminal = &job
-				m.mu.Unlock()
+				deferTerminal(err)
 				log.Printf("defer terminal update for job %d: %v", job.ID, err)
-				return
+				return err
 			}
 			lastErr = err
+			if ctx.Err() != nil {
+				break
+			}
 			continue
 		}
 		if updated != nil {
+			if terminal {
+				m.clearCheckpointTasksCache(job.ID)
+			}
 			m.publishJob(ctx, "job.updated", *updated)
 			if terminal {
 				m.logJobMetrics(*updated)
 			}
 		} else if terminal {
+			// 任务已被取消/终态抢先写入：清理检查点缓存与指标，避免泄漏；不发布
+			// 被拒绝的旧状态（否则会用 completed 覆盖前端的 canceled）。
+			m.clearCheckpointTasksCache(job.ID)
 			m.logJobMetrics(job)
 		}
-		return
+		return nil
 	}
+	if lastErr == nil {
+		lastErr = ctx.Err()
+	}
+	deferTerminal(lastErr)
 	log.Printf("save job %d (terminal=%v, attempts=%d): %v", job.ID, terminal, maxAttempts, lastErr)
+	return lastErr
 }
 
 func (m *Manager) cancel(ctx context.Context, job storage.Job) {

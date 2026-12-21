@@ -183,6 +183,9 @@ func tweetFromResultDepth(rawURL string, fallbackUsername string, fallbackID str
 	}
 	id := result.Get("rest_id").String()
 	if id == "" {
+		id = legacy.Get("id_str").String()
+	}
+	if id == "" {
 		id = fallbackID
 	}
 	author := parseAuthor(result.Get("core.user_results.result"), fallbackUsername)
@@ -268,7 +271,7 @@ func tweetFromResultDepth(rawURL string, fallbackUsername string, fallbackID str
 				if nestedErr == nil && nestedTweet.ID != "" && nestedTweet.ID != tweet.ID {
 					*relation.target = nestedTweet.ID
 					tweet.Related = append(tweet.Related, nestedTweet)
-				} else if nestedID := unwrapped.Get("rest_id").String(); nestedID != "" {
+				} else if nestedID := firstString(unwrapped.Get("rest_id"), unwrapped.Get("legacy.id_str")); nestedID != "" && nestedID != tweet.ID {
 					*relation.target = nestedID
 				}
 				break
@@ -513,6 +516,10 @@ func tweetFromSyndicationDepth(rawURL string, fallbackUsername string, fallbackI
 		return TweetData{}, err
 	}
 	article := parseTweetArticle(result)
+	textResult := result.Get("text")
+	if options.RequireRelated && !textResult.Exists() && article == nil {
+		return TweetData{}, fmt.Errorf("推文 %s %w", id, errTweetBodyMissing)
+	}
 	card := result.Get("card")
 	var bindings map[string]string
 	if card.Exists() {
@@ -521,7 +528,7 @@ func tweetFromSyndicationDepth(rawURL string, fallbackUsername string, fallbackI
 	tweet := TweetData{
 		ID:               id,
 		URL:              canonicalTweetURL(author.ScreenName, id),
-		Text:             html.UnescapeString(result.Get("text").String()),
+		Text:             html.UnescapeString(textResult.String()),
 		CreatedAt:        createdAt,
 		Author:           author,
 		Media:            parseSyndicationMediaWithCard(result, article, true, card, bindings, true, options),
@@ -559,13 +566,16 @@ func tweetFromSyndicationDepth(rawURL string, fallbackUsername string, fallbackI
 					continue
 				}
 				nestedTweet, nestedErr := tweetFromSyndicationDepth("", "", "", unwrapped, options, depth+1)
-				if nestedErr != nil && options.RequireRelated && !errors.Is(nestedErr, ErrTweetUnavailable) {
+				if nestedErr != nil && options.RequireRelated && !errors.Is(nestedErr, ErrTweetUnavailable) && !errors.Is(nestedErr, errTweetBodyMissing) {
 					return TweetData{}, fmt.Errorf("推文 %s 的关联正文解析失败: %w", id, nestedErr)
 				}
 				if nestedErr == nil && nestedTweet.ID != "" && nestedTweet.ID != tweet.ID {
 					*relation.target = nestedTweet.ID
 					tweet.Related = append(tweet.Related, nestedTweet)
-				} else if nestedID := firstString(nested.Get("id_str"), nested.Get("rest_id"), nested.Get("id")); nestedID != "" {
+				} else if nestedID := firstString(
+					unwrapped.Get("id_str"), unwrapped.Get("rest_id"), unwrapped.Get("id"),
+					nested.Get("id_str"), nested.Get("rest_id"), nested.Get("id"),
+				); nestedID != "" && nestedID != tweet.ID {
 					*relation.target = nestedID
 				}
 				break
@@ -678,7 +688,16 @@ func collectSyndicationMedia(result gjson.Result, items *[]Media, seen map[strin
 	if !options.IncludeNestedTweets {
 		return
 	}
-	for _, path := range []string{"quoted_tweet", "retweeted_tweet", "quoted_status", "retweeted_status"} {
+	for _, path := range []string{
+		"quoted_tweet",
+		"retweeted_tweet",
+		"quoted_status",
+		"retweeted_status",
+		"quoted_status_result",
+		"quoted_tweet_result",
+		"retweeted_status_result",
+		"retweeted_tweet_result",
+	} {
 		if nested := result.Get(path); nested.Exists() {
 			collectSyndicationMedia(nested, items, seen, options, depth+1, nil, false, gjson.Result{}, nil, false)
 		}
@@ -798,15 +817,19 @@ func parseUnifiedCardMedia(result gjson.Result, mediaEntities map[string]gjson.R
 		})
 	}
 	if len(mediaEntities) > 0 {
-		for _, mediaID := range result.Get("component_objects.#.data.media_id").Array() {
-			if entity, ok := mediaEntities[mediaID.String()]; ok {
-				appendUniqueMedia(&items, seen, []Media{mediaFromDetail(entity)})
+		for _, containerKey := range []string{"component_objects", "destination_objects"} {
+			container := result.Get(containerKey)
+			if !container.Exists() || (!container.IsObject() && !container.IsArray()) {
+				continue
 			}
-		}
-		for _, mediaID := range result.Get("destination_objects.#.data.media_id").Array() {
-			if entity, ok := mediaEntities[mediaID.String()]; ok {
-				appendUniqueMedia(&items, seen, []Media{mediaFromDetail(entity)})
-			}
+			container.ForEach(func(_, obj gjson.Result) bool {
+				if mediaID := obj.Get("data.media_id").String(); mediaID != "" {
+					if entity, ok := mediaEntities[mediaID]; ok {
+						appendUniqueMedia(&items, seen, []Media{mediaFromDetail(entity)})
+					}
+				}
+				return true
+			})
 		}
 		for _, mediaID := range collectMediaEntityIDs(result) {
 			if entity, ok := mediaEntities[mediaID]; ok {
@@ -1054,14 +1077,22 @@ func appendUniqueMedia(items *[]Media, seen map[string]struct{}, mediaItems []Me
 			}
 			seen["photo-id:"+media.ID] = struct{}{}
 		}
+		if (media.Type == MediaVideo || media.Type == MediaGIF) && media.BestURL == "" && media.ID != "" && !strings.HasPrefix(media.ID, "url-") {
+			if _, ok := seen["video-id:"+media.ID]; ok {
+				continue
+			}
+		}
 		seen[key] = struct{}{}
 		if media.Type == MediaVideo || media.Type == MediaGIF {
-			hasPriorThumb := false
+			hasPriorMatch := false
 			var thumbKeys []string
 			if media.ID != "" && !strings.HasPrefix(media.ID, "url-") {
+				if _, ok := seen["video-id:"+media.ID]; ok && media.BestURL != "" {
+					hasPriorMatch = true
+				}
 				seen["video-id:"+media.ID] = struct{}{}
 				if _, ok := seen["photo-id:"+media.ID]; ok {
-					hasPriorThumb = true
+					hasPriorMatch = true
 				}
 			}
 			previewKey := ""
@@ -1069,7 +1100,7 @@ func appendUniqueMedia(items *[]Media, seen map[string]struct{}, mediaItems []Me
 				previewKey = downloader.MediaIdentity(media.PreviewURL)
 				if previewKey != "" {
 					if _, exists := seen[previewKey]; exists {
-						hasPriorThumb = true
+						hasPriorMatch = true
 					} else {
 						seen[previewKey] = struct{}{}
 					}
@@ -1079,18 +1110,22 @@ func appendUniqueMedia(items *[]Media, seen map[string]struct{}, mediaItems []Me
 			if media.URL != "" && media.URL != media.PreviewURL {
 				if urlKey := downloader.MediaIdentity(media.URL); urlKey != "" && urlKey != previewKey {
 					if _, exists := seen[urlKey]; exists {
-						hasPriorThumb = true
+						hasPriorMatch = true
 					} else {
 						seen[urlKey] = struct{}{}
 					}
 					thumbKeys = append(thumbKeys, urlKey)
 				}
 			}
-			if hasPriorThumb && len(*items) > 0 {
+			if hasPriorMatch && len(*items) > 0 {
 				replaced := false
 				dst := (*items)[:0]
 				for _, existing := range *items {
-					if existing.Type == MediaPhoto && matchesVideoThumbnail(existing, media, thumbKeys) {
+					replacePhoto := existing.Type == MediaPhoto && matchesVideoThumbnail(existing, media, thumbKeys)
+					replaceUnplayable := (existing.Type == MediaVideo || existing.Type == MediaGIF) &&
+						existing.BestURL == "" && media.BestURL != "" &&
+						matchesVideoThumbnail(existing, media, thumbKeys)
+					if replacePhoto || replaceUnplayable {
 						if !replaced {
 							dst = append(dst, media)
 							replaced = true
@@ -1113,12 +1148,16 @@ func matchesVideoThumbnail(existing, video Media, thumbKeys []string) bool {
 	if video.ID != "" && !strings.HasPrefix(video.ID, "url-") && existing.ID == video.ID {
 		return true
 	}
-	existingKey := mediaKey(existing)
-	if existingKey == "" {
+	if len(thumbKeys) == 0 {
 		return false
 	}
+	existingKey := mediaKey(existing)
+	existingPreviewKey := ""
+	if existing.PreviewURL != "" {
+		existingPreviewKey = downloader.MediaIdentity(existing.PreviewURL)
+	}
 	for _, tk := range thumbKeys {
-		if existingKey == tk {
+		if (existingKey != "" && existingKey == tk) || (existingPreviewKey != "" && existingPreviewKey == tk) {
 			return true
 		}
 	}

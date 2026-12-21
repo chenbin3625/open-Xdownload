@@ -84,11 +84,8 @@ func (s *Store) loadStorageDocuments(ctx context.Context, q sqlxContextSelector)
 	}
 	if len(fetched) > 0 {
 		s.storageVerMu.Lock()
-		if s.storageVerCache == nil {
-			s.storageVerCache = make(map[int64]config.StorageDocument, len(fetched))
-		}
 		for _, document := range fetched {
-			s.storageVerCache[document.Version] = cloneStorageDocument(document)
+			s.cacheStorageVersionLocked(document)
 		}
 		s.storageVerMu.Unlock()
 	}

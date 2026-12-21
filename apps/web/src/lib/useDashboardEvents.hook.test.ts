@@ -6,6 +6,8 @@ import {
   archiveScheduleQueryRoot,
   dashboardMetaQueryRoot,
   failedTweetQueryRoot,
+  jobArchiveRunsQueryRoot,
+  jobFilesQueryRoot,
   jobsQueryRoot,
   libraryDownloadsQueryRoot,
 } from "./api";
@@ -48,6 +50,8 @@ const roots = [
   libraryDownloadsQueryRoot,
   archiveScheduleQueryRoot,
   failedTweetQueryRoot,
+  jobFilesQueryRoot,
+  jobArchiveRunsQueryRoot,
 ] as const;
 
 function seededClient() {
@@ -248,5 +252,195 @@ describe("useDashboardEvents buffered job.updated ordering", () => {
       total: 2,
       active: 2,
     });
+  });
+
+  it("applies the latest arrival-order meta when an earlier Map key updates again within 250ms", () => {
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const jobsKey = [...jobsQueryRoot, 1, 10, "all", "all", ""];
+    const job1 = {
+      id: 1, kind: "tweet_link" as const, status: "downloading" as const, input: "u1", title: "Job 1",
+      progress: 0.1, message: "", createdAt: "2026-01-01T00:00:00Z", updatedAt: "2026-01-01T00:00:01Z",
+    };
+    const job2 = {
+      id: 2, kind: "tweet_link" as const, status: "downloading" as const, input: "u2", title: "Job 2",
+      progress: 0.1, message: "", createdAt: "2026-01-01T00:00:02Z", updatedAt: "2026-01-01T00:00:02Z",
+    };
+    queryClient.setQueryData(jobsKey, {
+      items: [job2, job1], page: 1, pageSize: 10, total: 2,
+      counts: { all: 2, active: 2, completed: 0, failed: 0, withErrors: 0 },
+    });
+    queryClient.setQueryData(dashboardMetaQueryRoot, {
+      stats: { total: 2, active: 2, completed: 0, failed: 0, withErrors: 0 },
+      failedTweetCount: 0,
+    });
+
+    renderHook(() => useDashboardEvents(queryClient, vi.fn()));
+    const source = latestSource();
+    act(() => source.open());
+
+    act(() => {
+      // 1. Job 1 inserts first into Map with M1 (active=2, completed=0)
+      source.onmessage?.({
+        data: JSON.stringify({
+          type: "job.updated",
+          payload: { ...job1, progress: 0.5, updatedAt: "2026-01-01T00:00:05Z" },
+          meta: { stats: { total: 2, active: 2, completed: 0, failed: 0, withErrors: 0 }, failedTweetCount: 0 },
+        }),
+      });
+      // 2. Job 2 inserts second into Map with M2 (active=1, completed=1)
+      source.onmessage?.({
+        data: JSON.stringify({
+          type: "job.updated",
+          payload: { ...job2, status: "completed", progress: 1, updatedAt: "2026-01-01T00:00:06Z" },
+          meta: { stats: { total: 2, active: 1, completed: 1, failed: 0, withErrors: 0 }, failedTweetCount: 1 },
+        }),
+      });
+      // 3. Job 1 updates in place with M3 (active=0, completed=2) - must NOT be overwritten by M2 on flush
+      source.onmessage?.({
+        data: JSON.stringify({
+          type: "job.updated",
+          payload: { ...job1, status: "completed", progress: 1, updatedAt: "2026-01-01T00:00:07Z" },
+          meta: { stats: { total: 2, active: 0, completed: 2, failed: 0, withErrors: 0 }, failedTweetCount: 2 },
+        }),
+      });
+    });
+
+    act(() => {
+      vi.advanceTimersByTime(300);
+    });
+
+    expect(queryClient.getQueryData(dashboardMetaQueryRoot)).toEqual({
+      stats: { total: 2, active: 0, completed: 2, failed: 0, withErrors: 0 },
+      failedTweetCount: 2,
+    });
+  });
+
+  it("never grafts meta from stale or superseded buffered events", () => {
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const jobsKey = [...jobsQueryRoot, 1, 10, "all", "all", ""];
+    const job1 = {
+      id: 1, kind: "tweet_link" as const, status: "downloading" as const, input: "u1", title: "Job 1",
+      progress: 0.1, message: "", createdAt: "2026-01-01T00:00:00Z", updatedAt: "2026-01-01T00:00:01Z",
+    };
+    queryClient.setQueryData(jobsKey, {
+      items: [job1], page: 1, pageSize: 10, total: 1,
+      counts: { all: 1, active: 1, completed: 0, failed: 0, withErrors: 0 },
+    });
+    queryClient.setQueryData(dashboardMetaQueryRoot, {
+      stats: { total: 1, active: 1, completed: 0, failed: 0, withErrors: 0 },
+      failedTweetCount: 0,
+    });
+
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(JSON.stringify({
+      stats: { total: 1, active: 0, completed: 1, failed: 0, withErrors: 0 },
+      failedTweetCount: 0,
+    }), { status: 200 })));
+
+    renderHook(() => useDashboardEvents(queryClient, vi.fn()));
+    const source = latestSource();
+    act(() => source.open());
+
+    act(() => {
+      // Newer event without meta arrives first
+      source.onmessage?.({
+        data: JSON.stringify({
+          type: "job.updated",
+          payload: { ...job1, status: "completed", progress: 1, updatedAt: "2026-01-01T00:00:20Z" },
+        }),
+      });
+      // Stale event with outdated meta arrives second: must be completely ignored
+      source.onmessage?.({
+        data: JSON.stringify({
+          type: "job.updated",
+          payload: { ...job1, status: "downloading", progress: 0.4, updatedAt: "2026-01-01T00:00:10Z" },
+          meta: { stats: { total: 1, active: 1, completed: 0, failed: 0, withErrors: 0 }, failedTweetCount: 99 },
+        }),
+      });
+    });
+
+    act(() => {
+      vi.advanceTimersByTime(300);
+    });
+
+    expect(queryClient.getQueryData(dashboardMetaQueryRoot)).toEqual({
+      stats: { total: 1, active: 0, completed: 1, failed: 0, withErrors: 0 },
+      failedTweetCount: 0,
+    });
+  });
+
+  it("never applies meta from an earlier event superseded by a newer event without meta", () => {
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const jobsKey = [...jobsQueryRoot, 1, 10, "all", "all", ""];
+    const job1 = {
+      id: 1, kind: "tweet_link" as const, status: "downloading" as const, input: "u1", title: "Job 1",
+      progress: 0.1, message: "", createdAt: "2026-01-01T00:00:00Z", updatedAt: "2026-01-01T00:00:01Z",
+    };
+    queryClient.setQueryData(jobsKey, {
+      items: [job1], page: 1, pageSize: 10, total: 1,
+      counts: { all: 1, active: 1, completed: 0, failed: 0, withErrors: 0 },
+    });
+    queryClient.setQueryData(dashboardMetaQueryRoot, {
+      stats: { total: 1, active: 1, completed: 0, failed: 0, withErrors: 0 },
+      failedTweetCount: 0,
+    });
+
+    vi.stubGlobal("fetch", vi.fn().mockImplementation(() => new Promise(() => {})));
+
+    renderHook(() => useDashboardEvents(queryClient, vi.fn()));
+    const source = latestSource();
+    act(() => source.open());
+
+    act(() => {
+      // Earlier event with meta (active=1, completed=0)
+      source.onmessage?.({
+        data: JSON.stringify({
+          type: "job.updated",
+          payload: { ...job1, status: "downloading", progress: 0.5, updatedAt: "2026-01-01T00:00:10Z" },
+          meta: { stats: { total: 1, active: 1, completed: 0, failed: 0, withErrors: 0 }, failedTweetCount: 0 },
+        }),
+      });
+      // Newer terminal event without meta supersedes it
+      source.onmessage?.({
+        data: JSON.stringify({
+          type: "job.updated",
+          payload: { ...job1, status: "completed", progress: 1, updatedAt: "2026-01-01T00:00:20Z" },
+        }),
+      });
+    });
+
+    act(() => {
+      vi.advanceTimersByTime(300);
+    });
+
+    // Local patch moved job1 to completed; superseded meta (active=1) must not overwrite it
+    expect(queryClient.getQueryData(dashboardMetaQueryRoot)).toEqual({
+      stats: { total: 1, active: 0, completed: 1, failed: 0, withErrors: 0 },
+      failedTweetCount: 0,
+    });
+  });
+
+  it("falls back to onRefresh when scheduled meta refresh fails with a timeout AbortError", async () => {
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const onRefresh = vi.fn();
+    vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new DOMException("The operation timed out.", "AbortError")));
+
+    renderHook(() => useDashboardEvents(queryClient, onRefresh));
+    const source = latestSource();
+    act(() => source.open());
+
+    act(() => {
+      source.onmessage?.({
+        data: JSON.stringify({
+          type: "failed_tweet.deleted",
+        }),
+      });
+    });
+
+    // 800ms meta debounce + 800ms workbench refresh debounce
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1_700);
+    });
+
+    expect(onRefresh).toHaveBeenCalledTimes(1);
   });
 });

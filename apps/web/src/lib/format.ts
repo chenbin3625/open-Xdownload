@@ -14,18 +14,32 @@ export async function writeClipboard(text: string) {
   } catch {
     // 权限被拒时继续走 execCommand 兜底
   }
+  const previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  let textarea: HTMLTextAreaElement | null = null;
   try {
-    const textarea = document.createElement("textarea");
+    textarea = document.createElement("textarea");
     textarea.value = text;
+    textarea.readOnly = true;
+    textarea.setAttribute("aria-hidden", "true");
+    textarea.tabIndex = -1;
     textarea.style.position = "fixed";
+    textarea.style.top = "0";
+    textarea.style.left = "-9999px";
     textarea.style.opacity = "0";
-    document.body.appendChild(textarea);
+    // 弹窗打开时挂载到顶层 dialog 内，避免焦点陷阱抢回焦点导致 execCommand("copy") 失败。
+    const dialogs = document.querySelectorAll('[role="dialog"], [role="alertdialog"]');
+    const mountTarget = dialogs.length > 0 ? dialogs[dialogs.length - 1] : document.body;
+    mountTarget.appendChild(textarea);
+    textarea.focus({ preventScroll: true });
     textarea.select();
-    const copied = document.execCommand("copy");
-    textarea.remove();
-    return copied;
+    return document.execCommand("copy");
   } catch {
     return false;
+  } finally {
+    textarea?.remove();
+    if (previousFocus?.isConnected) {
+      previousFocus.focus({ preventScroll: true });
+    }
   }
 }
 

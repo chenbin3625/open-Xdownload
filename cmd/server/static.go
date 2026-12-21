@@ -133,6 +133,7 @@ func webAppHandlerWithMode(api http.Handler, fsys http.FileSystem, inject htmlIn
 		// Check Range and oversized mutable files BEFORE hitting assetCache so we
 		// never buffer huge or ranged files into RAM.
 		isIndexLike := name == "index.html" || strings.HasSuffix("/"+name, "/index.html")
+		compressible := compressibleExt[strings.ToLower(path.Ext(name))]
 		var preStat assetSource
 		var hasPreStat bool
 		if !isIndexLike && (!immutable || r.Header.Get("Range") != "") {
@@ -145,6 +146,9 @@ func webAppHandlerWithMode(api http.Handler, fsys http.FileSystem, inject htmlIn
 			}
 			if hasPreStat && (r.Header.Get("Range") != "" || (!immutable && preStat.size > maxStaticAssetBytes)) {
 				setCacheControl(w, name)
+				if compressible {
+					w.Header().Add("Vary", "Accept-Encoding")
+				}
 				rangeReq := r.Clone(r.Context())
 				rangeReq.URL.Path = "/" + name
 				fileServer.ServeHTTP(w, rangeReq)
@@ -152,7 +156,6 @@ func webAppHandlerWithMode(api http.Handler, fsys http.FileSystem, inject htmlIn
 			}
 		}
 
-		compressible := compressibleExt[strings.ToLower(path.Ext(name))]
 		encoding := ""
 		if compressible {
 			encoding = httpx.NegotiateEncoding(r.Header.Get("Accept-Encoding"), httpx.EncodingBrotli, httpx.EncodingGzip)
@@ -181,7 +184,7 @@ func webAppHandlerWithMode(api http.Handler, fsys http.FileSystem, inject htmlIn
 			w.Header().Add("Vary", "Accept-Encoding")
 		}
 
-		if name == "index.html" && inject != nil && r.Method != http.MethodHead {
+		if name == "index.html" && inject != nil {
 			identity := item.body("")
 			injected := inject(r, identity)
 			if len(injected) > 0 && !bytes.Equal(injected, identity) {
@@ -275,12 +278,14 @@ func etagMatch(header, etag string) bool {
 // once (instead of on every request) is the dominant static-serving win:
 // antd.js ~477KB Brotli is tens of milliseconds of CPU per hit without a cache.
 type cachedAsset struct {
-	mu       sync.RWMutex
-	identity []byte
-	gzip     []byte
-	brotli   []byte
-	ctype    string
-	sources  [3]assetSource
+	mu               sync.RWMutex
+	identity         []byte
+	gzip             []byte
+	brotli           []byte
+	hasGzipSidecar   bool
+	hasBrotliSidecar bool
+	ctype            string
+	sources          [3]assetSource
 	// etags 缓存"该表示实际发送的字节"对应的预格式化 ETag 字符串。
 	etags map[string]string
 	// cachedBytes 由 assetCache.mu 保护；onGrow 在表示惰性生成时更新预算。
@@ -293,38 +298,21 @@ type assetSource struct {
 	modified time.Time
 }
 
-func (a *cachedAsset) hasSidecar(encoding string) bool {
-	a.mu.RLock()
-	defer a.mu.RUnlock()
-	switch encoding {
-	case httpx.EncodingBrotli:
-		return len(a.brotli) > 0
-	case httpx.EncodingGzip:
-		return len(a.gzip) > 0
-	default:
-		return a.identity != nil
-	}
-}
-
-func (a *cachedAsset) ensureIdentity() []byte {
+// ensureIdentity 必须在持有 a.mu 写锁时调用，返回 identity 字节及本次新增字节数，
+// 由调用方在释放 a.mu 后再上报 onGrow，避免 a.mu -> assetCache.mu 锁顺序反转。
+func (a *cachedAsset) ensureIdentity() ([]byte, int64) {
 	if a.identity != nil {
-		return a.identity
+		return a.identity, 0
 	}
 	if len(a.brotli) > 0 {
 		a.identity = decompressBytes(a.brotli, httpx.EncodingBrotli)
-		if a.identity != nil && a.onGrow != nil {
-			a.onGrow(int64(len(a.identity)))
-		}
-		return a.identity
+		return a.identity, int64(len(a.identity))
 	}
 	if len(a.gzip) > 0 {
 		a.identity = decompressBytes(a.gzip, httpx.EncodingGzip)
-		if a.identity != nil && a.onGrow != nil {
-			a.onGrow(int64(len(a.identity)))
-		}
-		return a.identity
+		return a.identity, int64(len(a.identity))
 	}
-	return nil
+	return nil, 0
 }
 
 func (a *cachedAsset) body(encoding string) []byte {
@@ -351,44 +339,44 @@ func (a *cachedAsset) body(encoding string) []byte {
 	}
 	a.mu.RUnlock()
 
+	var result []byte
+	var delta int64
 	a.mu.Lock()
-	defer a.mu.Unlock()
 	switch encoding {
 	case httpx.EncodingBrotli:
 		if len(a.brotli) == 0 {
-			id := a.ensureIdentity()
-			if id == nil {
-				return nil
-			}
-			compressed, err := compressBytesChecked(id, encoding)
-			if err != nil {
-				return nil
-			}
-			a.brotli = compressed
-			if a.onGrow != nil {
-				a.onGrow(int64(len(a.brotli)))
+			id, idDelta := a.ensureIdentity()
+			delta += idDelta
+			if id != nil {
+				if compressed, err := compressBytesChecked(id, encoding); err == nil {
+					a.brotli = compressed
+					delta += int64(len(a.brotli))
+				}
 			}
 		}
-		return a.brotli
+		result = a.brotli
 	case httpx.EncodingGzip:
 		if len(a.gzip) == 0 {
-			id := a.ensureIdentity()
-			if id == nil {
-				return nil
-			}
-			compressed, err := compressBytesChecked(id, encoding)
-			if err != nil {
-				return nil
-			}
-			a.gzip = compressed
-			if a.onGrow != nil {
-				a.onGrow(int64(len(a.gzip)))
+			id, idDelta := a.ensureIdentity()
+			delta += idDelta
+			if id != nil {
+				if compressed, err := compressBytesChecked(id, encoding); err == nil {
+					a.gzip = compressed
+					delta += int64(len(a.gzip))
+				}
 			}
 		}
-		return a.gzip
+		result = a.gzip
 	default:
-		return a.ensureIdentity()
+		result, delta = a.ensureIdentity()
 	}
+	onGrow := a.onGrow
+	a.mu.Unlock()
+
+	if delta > 0 && onGrow != nil {
+		onGrow(delta)
+	}
+	return result
 }
 
 // bodyAndETag 返回要发送的字节与该字节对应的 ETag。两者由同一次 body() 结果派生，
@@ -518,36 +506,20 @@ func (c *assetCache) statFile(name string) assetSource {
 	return assetSource{}
 }
 
-func (c *assetCache) mutableHitValid(item *cachedAsset, sources [3]assetSource, encoding string) bool {
-	if item.sources[0] != sources[0] {
+func (c *assetCache) mutableHitValid(item *cachedAsset, sources [3]assetSource) bool {
+	if item.sources != sources {
 		return false
 	}
-	switch encoding {
-	case httpx.EncodingGzip:
-		if item.sources[1] != sources[1] {
-			return false
-		}
-		if sources[1].size > 0 && !item.hasSidecar(httpx.EncodingGzip) {
-			return false
-		}
-	case httpx.EncodingBrotli:
-		if item.sources[2] != sources[2] {
-			return false
-		}
-		if sources[2].size > 0 && !item.hasSidecar(httpx.EncodingBrotli) {
-			return false
-		}
-	default:
-		if sources[0].modified.IsZero() && sources[0].size == 0 {
-			if item.sources[1] != sources[1] || item.sources[2] != sources[2] {
-				return false
-			}
-		}
+	if sources[1].size > 0 && sources[1].size <= maxStaticAssetBytes && !item.hasGzipSidecar {
+		return false
+	}
+	if sources[2].size > 0 && sources[2].size <= maxStaticAssetBytes && !item.hasBrotliSidecar {
+		return false
 	}
 	return true
 }
 
-func (c *assetCache) getMutable(name, encoding string, compressible bool, preStat *assetSource) (*cachedAsset, bool) {
+func (c *assetCache) getMutable(name, _ string, compressible bool, preStat *assetSource) (*cachedAsset, bool) {
 	var sources [3]assetSource
 	if preStat != nil {
 		sources[0] = *preStat
@@ -556,28 +528,23 @@ func (c *assetCache) getMutable(name, encoding string, compressible bool, preSta
 	}
 	loadGzip := false
 	loadBrotli := false
-	hasIdentityOnDisk := sources[0].size > 0 || !sources[0].modified.IsZero()
 	if compressible {
-		if encoding == httpx.EncodingGzip || !hasIdentityOnDisk {
-			sources[1] = c.statFile(name + ".gz")
-			loadGzip = sources[1].size > 0
-		}
-		if encoding == httpx.EncodingBrotli || !hasIdentityOnDisk {
-			sources[2] = c.statFile(name + ".br")
-			loadBrotli = sources[2].size > 0
-		}
+		sources[1] = c.statFile(name + ".gz")
+		loadGzip = sources[1].size > 0 && sources[1].size <= maxStaticAssetBytes
+		sources[2] = c.statFile(name + ".br")
+		loadBrotli = sources[2].size > 0 && sources[2].size <= maxStaticAssetBytes
 	}
 
 	for attempt := 0; attempt < 2; attempt++ {
 		c.mu.RLock()
-		if item, ok := c.items[name]; ok && c.mutableHitValid(item, sources, encoding) {
+		if item, ok := c.items[name]; ok && c.mutableHitValid(item, sources) {
 			c.mu.RUnlock()
 			return item, true
 		}
 		c.mu.RUnlock()
 
 		c.mu.Lock()
-		if item, ok := c.items[name]; ok && c.mutableHitValid(item, sources, encoding) {
+		if item, ok := c.items[name]; ok && c.mutableHitValid(item, sources) {
 			c.mu.Unlock()
 			return item, true
 		}
@@ -649,12 +616,14 @@ func (c *assetCache) loadAsset(name string, sources [3]assetSource, loadGzip, lo
 	// 文件的真实字节，否则 sidecar 陈旧时会用旧内容回答新 identity 的请求。
 	// 内嵌资源没有 identity 文件（sync 脚本按设计删除），因此不会额外占 RSS。
 	item := &cachedAsset{
-		identity:    identity,
-		gzip:        gzipBody,
-		brotli:      brotliBody,
-		ctype:       contentTypeFor(name),
-		sources:     sources,
-		cachedBytes: int64(len(identity) + len(gzipBody) + len(brotliBody)),
+		identity:         identity,
+		gzip:             gzipBody,
+		brotli:           brotliBody,
+		hasGzipSidecar:   hasGzip,
+		hasBrotliSidecar: hasBrotli,
+		ctype:            contentTypeFor(name),
+		sources:          sources,
+		cachedBytes:      int64(len(identity) + len(gzipBody) + len(brotliBody)),
 	}
 	item.onGrow = func(delta int64) {
 		c.mu.Lock()

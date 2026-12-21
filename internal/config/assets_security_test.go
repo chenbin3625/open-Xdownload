@@ -171,3 +171,29 @@ func TestMergeStorageSecretsDoesNotMutateOrLeakOnValidationFailure(t *testing.T)
 		t.Fatalf("caller slice mutated with plaintext secrets on error: %+v", badNext.Targets[0])
 	}
 }
+
+func TestValidateAssetTemplateRejectsControlChars(t *testing.T) {
+	badControls := []string{
+		"a\x00b",
+		"a\nb",
+		"a\rb",
+		"a\tb",
+		"a\x01b",
+		"a\x1fb",
+		"a\x7fb",
+	}
+	for _, sample := range badControls {
+		if err := ValidateAssetTemplate(sample, false); err == nil {
+			t.Fatalf("ValidateAssetTemplate(%q, false) accepted control char", sample)
+		}
+		if err := ValidateAssetTemplate(sample+"_{tweet_id}.{ext}", true); err == nil {
+			t.Fatalf("ValidateAssetTemplate(%q, true) accepted control char", sample)
+		}
+	}
+
+	doc := DefaultStorage(filepath.Join(t.TempDir(), "downloads"))
+	doc.Default.Prefix = "media\x00evil"
+	if err := doc.Validate(); err == nil {
+		t.Fatal("StorageDocument.Validate() accepted NUL byte in Prefix")
+	}
+}

@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -292,6 +293,46 @@ ORDER BY rowid LIMIT 500`, lastTweetRowID); err != nil {
 	return nil
 }
 
+// normalizeTweetsArchivedAt 把历史库中非定宽格式的 tweets.archived_at 统一改写为
+// sortableTimestampLayout，使重放边界比较能走纯文本比较而不受空格/时区混杂影响。
+func (s *Store) normalizeTweetsArchivedAt(exec migrationExecutor) error {
+	type archivedTSRow struct {
+		RowID      int64  `db:"rowid"`
+		ArchivedAt string `db:"archived_at"`
+	}
+	var lastRowID int64
+	for {
+		var rows []archivedTSRow
+		if err := exec.Select(&rows, `
+SELECT rowid, '' || archived_at AS archived_at
+FROM tweets
+WHERE rowid > ?
+  AND archived_at <> ''
+  AND (length(archived_at) <> 30 OR substr(archived_at, 11, 1) <> 'T' OR substr(archived_at, 30, 1) <> 'Z')
+ORDER BY rowid LIMIT 500`, lastRowID); err != nil {
+			return err
+		}
+		if len(rows) == 0 {
+			break
+		}
+		for _, row := range rows {
+			if isSortableTimestamp(row.ArchivedAt) {
+				continue
+			}
+			if parsed, ok := parseStoredTimestamp(row.ArchivedAt); ok {
+				norm := formatSortableTime(parsed)
+				if norm != row.ArchivedAt {
+					if _, err := exec.Exec(`UPDATE tweets SET archived_at = ? WHERE rowid = ?`, norm, row.RowID); err != nil {
+						return err
+					}
+				}
+			}
+		}
+		lastRowID = rows[len(rows)-1].RowID
+	}
+	return nil
+}
+
 // hasLegacyDownloadCreatedAt 利用部分索引在微秒级判断 downloads 是否存在非定宽时间戳。
 // 返回 false 时查询可直接按 created_at 走索引排序；返回 true 时自动回退到 strftime 归一化。
 func (s *Store) hasLegacyDownloadCreatedAt(ctx context.Context) bool {
@@ -559,6 +600,11 @@ func ensureWALMode(db *sqlx.DB) error {
 	for i := 0; i < attempts; i++ {
 		var mode string
 		if err := db.Get(&mode, `PRAGMA journal_mode`); err != nil {
+			if IsSQLiteBusyError(err) {
+				lastErr = err
+				time.Sleep(25 * time.Millisecond)
+				continue
+			}
 			return err
 		}
 		if strings.EqualFold(mode, "wal") {
@@ -880,6 +926,11 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
 	if err := s.runMigrationOnceWithSet(applied, "user_entities_kind_dirs", s.migrateUserEntitiesToKindDirs); err != nil {
 		return err
 	}
+	// 历史版本 normalizeParentDir 未放行 s3: 前缀，曾把 S3 虚拟目录写成
+	// <cwd>/s3:<targetID>/...；升级后统一清洗回 s3:<targetID>/... 并合并重复实体。
+	if err := s.runMigrationOnceWithSet(applied, "normalize_legacy_s3_parent_dirs", s.normalizeLegacyS3ParentDirs); err != nil {
+		return err
+	}
 	if err := s.migrateXAccounts(); err != nil {
 		return err
 	}
@@ -918,9 +969,6 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
 	if err := s.migrateArchiveScheduleRuns(); err != nil {
 		return err
 	}
-	if err := s.runMigrationOnceWithSet(applied, "backfill_archive_schedule_runs", s.backfillArchiveScheduleRuns); err != nil {
-		return err
-	}
 	if err := s.runMigrationOnceWithSet(applied, "backfill_tweets_fts", s.backfillTweetsFTS); err != nil {
 		return err
 	}
@@ -933,7 +981,15 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
 	if err := s.runMigrationOnceWithSet(applied, "normalize_aux_sortable_timestamps", s.normalizeAuxSortableTimestamps); err != nil {
 		return err
 	}
+	if err := s.runMigrationOnceWithSet(applied, "normalize_tweets_archived_at", s.normalizeTweetsArchivedAt); err != nil {
+		return err
+	}
+	// backfill_tweets_is_root 必须在 backfill_archive_schedule_runs 之前执行：
+	// 后者按 tweets.is_root = 1 统计历史调度任务采集的根推文数。
 	if err := s.runMigrationOnceWithSet(applied, "backfill_tweets_is_root", backfillTweetsIsRoot); err != nil {
+		return err
+	}
+	if err := s.runMigrationOnceWithSet(applied, "backfill_archive_schedule_runs", s.backfillArchiveScheduleRuns); err != nil {
 		return err
 	}
 	if err := s.runMigrationOnceWithSet(applied, "index_job_search", indexJobSearch); err != nil {
@@ -1524,6 +1580,184 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
 	return nil
 }
 
+// cleanPollutedS3ParentDir 从被旧 normalizeParentDir 拼上当前工作目录的 S3 虚拟路径
+// （如 /app/s3:<targetID>/image 或 C:\app\s3:<targetID>\image）中提取出规范的
+// s3:<targetID>/... 形式。已是规范形式或不含 S3 标记时返回 false。
+func cleanPollutedS3ParentDir(parent string) (string, bool) {
+	trimmed := strings.TrimSpace(parent)
+	if trimmed == "" || strings.HasPrefix(strings.ToLower(trimmed), "s3:") {
+		return "", false
+	}
+	normalized := strings.ReplaceAll(trimmed, `\`, "/")
+	lower := strings.ToLower(normalized)
+	found := -1
+	search := 0
+	for {
+		idx := strings.Index(lower[search:], "s3:")
+		if idx < 0 {
+			break
+		}
+		pos := search + idx
+		if pos == 0 || normalized[pos-1] == '/' {
+			rest := normalized[pos+4:]
+			id := rest
+			if slash := strings.IndexByte(rest, '/'); slash >= 0 {
+				id = rest[:slash]
+			}
+			if id != "" && !strings.ContainsAny(id, " \t\r\n:") {
+				found = pos
+			}
+		}
+		search = pos + 3
+	}
+	if found < 0 {
+		return "", false
+	}
+	cleaned := path.Clean(strings.TrimRight(normalized[found:], "/"))
+	if cleaned == "" || cleaned == "." || strings.EqualFold(cleaned, trimmed) {
+		return "", false
+	}
+	return cleaned, true
+}
+
+func migrationTimestampAfter(a, b string) bool {
+	pa, okA := parseStoredTimestamp(a)
+	pb, okB := parseStoredTimestamp(b)
+	if okA && okB {
+		return pa.After(pb)
+	}
+	return a > b
+}
+
+// normalizeLegacyS3ParentDirs 清洗历史污染的用户/列表实体目录并合并同实体的规范副本。
+func (s *Store) normalizeLegacyS3ParentDirs(exec migrationExecutor) error {
+	type userEntityRow struct {
+		ID              int64          `db:"id"`
+		UserID          string         `db:"user_id"`
+		Name            string         `db:"name"`
+		ParentDir       string         `db:"parent_dir"`
+		LatestRelease   sql.NullString `db:"latest_release_time"`
+		MediaCount      sql.NullInt64  `db:"media_count"`
+		LastSeenTweetID string         `db:"last_seen_tweet_id"`
+		LastFullScanAt  sql.NullString `db:"last_full_scan_at"`
+		UpdatedAt       string         `db:"updated_at"`
+	}
+	selectUserEntity := `SELECT id AS id, user_id AS user_id, name AS name, parent_dir AS parent_dir,
+		CAST(latest_release_time AS TEXT) AS latest_release_time,
+		CAST(media_count AS INTEGER) AS media_count,
+		last_seen_tweet_id AS last_seen_tweet_id,
+		CAST(last_full_scan_at AS TEXT) AS last_full_scan_at,
+		COALESCE(CAST(updated_at AS TEXT), '') AS updated_at
+		FROM user_entities`
+	lastID := int64(0)
+	for {
+		rows := []userEntityRow{}
+		if err := exec.Select(&rows, selectUserEntity+` WHERE id > ? AND parent_dir LIKE '%s3:%' ORDER BY id LIMIT 500`, lastID); err != nil {
+			return err
+		}
+		if len(rows) == 0 {
+			break
+		}
+		for _, row := range rows {
+			lastID = row.ID
+			clean, dirty := cleanPollutedS3ParentDir(row.ParentDir)
+			if !dirty {
+				continue
+			}
+			var target userEntityRow
+			err := exec.Get(&target, selectUserEntity+` WHERE user_id = ? AND parent_dir = ? ORDER BY id LIMIT 1`, row.UserID, clean)
+			if errors.Is(err, sql.ErrNoRows) {
+				if _, err := exec.Exec(`UPDATE user_entities SET parent_dir = ? WHERE id = ?`, clean, row.ID); err != nil {
+					return err
+				}
+				continue
+			}
+			if err != nil {
+				return err
+			}
+			if target.ID != row.ID {
+				if _, err := exec.Exec(`UPDATE OR IGNORE failed_tweets SET entity_id = ? WHERE entity_id = ?`, target.ID, row.ID); err != nil {
+					return err
+				}
+				preferPolluted := migrationTimestampAfter(row.UpdatedAt, target.UpdatedAt) || (row.LastSeenTweetID != "" && target.LastSeenTweetID == "")
+				if preferPolluted {
+					name := row.Name
+					if name == "" {
+						name = target.Name
+					}
+					updatedAt := row.UpdatedAt
+					if updatedAt == "" {
+						updatedAt = target.UpdatedAt
+					}
+					if _, err := exec.Exec(`UPDATE user_entities SET name = ?, latest_release_time = ?, media_count = ?, last_seen_tweet_id = ?, last_full_scan_at = ?, updated_at = ? WHERE id = ?`,
+						name, row.LatestRelease, row.MediaCount, row.LastSeenTweetID, row.LastFullScanAt, updatedAt, target.ID); err != nil {
+						return err
+					}
+				}
+				if _, err := exec.Exec(`DELETE FROM user_entities WHERE id = ?`, row.ID); err != nil {
+					return err
+				}
+			}
+		}
+	}
+
+	type listEntityRow struct {
+		ID        int64  `db:"id"`
+		ListID    string `db:"list_id"`
+		Name      string `db:"name"`
+		ParentDir string `db:"parent_dir"`
+		UpdatedAt string `db:"updated_at"`
+	}
+	selectListEntity := `SELECT id AS id, list_id AS list_id, name AS name, parent_dir AS parent_dir,
+		COALESCE(CAST(updated_at AS TEXT), '') AS updated_at FROM list_entities`
+	lastID = 0
+	for {
+		rows := []listEntityRow{}
+		if err := exec.Select(&rows, selectListEntity+` WHERE id > ? AND parent_dir LIKE '%s3:%' ORDER BY id LIMIT 500`, lastID); err != nil {
+			return err
+		}
+		if len(rows) == 0 {
+			break
+		}
+		for _, row := range rows {
+			lastID = row.ID
+			clean, dirty := cleanPollutedS3ParentDir(row.ParentDir)
+			if !dirty {
+				continue
+			}
+			var target listEntityRow
+			err := exec.Get(&target, selectListEntity+` WHERE list_id = ? AND parent_dir = ? ORDER BY id LIMIT 1`, row.ListID, clean)
+			if errors.Is(err, sql.ErrNoRows) {
+				if _, err := exec.Exec(`UPDATE list_entities SET parent_dir = ? WHERE id = ?`, clean, row.ID); err != nil {
+					return err
+				}
+				continue
+			}
+			if err != nil {
+				return err
+			}
+			if target.ID != row.ID {
+				if _, err := exec.Exec(`UPDATE OR IGNORE user_links SET list_entity_id = ? WHERE list_entity_id = ?`, target.ID, row.ID); err != nil {
+					return err
+				}
+				if migrationTimestampAfter(row.UpdatedAt, target.UpdatedAt) {
+					name := row.Name
+					if name == "" {
+						name = target.Name
+					}
+					if _, err := exec.Exec(`UPDATE list_entities SET name = ?, updated_at = ? WHERE id = ?`, name, row.UpdatedAt, target.ID); err != nil {
+						return err
+					}
+				}
+				if _, err := exec.Exec(`DELETE FROM list_entities WHERE id = ?`, row.ID); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return nil
+}
+
 // renderUserKindDir 渲染只依赖 {kind}/{username} 的资产目录模板。模板含推文级变量
 // 时返回 ok=false，让迁移保持旧布局。
 func renderUserKindDir(rule config.AssetRule, kind config.AssetKind, screen string) (string, bool) {
@@ -1900,6 +2134,54 @@ func (s *Store) UpdateConfigPatch(ctx context.Context, fields map[string]json.Ra
 }
 
 func (s *Store) updateConfig(ctx context.Context, cfg config.AppConfig, fields map[string]json.RawMessage) (config.AppConfig, error) {
+	overrides := config.EnvOverrides()
+	// 在获取 SQLite 写锁之前预先校验提交的下载目录和当前已存目录，避免持有 BEGIN IMMEDIATE
+	// 写事务跨越文件系统 EvalSymlinks / Stat I/O。
+	validatedDirs := make(map[string]error, 2)
+	validateDirCached := func(dir string) error {
+		trimmed := strings.TrimSpace(dir)
+		if err, ok := validatedDirs[trimmed]; ok {
+			return err
+		}
+		err := validateTrustedDownloadRoot(trimmed)
+		validatedDirs[trimmed] = err
+		return err
+	}
+	var submittedDir string
+	if fields == nil {
+		submittedDir = strings.TrimSpace(cfg.DownloadDir)
+	} else {
+		for key, raw := range fields {
+			if strings.EqualFold(key, "downloadDir") {
+				if !bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+					var dir string
+					if err := json.Unmarshal(raw, &dir); err == nil {
+						submittedDir = strings.TrimSpace(dir)
+					}
+				}
+				break
+			}
+		}
+	}
+	if !overrides["DownloadDir"] && submittedDir != "" {
+		if err := validateDirCached(submittedDir); err != nil {
+			return config.AppConfig{}, ErrValidation(err.Error())
+		}
+	}
+	if preStored, err := s.GetStoredConfig(ctx); err == nil {
+		if prevDir := strings.TrimSpace(preStored.DownloadDir); prevDir != "" {
+			_ = validateDirCached(prevDir)
+		}
+	}
+	// GetStoredConfig 对不可信目录会返回兜底目录，这里再预取库内原始值，
+	// 保证事务内 current.DownloadDir 的校验也命中缓存、不触发文件系统 I/O。
+	var rawStoredDir string
+	if err := s.reader().GetContext(ctx, &rawStoredDir, `SELECT download_dir FROM app_config WHERE id = 1`); err == nil {
+		if trimmed := strings.TrimSpace(rawStoredDir); trimmed != "" {
+			_ = validateDirCached(trimmed)
+		}
+	}
+
 	// 单连接 + 事务：把"读取当前值 → 合并占位符/还原 URL 凭据 → 写回"封装在一个事务里，
 	// 避免两个并发 PUT /api/config 各自读到旧值再先后写回，导致其中一方的新凭据被静默覆盖。
 	// 不再跨事务与文件系统校验持有 s.configMu，避免阻塞并发读配置。
@@ -1916,11 +2198,13 @@ func (s *Store) updateConfig(ctx context.Context, cfg config.AppConfig, fields m
 	current = current.Normalized()
 	if fields != nil {
 		cfg = current
-		for key := range fields {
-			if strings.EqualFold(key, "archiveFilter") {
+		for key, raw := range fields {
+			switch {
+			case strings.EqualFold(key, "archiveFilter"):
 				cfg.ArchiveFilter = nil
 				cfg.ArchiveFilterJSON = ""
-				break
+			case strings.EqualFold(key, "proxyUrl") && bytes.Equal(bytes.TrimSpace(raw), []byte("null")):
+				cfg.ProxyURL = ""
 			}
 		}
 		payload, err := json.Marshal(fields)
@@ -1931,12 +2215,23 @@ func (s *Store) updateConfig(ctx context.Context, cfg config.AppConfig, fields m
 			return config.AppConfig{}, ErrValidation("配置字段类型无效")
 		}
 	}
+	if !overrides["ProxyURL"] {
+		switch strings.TrimSpace(cfg.ProxyURL) {
+		case config.ClearSentinel:
+			cfg.ProxyURL = ""
+		case config.SecretPlaceholder:
+			if strings.TrimSpace(current.ProxyURL) == "" {
+				return config.AppConfig{}, ErrValidation("代理地址包含脱敏占位符，请填写完整地址")
+			}
+			cfg.ProxyURL = current.ProxyURL
+		}
+	}
 
 	cfg, err = config.ResolveSubmission(cfg, current)
 	if err != nil {
 		return config.AppConfig{}, ErrValidation(err.Error())
 	}
-	if err := validateTrustedDownloadRoot(cfg.DownloadDir); err != nil {
+	if err := validateDirCached(cfg.DownloadDir); err != nil {
 		return config.AppConfig{}, ErrValidation(err.Error())
 	}
 	// 旧 proxyUrl 字段兼容：提交值同步到代理列表的默认代理，随后把 app_config.proxy_url
@@ -1958,7 +2253,7 @@ func (s *Store) updateConfig(ctx context.Context, cfg config.AppConfig, fields m
 		if strings.TrimSpace(root) == "" {
 			continue
 		}
-		if rootErr := validateTrustedDownloadRoot(root); rootErr != nil {
+		if rootErr := validateDirCached(root); rootErr != nil {
 			log.Printf("[storage][WARNING] 跳过不可信的下载根 %q：%v", root, rootErr)
 			continue
 		}
@@ -2348,13 +2643,16 @@ func (s *Store) PruneDownloadRoots(ctx context.Context, keep []string) (int, err
 		return 0, err
 	}
 	keepSet := make(map[string]struct{}, len(keep)+4)
+	keepFolded := make(map[string]struct{}, len(keep)+4)
 	addKeep := func(raw string) {
 		raw = strings.TrimSpace(raw)
 		if raw == "" {
 			return
 		}
 		if abs, err := filepath.Abs(raw); err == nil {
-			keepSet[filepath.Clean(abs)] = struct{}{}
+			clean := filepath.Clean(abs)
+			keepSet[clean] = struct{}{}
+			keepFolded[asciiLowerPath(clean)] = struct{}{}
 		}
 	}
 	for _, root := range keep {
@@ -2416,14 +2714,19 @@ WHERE version = (SELECT MAX(version) FROM storage_versions)
 			continue
 		}
 		_, kept := keepSet[clean]
+		caseInsensitive := isPathCaseInsensitive(clean)
+		if !kept && caseInsensitive {
+			_, kept = keepFolded[asciiLowerPath(clean)]
+		}
 		if !kept {
-			prefix := strings.TrimRight(clean, `/\`) + string(filepath.Separator)
 			// 用前缀区间而不是 substr(file_path,...)：后者无法使用
 			// idx_downloads_file_path，每个历史根都要全表扫描一次。
 			// 上界取"前缀最后一个字节 +1"：BINARY 排序下所有以 prefix 开头的字符串
 			// 都落在 [prefix, 上界) 内，且不会误伤兄弟目录（/data 与 /data2）。
-			upper := prefix[:len(prefix)-1] + string(prefix[len(prefix)-1]+1)
-			if err := tx.GetContext(ctx, &kept, `SELECT EXISTS(SELECT 1 FROM downloads WHERE file_path >= ? AND file_path < ?)`, prefix, upper); err != nil {
+			// 大小写不敏感卷上对齐 ASCII lower 比较，避免大小写不同的记录被误判为未引用。
+			prefix, upper := pathPrefixRangeFor(clean, caseInsensitive)
+			query := `SELECT EXISTS(SELECT 1 FROM downloads WHERE ` + pathPrefixMatchSQL("file_path", caseInsensitive) + `)`
+			if err := tx.GetContext(ctx, &kept, query, prefix, upper); err != nil {
 				return 0, err
 			}
 		}
@@ -2731,6 +3034,21 @@ func (s *Store) JobStats(ctx context.Context) (JobStats, error) {
 	return stats, err
 }
 
+// HasClaimablePendingJobs 报告当前是否存在可被 ClaimPendingJobs 领取的待执行任务
+// （包含 history_cleared=1 的媒体库补下载任务，即使 DashboardMeta().Active == 0）。
+// 条件与 ClaimPendingJobs 严格一致，命中 idx_jobs_pending_queue 索引。
+func (s *Store) HasClaimablePendingJobs(ctx context.Context) (bool, error) {
+	var exists bool
+	err := s.reader().GetContext(ctx, &exists, `
+SELECT EXISTS(
+	SELECT 1 FROM jobs
+	WHERE status = ?
+	  AND available_ns <= ?
+	  AND (history_cleared = 0 OR (history_cleared = 1 AND source = ? AND kind = ?))
+)`, JobPending, time.Now().UTC().UnixNano(), JobSourceMediaLibrary, JobKindMediaURL)
+	return exists, err
+}
+
 func (s *Store) ClaimPendingJobs(ctx context.Context, limit int) ([]Job, error) {
 	if limit <= 0 {
 		limit = 1
@@ -2883,6 +3201,9 @@ UPDATE jobs SET status = ?, message = ?, progress = 1, error = '', available_at 
 	RETURNING *`,
 		JobCanceled, "已取消", formatSortableTime(time.Now().UTC()), id)
 	if err == nil {
+		if err := deleteJobCheckpointTx(ctx, tx, id); err != nil {
+			return Job{}, err
+		}
 		if err := s.syncArchiveScheduleRunJobTx(ctx, tx, &job, false, 0, 0); err != nil {
 			return Job{}, err
 		}
@@ -3325,7 +3646,10 @@ RETURNING *`,
 	if err := tx.Commit(); err != nil {
 		return ArchiveSchedule{}, err
 	}
-	return hydrateArchiveSchedule(schedule)
+	if schedule, err = hydrateArchiveSchedule(schedule); err != nil {
+		return ArchiveSchedule{}, err
+	}
+	return s.enrichArchiveScheduleRunStatus(ctx, schedule)
 }
 
 func (s *Store) GetArchiveSchedule(ctx context.Context, id int64) (ArchiveSchedule, error) {
@@ -3835,12 +4159,15 @@ ORDER BY COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ', d.created_at), d.created_at) DE
 	}
 	// 孤儿扫描只遍历当前下载根，根外的历史路径不可能命中；使用 [prefix, upper)
 	// 范围谓词直接命中 idx_downloads_file_path_created，避免 LIKE 通配符与全表扫描。
-	prefix, upper := pathPrefixRange(root)
+	// 大小写不敏感卷上改为 lower(file_path) 范围查询，避免漏掉根路径大小写不同的记录。
+	rootCaseInsensitive := isPathCaseInsensitive(root)
+	prefix, upper := pathPrefixRangeFor(root, rootCaseInsensitive)
+	query := `SELECT file_path FROM downloads WHERE ` + pathPrefixMatchSQL("file_path", rootCaseInsensitive)
 	var recordedPaths []string
-	if err := s.reader().SelectContext(ctx, &recordedPaths, `SELECT file_path FROM downloads WHERE file_path >= ? AND file_path < ?`, prefix, upper); err != nil {
+	if err := s.reader().SelectContext(ctx, &recordedPaths, query, prefix, upper); err != nil {
 		return nil, false, err
 	}
-	hiddenPaths, err := s.hiddenLibraryPaths(ctx, root)
+	hiddenPaths, hiddenFolded, err := s.hiddenLibraryPaths(ctx, root)
 	if err != nil {
 		return nil, false, err
 	}
@@ -3889,7 +4216,7 @@ ORDER BY COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ', d.created_at), d.created_at) DE
 	}
 	beforeOrphans := len(items)
 	for _, f := range orphanFiles {
-		if _, hidden := hiddenPaths[f.filePath]; hidden {
+		if _, hidden := hiddenPaths[pathMatchKey(f.filePath, hiddenFolded)]; hidden {
 			continue
 		}
 		if _, recorded := known[f.filePath]; recorded {
@@ -4324,25 +4651,26 @@ func (s *Store) UpdateDownloadPreviewURL(ctx context.Context, id int64, previewU
 }
 
 func pathPrefixRange(dir string) (string, string) {
-	prefix := strings.TrimRight(filepath.Clean(dir), `/\`) + string(filepath.Separator)
-	upper := prefix[:len(prefix)-1] + string(prefix[len(prefix)-1]+1)
-	return prefix, upper
+	return pathPrefixRangeFor(dir, false)
 }
 
 // RewriteDownloadPathPrefix 在目录被重命名（如用户改显示名）后，把位于 oldDir 之下的
 // 下载记录的 file_path 改写到 newDir 之下，返回改写行数。使用 [oldPrefix, oldUpper)
 // 范围谓词直接命中 idx_downloads_file_path 索引，并避免 LIKE 通配符误伤。
 func (s *Store) RewriteDownloadPathPrefix(ctx context.Context, oldDir string, newDir string) (int64, error) {
-	oldPrefix, oldUpper := pathPrefixRange(oldDir)
+	oldDirClean := filepath.Clean(oldDir)
+	caseInsensitive := isPathCaseInsensitive(oldDirClean)
+	oldPrefix, oldUpper := pathPrefixRangeFor(oldDirClean, caseInsensitive)
 	newPrefix := strings.TrimRight(filepath.Clean(newDir), `/\`) + string(filepath.Separator)
-	if oldPrefix == newPrefix {
+	if oldPrefix == newPrefix || (caseInsensitive && oldPrefix == asciiLowerPath(newPrefix)) {
 		return 0, nil
 	}
+	// 大小写不敏感模式下 oldPrefix 是 ASCII lower 后的值，但字符数与原路径一致
+	// （SQLite lower 只作用于 ASCII），substr 的位置参数仍可直接复用。
 	prefixChars := utf8.RuneCountInString(oldPrefix)
+	query := `UPDATE downloads SET file_path = ? || substr(file_path, ?) WHERE ` + pathPrefixMatchSQL("file_path", caseInsensitive)
 
-	result, err := s.db.ExecContext(ctx, `
-UPDATE downloads SET file_path = ? || substr(file_path, ?)
-WHERE file_path >= ? AND file_path < ?`, newPrefix, prefixChars+1, oldPrefix, oldUpper)
+	result, err := s.db.ExecContext(ctx, query, newPrefix, prefixChars+1, oldPrefix, oldUpper)
 	if err != nil {
 		return 0, err
 	}
@@ -4436,13 +4764,20 @@ func (s *Store) JobFiles(ctx context.Context, jobID int64) ([]DownloadRecord, []
 		PreviewURL sql.NullString `db:"preview_url"`
 		FilePath   sql.NullString `db:"file_path"`
 		Bytes      sql.NullInt64  `db:"bytes"`
+		Starred    bool           `db:"starred"`
 		Error      sql.NullString `db:"error"`
 		CreatedAt  sql.NullTime   `db:"created_at"`
+		SortTS     sql.NullString `db:"sort_ts"`
 	}
 	rows := []jobFileRow{}
+	legacyTS := s.hasLegacyDownloadCreatedAt(ctx)
 	downloadOrder := `created_at DESC, id DESC`
-	if s.hasLegacyDownloadCreatedAt(ctx) {
+	dlSortTS := `'' || created_at`
+	failedSortTS := `'' || created_at`
+	if legacyTS {
 		downloadOrder = `COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ', created_at), created_at) DESC, created_at DESC, id DESC`
+		dlSortTS = `COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ', created_at), '' || created_at)`
+		failedSortTS = `COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ', created_at), '' || created_at)`
 	}
 	// 两个明细分支各自限流，而不是给整条 UNION ALL 加一个 LIMIT：后者在下载记录超额时
 	// 会把 failed_media 整段挤掉（排序键 sort_order 让 downloads 永远排在 failed 之前）。
@@ -4450,7 +4785,8 @@ func (s *Store) JobFiles(ctx context.Context, jobID int64) ([]DownloadRecord, []
 SELECT * FROM (
 	SELECT * FROM (
 		SELECT 1 AS sort_order, 'download' AS record_kind, id, job_id,
-			tweet_id, media_url, preview_url, file_path, bytes, NULL AS error, created_at
+			tweet_id, media_url, preview_url, file_path, bytes, starred, NULL AS error, created_at,
+			`+dlSortTS+` AS sort_ts
 		FROM downloads
 		WHERE job_id = ?
 		ORDER BY `+downloadOrder+`
@@ -4459,23 +4795,24 @@ SELECT * FROM (
 	UNION ALL
 	SELECT * FROM (
 		SELECT 2 AS sort_order, 'failed' AS record_kind, id, job_id,
-			NULL AS tweet_id, media_url, NULL AS preview_url, NULL AS file_path, NULL AS bytes, error, created_at
+			NULL AS tweet_id, media_url, NULL AS preview_url, NULL AS file_path, NULL AS bytes, 0 AS starred, error, created_at,
+			`+failedSortTS+` AS sort_ts
 		FROM failed_media
 		WHERE job_id = ?
-		ORDER BY created_at DESC, id DESC
+		ORDER BY `+failedSortTS+` DESC, created_at DESC, id DESC
 		LIMIT ?
 	)
 	UNION ALL
 	SELECT * FROM (
 		SELECT 0 AS sort_order, 'job' AS record_kind, id, id AS job_id,
 			NULL AS tweet_id, NULL AS media_url, NULL AS preview_url, NULL AS file_path, NULL AS bytes,
-			NULL AS error, NULL AS created_at
+			0 AS starred, NULL AS error, NULL AS created_at, '' AS sort_ts
 		FROM jobs
 		WHERE id = ?
 	)
 )
 WHERE EXISTS (SELECT 1 FROM jobs WHERE id = ? AND history_cleared = 0)
-ORDER BY sort_order, created_at DESC, id DESC`, jobID, MaxJobFilesPerKind+1, jobID, MaxJobFilesPerKind+1, jobID, jobID)
+ORDER BY sort_order, sort_ts DESC, created_at DESC, id DESC`, jobID, MaxJobFilesPerKind+1, jobID, MaxJobFilesPerKind+1, jobID, jobID)
 	if err != nil {
 		return nil, nil, false, err
 	}
@@ -4503,6 +4840,7 @@ ORDER BY sort_order, created_at DESC, id DESC`, jobID, MaxJobFilesPerKind+1, job
 				PreviewURL: row.PreviewURL.String,
 				FilePath:   row.FilePath.String,
 				Bytes:      row.Bytes.Int64,
+				Starred:    row.Starred,
 				CreatedAt:  row.CreatedAt.Time,
 			})
 		case "failed":
@@ -4524,24 +4862,59 @@ ORDER BY sort_order, created_at DESC, id DESC`, jobID, MaxJobFilesPerKind+1, job
 	return downloads, failed, truncated, nil
 }
 
+func dedupeInt64Slice(ids []int64) []int64 {
+	if len(ids) <= 1 {
+		return ids
+	}
+	seen := make(map[int64]struct{}, len(ids))
+	out := make([]int64, 0, len(ids))
+	for _, id := range ids {
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		out = append(out, id)
+	}
+	return out
+}
+
 func (s *Store) ListDownloadsForJobs(ctx context.Context, jobIDs []int64) ([]DownloadRecord, error) {
 	if len(jobIDs) == 0 {
 		return []DownloadRecord{}, nil
 	}
+	uniqueIDs := dedupeInt64Slice(jobIDs)
 	orderBy := `job_id DESC, created_at DESC, id DESC`
 	if s.hasLegacyDownloadCreatedAt(ctx) {
 		orderBy = `job_id DESC, COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ', created_at), created_at) DESC, created_at DESC, id DESC`
 	}
-	query, args, err := sqlx.In(`
+	items := []DownloadRecord{}
+	for start := 0; start < len(uniqueIDs); start += deleteChunkSize {
+		chunk := uniqueIDs[start:min(start+deleteChunkSize, len(uniqueIDs))]
+		query, args, err := sqlx.In(`
 SELECT * FROM downloads
 WHERE job_id IN (?)
-ORDER BY `+orderBy, jobIDs)
-	if err != nil {
-		return nil, err
+ORDER BY `+orderBy, chunk)
+		if err != nil {
+			return nil, err
+		}
+		var chunkItems []DownloadRecord
+		if err := s.reader().SelectContext(ctx, &chunkItems, s.db.Rebind(query), args...); err != nil {
+			return nil, err
+		}
+		items = append(items, chunkItems...)
 	}
-	items := []DownloadRecord{}
-	err = s.reader().SelectContext(ctx, &items, s.db.Rebind(query), args...)
-	return items, err
+	if len(uniqueIDs) > deleteChunkSize {
+		sort.Slice(items, func(i, j int) bool {
+			if items[i].JobID != items[j].JobID {
+				return items[i].JobID > items[j].JobID
+			}
+			if !items[i].CreatedAt.Equal(items[j].CreatedAt) {
+				return items[i].CreatedAt.After(items[j].CreatedAt)
+			}
+			return items[i].ID > items[j].ID
+		})
+	}
+	return items, nil
 }
 
 // downloads 的去重键由两个部分唯一索引覆盖：tweet_id 非空走
@@ -4744,16 +5117,35 @@ func (s *Store) ListFailedMediaForJobs(ctx context.Context, jobIDs []int64) ([]F
 	if len(jobIDs) == 0 {
 		return []FailedMedia{}, nil
 	}
-	query, args, err := sqlx.In(`
+	uniqueIDs := dedupeInt64Slice(jobIDs)
+	items := []FailedMedia{}
+	for start := 0; start < len(uniqueIDs); start += deleteChunkSize {
+		chunk := uniqueIDs[start:min(start+deleteChunkSize, len(uniqueIDs))]
+		query, args, err := sqlx.In(`
 SELECT * FROM failed_media
 WHERE job_id IN (?)
-ORDER BY job_id DESC, created_at DESC, id DESC`, jobIDs)
-	if err != nil {
-		return nil, err
+ORDER BY job_id DESC, created_at DESC, id DESC`, chunk)
+		if err != nil {
+			return nil, err
+		}
+		var chunkItems []FailedMedia
+		if err := s.reader().SelectContext(ctx, &chunkItems, s.db.Rebind(query), args...); err != nil {
+			return nil, err
+		}
+		items = append(items, chunkItems...)
 	}
-	items := []FailedMedia{}
-	err = s.reader().SelectContext(ctx, &items, s.db.Rebind(query), args...)
-	return items, err
+	if len(uniqueIDs) > deleteChunkSize {
+		sort.Slice(items, func(i, j int) bool {
+			if items[i].JobID != items[j].JobID {
+				return items[i].JobID > items[j].JobID
+			}
+			if !items[i].CreatedAt.Equal(items[j].CreatedAt) {
+				return items[i].CreatedAt.After(items[j].CreatedAt)
+			}
+			return items[i].ID > items[j].ID
+		})
+	}
+	return items, nil
 }
 
 func (s *Store) RecentAutomaticMediaRetryErrors(ctx context.Context, mediaURL string, since time.Time, limit int) ([]string, error) {
@@ -4839,7 +5231,7 @@ func (s *Store) UpsertUser(ctx context.Context, user User) (User, error) {
 		AvatarURL  string `db:"avatar_url"`
 	}
 	prevErr := tx.GetContext(ctx, &prev, `SELECT screen_name, name, avatar_url FROM users WHERE id = ?`, user.ID)
-	now := time.Now().UTC()
+	nowTS := formatSortableTime(time.Now().UTC())
 	err = tx.GetContext(ctx, &user, `
 INSERT INTO users (id, screen_name, name, avatar_url, protected, friends_count, media_count, updated_at)
 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
@@ -4852,7 +5244,7 @@ ON CONFLICT(id) DO UPDATE SET
 	media_count = excluded.media_count,
 	updated_at = excluded.updated_at
 RETURNING *`,
-		user.ID, user.ScreenName, user.Name, user.AvatarURL, user.Protected, user.FriendsCount, user.MediaCount, now)
+		user.ID, user.ScreenName, user.Name, user.AvatarURL, user.Protected, user.FriendsCount, user.MediaCount, nowTS)
 	if err != nil {
 		return User{}, err
 	}
@@ -5171,23 +5563,37 @@ func (s *Store) HasDownload(ctx context.Context, tweetID string, mediaURL string
 
 // EnsureRetryEntity 为没有固定归档用户的时间线保存重试目录，不覆盖已有作者资料或同步进度。
 func (s *Store) EnsureRetryEntity(ctx context.Context, userID, screenName, name, dir string) (int64, error) {
+	dir, err := normalizeParentDir(dir)
+	if err != nil {
+		return 0, err
+	}
 	tx, err := s.db.BeginTxx(ctx, nil)
 	if err != nil {
 		return 0, err
 	}
 	defer tx.Rollback()
-	now := time.Now().UTC()
-	if _, err := tx.ExecContext(ctx, `INSERT INTO users(id,screen_name,name,updated_at) VALUES(?,?,?,?) ON CONFLICT(id) DO NOTHING`, userID, screenName, name, now); err != nil {
+	nowTS := formatSortableTime(time.Now().UTC())
+	userRes, err := tx.ExecContext(ctx, `INSERT INTO users(id,screen_name,name,updated_at) VALUES(?,?,?,?) ON CONFLICT(id) DO NOTHING`, userID, screenName, name, nowTS)
+	if err != nil {
 		return 0, err
 	}
-	if _, err := tx.ExecContext(ctx, `INSERT INTO user_entities(user_id,name,parent_dir,updated_at) VALUES(?,'',?,?) ON CONFLICT(user_id,parent_dir) DO NOTHING`, userID, dir, now); err != nil {
+	userInserted, _ := userRes.RowsAffected()
+	entityRes, err := tx.ExecContext(ctx, `INSERT INTO user_entities(user_id,name,parent_dir,updated_at) VALUES(?,'',?,?) ON CONFLICT(user_id,parent_dir) DO NOTHING`, userID, dir, nowTS)
+	if err != nil {
 		return 0, err
 	}
+	entityInserted, _ := entityRes.RowsAffected()
 	var id int64
 	if err := tx.GetContext(ctx, &id, `SELECT id FROM user_entities WHERE user_id=? AND parent_dir=?`, userID, dir); err != nil {
 		return 0, err
 	}
-	return id, tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	if userInserted > 0 || entityInserted > 0 {
+		s.markLibraryDownloadsCacheStale()
+	}
+	return id, nil
 }
 
 func (s *Store) CreateFailedTweet(ctx context.Context, failed FailedTweet) (FailedTweet, error) {
@@ -5493,11 +5899,11 @@ func (s *Store) PruneFailedRecords(ctx context.Context, olderThan time.Time) (in
 	} {
 		result, err := tx.ExecContext(ctx, statement, olderThanTS)
 		if err != nil {
-			return int(pruned), err
+			return 0, err
 		}
 		affected, err := result.RowsAffected()
 		if err != nil {
-			return int(pruned), err
+			return 0, err
 		}
 		pruned += affected
 	}
@@ -5674,7 +6080,7 @@ func nextArchiveScheduleRunFor(now time.Time, schedule ArchiveSchedule) (time.Ti
 
 func normalizeParentDir(parentDir string) (string, error) {
 	parentDir = strings.TrimSpace(parentDir)
-	if strings.Contains(parentDir, "://") {
+	if strings.Contains(parentDir, "://") || strings.HasPrefix(strings.ToLower(parentDir), "s3:") {
 		return strings.TrimRight(parentDir, "/"), nil
 	}
 	return filepath.Abs(parentDir)

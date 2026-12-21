@@ -53,7 +53,7 @@ func (rl *rateLimiter) prune() {
 		if state.retryUntil.After(cutoff) {
 			continue
 		}
-		if state.ready && state.reset.Before(cutoff) {
+		if !state.ready || state.reset.Before(cutoff) {
 			delete(rl.limits, path)
 		}
 	}
@@ -210,11 +210,18 @@ func (rl *rateLimiter) markRateLimited(path string, header http.Header) {
 		state.failures = 0
 	}
 	state.failures = min(state.failures+1, 5)
-	block := parseRetryAfter(header)
-	if block <= 0 {
-		block = min(time.Minute*time.Duration(1<<uint(state.failures-1)), 15*time.Minute)
+	var until time.Time
+	if reset, ok := parseRateLimitReset(header.Get("X-Rate-Limit-Reset"), now); ok && reset.After(now) {
+		until = reset
 	}
-	state.reset = maxTime(state.reset, now.Add(block))
+	if ra := parseRetryAfter(header); ra > 0 {
+		until = maxTime(until, now.Add(ra))
+	}
+	if until.IsZero() {
+		block := min(time.Minute*time.Duration(1<<uint(state.failures-1)), 15*time.Minute)
+		until = now.Add(block)
+	}
+	state.reset = maxTime(state.reset, until)
 	state.limit = max(1, state.limit)
 	state.remaining = 0
 	state.ready = true

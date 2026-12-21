@@ -29,14 +29,12 @@ backend_pid=""
 frontend_pid=""
 
 kill_tree() {
-  _pid="${1:-}"
-  _sig="${2:-TERM}"
-  [ -n "$_pid" ] || return 0
-  for _child in $(ps -eo pid=,ppid= 2>/dev/null | awk -v p="$_pid" '$2 == p { print $1 }' || true); do
-    kill_tree "$_child" "$_sig"
+  [ -n "${1:-}" ] || return 0
+  for _child in $(ps -eo pid=,ppid= 2>/dev/null | awk -v p="$1" '$2 == p { print $1 }' || true); do
+    kill_tree "$_child" "${2:-TERM}"
   done
-  if kill -0 "$_pid" 2>/dev/null; then
-    kill "-$_sig" "$_pid" 2>/dev/null || true
+  if kill -0 "$1" 2>/dev/null; then
+    kill "-${2:-TERM}" "$1" 2>/dev/null || true
   fi
 }
 

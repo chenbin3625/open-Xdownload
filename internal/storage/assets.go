@@ -114,6 +114,28 @@ func cloneStorageDocument(src config.StorageDocument) config.StorageDocument {
 	return dst
 }
 
+const maxStorageVerCacheEntries = 256
+
+func (s *Store) cacheStorageVersionLocked(doc config.StorageDocument) {
+	if s.storageVerCache == nil {
+		s.storageVerCache = make(map[int64]config.StorageDocument, 4)
+	}
+	if _, exists := s.storageVerCache[doc.Version]; !exists && len(s.storageVerCache) >= maxStorageVerCacheEntries {
+		var minVer int64
+		first := true
+		for v := range s.storageVerCache {
+			if first || v < minVer {
+				minVer = v
+				first = false
+			}
+		}
+		if !first {
+			delete(s.storageVerCache, minVer)
+		}
+	}
+	s.storageVerCache[doc.Version] = cloneStorageDocument(doc)
+}
+
 func (s *Store) GetStorageVersion(ctx context.Context, version int64) (config.StorageDocument, error) {
 	s.storageVerMu.RLock()
 	if cached, ok := s.storageVerCache[version]; ok {
@@ -133,10 +155,7 @@ func (s *Store) GetStorageVersion(ctx context.Context, version int64) (config.St
 	d.Version = version
 
 	s.storageVerMu.Lock()
-	if s.storageVerCache == nil {
-		s.storageVerCache = make(map[int64]config.StorageDocument, 4)
-	}
-	s.storageVerCache[version] = cloneStorageDocument(d)
+	s.cacheStorageVersionLocked(d)
 	s.storageVerMu.Unlock()
 	return d, nil
 }

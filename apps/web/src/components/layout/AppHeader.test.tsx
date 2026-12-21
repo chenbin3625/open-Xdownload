@@ -153,4 +153,49 @@ describe("AppHeader", () => {
     await user.keyboard("{Control>}k{/Control}");
     expect(document.activeElement).toBe(input);
   });
+
+  it("存在页面级搜索框时 / 快捷键让渡且不 preventDefault，Cmd/Ctrl+K 仍聚焦顶部输入", async () => {
+    const user = userEvent.setup();
+    const slashEvents: boolean[] = [];
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "/") slashEvents.push(event.defaultPrevented);
+    };
+    window.addEventListener("keydown", onKeyDown);
+
+    try {
+      const { unmount } = render(
+        <>
+          <AppHeader {...baseProps} />
+          <input id="archive-search" aria-label="归档搜索" />
+        </>,
+      );
+      const quickInput = screen.getByLabelText("快速解析输入");
+
+      await user.keyboard("/");
+      expect(document.activeElement).not.toBe(quickInput);
+      expect(slashEvents).toEqual([false]);
+
+      await user.keyboard("{Control>}k{/Control}");
+      expect(document.activeElement).toBe(quickInput);
+      unmount();
+
+      slashEvents.length = 0;
+      render(
+        <>
+          <AppHeader {...baseProps} />
+          <input data-shortcut-search="" aria-label="页面搜索" />
+        </>,
+      );
+      const quickInput2 = screen.getByLabelText("快速解析输入");
+
+      await user.keyboard("/");
+      expect(document.activeElement).not.toBe(quickInput2);
+      expect(slashEvents).toEqual([false]);
+
+      await user.keyboard("{Meta>}k{/Meta}");
+      expect(document.activeElement).toBe(quickInput2);
+    } finally {
+      window.removeEventListener("keydown", onKeyDown);
+    }
+  });
 });

@@ -267,4 +267,75 @@ source "$script"
 			t.Fatalf("symlinked lock file must not be chowned, output=%s", text)
 		}
 	})
+
+	t.Run("rejects dotdot traversal and dash before mkdir without creating target through symlink", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		base := t.TempDir()
+		realDir := filepath.Join(base, "real")
+		if err := os.MkdirAll(realDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		linkDir := filepath.Join(base, "link")
+		if err := os.Symlink(realDir, linkDir); err != nil {
+			t.Skipf("symlink unsupported: %v", err)
+		}
+
+		// Do not use filepath.Join here because it cleans away "nonexistent/..".
+		traversal := base + "/nonexistent/../link/pwned"
+		for _, badPath := range []string{
+			traversal,
+			base + "/..",
+			"../escape",
+			"..",
+			"-",
+		} {
+			for _, envKey := range []string{"OPEN_XDOWNLOAD_DATA_DIR", "OPEN_XDOWNLOAD_DOWNLOAD_DIR"} {
+				dataDir, downloadsDir := t.TempDir(), t.TempDir()
+				if envKey == "OPEN_XDOWNLOAD_DATA_DIR" {
+					dataDir = badPath
+				} else {
+					downloadsDir = badPath
+				}
+				cmd := exec.CommandContext(ctx, bash, "-c", `
+id() { echo 0; }
+stat() { echo 0:0; }
+chown() { echo CHOWN_CALLED; }
+exec() { echo EXEC_CALLED; }
+script=$1
+set -- open-xdownload
+source "$script"
+`, "entrypoint-test", entrypoint)
+				cmd.Env = append(os.Environ(), "PUID=1000", "PGID=1000", "OPEN_XDOWNLOAD_DATA_DIR="+dataDir, "OPEN_XDOWNLOAD_DOWNLOAD_DIR="+downloadsDir)
+				output, err := cmd.CombinedOutput()
+				if err == nil || strings.Contains(string(output), "CHOWN_CALLED") || strings.Contains(string(output), "EXEC_CALLED") {
+					t.Fatalf("%s=%q must fail before mkdir/chown/exec: err=%v output=%s", envKey, badPath, err, output)
+				}
+			}
+		}
+
+		if _, err := os.Stat(filepath.Join(base, "nonexistent")); !os.IsNotExist(err) {
+			t.Fatalf("entrypoint must not create intermediate dir before rejecting '..': stat err=%v", err)
+		}
+		if _, err := os.Stat(filepath.Join(realDir, "pwned")); !os.IsNotExist(err) {
+			t.Fatalf("entrypoint created target dir through symlinked traversal: stat err=%v", err)
+		}
+
+		// Benign directory name containing '..' inside a path segment stays valid.
+		benign := filepath.Join(base, "dir..safe")
+		cmd := exec.CommandContext(ctx, bash, "-c", `
+id() { echo 0; }
+stat() { echo 0:0; }
+chown() { echo CHOWN_CALLED; }
+exec() { echo EXEC_CALLED; }
+script=$1
+set -- open-xdownload
+source "$script"
+`, "entrypoint-test", entrypoint)
+		cmd.Env = append(os.Environ(), "PUID=1000", "PGID=1000", "OPEN_XDOWNLOAD_DATA_DIR="+benign, "OPEN_XDOWNLOAD_DOWNLOAD_DIR="+t.TempDir())
+		output, err := cmd.CombinedOutput()
+		if err != nil || !strings.Contains(string(output), "EXEC_CALLED") {
+			t.Fatalf("benign dir name %q should succeed: err=%v output=%s", benign, err, output)
+		}
+	})
 }

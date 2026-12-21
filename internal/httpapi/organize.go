@@ -1,15 +1,12 @@
 package httpapi
 
 import (
-	"context"
 	"database/sql"
 	"errors"
 	"fmt"
 	"log"
 	"net/http"
 	"os"
-	"strconv"
-	"strings"
 
 	"github.com/chenbin3625/open-Xdownload/internal/storage"
 	"github.com/go-chi/chi/v5"
@@ -32,58 +29,6 @@ func (s *Server) removeThumbnails(ids ...int64) {
 			log.Printf("remove thumbnail %d: %v", id, err)
 		}
 	}
-}
-
-func (s *Server) cachedThumbnailIDs() []int64 {
-	if s.store == nil {
-		return nil
-	}
-	entries, err := os.ReadDir(s.store.ThumbnailDir())
-	if err != nil || len(entries) == 0 {
-		return nil
-	}
-	ids := make([]int64, 0, len(entries))
-	for _, entry := range entries {
-		if entry.IsDir() {
-			continue
-		}
-		name := entry.Name()
-		stem, ok := strings.CutSuffix(name, ".jpg")
-		if !ok {
-			continue
-		}
-		id, err := strconv.ParseInt(stem, 10, 64)
-		if err == nil && id > 0 {
-			ids = append(ids, id)
-		}
-	}
-	return ids
-}
-
-func (s *Server) removeDeletedThumbnailIDs(ctx context.Context, candidates []int64) {
-	if len(candidates) == 0 || s.store == nil {
-		return
-	}
-	const chunkSize = 500
-	var missing []int64
-	for start := 0; start < len(candidates); start += chunkSize {
-		chunk := candidates[start:min(start+chunkSize, len(candidates))]
-		existing, err := s.store.GetDownloadsByIDs(ctx, chunk)
-		if err != nil {
-			log.Printf("removeDeletedThumbnailIDs: lookup downloads: %v", err)
-			return
-		}
-		present := make(map[int64]struct{}, len(existing))
-		for _, rec := range existing {
-			present[rec.ID] = struct{}{}
-		}
-		for _, id := range chunk {
-			if _, ok := present[id]; !ok {
-				missing = append(missing, id)
-			}
-		}
-	}
-	s.removeThumbnails(missing...)
 }
 
 func (s *Server) getTweetThread(w http.ResponseWriter, r *http.Request) {
@@ -116,7 +61,11 @@ func (s *Server) deleteDownload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if res.DeletedRecords > 0 {
-		s.removeThumbnails(id)
+		ids := res.DeletedDownloadIDs
+		if len(ids) == 0 {
+			ids = []int64{id}
+		}
+		s.removeThumbnails(ids...)
 	}
 	writeJSON(w, http.StatusOK, res)
 }
@@ -151,8 +100,14 @@ func (s *Server) batchDeleteDownloads(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
-	if res.DeletedRecords > 0 && len(req.IDs) > 0 {
-		s.removeThumbnails(req.IDs...)
+	if res.DeletedRecords > 0 {
+		// 存储层返回实际删除的下载记录 ID（按路径删除时会包含同路径的兄弟行），
+		// 逐条清理对应缩略图，避免漏删或额外全表扫描。
+		ids := res.DeletedDownloadIDs
+		if len(ids) == 0 {
+			ids = req.IDs
+		}
+		s.removeThumbnails(ids...)
 	}
 	writeJSON(w, http.StatusOK, res)
 }
@@ -160,23 +115,13 @@ func (s *Server) batchDeleteDownloads(w http.ResponseWriter, r *http.Request) {
 func (s *Server) deleteTweet(w http.ResponseWriter, r *http.Request) {
 	tweetID := chi.URLParam(r, "tweetID")
 	deleteFiles := parseBoolQuery(r.URL.Query().Get("deleteFiles"))
-	var dlIDs []int64
-	if deleteFiles {
-		if tw, err := s.store.GetTweet(r.Context(), tweetID); err == nil {
-			for _, dl := range tw.Downloads {
-				if dl.ID > 0 {
-					dlIDs = append(dlIDs, dl.ID)
-				}
-			}
-		}
-	}
 	res, err := s.store.DeleteTweets(r.Context(), []string{tweetID}, deleteFiles)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
-	if len(dlIDs) > 0 {
-		s.removeThumbnails(dlIDs...)
+	if len(res.DeletedDownloadIDs) > 0 {
+		s.removeThumbnails(res.DeletedDownloadIDs...)
 	}
 	writeJSON(w, http.StatusOK, res)
 }
@@ -212,17 +157,13 @@ func (s *Server) batchDeleteTweets(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, storage.ErrValidation("未指定筛选条件，如需清空全部归档推文请显式确认"))
 			return
 		}
-		var thumbCandidates []int64
-		if req.DeleteFiles {
-			thumbCandidates = s.cachedThumbnailIDs()
-		}
 		res, err := s.store.DeleteTweetsByFilter(r.Context(), filter, req.DeleteFiles)
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, err)
 			return
 		}
-		if res.DeletedRecords > 0 && len(thumbCandidates) > 0 {
-			s.removeDeletedThumbnailIDs(r.Context(), thumbCandidates)
+		if len(res.DeletedDownloadIDs) > 0 {
+			s.removeThumbnails(res.DeletedDownloadIDs...)
 		}
 		writeJSON(w, http.StatusOK, res)
 		return
@@ -231,17 +172,13 @@ func (s *Server) batchDeleteTweets(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, storage.ErrValidation("一次可删除 1-500 条推文"))
 		return
 	}
-	var thumbCandidates []int64
-	if req.DeleteFiles {
-		thumbCandidates = s.cachedThumbnailIDs()
-	}
 	res, err := s.store.DeleteTweets(r.Context(), req.IDs, req.DeleteFiles)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
-	if res.DeletedRecords > 0 && len(thumbCandidates) > 0 {
-		s.removeDeletedThumbnailIDs(r.Context(), thumbCandidates)
+	if len(res.DeletedDownloadIDs) > 0 {
+		s.removeThumbnails(res.DeletedDownloadIDs...)
 	}
 	writeJSON(w, http.StatusOK, res)
 }

@@ -78,6 +78,7 @@ const SettingsJumpNav = React.memo(function SettingsJumpNav() {
       .map((item) => document.getElementById(item.id))
       .filter((node): node is HTMLElement => node !== null);
     if (targets.length === 0) return;
+    const scrollRoot = document.querySelector<HTMLElement>(".app-main");
     const visibleRatios = new Map<string, { top: number; ratio: number }>();
     const observer = new IntersectionObserver(
       (entries) => {
@@ -96,7 +97,7 @@ const SettingsJumpNav = React.memo(function SettingsJumpNav() {
           setActiveSectionId(visible[0][0]);
         }
       },
-      { rootMargin: "-90px 0px -55% 0px", threshold: [0, 0.25] },
+      { root: scrollRoot, rootMargin: "-90px 0px -55% 0px", threshold: [0, 0.25] },
     );
     for (const node of targets) observer.observe(node);
     return () => observer.disconnect();
@@ -226,6 +227,7 @@ export function ConfigForm({
       if (event.isComposing) return;
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "s") {
         if (!draftDirty || mutation.isPending) return;
+        if (document.querySelector('[role="dialog"], [role="alertdialog"]')) return;
         event.preventDefault();
         saveHandlerRef.current();
       }
@@ -268,7 +270,7 @@ export function ConfigForm({
   );
 
   return (
-    <div className="workspace-page settings-form">
+    <div className={`workspace-page settings-form${draftDirty ? " is-dirty" : ""}`}>
       <div className={`settings-sticky-header${draftDirty ? " is-dirty" : ""}`}>
         <div className="settings-toolbar">
           <SettingsJumpNav />

@@ -167,7 +167,7 @@ func (s *Server) listTweetAuthors(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	q := r.URL.Query()
-	if needle := strings.ToLower(strings.TrimSpace(q.Get("q"))); needle != "" {
+	if needle := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(q.Get("q")), "@")); needle != "" {
 		filtered := make([]storage.TweetAuthor, 0, min(len(authors), 100))
 		for _, a := range authors {
 			if strings.Contains(strings.ToLower(a.Value), needle) ||

@@ -2,11 +2,14 @@ package storage
 
 import (
 	"context"
+	"database/sql"
 	"database/sql/driver"
 	"net/http"
+	"os"
+	"path"
+	"path/filepath"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	"github.com/chenbin3625/open-Xdownload/internal/downloader"
 	"github.com/chenbin3625/open-Xdownload/internal/filestore"
@@ -65,17 +68,17 @@ func init() {
 	sqlite.MustRegisterScalarFunction("archive_file_available", 4, func(_ *sqlite.FunctionContext, args []driver.Value) (driver.Value, error) {
 		kind, okKind := args[0].(string)
 		root, okRoot := args[1].(string)
-		path, okPath := args[2].(string)
+		filePath, okPath := args[2].(string)
 		size, okSize := args[3].(int64)
 		if !okKind || !okRoot || !okPath || !okSize {
 			return false, nil
 		}
 		switch kind {
 		case "file":
-			_, available, _ := filestore.RegularFileSize(path, size)
+			_, available, _ := filestore.RegularFileSize(filePath, size)
 			return available, nil
 		case "local", "nas":
-			actualSize, err := filestore.LocalAssetSize(root, path)
+			actualSize, err := filestore.LocalAssetSize(root, filePath)
 			return err == nil && actualSize == size, nil
 		case "s3":
 			// 列表以已登记的对象为准，避免每次刷新逐个访问远端。
@@ -86,9 +89,125 @@ func init() {
 	})
 }
 
-// Both list and enqueue use the same file checks. Check each distinct location
-// once, even when multiple tweets share the same file or asset.
-const archivedMediaAvailabilitySQL = `,
+type archiveStatKey struct {
+	storageType string
+	root        string
+	key         string
+}
+
+type archiveStatResult struct {
+	ok   bool
+	size int64
+}
+
+type archiveAvailabilityChecker struct {
+	roots map[string]*os.Root
+	stats map[archiveStatKey]archiveStatResult
+}
+
+func newArchiveAvailabilityChecker() *archiveAvailabilityChecker {
+	return &archiveAvailabilityChecker{
+		roots: make(map[string]*os.Root),
+		stats: make(map[archiveStatKey]archiveStatResult),
+	}
+}
+
+func (c *archiveAvailabilityChecker) Close() {
+	for _, root := range c.roots {
+		if root != nil {
+			_ = root.Close()
+		}
+	}
+}
+
+func validArchiveAssetKey(key string) bool {
+	return key != "" &&
+		key != "." &&
+		key != ".." &&
+		!strings.ContainsRune(key, '\x00') &&
+		!strings.HasPrefix(key, "/") &&
+		!strings.Contains(key, "\\") &&
+		path.Clean(key) == key &&
+		!strings.HasPrefix(key, "../")
+}
+
+func (c *archiveAvailabilityChecker) openRoot(rootPath string) *os.Root {
+	clean := filepath.Clean(rootPath)
+	if root, seen := c.roots[clean]; seen {
+		return root
+	}
+	if !filepath.IsAbs(clean) || validateTrustedDownloadRoot(clean) != nil {
+		c.roots[clean] = nil
+		return nil
+	}
+	root, err := os.OpenRoot(clean)
+	if err != nil {
+		c.roots[clean] = nil
+		return nil
+	}
+	c.roots[clean] = root
+	return root
+}
+
+func (c *archiveAvailabilityChecker) available(ctx context.Context, storageType, rootPath, filePath string, expectedSize int64) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	switch storageType {
+	case "s3":
+		return true, nil
+	case "file":
+		statKey := archiveStatKey{storageType: "file", key: filePath}
+		res, cached := c.stats[statKey]
+		if !cached {
+			info, err := os.Stat(filePath)
+			if err == nil && info.Mode().IsRegular() {
+				res = archiveStatResult{ok: true, size: info.Size()}
+			}
+			c.stats[statKey] = res
+		}
+		return res.ok && (expectedSize <= 0 || res.size == expectedSize), nil
+	case "local", "nas":
+		if !validArchiveAssetKey(filePath) {
+			return false, nil
+		}
+		cleanRoot := filepath.Clean(rootPath)
+		statKey := archiveStatKey{storageType: storageType, root: cleanRoot, key: filePath}
+		res, cached := c.stats[statKey]
+		if !cached {
+			root := c.openRoot(cleanRoot)
+			if root != nil {
+				if info, err := root.Stat(filepath.FromSlash(filePath)); err == nil && info.Mode().IsRegular() {
+					res = archiveStatResult{ok: true, size: info.Size()}
+				}
+			}
+			c.stats[statKey] = res
+		}
+		return res.ok && res.size == expectedSize, nil
+	default:
+		return false, nil
+	}
+}
+
+type archiveDownloadLocationRow struct {
+	DownloadID  int64  `db:"download_id"`
+	TweetID     string `db:"tweet_id"`
+	MediaKey    string `db:"media_key"`
+	StorageType string `db:"storage_type"`
+	Root        string `db:"root"`
+	FilePath    string `db:"file_path"`
+	Size        int64  `db:"size"`
+}
+
+type archiveOwnMediaKey struct {
+	mediaKey string
+	tweetID  string
+}
+
+// archivedMediaLocationsSQL resolves candidate download locations in SQLite without
+// invoking filesystem I/O inside a SQLite UDF; Go then checks availability with
+// request-scoped *os.Root reuse, deduplicated stat caching, and ctx cancellation.
+const archivedMediaLocationsSQL = `,
 storage_targets AS MATERIALIZED (
 	SELECT v.version AS policy_version,
 	       json_extract(target.value, '$.id') AS target_id,
@@ -110,38 +229,57 @@ asset_refs AS (
 	UNION
 	SELECT id, substr(file_path, 7, instr(substr(file_path, 7) || '/', '/') - 1)
 	FROM matching_downloads WHERE substr(file_path, 1, 6)='asset:'
-),
-download_locations AS MATERIALIZED (
-	SELECT id, 'file' AS storage_type, '' AS root, file_path, bytes AS size
-	FROM matching_downloads WHERE file_path <> '' AND substr(file_path, 1, 6) <> 'asset:'
-	UNION ALL
-	SELECT ref.id, st.storage_type, st.root, a.object_key, a.size
-	FROM asset_refs ref JOIN assets a ON a.id=ref.asset_id
-	JOIN storage_targets st
-	  ON st.policy_version=a.policy_version AND st.target_id=a.target_id AND st.target_version=a.target_version
-),
-locations AS MATERIALIZED (
-	SELECT DISTINCT storage_type, root, file_path, size FROM download_locations
-),
-available_locations AS MATERIALIZED (
-	SELECT * FROM locations
-	WHERE storage_type IS NOT NULL AND archive_file_available(storage_type, root, file_path, size)
-),
-available_downloads AS MATERIALIZED (
-	SELECT d.media_key, d.tweet_id, MIN(d.id) AS download_id
-	FROM download_locations loc JOIN available_locations USING (storage_type, root, file_path, size)
-	JOIN matching_downloads d ON d.id=loc.id
-	GROUP BY d.media_key, d.tweet_id
-),
-available_media AS (
-	SELECT media_key, MIN(download_id) AS download_id FROM available_downloads GROUP BY media_key
-),
-media_status AS MATERIALIZED (
-	SELECT m.*, COALESCE(own.download_id, shared.download_id, 0) AS download_id
-	FROM matched_media m
-	LEFT JOIN available_downloads own ON own.media_key=m.media_key AND own.tweet_id=m.tweet_id
-	LEFT JOIN available_media shared ON shared.media_key=m.media_key
-)`
+)
+SELECT id AS download_id, tweet_id, media_key, 'file' AS storage_type, '' AS root, file_path, bytes AS size
+FROM matching_downloads WHERE file_path <> '' AND substr(file_path, 1, 6) <> 'asset:'
+UNION ALL
+SELECT ref.id AS download_id, d.tweet_id, d.media_key, COALESCE(st.storage_type, '') AS storage_type, st.root, a.object_key AS file_path, a.size
+FROM asset_refs ref
+JOIN matching_downloads d ON d.id=ref.id
+JOIN assets a ON a.id=ref.asset_id
+JOIN storage_targets st
+  ON st.policy_version=a.policy_version AND st.target_id=a.target_id AND st.target_version=a.target_version`
+
+func evaluateArchiveLocations(ctx context.Context, q sqlxContextSelector, query string, args ...any) (map[archiveOwnMediaKey]int64, map[string]int64, error) {
+	var rows []archiveDownloadLocationRow
+	if err := q.SelectContext(ctx, &rows, query, args...); err != nil {
+		return nil, nil, err
+	}
+	checker := newArchiveAvailabilityChecker()
+	defer checker.Close()
+	own := make(map[archiveOwnMediaKey]int64)
+	shared := make(map[string]int64)
+	for _, row := range rows {
+		if row.StorageType == "" {
+			continue
+		}
+		ok, err := checker.available(ctx, row.StorageType, row.Root, row.FilePath, row.Size)
+		if err != nil {
+			return nil, nil, err
+		}
+		if !ok {
+			continue
+		}
+		ownKey := archiveOwnMediaKey{mediaKey: row.MediaKey, tweetID: row.TweetID}
+		if prev, exists := own[ownKey]; !exists || row.DownloadID < prev {
+			own[ownKey] = row.DownloadID
+		}
+		if prev, exists := shared[row.MediaKey]; !exists || row.DownloadID < prev {
+			shared[row.MediaKey] = row.DownloadID
+		}
+	}
+	return own, shared, nil
+}
+
+func resolveArchiveDownloadID(own map[archiveOwnMediaKey]int64, shared map[string]int64, mediaKey, tweetID string) int64 {
+	if mediaKey == "" {
+		return 0
+	}
+	if id, ok := own[archiveOwnMediaKey{mediaKey: mediaKey, tweetID: tweetID}]; ok {
+		return id
+	}
+	return shared[mediaKey]
+}
 
 func archivedMediaScope(tweetID string, jobID int64, author, search string) (string, []any) {
 	where := []string{"1=1"}
@@ -154,19 +292,24 @@ func archivedMediaScope(tweetID string, jobID int64, author, search string) (str
 		where = append(where, "EXISTS (SELECT 1 FROM tweet_jobs tj WHERE tj.tweet_id=tm.tweet_id AND tj.job_id=?)")
 		args = append(args, jobID)
 	}
-	if author = strings.TrimPrefix(strings.TrimSpace(author), "@"); author != "" {
+	if author = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(author), "@")); author != "" {
 		where = append(where, "lower(t.screen_name)=lower(?)")
 		args = append(args, author)
 	}
 	if search = strings.TrimSpace(search); search != "" {
-		var bodyClause string
-		if utf8.RuneCountInString(search) >= 3 {
-			escaped := strings.ReplaceAll(search, `"`, `""`)
-			bodyClause = "t.rowid IN (SELECT rowid FROM tweets_fts WHERE tweets_fts MATCH ?)"
-			args = append(args, `body:"`+escaped+`"`)
-		} else {
-			bodyClause = "instr(lower(t.body),lower(?))>0"
-			args = append(args, search)
+		ftsQuery, shortTokens := splitTweetSearchTokens(search)
+		textConds := make([]string, 0, 1+len(shortTokens))
+		if ftsQuery != "" {
+			textConds = append(textConds, "t.rowid IN (SELECT rowid FROM tweets_fts WHERE tweets_fts MATCH ?)")
+			args = append(args, ftsQuery)
+		}
+		for _, tok := range shortTokens {
+			textConds = append(textConds, "(instr(lower(t.body),lower(?))>0 OR instr(lower(t.alt_texts),lower(?))>0 OR instr(lower(t.screen_name),lower(?))>0 OR instr(lower(t.author_name),lower(?))>0)")
+			args = append(args, tok, tok, tok, tok)
+		}
+		bodyClause := "1=0"
+		if len(textConds) > 0 {
+			bodyClause = "(" + strings.Join(textConds, " AND ") + ")"
 		}
 		where = append(where, "("+bodyClause+" OR instr(lower(tm.tweet_id),lower(?))>0 OR instr(lower(m.source_url),lower(?))>0)")
 		args = append(args, search, search)
@@ -182,65 +325,134 @@ func (s *Store) ListArchivedMedia(ctx context.Context, tweetID string, jobID int
 	if pageSize < 1 || pageSize > 200 {
 		pageSize = 60
 	}
-	scope, args := archivedMediaScope(tweetID, jobID, author, search)
-	filter := "1=1"
-	switch status {
-	case "missing":
-		filter = "download_id=0"
-	case "downloaded":
-		filter = "download_id<>0"
-	}
-	args = append(args, JobSourceMediaLibrary, JobKindMediaURL, pageSize, (page-1)*pageSize)
-	var rows []struct {
-		ArchivedMediaEntry
-		ArchivedMediaCounts
-		HasActiveDownloads bool `db:"has_active_downloads"`
-	}
-	query := `WITH matched_media AS MATERIALIZED (
-	SELECT tm.tweet_id, tm.media_id, tm.position, t.screen_name, t.published_at,
-	       m.media_type, trim(m.source_url) AS source_url, archive_media_key(m.source_url) AS media_key
-	FROM tweet_media tm JOIN archive_media m ON m.id=tm.media_id JOIN tweets t ON t.id=tm.tweet_id
-	WHERE ` + scope + `
-)` + archivedMediaAvailabilitySQL + `,
-counts AS (
-	SELECT COUNT(*) AS total, COUNT(NULLIF(download_id, 0)) AS downloaded,
-	       COUNT(*) - COUNT(NULLIF(download_id, 0)) AS missing,
-	       EXISTS (SELECT 1 FROM jobs WHERE source=? AND kind=? AND status IN (` + activeJobStatusesSQL + `)) AS has_active_downloads
-	FROM media_status
-),
-page AS (
-	SELECT * FROM media_status WHERE ` + filter + `
-	ORDER BY published_at DESC, tweet_id DESC, position, media_id LIMIT ? OFFSET ?
-)
-SELECT counts.*, COALESCE(p.tweet_id, '') AS tweet_id, COALESCE(p.media_id, '') AS media_id,
-       COALESCE(p.screen_name, '') AS screen_name, COALESCE(p.position, 0) AS position,
-       COALESCE(p.media_type, '') AS media_type, COALESCE(p.source_url, '') AS source_url,
-       COALESCE(CASE WHEN json_valid(m.payload) THEN json_extract(m.payload, '$.previewUrl') END, '') AS preview_url,
-       COALESCE(p.download_id, 0) AS download_id,
-       CASE WHEN p.download_id <> 0 THEN 'downloaded' ELSE 'missing' END AS status
-FROM counts LEFT JOIN page p ON 1=1 LEFT JOIN archive_media m ON m.id=p.media_id
-ORDER BY p.published_at DESC, p.tweet_id DESC, p.position, p.media_id`
-	if err := s.reader().SelectContext(ctx, &rows, query, args...); err != nil {
+	scope, scopeArgs := archivedMediaScope(tweetID, jobID, author, search)
+	tx, err := s.reader().BeginTxx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
 		return ArchivedMediaPage{}, err
 	}
-	result := ArchivedMediaPage{
-		Items: make([]ArchivedMediaEntry, 0, len(rows)), Counts: rows[0].ArchivedMediaCounts,
-		HasActiveDownloads: rows[0].HasActiveDownloads,
+	defer tx.Rollback()
+
+	type matchedMediaRow struct {
+		TweetID    string           `db:"tweet_id"`
+		MediaID    string           `db:"media_id"`
+		Position   int              `db:"position"`
+		ScreenName string           `db:"screen_name"`
+		Type       parser.MediaType `db:"media_type"`
+		SourceURL  string           `db:"source_url"`
+		MediaKey   string           `db:"media_key"`
 	}
-	total := result.Counts.Total
-	switch status {
-	case "missing":
-		total = result.Counts.Missing
-	case "downloaded":
-		total = result.Counts.Downloaded
+	var matched []matchedMediaRow
+	matchedQuery := `
+SELECT tm.tweet_id, tm.media_id, tm.position, t.screen_name,
+       m.media_type, trim(m.source_url) AS source_url, archive_media_key(m.source_url) AS media_key
+FROM tweet_media tm JOIN archive_media m ON m.id=tm.media_id JOIN tweets t ON t.id=tm.tweet_id
+WHERE ` + scope + `
+ORDER BY t.published_at DESC, tm.tweet_id DESC, tm.position, tm.media_id`
+	if err := tx.SelectContext(ctx, &matched, matchedQuery, scopeArgs...); err != nil {
+		return ArchivedMediaPage{}, err
 	}
-	result.Pagination = Pagination{Page: page, PageSize: pageSize, Total: total, TotalPages: max(1, (total+pageSize-1)/pageSize)}
-	for _, row := range rows {
-		if row.MediaID != "" {
-			result.Items = append(result.Items, row.ArchivedMediaEntry)
+
+	var own map[archiveOwnMediaKey]int64
+	var shared map[string]int64
+	if len(matched) > 0 {
+		locQuery := `WITH matched_media AS MATERIALIZED (
+	SELECT tm.tweet_id, archive_media_key(m.source_url) AS media_key
+	FROM tweet_media tm JOIN archive_media m ON m.id=tm.media_id JOIN tweets t ON t.id=tm.tweet_id
+	WHERE ` + scope + `
+)` + archivedMediaLocationsSQL
+		own, shared, err = evaluateArchiveLocations(ctx, tx, locQuery, scopeArgs...)
+		if err != nil {
+			return ArchivedMediaPage{}, err
 		}
 	}
-	return result, nil
+
+	var hasActiveDownloads bool
+	if err := tx.GetContext(ctx, &hasActiveDownloads, `SELECT EXISTS (SELECT 1 FROM jobs WHERE source=? AND kind=? AND status IN (`+activeJobStatusesSQL+`))`, JobSourceMediaLibrary, JobKindMediaURL); err != nil {
+		return ArchivedMediaPage{}, err
+	}
+
+	counts := ArchivedMediaCounts{Total: len(matched)}
+	type resolvedItem struct {
+		row        matchedMediaRow
+		downloadID int64
+	}
+	filtered := make([]resolvedItem, 0, len(matched))
+	for _, row := range matched {
+		dlID := resolveArchiveDownloadID(own, shared, row.MediaKey, row.TweetID)
+		if dlID != 0 {
+			counts.Downloaded++
+		} else {
+			counts.Missing++
+		}
+		switch status {
+		case "missing":
+			if dlID != 0 {
+				continue
+			}
+		case "downloaded":
+			if dlID == 0 {
+				continue
+			}
+		}
+		filtered = append(filtered, resolvedItem{row: row, downloadID: dlID})
+	}
+
+	total := len(filtered)
+	offset := total
+	if page-1 <= total/pageSize {
+		offset = (page - 1) * pageSize
+	}
+	end := min(offset+pageSize, total)
+	pageSlice := filtered[offset:end]
+
+	previewByMediaID := make(map[string]string, len(pageSlice))
+	if len(pageSlice) > 0 {
+		seenIDs := make(map[string]struct{}, len(pageSlice))
+		idArgs := make([]any, 0, len(pageSlice))
+		for _, item := range pageSlice {
+			if _, ok := seenIDs[item.row.MediaID]; ok {
+				continue
+			}
+			seenIDs[item.row.MediaID] = struct{}{}
+			idArgs = append(idArgs, item.row.MediaID)
+		}
+		type previewRow struct {
+			ID         string `db:"id"`
+			PreviewURL string `db:"preview_url"`
+		}
+		var previews []previewRow
+		if err := tx.SelectContext(ctx, &previews, `SELECT id, COALESCE(CASE WHEN json_valid(payload) THEN json_extract(payload, '$.previewUrl') END, '') AS preview_url FROM archive_media WHERE id IN (`+sqlPlaceholders(len(idArgs))+`)`, idArgs...); err != nil {
+			return ArchivedMediaPage{}, err
+		}
+		for _, p := range previews {
+			previewByMediaID[p.ID] = p.PreviewURL
+		}
+	}
+
+	items := make([]ArchivedMediaEntry, 0, len(pageSlice))
+	for _, item := range pageSlice {
+		entryStatus := "missing"
+		if item.downloadID != 0 {
+			entryStatus = "downloaded"
+		}
+		items = append(items, ArchivedMediaEntry{
+			TweetID:    item.row.TweetID,
+			ScreenName: item.row.ScreenName,
+			MediaID:    item.row.MediaID,
+			Position:   item.row.Position,
+			Type:       item.row.Type,
+			SourceURL:  item.row.SourceURL,
+			PreviewURL: previewByMediaID[item.row.MediaID],
+			Status:     entryStatus,
+			DownloadID: item.downloadID,
+		})
+	}
+	return ArchivedMediaPage{
+		Items:              items,
+		Counts:             counts,
+		Pagination:         Pagination{Page: page, PageSize: pageSize, Total: total, TotalPages: max(1, (total+pageSize-1)/pageSize)},
+		HasActiveDownloads: hasActiveDownloads,
+	}, nil
 }
 
 type ArchivedMediaSelection struct {
@@ -271,24 +483,42 @@ func (s *Store) EnqueueArchivedMediaDownloads(ctx context.Context, items []Archi
 		values = append(values, "(?, ?, ?)")
 	}
 
-	var rows []struct {
-		TweetID    string `db:"tweet_id"`
-		MediaID    string `db:"media_id"`
-		SourceURL  string `db:"source_url"`
-		DownloadID int64  `db:"download_id"`
-	}
-	query := `WITH requested(seq, tweet_id, media_id) AS (VALUES ` + strings.Join(values, ",") + `),
-matched_media AS MATERIALIZED (
-	SELECT r.seq, tm.tweet_id, tm.media_id, trim(m.source_url) AS source_url, archive_media_key(m.source_url) AS media_key
-	FROM requested r JOIN tweet_media tm ON tm.tweet_id=r.tweet_id AND tm.media_id=r.media_id
-	JOIN archive_media m ON m.id=tm.media_id
-)` + archivedMediaAvailabilitySQL + `
-SELECT r.tweet_id, COALESCE(m.media_id, '') AS media_id, COALESCE(m.source_url, '') AS source_url,
-       COALESCE(m.download_id, 0) AS download_id
-FROM requested r LEFT JOIN media_status m ON m.seq=r.seq ORDER BY r.seq`
-	if err := s.reader().SelectContext(ctx, &rows, query, args...); err != nil {
+	readTx, err := s.reader().BeginTxx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
 		return nil, err
 	}
+	defer readTx.Rollback()
+
+	var rows []struct {
+		TweetID   string `db:"tweet_id"`
+		MediaID   string `db:"media_id"`
+		SourceURL string `db:"source_url"`
+		MediaKey  string `db:"media_key"`
+	}
+	valuesSQL := strings.Join(values, ",")
+	query := `WITH requested(seq, tweet_id, media_id) AS (VALUES ` + valuesSQL + `)
+SELECT r.tweet_id, COALESCE(tm.media_id, '') AS media_id,
+       COALESCE(trim(m.source_url), '') AS source_url,
+       COALESCE(archive_media_key(m.source_url), '') AS media_key
+FROM requested r
+LEFT JOIN tweet_media tm ON tm.tweet_id=r.tweet_id AND tm.media_id=r.media_id
+LEFT JOIN archive_media m ON m.id=tm.media_id
+ORDER BY r.seq`
+	if err := readTx.SelectContext(ctx, &rows, query, args...); err != nil {
+		return nil, err
+	}
+	locQuery := `WITH requested(seq, tweet_id, media_id) AS (VALUES ` + valuesSQL + `),
+matched_media AS MATERIALIZED (
+	SELECT tm.tweet_id, archive_media_key(m.source_url) AS media_key
+	FROM requested r JOIN tweet_media tm ON tm.tweet_id=r.tweet_id AND tm.media_id=r.media_id
+	JOIN archive_media m ON m.id=tm.media_id
+)` + archivedMediaLocationsSQL
+	own, shared, err := evaluateArchiveLocations(ctx, readTx, locQuery, args...)
+	if err != nil {
+		return nil, err
+	}
+	_ = readTx.Rollback()
+
 	candidates := make([]JobDraft, 0, len(rows))
 	selectedKeys := make(map[string]struct{}, len(rows))
 	for _, row := range rows {
@@ -299,7 +529,7 @@ FROM requested r LEFT JOIN media_status m ON m.seq=r.seq ORDER BY r.seq`
 		if mediaURL == "" {
 			return nil, &UserFacingError{Status: http.StatusUnprocessableEntity, Message: "媒体没有可下载地址"}
 		}
-		if row.DownloadID != 0 {
+		if resolveArchiveDownloadID(own, shared, row.MediaKey, row.TweetID) != 0 {
 			continue
 		}
 		input := downloader.NormalizeMediaURL(mediaURL)
@@ -366,30 +596,65 @@ FROM requested r LEFT JOIN media_status m ON m.seq=r.seq ORDER BY r.seq`
 // identity are queued once, and at most the remaining task-queue capacity is
 // filled; Remaining reports missing entries that still need another batch.
 func (s *Store) EnqueueArchivedMediaDownloadsByFilter(ctx context.Context, filter ArchivedMediaFilter) (ArchivedMediaBatchResult, error) {
-	scope, args := archivedMediaScope(filter.TweetID, filter.JobID, filter.Author, filter.Search)
-	var groups []struct {
-		TweetID      string `db:"tweet_id"`
-		SourceURL    string `db:"source_url"`
-		MissingCount int    `db:"missing_count"`
+	scope, scopeArgs := archivedMediaScope(filter.TweetID, filter.JobID, filter.Author, filter.Search)
+	readTx, err := s.reader().BeginTxx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return ArchivedMediaBatchResult{}, err
 	}
-	query := `WITH matched_media AS MATERIALIZED (
-	SELECT tm.tweet_id, tm.media_id, tm.position, t.screen_name, t.published_at,
-	       m.media_type, trim(m.source_url) AS source_url, archive_media_key(m.source_url) AS media_key
+	defer readTx.Rollback()
+
+	type matchedRow struct {
+		TweetID   string `db:"tweet_id"`
+		SourceURL string `db:"source_url"`
+		MediaKey  string `db:"media_key"`
+	}
+	var matched []matchedRow
+	matchedQuery := `
+SELECT tm.tweet_id, trim(m.source_url) AS source_url, archive_media_key(m.source_url) AS media_key
+FROM tweet_media tm JOIN archive_media m ON m.id=tm.media_id JOIN tweets t ON t.id=tm.tweet_id
+WHERE ` + scope + `
+ORDER BY t.published_at DESC, tm.tweet_id DESC, tm.position, tm.media_id`
+	if err := readTx.SelectContext(ctx, &matched, matchedQuery, scopeArgs...); err != nil {
+		return ArchivedMediaBatchResult{}, err
+	}
+	if len(matched) == 0 {
+		return ArchivedMediaBatchResult{Jobs: []Job{}}, nil
+	}
+	locQuery := `WITH matched_media AS MATERIALIZED (
+	SELECT tm.tweet_id, archive_media_key(m.source_url) AS media_key
 	FROM tweet_media tm JOIN archive_media m ON m.id=tm.media_id JOIN tweets t ON t.id=tm.tweet_id
 	WHERE ` + scope + `
-)` + archivedMediaAvailabilitySQL + `,
-missing_ranked AS (
-	SELECT tweet_id, source_url, published_at,
-	       ROW_NUMBER() OVER (PARTITION BY media_key ORDER BY published_at DESC, tweet_id DESC, position, media_id) AS rn,
-	       COUNT(*) OVER (PARTITION BY media_key) AS missing_count
-	FROM media_status
-	WHERE download_id=0 AND media_key<>'' AND trim(source_url)<>''
-)
-SELECT tweet_id, source_url, missing_count
-FROM missing_ranked WHERE rn=1
-ORDER BY published_at DESC, tweet_id DESC`
-	if err := s.reader().SelectContext(ctx, &groups, query, args...); err != nil {
+)` + archivedMediaLocationsSQL
+	own, shared, err := evaluateArchiveLocations(ctx, readTx, locQuery, scopeArgs...)
+	if err != nil {
 		return ArchivedMediaBatchResult{}, err
+	}
+	_ = readTx.Rollback()
+
+	type missingGroup struct {
+		TweetID      string
+		SourceURL    string
+		MissingCount int
+	}
+	groups := make([]missingGroup, 0)
+	groupIdxByKey := make(map[string]int)
+	for _, row := range matched {
+		if row.MediaKey == "" || strings.TrimSpace(row.SourceURL) == "" {
+			continue
+		}
+		if resolveArchiveDownloadID(own, shared, row.MediaKey, row.TweetID) != 0 {
+			continue
+		}
+		if idx, exists := groupIdxByKey[row.MediaKey]; exists {
+			groups[idx].MissingCount++
+			continue
+		}
+		groupIdxByKey[row.MediaKey] = len(groups)
+		groups = append(groups, missingGroup{
+			TweetID:      row.TweetID,
+			SourceURL:    row.SourceURL,
+			MissingCount: 1,
+		})
 	}
 	if len(groups) == 0 {
 		return ArchivedMediaBatchResult{Jobs: []Job{}}, nil

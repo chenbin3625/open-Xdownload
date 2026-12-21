@@ -68,6 +68,9 @@ type ArchiveRunUpdate struct {
 	Phase      string
 	TweetStage string
 	MediaStage string
+	// Absolute 为 true 时表示本次传入的是该用户在当前任务中的绝对累计值，
+	// 冲突更新时用 excluded.* 覆盖 tweets/media/existing/failed 而非累加。
+	Absolute bool
 }
 
 // ArchiveUserFirst 是某个用户首次全量归档完成时的采集量。它不随任务删除，
@@ -242,7 +245,33 @@ ON CONFLICT(job_id, user_id) DO UPDATE SET
 	failed = archive_user_runs.failed + excluded.failed,
 	error = CASE
 		WHEN excluded.error <> '' THEN excluded.error
-		WHEN excluded.status IN ('completed', 'unchanged') THEN ''
+		WHEN excluded.status IN ('completed', 'unchanged') AND archive_user_runs.failed + excluded.failed = 0 THEN ''
+		ELSE archive_user_runs.error
+	END,
+	phase = CASE WHEN excluded.phase <> '' THEN excluded.phase ELSE archive_user_runs.phase END,
+	tweet_stage = CASE WHEN excluded.tweet_stage <> '' THEN excluded.tweet_stage ELSE archive_user_runs.tweet_stage END,
+	media_stage = CASE WHEN excluded.media_stage <> '' THEN excluded.media_stage ELSE archive_user_runs.media_stage END,
+	finished_at = excluded.finished_at`
+
+const recordArchiveRunAbsoluteUpsertSQL = `
+INSERT INTO archive_user_runs (job_id, user_id, screen_name, name, pipeline, incremental, prior, status, tweets, media, existing, failed, error, phase, tweet_stage, media_stage, started_at, finished_at)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(job_id, user_id) DO UPDATE SET
+	screen_name = CASE WHEN excluded.screen_name <> '' THEN excluded.screen_name ELSE archive_user_runs.screen_name END,
+	name = CASE WHEN excluded.name <> '' THEN excluded.name ELSE archive_user_runs.name END,
+	incremental = archive_user_runs.incremental OR excluded.incremental,
+	prior = archive_user_runs.prior OR excluded.prior,
+	status = CASE
+		WHEN excluded.status = 'completed' AND excluded.failed > 0 THEN 'partial'
+		ELSE excluded.status
+	END,
+	tweets = excluded.tweets,
+	media = excluded.media,
+	existing = excluded.existing,
+	failed = excluded.failed,
+	error = CASE
+		WHEN excluded.error <> '' THEN excluded.error
+		WHEN excluded.status IN ('completed', 'unchanged') AND excluded.failed = 0 THEN ''
 		ELSE archive_user_runs.error
 	END,
 	phase = CASE WHEN excluded.phase <> '' THEN excluded.phase ELSE archive_user_runs.phase END,
@@ -254,7 +283,7 @@ func archiveRunFinal(status ArchiveRunStatus) bool {
 	return status != ArchiveRunRunning
 }
 
-// RecordArchiveRun 累加一个用户本分段的采集量并更新状态。终态时：
+// RecordArchiveRun 累加（或当 Absolute=true 时覆盖）一个用户本分段的采集量并更新状态。终态时：
 //   - 开始前没有水位线的完成运行写入首次归档记录（已有记录且采集量为 0 时，用新的非 0 全量覆盖，
 //     这样修复账号限制后重跑能清掉“首次为 0”提示）；
 //   - 裁剪该用户超出上限的旧记录。
@@ -265,6 +294,12 @@ func (s *Store) RecordArchiveRun(ctx context.Context, update ArchiveRunUpdate) e
 	if update.Status == "" {
 		update.Status = ArchiveRunRunning
 	}
+	if update.Status == ArchiveRunCompleted && update.Failed > 0 {
+		update.Status = ArchiveRunPartial
+	}
+	if (update.Status == ArchiveRunCompleted || update.Status == ArchiveRunUnchanged) && update.Failed == 0 {
+		update.Error = ""
+	}
 	if characters := []rune(update.Error); len(characters) > 500 {
 		update.Error = string(characters[:500])
 	}
@@ -274,12 +309,16 @@ func (s *Store) RecordArchiveRun(ctx context.Context, update ArchiveRunUpdate) e
 	if isFinal {
 		finishedAt = &now
 	}
+	upsertSQL := recordArchiveRunUpsertSQL
+	if update.Absolute {
+		upsertSQL = recordArchiveRunAbsoluteUpsertSQL
+	}
 	args := []any{
 		update.JobID, update.UserID, update.ScreenName, update.Name, update.Pipeline, update.Incremental, update.Prior, update.Status,
 		update.Tweets, update.Media, update.Existing, update.Failed, update.Error, update.Phase, update.TweetStage, update.MediaStage, now, finishedAt,
 	}
 	if !isFinal {
-		_, err := s.db.ExecContext(ctx, recordArchiveRunUpsertSQL, args...)
+		_, err := s.db.ExecContext(ctx, upsertSQL, args...)
 		return err
 	}
 	tx, err := s.db.BeginTxx(ctx, nil)
@@ -294,7 +333,7 @@ func (s *Store) RecordArchiveRun(ctx context.Context, update ArchiveRunUpdate) e
 		Media    int              `db:"media"`
 		Existing int              `db:"existing"`
 	}
-	if err := tx.GetContext(ctx, &totals, recordArchiveRunUpsertSQL+`
+	if err := tx.GetContext(ctx, &totals, upsertSQL+`
 RETURNING prior, status, tweets, media, existing`, args...); err != nil {
 		return err
 	}

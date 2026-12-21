@@ -2,6 +2,9 @@ package xscrape
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"net/http"
@@ -12,6 +15,7 @@ import (
 
 	"github.com/chenbin3625/open-Xdownload/internal/config"
 	"github.com/chenbin3625/open-Xdownload/internal/httpx"
+	"github.com/chenbin3625/open-Xdownload/internal/storage"
 	"github.com/chenbin3625/open-Xdownload/internal/xapi"
 )
 
@@ -23,12 +27,39 @@ const probeVerifiedTTL = 2 * time.Minute
 // Cookie 也返回 404，不能再作为探测入口。
 const probePath = "/i/api/1.1/account/multi/list.json"
 
+type probeVerification struct {
+	credential string
+	at         time.Time
+}
+
 // probeRecords 记录内存中的"最近一次探测成功"与"最近一次停用复检"时间；不落库、不保存 Cookie。
+// 探测成功按账号凭据指纹记录，Cookie/代理轮换后旧记录立即失效，避免坏 Cookie 逃避 401 停用。
 type probeRecords struct {
 	mu          sync.Mutex
-	verified    map[int64]time.Time
+	verified    map[int64]probeVerification
 	recheckedAt map[int64]time.Time
 	lastPrune   time.Time
+}
+
+// accountCredentialKey 返回账号凭据指纹，字段与 storage 的凭据未变校验保持一致。
+func accountCredentialKey(account storage.XAccount) string {
+	h := sha256.New()
+	for _, field := range []string{
+		account.AuthToken,
+		account.CSRFToken,
+		account.ExtraCookies,
+		account.Proxy,
+		account.UserAgent,
+	} {
+		var length [8]byte
+		binary.BigEndian.PutUint64(length[:], uint64(len(field)))
+		_, _ = h.Write(length[:])
+		_, _ = h.Write([]byte(field))
+	}
+	var proxyID [8]byte
+	binary.BigEndian.PutUint64(proxyID[:], uint64(account.ProxyID))
+	_, _ = h.Write(proxyID[:])
+	return hex.EncodeToString(h.Sum(nil))
 }
 
 func (p *probeRecords) pruneLocked(now time.Time) {
@@ -39,8 +70,8 @@ func (p *probeRecords) pruneLocked(now time.Time) {
 		}
 	}
 	p.lastPrune = now
-	for id, at := range p.verified {
-		if now.Sub(at) >= probeVerifiedTTL {
+	for id, record := range p.verified {
+		if now.Sub(record.at) >= probeVerifiedTTL {
 			delete(p.verified, id)
 		}
 	}
@@ -51,21 +82,30 @@ func (p *probeRecords) pruneLocked(now time.Time) {
 	}
 }
 
-func (p *probeRecords) mark(id int64, at time.Time) {
+func (p *probeRecords) markFor(id int64, credential string, at time.Time) {
 	p.mu.Lock()
 	p.pruneLocked(at)
 	if p.verified == nil {
-		p.verified = map[int64]time.Time{}
+		p.verified = map[int64]probeVerification{}
 	}
-	p.verified[id] = at
+	p.verified[id] = probeVerification{credential: credential, at: at}
 	p.mu.Unlock()
 }
 
-func (p *probeRecords) recent(id int64, now time.Time) bool {
+func (p *probeRecords) recentFor(id int64, credential string, now time.Time) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	at, ok := p.verified[id]
-	return ok && now.Sub(at) < probeVerifiedTTL
+	record, ok := p.verified[id]
+	return ok && record.credential == credential && now.Sub(record.at) < probeVerifiedTTL
+}
+
+// mark / recent 保留兼容旧调用（不带凭据指纹）；生产路径使用 markFor / recentFor。
+func (p *probeRecords) mark(id int64, at time.Time) {
+	p.markFor(id, "", at)
+}
+
+func (p *probeRecords) recent(id int64, now time.Time) bool {
+	return p.recentFor(id, "", now)
 }
 
 func (p *probeRecords) forget(id int64) {
@@ -141,6 +181,9 @@ func (e *Engine) probe(ctx context.Context, creds xapi.AccountCredentials) xapi.
 	}
 	reply := doRequest(newHTTPClient(transport), request)
 	if reply.err != nil {
+		if isProxyTransportError(ctx, reply.err) {
+			e.evictTidProxy(proxy)
+		}
 		return xapi.HomeProbeResult{Err: reply.err}
 	}
 	return interpretProbe(reply, creds.ExtraCookies)

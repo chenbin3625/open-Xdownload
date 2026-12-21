@@ -124,3 +124,51 @@ func TestCheckProxyWithNoGate(t *testing.T) {
 		t.Fatalf("CheckProxy without gate = %v", err)
 	}
 }
+
+func TestClonedTransportMetersTrafficAfterPruneProxies(t *testing.T) {
+	const payload = "post-prune-cloned-transport-payload"
+	proxyServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, payload)
+	}))
+	defer proxyServer.Close()
+
+	proxyURL := proxyServer.URL
+	TakeTraffic()
+	t.Cleanup(func() { PruneProxies(nil) })
+
+	// Clone a transport (like xscrape/xclient) before PruneProxies clears trafficCounters.
+	cloned := TransportMust(t, proxyURL).Clone()
+	cloned.DisableKeepAlives = true
+	client := &http.Client{Timeout: 3 * time.Second, Transport: cloned}
+
+	resp, err := client.Get("http://example.invalid/before-prune")
+	if err != nil {
+		t.Fatalf("request before prune: %v", err)
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	_ = resp.Body.Close()
+
+	if taken := TakeTraffic()[proxyURL]; taken.RX < int64(len(payload)) || taken.TX <= 0 {
+		t.Fatalf("before prune traffic = %+v, want RX>=%d TX>0", taken, len(payload))
+	}
+
+	// Prune deletes the counter from trafficCounters. The cloned transport must dynamically
+	// look up trafficCounterFor(proxyURL) on the next dial instead of writing to an orphaned counter.
+	PruneProxies(nil)
+
+	resp, err = client.Get("http://example.invalid/after-prune")
+	if err != nil {
+		t.Fatalf("request after prune: %v", err)
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	_ = resp.Body.Close()
+
+	rx, tx := PeekTraffic(proxyURL)
+	if rx < int64(len(payload)) || tx <= 0 {
+		t.Fatalf("after prune PeekTraffic = (rx=%d, tx=%d), want rx>=%d tx>0", rx, tx, len(payload))
+	}
+	taken := TakeTraffic()[proxyURL]
+	if taken.RX != rx || taken.TX != tx {
+		t.Fatalf("after prune TakeTraffic = %+v, want rx=%d tx=%d", taken, rx, tx)
+	}
+}

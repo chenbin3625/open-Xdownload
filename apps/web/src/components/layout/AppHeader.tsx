@@ -75,7 +75,13 @@ export const AppHeader = React.memo(function AppHeader({
       // 有弹窗或抽屉打开时不抢夺全局快捷键
       if (document.querySelector('[role="dialog"], [role="alertdialog"]')) return;
       const isCmdK = (event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k";
-      const isSlash = event.key === "/" && !event.metaKey && !event.ctrlKey && !event.altKey && !isKeyboardOwnedTarget(event.target);
+      const isSlash =
+        event.key === "/" &&
+        !event.metaKey &&
+        !event.ctrlKey &&
+        !event.altKey &&
+        !isKeyboardOwnedTarget(event.target) &&
+        !document.querySelector("#archive-search, [data-shortcut-search]");
       if (isCmdK || isSlash) {
         event.preventDefault();
         quickInputRef.current?.focus();

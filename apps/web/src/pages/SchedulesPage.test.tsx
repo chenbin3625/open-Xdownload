@@ -2,8 +2,10 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, expect, it, vi } from "vitest";
-import { act, renderWithProviders, screen, waitFor } from "../test/render";
+import { act, fireEvent, renderWithProviders, screen, waitFor, within } from "../test/render";
 import * as api from "../lib/api";
+import { countArchiveFilterRules } from "../components/common/ArchiveFilterFields";
+import { countActiveFilterRules, localTimeZone } from "../components/schedules/scheduleUtils";
 import { SchedulesPage } from "./SchedulesPage";
 
 vi.mock("../lib/api", async original => ({
@@ -327,4 +329,96 @@ it("applies quick cadence presets in ScheduleEditModal and renders desktop table
   } finally {
     window.matchMedia = originalMatchMedia;
   }
+});
+
+it("H35.3: interval preset chips clear cronExpr, blank cron timezone submits preview timezone, and empty detail timezone shows UTC", async () => {
+  const user = userEvent.setup();
+  const tz = localTimeZone();
+  const cronSchedule: api.ArchiveSchedule = {
+    ...schedule,
+    id: 5,
+    name: "Cron archive",
+    enabled: true,
+    cronExpr: "0 3 * * *",
+    timezone: "",
+  };
+  vi.mocked(api.updateArchiveSchedule).mockResolvedValue(cronSchedule);
+  renderSchedules([cronSchedule]);
+
+  // ScheduleDetailDrawer must show UTC (matching backend empty timezone) instead of browser local timezone
+  await user.click(screen.getByRole("button", { name: "Cron archive" }));
+  const drawer = within(await screen.findByRole("dialog"));
+  const tzDt = drawer.getByText("时区").closest(".schedule-detail-meta-item")!;
+  expect(tzDt.querySelector("dd")?.textContent).toBe("UTC");
+  await user.click(drawer.getByRole("button", { name: "编辑计划" }));
+
+  // Saving cron with blank timezone submits localTimeZone() matching preview
+  const cronInput = screen.getByRole("textbox", { name: "Cron 表达式 (可选)" }) as HTMLInputElement;
+  expect(cronInput.value).toBe("0 3 * * *");
+  await user.click(screen.getByRole("button", { name: "保存计划" }));
+  await waitFor(() => expect(api.updateArchiveSchedule).toHaveBeenCalledWith(5, expect.objectContaining({
+    cronExpr: "0 3 * * *",
+    timezone: tz,
+  })));
+
+  // Reopen edit modal and click interval preset chip -> clears cronExpr and submits explicit empty cronExpr/timezone
+  await user.click(screen.getByRole("button", { name: "编辑计划 Cron archive" }));
+  await user.click(screen.getByRole("button", { name: "每 12 小时" }));
+  expect((screen.getByRole("textbox", { name: "Cron 表达式 (可选)" }) as HTMLInputElement).value).toBe("");
+  await user.click(screen.getByRole("button", { name: "保存计划" }));
+  await waitFor(() => expect(api.updateArchiveSchedule).toHaveBeenLastCalledWith(5, expect.objectContaining({
+    intervalMinutes: 720,
+    cronExpr: "",
+    timezone: "",
+  })));
+});
+
+it("M31 & Low: Escape on target-kind Select keeps edit modal open, synchronous double-submit is blocked, empty lastRun has no dangling separator, SPA links navigate cleanly, and filter counts align", async () => {
+  const user = userEvent.setup();
+  let resolveRun!: (jobs: api.Job[]) => void;
+  let resolveToggle!: (value: api.ArchiveSchedule) => void;
+  vi.mocked(api.runArchiveSchedule).mockImplementation(() => new Promise(resolve => { resolveRun = resolve; }));
+  vi.mocked(api.updateArchiveSchedule).mockImplementation(() => new Promise(resolve => { resolveToggle = resolve; }));
+  renderSchedules([schedule]);
+
+  // countActiveFilterRules matches ArchiveFilterFields.countArchiveFilterRules
+  const complexFilter: api.ArchiveFilter = {
+    mediaTypes: ["photo"],
+    minWidth: 640,
+    minHeight: 480,
+    sinceDate: "2026-01-01",
+    untilDate: "2026-12-31",
+    excludeRetweets: true,
+  };
+  expect(countActiveFilterRules(complexFilter)).toBe(countArchiveFilterRules(complexFilter));
+  expect(countActiveFilterRules(complexFilter)).toBe(4);
+
+  // Synchronous double-click on Run only calls runArchiveSchedule once
+  const runBtn = screen.getByRole("button", { name: "立即执行 Mixed archive" });
+  fireEvent.click(runBtn);
+  fireEvent.click(runBtn);
+  await waitFor(() => expect(api.runArchiveSchedule).toHaveBeenCalledTimes(1));
+
+  // Resolve with empty jobs array -> alert has no dangling " · " separator and SPA link uses pushState
+  await act(async () => resolveRun([]));
+  const alertLink = await screen.findByRole("link", { name: "查看任务" });
+  expect(alertLink.parentElement?.textContent).not.toContain("·");
+  const pushStateSpy = vi.spyOn(window.history, "pushState");
+  await user.click(alertLink);
+  expect(pushStateSpy).toHaveBeenCalledWith(null, "", "/tasks");
+  pushStateSpy.mockRestore();
+
+  // Synchronous double-click on Switch toggle only calls updateArchiveSchedule once
+  const toggleSwitch = screen.getByRole("switch", { name: "切换计划 Mixed archive 状态" });
+  fireEvent.click(toggleSwitch);
+  fireEvent.click(toggleSwitch);
+  await waitFor(() => expect(api.updateArchiveSchedule).toHaveBeenCalledTimes(1));
+  await act(async () => resolveToggle({ ...schedule, enabled: true }));
+  await waitFor(() => expect((screen.getByRole("button", { name: "编辑计划 Mixed archive" }) as HTMLButtonElement).disabled).toBe(false));
+
+  // Escape inside ScheduleEditModal Select closes dropdown without closing modal
+  await user.click(screen.getByRole("button", { name: "编辑计划 Mixed archive" }));
+  await user.click(screen.getByRole("combobox", { name: "目标类型 1" }));
+  await user.keyboard("{Escape}");
+  expect(screen.getByRole("dialog")).toBeTruthy();
 });

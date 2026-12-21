@@ -74,16 +74,20 @@ func SameOrigin(a, b *url.URL) bool {
 	return port(a) == port(b)
 }
 
+// ErrRedirectBlocked 表示重定向违反安全策略（过多跳转、HTTPS 降级或跨源），
+// 属于确定性拦截错误，不应作为瞬时网络错误重试。
+var ErrRedirectBlocked = errors.New("重定向已被拦截")
+
 // CheckRedirect 在跟随重定向前校验目标：拒绝 HTTPS 降级、跨源与超过 10 次跳转。
 func CheckRedirect(req *http.Request, via []*http.Request) error {
 	if len(via) >= 10 {
-		return fmt.Errorf("重定向次数过多")
+		return fmt.Errorf("%w: 重定向次数过多", ErrRedirectBlocked)
 	}
 	if len(via) > 0 && strings.EqualFold(via[0].URL.Scheme, "https") && strings.EqualFold(req.URL.Scheme, "http") {
-		return fmt.Errorf("拒绝 HTTPS 降级重定向: %s", req.URL)
+		return fmt.Errorf("%w: 拒绝 HTTPS 降级重定向: %s", ErrRedirectBlocked, req.URL)
 	}
 	if len(via) > 0 && !SameOrigin(req.URL, via[0].URL) {
-		return fmt.Errorf("拒绝跨域重定向: %s", req.URL.Host)
+		return fmt.Errorf("%w: 拒绝跨域重定向: %s", ErrRedirectBlocked, req.URL.Host)
 	}
 	return nil
 }
@@ -174,17 +178,18 @@ func ParseRateLimitReset(header http.Header, now time.Time, fallback time.Durati
 
 // ParseTwidValue 从 twid Cookie 值（形如 u%3D<id> 或 u=<id>）解析纯数字用户 ID。
 func ParseTwidValue(raw string) string {
-	raw = strings.TrimSpace(raw)
+	raw = strings.Trim(strings.TrimSpace(raw), `"'`)
 	if raw == "" {
 		return ""
 	}
 	if decoded, err := url.QueryUnescape(raw); err == nil {
 		raw = decoded
 	}
+	raw = strings.Trim(strings.TrimSpace(raw), `"'`)
 	if index := strings.Index(raw, "u="); index >= 0 {
 		raw = raw[index+2:]
 	}
-	raw = strings.TrimSpace(raw)
+	raw = strings.Trim(strings.TrimSpace(raw), `"'`)
 	if raw == "" {
 		return ""
 	}

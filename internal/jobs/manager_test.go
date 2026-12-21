@@ -1336,6 +1336,7 @@ func TestArchiveTweetsPropagatesPersistenceErrors(t *testing.T) {
 			}
 			cfg := config.AppConfig{DownloadDir: t.TempDir(), StorageType: config.StorageLocal}
 			manager := NewManager(store, nil, NewEventBus())
+			useLegacyTestDownloader(t, manager)
 			entity, dir, err := manager.ensureUserEntity(ctx, cfg, user)
 			if err != nil {
 				t.Fatal(err)
@@ -2391,8 +2392,12 @@ func TestIsCancellationOnlyTrustsJobContext(t *testing.T) {
 }
 
 func TestMediaJobFailsInsteadOfHangingOnNetworkTimeout(t *testing.T) {
-	// 服务端先返回响应头，随后不再发送任何数据：请求在 body 读取阶段撞上客户端超时。
+	// 服务端（作为 HTTP 代理）先返回响应头，随后不再发送任何数据：请求在 body 读取
+	// 阶段撞上客户端超时。URL 使用 whitelist 允许的 video.twimg.com，通过 ProxyURL
+	// 路由到本地服务，避免严格 Downloader 白名单把回环地址直接拒绝造成空壳测试。
+	var requests atomic.Int64
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
 		w.Header().Set("Content-Type", "video/mp4")
 		w.Header().Set("Content-Length", "1024")
 		w.WriteHeader(http.StatusOK)
@@ -2409,10 +2414,14 @@ func TestMediaJobFailsInsteadOfHangingOnNetworkTimeout(t *testing.T) {
 	}
 	defer store.Close()
 	ctx := context.Background()
-	if _, err := store.UpdateConfig(ctx, config.AppConfig{DownloadDir: t.TempDir(), MaxConcurrency: 1}); err != nil {
+	if _, err := store.UpdateConfig(ctx, config.AppConfig{
+		DownloadDir:    t.TempDir(),
+		MaxConcurrency: 1,
+		ProxyURL:       server.URL,
+	}); err != nil {
 		t.Fatalf("update config: %v", err)
 	}
-	job, err := store.CreateJob(ctx, storage.JobKindMediaURL, server.URL+"/media.mp4", "media")
+	job, err := store.CreateJob(ctx, storage.JobKindMediaURL, "http://video.twimg.com/media.mp4", "media")
 	if err != nil {
 		t.Fatalf("create job: %v", err)
 	}
@@ -2428,6 +2437,9 @@ func TestMediaJobFailsInsteadOfHangingOnNetworkTimeout(t *testing.T) {
 		got, err := store.GetJob(ctx, job.ID)
 		return err == nil && got.Status == storage.JobFailed
 	})
+	if requests.Load() == 0 {
+		t.Fatal("timeout test never reached the media server (blocked by host whitelist?)")
+	}
 }
 
 func TestEnsureUserEntityRenameRewritesDownloadPaths(t *testing.T) {
@@ -2608,6 +2620,7 @@ func TestRetryFailedTweetsRequeuesStillFailingItems(t *testing.T) {
 	}
 
 	manager := NewManager(store, parser.NewService(), NewEventBus())
+	useLegacyTestDownloader(t, manager)
 	if retried, err := manager.retryFailedTweets(ctx, ctx, job, cfg, true); err != nil || retried != 0 {
 		t.Fatalf("retried = %d, want 0 while upstream is down", retried)
 	}

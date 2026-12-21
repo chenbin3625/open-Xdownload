@@ -157,9 +157,13 @@ func (d *Downloader) DownloadWithOptions(ctx context.Context, rawURL string, dir
 		if mediaType == "text/html" ||
 			mediaType == "text/xml" ||
 			mediaType == "text/plain" ||
+			mediaType == "text/javascript" ||
+			mediaType == "application/javascript" ||
 			mediaType == "application/json" ||
+			mediaType == "application/problem+json" ||
 			mediaType == "application/xml" ||
-			mediaType == "application/xhtml+xml" {
+			mediaType == "application/xhtml+xml" ||
+			mediaType == "image/svg+xml" {
 			return Result{}, fmt.Errorf("媒体响应 Content-Type 无效: %s", response.Header.Get("Content-Type"))
 		}
 	}
@@ -230,6 +234,10 @@ func (d *Downloader) DownloadWithOptions(ctx context.Context, rawURL string, dir
 	var sniffer nonMediaSniffer
 	writtenBytes, copyErr := httpx.CopyLimited(io.MultiWriter(&sniffer, bw, hasher), response.Body, maxMediaBytes)
 	flushErr := bw.Flush()
+	var syncErr error
+	if copyErr == nil && flushErr == nil && !sniffer.isNonMedia() && writtenBytes > 0 {
+		syncErr = syncTempFile(tempFile)
+	}
 	closeErr := tempFile.Close()
 	tempClosed = true
 	if copyErr != nil {
@@ -237,6 +245,9 @@ func (d *Downloader) DownloadWithOptions(ctx context.Context, rawURL string, dir
 	}
 	if flushErr != nil {
 		return Result{}, flushErr
+	}
+	if syncErr != nil {
+		return Result{}, syncErr
 	}
 	if closeErr != nil {
 		return Result{}, closeErr
@@ -271,7 +282,12 @@ func (d *Downloader) DownloadWithOptions(ctx context.Context, rawURL string, dir
 	return result, nil
 }
 
-var errNonMediaPayload = errors.New("媒体响应内容疑似 HTML/JSON 错误页")
+var (
+	errNonMediaPayload = errors.New("媒体响应内容疑似 HTML/JSON 错误页")
+	utf8BOM            = []byte{0xEF, 0xBB, 0xBF}
+	// syncTempFile 是 (*os.File).Sync 的间接引用，便于测试注入落盘失败场景。
+	syncTempFile = func(f *os.File) error { return f.Sync() }
+)
 
 // nonMediaSniffer 在流式写入过程中捕获前 512 字节，用于内存内识别伪装成媒体的
 // HTML/XML/JSON 错误页并提前中止，避免写盘后再重新打开文件嗅探。
@@ -294,7 +310,20 @@ func (s *nonMediaSniffer) Write(p []byte) (int, error) {
 }
 
 func (s *nonMediaSniffer) checkEarly() bool {
-	trimmed := bytes.TrimLeftFunc(s.buf[:s.n], unicode.IsSpace)
+	data := bytes.TrimLeftFunc(s.buf[:s.n], unicode.IsSpace)
+	if len(data) == 0 {
+		if s.n >= len(s.buf) {
+			s.decided = true
+		}
+		return false
+	}
+	if len(data) < len(utf8BOM) && bytes.HasPrefix(utf8BOM, data) {
+		if s.n >= len(s.buf) {
+			s.decided = true
+		}
+		return false
+	}
+	trimmed := bytes.TrimLeftFunc(bytes.TrimPrefix(data, utf8BOM), unicode.IsSpace)
 	if len(trimmed) == 0 {
 		if s.n >= len(s.buf) {
 			s.decided = true
@@ -328,7 +357,9 @@ func (s *nonMediaSniffer) isNonMedia() bool {
 }
 
 func looksLikeNonMediaBytes(prefix []byte) bool {
-	body := strings.ToLower(strings.TrimSpace(string(prefix)))
+	trimmed := bytes.TrimLeftFunc(prefix, unicode.IsSpace)
+	trimmed = bytes.TrimPrefix(trimmed, utf8BOM)
+	body := strings.ToLower(strings.TrimSpace(string(trimmed)))
 	return strings.HasPrefix(body, "<html") ||
 		strings.HasPrefix(body, "<!doctype") ||
 		strings.HasPrefix(body, "<?xml") ||
@@ -559,7 +590,12 @@ func shouldRetryOpenError(ctx context.Context, err error) bool {
 	var urlErr *url.Error
 	if errors.As(err, &urlErr) && urlErr.Err != nil {
 		msg := urlErr.Err.Error()
-		if strings.Contains(msg, "拒绝") || strings.Contains(msg, "重定向超过") || strings.Contains(msg, "proxyconnect") {
+		if strings.Contains(msg, "拒绝") ||
+			strings.Contains(msg, "拒绝重定向") ||
+			strings.Contains(msg, "拒绝 HTTPS 降级重定向") ||
+			strings.Contains(msg, "重定向次数过多") ||
+			strings.Contains(msg, "重定向目标无效") ||
+			strings.Contains(msg, "proxyconnect") {
 			return false
 		}
 	}
@@ -944,9 +980,11 @@ func RemoveStaleTempFiles(ctx context.Context, root string, olderThan time.Durat
 		inXdlTmp := isInsideXdlTmp(root, path)
 		if entry.IsDir() {
 			if inXdlTmp && entry.Name() != ".xdl-tmp" {
-				if info, infoErr := entry.Info(); infoErr == nil && info.ModTime().Before(cutoff) {
-					staleTmpDirs = append(staleTmpDirs, path)
+				info, infoErr := entry.Info()
+				if infoErr != nil || !info.ModTime().Before(cutoff) {
+					return filepath.SkipDir
 				}
+				staleTmpDirs = append(staleTmpDirs, path)
 			}
 			return nil
 		}

@@ -69,7 +69,7 @@ STOPSIGNAL SIGTERM
 # 探针请求 /api/health（不依赖前端产物是否就绪），端口取自运行时 OPEN_XDOWNLOAD_ADDR，
 # 因此用户覆盖端口后依然有效；TLS 模式先试 http 再试 https（busybox 的 TLS 不校验证书，
 # 自签证书可直接探测）。start-period 放宽到 20s，给首次迁移留时间。
-HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
+HEALTHCHECK --interval=30s --timeout=10s --start-period=20s --retries=3 \
   CMD sh -c 'port="${OPEN_XDOWNLOAD_ADDR##*:}"; port="${port:-8787}"; \
     wget -q -T 2 -O /dev/null "http://127.0.0.1:${port}/api/health" \
     || wget -q -T 2 -O /dev/null "https://127.0.0.1:${port}/api/health" \

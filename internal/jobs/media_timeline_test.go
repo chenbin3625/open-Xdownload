@@ -143,7 +143,7 @@ func TestMediaTimelineResumesFromSavedPageAfterRateLimit(t *testing.T) {
 	if stats.Downloaded != 1 {
 		t.Fatalf("first run downloads = %d, want 1 committed page", stats.Downloaded)
 	}
-	state, err := store.GetMediaSync(ctx, user.ID)
+	state, err := store.GetMediaSync(ctx, mediaSyncKey(job.ID, user.ID))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -167,7 +167,7 @@ func TestMediaTimelineResumesFromSavedPageAfterRateLimit(t *testing.T) {
 	if calls := timelineRequests.Load(); calls != 3 {
 		t.Fatalf("timeline requests = %d, want 3 (2 pages + 1 rate-limited retry)", calls)
 	}
-	state, err = store.GetMediaSync(ctx, user.ID)
+	state, err = store.GetMediaSync(ctx, mediaSyncKey(job.ID, user.ID))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -232,7 +232,7 @@ func TestInvalidMediaCursorRestartsFromFirstPage(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := store.SaveMediaSync(ctx, storage.MediaSync{UserID: "u1", Cursor: "stale", Status: "running"}); err != nil {
+	if err := store.SaveMediaSync(ctx, storage.MediaSync{UserID: mediaSyncKey(job.ID, "u1"), Cursor: "stale", Status: "running"}); err != nil {
 		t.Fatal(err)
 	}
 	manager := NewManager(store, parser.NewService(), NewEventBus())

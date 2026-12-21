@@ -18,8 +18,14 @@ import Card from "@douyinfe/semi-ui/lib/es/card";
 import Checkbox from "@douyinfe/semi-ui/lib/es/checkbox";
 import { formatBytes, type DownloadRecord, type LibraryUserSummary } from "../../lib/api";
 import { t, useTranslation } from "../../lib/i18n";
+import { handleSPALinkClick } from "../../lib/navigation";
 import { smallTwimgUrl } from "../../lib/tweetDisplay";
 import { copyToClipboard, formatDateTime } from "../common/CommonUI";
+import {
+  resolveSafeDownloadUrl,
+  sanitizeMediaSrc,
+  type MediaSourceCandidate,
+} from "../tweets/mediaUrl";
 
 const VIDEO_EXTENSIONS = [".mp4", ".mov", ".m4v", ".webm", ".ogv"];
 
@@ -33,7 +39,7 @@ export function displayFileName(item: DownloadRecord) {
 }
 
 export function fileURL(item: DownloadRecord) {
-  return item.fileUrl || `/api/library/downloads/${item.id}/file`;
+  return resolveSafeDownloadUrl(item)?.url ?? "";
 }
 
 export function entryKey(item: DownloadRecord) {
@@ -59,12 +65,17 @@ function VideoPoster({
 }) {
   useTranslation();
   const sources = useMemo(() => {
-    const list: { url: string; remote: boolean }[] = [];
+    const list: MediaSourceCandidate[] = [];
+    const push = (candidate?: MediaSourceCandidate) => {
+      if (candidate && !list.some((entry) => entry.url === candidate.url)) {
+        list.push(candidate);
+      }
+    };
     if (item.id > 0) {
-      list.push({ url: `/api/library/downloads/${item.id}/preview`, remote: false });
+      push({ url: `/api/library/downloads/${item.id}/preview`, remote: false });
     }
     if (!offlineThumbnails && item.previewUrl && !hasExtension(item.previewUrl, VIDEO_EXTENSIONS)) {
-      list.push({ url: smallTwimgUrl(item.previewUrl) ?? item.previewUrl, remote: true });
+      push(sanitizeMediaSrc(smallTwimgUrl(item.previewUrl) ?? item.previewUrl));
     }
     return list;
   }, [item.previewUrl, item.id, offlineThumbnails]);
@@ -126,27 +137,32 @@ export const GalleryCard = React.memo(function GalleryCard({
   const fileName = displayFileName(item);
   const ext = fileName.split(".").pop()?.toUpperCase() || "FILE";
   const isGif = ext === "GIF";
-  const previewURL = fileURL(item);
+  const safeDownload = useMemo(() => resolveSafeDownloadUrl(item), [item.id, item.fileUrl]);
+  const previewURL = safeDownload?.url ?? "";
   // 缩略图默认优先图床小图，失败先回退本地缩略图再回退原文件；开启离线缩略图时直接走本地缩略图。
   const imageCandidates = useMemo(() => {
-    const list: { url: string; remote: boolean }[] = [];
-    const push = (url: string | undefined, remote: boolean) => {
-      if (url && !list.some((entry) => entry.url === url)) {
-        list.push({ url, remote });
+    const list: MediaSourceCandidate[] = [];
+    const push = (candidate?: MediaSourceCandidate) => {
+      if (candidate && !list.some((entry) => entry.url === candidate.url)) {
+        list.push(candidate);
       }
     };
-    const thumbUrl = item.id > 0 ? `/api/library/downloads/${item.id}/thumbnail` : undefined;
-    const fileFallback = item.id > 0 ? `/api/library/downloads/${item.id}/file` : previewURL;
+    const thumbCandidate = item.id > 0
+      ? { url: `/api/library/downloads/${item.id}/thumbnail`, remote: false }
+      : undefined;
+    const fileFallback: MediaSourceCandidate | undefined = item.id > 0
+      ? { url: `/api/library/downloads/${item.id}/file`, remote: false }
+      : safeDownload;
     if (offlineThumbnails) {
-      push(thumbUrl, false);
-      push(fileFallback, false);
+      push(thumbCandidate);
+      if (fileFallback && !fileFallback.remote) push(fileFallback);
     } else {
-      push(smallTwimgUrl(item.previewUrl), true);
-      push(thumbUrl, false);
-      push(fileFallback, false);
+      push(sanitizeMediaSrc(smallTwimgUrl(item.previewUrl)));
+      push(thumbCandidate);
+      push(fileFallback);
     }
     return list;
-  }, [offlineThumbnails, item.id, item.previewUrl, previewURL]);
+  }, [offlineThumbnails, item.id, item.previewUrl, safeDownload]);
   const [imageIndex, setImageIndex] = useState(0);
   const [imageFailed, setImageFailed] = useState(false);
   useEffect(() => {
@@ -173,22 +189,24 @@ export const GalleryCard = React.memo(function GalleryCard({
             />
           ) : isPreviewableImage ? (
             <div className="relative h-full w-full overflow-hidden">
-              {imageFailed ? (
+              {imageFailed || !currentImage ? (
                 <div className="gallery-card-fallback flex h-full flex-col items-center justify-center gap-1.5 text-fg-subtle">
                   <ImageIcon className="size-7 opacity-70" />
                   <span className="text-xs">{t("预览不可用")}</span>
-                  <Button
-                    size="small"
-                    theme="borderless"
-                    type="primary"
-                    className="gallery-card-retry text-xs text-brand-600 hover:underline"
-                    onClick={() => {
-                      setImageFailed(false);
-                      setImageIndex(0);
-                    }}
-                  >
-                    {t("重试预览")}
-                  </Button>
+                  {imageCandidates.length > 0 && (
+                    <Button
+                      size="small"
+                      theme="borderless"
+                      type="primary"
+                      className="gallery-card-retry text-xs text-brand-600 hover:underline"
+                      onClick={() => {
+                        setImageFailed(false);
+                        setImageIndex(0);
+                      }}
+                    >
+                      {t("重试预览")}
+                    </Button>
+                  )}
                 </div>
               ) : (
                 <Button
@@ -272,7 +290,10 @@ export const GalleryCard = React.memo(function GalleryCard({
         </div>
 
         <div className="gallery-card-meta">
-          {item.tweetId && <a className="text-brand-600" href={`/tweets?id=${encodeURIComponent(item.tweetId)}`}>{t("archive.title")}</a>}
+          {item.tweetId && (() => {
+            const tweetHref = `/tweets?id=${encodeURIComponent(item.tweetId)}`;
+            return <a className="text-brand-600" href={tweetHref} onClick={handleSPALinkClick(tweetHref)}>{t("archive.title")}</a>;
+          })()}
           <time dateTime={item.createdAt} title={formatDateTime(item.createdAt)}>{formatDateTime(item.createdAt)}</time>
           <div className="gallery-card-actions">
             {item.id > 0 && onToggleStar && (
@@ -288,15 +309,17 @@ export const GalleryCard = React.memo(function GalleryCard({
                 aria-pressed={Boolean(item.starred)}
               />
             )}
-            <a
-              className="gallery-download semi-button semi-button-borderless semi-button-tertiary semi-button-size-small semi-button-with-icon-only"
-              href={previewURL}
-              download={fileName}
-              title={t("下载原文件")}
-              aria-label={t("下载原文件")}
-            >
-              <Download size={14} />
-            </a>
+            {previewURL && (
+              <a
+                className="gallery-download semi-button semi-button-borderless semi-button-tertiary semi-button-size-small semi-button-with-icon-only"
+                href={previewURL}
+                download={fileName}
+                title={t("下载原文件")}
+                aria-label={t("下载原文件")}
+              >
+                <Download size={14} />
+              </a>
+            )}
             <Button
               size="small"
               theme="borderless"
@@ -337,25 +360,30 @@ export const GalleryCard = React.memo(function GalleryCard({
 /** 账号卡片：用头像 + X 名字区分不同归档账号，点击进入该账号的媒体列表。 */
 export const UserCard = React.memo(function UserCard({
   summary,
+  offlineThumbnails = false,
   onOpen,
 }: {
   summary: LibraryUserSummary;
+  offlineThumbnails?: boolean;
   onOpen: (screenName: string) => void;
 }) {
   useTranslation();
   const initial = (summary.displayName || summary.screenName).trim().charAt(0).toUpperCase();
   const avatarCandidates = useMemo(() => {
-    const list: { url: string; remote: boolean }[] = [];
-    if (summary.screenName && summary.avatarUrl) {
+    const list: MediaSourceCandidate[] = [];
+    const safeAvatar = sanitizeMediaSrc(summary.avatarUrl);
+    if (summary.screenName && safeAvatar) {
       list.push({ url: `/api/avatars/${encodeURIComponent(summary.screenName)}`, remote: false });
     }
-    if (summary.avatarUrl) {
-      list.push({ url: summary.avatarUrl, remote: true });
+    if (safeAvatar && (!offlineThumbnails || !safeAvatar.remote)) {
+      if (!list.some((entry) => entry.url === safeAvatar.url)) {
+        list.push(safeAvatar);
+      }
     }
     return list;
-  }, [summary.screenName, summary.avatarUrl]);
+  }, [summary.screenName, summary.avatarUrl, offlineThumbnails]);
   const [avatarIdx, setAvatarIdx] = useState(0);
-  useEffect(() => { setAvatarIdx(0); }, [summary.screenName, summary.avatarUrl]);
+  useEffect(() => { setAvatarIdx(0); }, [summary.screenName, summary.avatarUrl, offlineThumbnails]);
   return (
     <Card shadows="hover" className="gallery-card gallery-user-card min-w-0">
       <Button
@@ -435,24 +463,27 @@ export const GalleryGridItem = React.memo(function GalleryGridItem({
   return (
     <div
       className={`gallery-entry${selected ? " gallery-entry-selected" : ""}`}
-      onClickCapture={(e) => onShiftCapture(e.shiftKey)}
     >
       {timelineDateLabel !== undefined && timelineDateAttr !== undefined && (
         <time className="gallery-timeline-date" dateTime={timelineDateAttr}>
           {timelineDateLabel}
         </time>
       )}
-      <Checkbox
+      <span
         className="gallery-entry-checkbox"
-        aria-label={`${t("选择文件")} ${displayFileName(item)}`}
-        checked={selected}
-        disabled={selectionDisabled}
-        onChange={(event) => {
-          const checked = Boolean(event.target.checked);
-          const shiftKey = Boolean((event.nativeEvent as MouseEvent | undefined)?.shiftKey);
-          onToggleSelect(entryKeyValue, index, checked, shiftKey);
-        }}
-      />
+        onClickCapture={(e) => onShiftCapture(e.shiftKey)}
+      >
+        <Checkbox
+          aria-label={`${t("选择文件")} ${displayFileName(item)}`}
+          checked={selected}
+          disabled={selectionDisabled}
+          onChange={(event) => {
+            const checked = Boolean(event.target.checked);
+            const shiftKey = Boolean((event.nativeEvent as MouseEvent | undefined)?.shiftKey);
+            onToggleSelect(entryKeyValue, index, checked, shiftKey);
+          }}
+        />
+      </span>
       <GalleryCard
         item={item}
         isVideo={isVideo}

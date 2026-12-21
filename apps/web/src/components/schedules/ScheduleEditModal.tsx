@@ -3,12 +3,11 @@ import { AlertCircle, CalendarClock, Plus, SlidersHorizontal, Target, Trash2 } f
 import Button from "@douyinfe/semi-ui/lib/es/button";
 import Input from "@douyinfe/semi-ui/lib/es/input";
 import InputNumber from "@douyinfe/semi-ui/lib/es/inputNumber";
-import Select from "@douyinfe/semi-ui/lib/es/select";
 import type { ArchiveSchedule } from "../../lib/api";
 import { t, useTranslation } from "../../lib/i18n";
 import { formatIntervalMinutes, kindLabel } from "../common/CommonUI";
 import { ArchiveFilterFields, cleanArchiveFilter } from "../common/ArchiveFilterFields";
-import { Checkbox, Field } from "../semi/controls";
+import { Checkbox, Field, Select } from "../semi/controls";
 import { Tag } from "../semi/data";
 import { Alert } from "../semi/feedback";
 import { Modal, Tooltip } from "../semi/overlays";
@@ -140,7 +139,7 @@ export const ScheduleEditModal = React.memo(function ScheduleEditModal({
                         aria-pressed={active}
                         onClick={() =>
                           setEditing((current) =>
-                            current ? { ...current, intervalMinutes: minutes } : current,
+                            current ? { ...current, intervalMinutes: minutes, cronExpr: "" } : current,
                           )
                         }
                       >
@@ -238,7 +237,7 @@ export const ScheduleEditModal = React.memo(function ScheduleEditModal({
                   <div className="schedule-edit-target-card" key={item._key}>
                     <div className="schedule-edit-target">
                       <Select
-                        aria-label={`${t("目标类型")} ${index + 1}`}
+                        ariaLabel={`${t("目标类型")} ${index + 1}`}
                         value={item.kind}
                         disabled={saving}
                         onChange={(kind) =>
@@ -250,7 +249,7 @@ export const ScheduleEditModal = React.memo(function ScheduleEditModal({
                                     entry._key === item._key
                                       ? {
                                           ...entry,
-                                          kind: String(kind) as ArchiveSchedule["items"][number]["kind"],
+                                          kind: kind as ArchiveSchedule["items"][number]["kind"],
                                           filter:
                                             kind !== "following" && entry.filter?.skipFollowingOverlap
                                               ? cleanArchiveFilter({ ...entry.filter, skipFollowingOverlap: undefined })
@@ -262,7 +261,7 @@ export const ScheduleEditModal = React.memo(function ScheduleEditModal({
                               : current,
                           )
                         }
-                        optionList={[
+                        options={[
                           { value: "user", label: kindLabel("user") },
                           { value: "list", label: kindLabel("list") },
                           { value: "following", label: kindLabel("following") },

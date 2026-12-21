@@ -1,9 +1,10 @@
 // @vitest-environment jsdom
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { fireEvent, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, expect, it, vi } from "vitest";
 import { renderWithProviders, screen } from "../../test/render";
+import { TooltipProvider } from "../semi";
 import {
   executeStorageCleanup,
   getCleanupOptions,
@@ -229,13 +230,23 @@ it("builds cache cleanup requests with selected targets", async () => {
   expect((await screen.findAllByText("100 B")).length).toBeGreaterThan(0);
 });
 
-it("shows a validation error and blocks preview for invalid negative size or non-positive days", async () => {
+it("shows a validation error and blocks preview for invalid negative size, non-positive days, or fractional days", async () => {
   const user = userEvent.setup();
   renderPanel();
   await waitFor(() => expect(getCleanupOptions).toHaveBeenCalled());
 
   const previewButton = screen.getByRole("button", { name: "扫描预览" }) as HTMLButtonElement;
   const executeButton = screen.getByRole("button", { name: "执行清理" }) as HTMLButtonElement;
+
+  // Empty media mode requires at least one filter condition before preview
+  expect(screen.getByText("请至少选择一项筛选条件后再扫描预览")).toBeTruthy();
+  expect(previewButton.disabled).toBe(true);
+  fireEvent.click(previewButton);
+  expect(previewStorageCleanup).not.toHaveBeenCalled();
+
+  await user.click(screen.getByRole("checkbox", { name: "图片" }));
+  expect(previewButton.disabled).toBe(false);
+
   const minSizeInput = screen.getByRole("spinbutton", { name: "最小大小 (MB)" });
 
   await user.type(minSizeInput, "-5");
@@ -249,13 +260,33 @@ it("shows a validation error and blocks preview for invalid negative size or non
   await waitFor(() => expect(screen.queryByText("早于天数需大于 0，文件大小不能为负数")).toBeNull());
   expect(previewButton.disabled).toBe(false);
 
-  const olderDaysInput = screen.getByRole("spinbutton", { name: "早于天数" });
+  const olderDaysInput = screen.getByRole("spinbutton", { name: "早于天数" }) as HTMLInputElement;
   await user.type(olderDaysInput, "0");
   expect(await screen.findByText("早于天数需大于 0，文件大小不能为负数")).toBeTruthy();
   expect(previewButton.disabled).toBe(true);
   expect(executeButton.disabled).toBe(true);
   fireEvent.click(previewButton);
   expect(previewStorageCleanup).not.toHaveBeenCalled();
+
+  // precision={0} coerces fractional input to an integer rather than submitting fractional days
+  fireEvent.change(olderDaysInput, { target: { value: "1.5" } });
+  await waitFor(() => expect(previewButton.disabled).toBe(false));
+  await user.click(previewButton);
+  await waitFor(() => expect(previewStorageCleanup).toHaveBeenCalledTimes(1));
+  expect(Number.isInteger(vi.mocked(previewStorageCleanup).mock.calls[0][0].olderThanDays)).toBe(true);
+});
+
+it("enforces integer olderThanDays in orphans mode as well", async () => {
+  const user = userEvent.setup();
+  renderPanel();
+  await waitFor(() => expect(getCleanupOptions).toHaveBeenCalled());
+
+  await user.click(screen.getByRole("tab", { name: "孤儿文件" }));
+  const orphanDaysInput = screen.getByRole("spinbutton", { name: "早于天数（按修改时间）" });
+  fireEvent.change(orphanDaysInput, { target: { value: "3.7" } });
+  await user.click(screen.getByRole("button", { name: "扫描预览" }));
+  await waitFor(() => expect(previewStorageCleanup).toHaveBeenCalledTimes(1));
+  expect(Number.isInteger(vi.mocked(previewStorageCleanup).mock.calls[0][0].olderThanDays)).toBe(true);
 });
 
 it("updates deleteTweets warning when excludeStarred is toggled off", async () => {
@@ -263,6 +294,7 @@ it("updates deleteTweets warning when excludeStarred is toggled off", async () =
   renderPanel();
   await waitFor(() => expect(getCleanupOptions).toHaveBeenCalled());
 
+  await user.click(screen.getByRole("checkbox", { name: "图片" }));
   await user.click(screen.getByRole("switch", { name: "同时删除关联推文归档" }));
   expect(screen.getByText("仅删除所有关联媒体均被清理且未星标的推文归档。")).toBeTruthy();
   expect(screen.queryByText("已关闭星标保护：所有关联媒体均被清理的推文归档（含已星标）也会一并删除。")).toBeNull();
@@ -275,6 +307,7 @@ it("updates deleteTweets warning when excludeStarred is toggled off", async () =
   await waitFor(() => expect(previewStorageCleanup).toHaveBeenCalledTimes(1));
   expect(vi.mocked(previewStorageCleanup).mock.calls[0][0]).toMatchObject({
     mode: "media",
+    kinds: ["images"],
     excludeStarred: false,
     deleteTweets: true,
   });
@@ -295,6 +328,7 @@ it("does not warn about deleting tweets in summary or confirm modal when deleteT
   renderPanel();
   await waitFor(() => expect(getCleanupOptions).toHaveBeenCalled());
 
+  await user.click(screen.getByRole("checkbox", { name: "图片" }));
   await user.click(screen.getByRole("button", { name: "扫描预览" }));
   await waitFor(() => expect(previewStorageCleanup).toHaveBeenCalledTimes(1));
   expect(screen.queryByText("同时删除推文数")).toBeNull();
@@ -304,4 +338,83 @@ it("does not warn about deleting tweets in summary or confirm modal when deleteT
   expect(within(dialog).getByText("确认执行存储清理")).toBeTruthy();
   expect(within(dialog).queryByText(/同时删除推文数/)).toBeNull();
   expect(within(dialog).queryByText(/同时删除关联推文归档/)).toBeNull();
+});
+
+it("aborts an in-flight preview scan on filter change and allows superseding on re-click", async () => {
+  const signals: Array<AbortSignal | undefined> = [];
+  let resolveSecond!: (preview: CleanupPreview) => void;
+  vi.mocked(previewStorageCleanup)
+    .mockImplementationOnce((_req, signal) => {
+      signals.push(signal);
+      return new Promise(() => {});
+    })
+    .mockImplementationOnce((_req, signal) => {
+      signals.push(signal);
+      return new Promise(() => {});
+    })
+    .mockImplementationOnce((_req, signal) => {
+      signals.push(signal);
+      return new Promise((resolve) => { resolveSecond = resolve; });
+    });
+
+  const user = userEvent.setup();
+  renderPanel();
+  await waitFor(() => expect(getCleanupOptions).toHaveBeenCalled());
+
+  await user.click(screen.getByRole("checkbox", { name: "图片" }));
+  await user.click(screen.getByRole("button", { name: "扫描预览" }));
+  await waitFor(() => expect(previewStorageCleanup).toHaveBeenCalledTimes(1));
+  expect(signals[0]?.aborted).toBe(false);
+
+  // Changing a filter aborts the in-flight preview scan
+  await user.click(screen.getByRole("checkbox", { name: "视频" }));
+  expect(signals[0]?.aborted).toBe(true);
+
+  // Starting scan #2 and re-clicking "扫描预览" supersedes scan #2 with scan #3
+  await user.click(screen.getByRole("button", { name: "扫描预览" }));
+  await waitFor(() => expect(previewStorageCleanup).toHaveBeenCalledTimes(2));
+  expect(signals[1]?.aborted).toBe(false);
+
+  await user.click(screen.getByRole("button", { name: "扫描预览" }));
+  await waitFor(() => expect(previewStorageCleanup).toHaveBeenCalledTimes(3));
+  expect(signals[1]?.aborted).toBe(true);
+  expect(signals[2]?.aborted).toBe(false);
+
+  await act(async () => resolveSecond({ ...structuredClone(mediaPreview), fileCount: 7 }));
+  expect(await screen.findByText("7")).toBeTruthy();
+});
+
+it("ignores incoming preset changes while cleanup execution is pending", async () => {
+  let resolveExecute!: (res: CleanupResult) => void;
+  vi.mocked(executeStorageCleanup).mockImplementation(
+    () => new Promise((resolve) => { resolveExecute = resolve; }),
+  );
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const user = userEvent.setup();
+  const view = renderWithProviders(
+    <QueryClientProvider client={client}>
+      <StorageCleanupPanel preset={{ mode: "media", kinds: ["videos"] }} />
+    </QueryClientProvider>,
+  );
+  await waitFor(() => expect(getCleanupOptions).toHaveBeenCalled());
+
+  await user.click(screen.getByRole("button", { name: "扫描预览" }));
+  await waitFor(() => expect(previewStorageCleanup).toHaveBeenCalledTimes(1));
+  await user.click(screen.getByRole("button", { name: "执行清理" }));
+  await user.click(screen.getByRole("button", { name: "确认执行" }));
+  await waitFor(() => expect(executeStorageCleanup).toHaveBeenCalledTimes(1));
+
+  // New preset arrives while execution is still pending -> must NOT switch tab or close confirm modal
+  view.rerender(
+    <TooltipProvider>
+      <QueryClientProvider client={client}>
+        <StorageCleanupPanel preset={{ mode: "duplicates" }} />
+      </QueryClientProvider>
+    </TooltipProvider>,
+  );
+  expect(screen.getByRole("tab", { name: "按条件清理" }).getAttribute("aria-selected")).toBe("true");
+  expect(screen.getByText("确认执行存储清理")).toBeTruthy();
+
+  await act(async () => resolveExecute(structuredClone(executeResult)));
+  await waitFor(() => expect(screen.queryByText("确认执行存储清理")).toBeNull());
 });

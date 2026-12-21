@@ -19,6 +19,9 @@ import (
 
 // 确认 ReadTimeout 不会掐断长连接流式响应（SSE）。
 func TestReadTimeoutDoesNotKillStreamingResponse(t *testing.T) {
+	const ticks = 4
+	const tickInterval = 110 * time.Millisecond
+
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		w.WriteHeader(http.StatusOK)
@@ -27,10 +30,12 @@ func TestReadTimeoutDoesNotKillStreamingResponse(t *testing.T) {
 			t.Error("ResponseWriter 不支持 Flush")
 			return
 		}
-		for i := 0; i < 3; i++ {
+		for i := 0; i < ticks; i++ {
+			if i > 0 {
+				time.Sleep(tickInterval)
+			}
 			fmt.Fprintf(w, "data: tick-%d\n\n", i)
 			flusher.Flush()
-			time.Sleep(150 * time.Millisecond)
 		}
 	})
 
@@ -42,6 +47,11 @@ func TestReadTimeoutDoesNotKillStreamingResponse(t *testing.T) {
 	if server.ReadTimeout <= 0 {
 		t.Fatal("本测试的前提是 ReadTimeout 已设置")
 	}
+	if server.WriteTimeout != 0 {
+		t.Fatalf("流式响应依赖未设置 WriteTimeout，当前为 %v", server.WriteTimeout)
+	}
+	// 缩短 ReadTimeout 至 100ms 并持续流式输出 >300ms，避免测试因默认 60s 超时而形同虚设。
+	server.ReadTimeout = 100 * time.Millisecond
 	go func() { _ = server.Serve(listener) }()
 	t.Cleanup(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -49,6 +59,7 @@ func TestReadTimeoutDoesNotKillStreamingResponse(t *testing.T) {
 		_ = server.Shutdown(ctx)
 	})
 
+	started := time.Now()
 	response, err := http.Get("http://" + listener.Addr().String() + "/api/events")
 	if err != nil {
 		t.Fatalf("get: %v", err)
@@ -56,7 +67,7 @@ func TestReadTimeoutDoesNotKillStreamingResponse(t *testing.T) {
 	defer response.Body.Close()
 
 	reader := bufio.NewReader(response.Body)
-	for i := 0; i < 3; i++ {
+	for i := 0; i < ticks; i++ {
 		line, err := reader.ReadString('\n')
 		if err != nil {
 			t.Fatalf("第 %d 条事件读取失败（流被提前关闭？）: %v", i, err)
@@ -68,6 +79,9 @@ func TestReadTimeoutDoesNotKillStreamingResponse(t *testing.T) {
 		if _, err := reader.ReadString('\n'); err != nil {
 			t.Fatalf("读取空行失败: %v", err)
 		}
+	}
+	if elapsed := time.Since(started); elapsed < 300*time.Millisecond {
+		t.Fatalf("流式输出耗时 %v 短于 300ms，未充分覆盖 ReadTimeout=%v", elapsed, server.ReadTimeout)
 	}
 }
 

@@ -6,8 +6,10 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -1252,5 +1254,180 @@ func TestDownloadKeepsCreateTemp0600Mode(t *testing.T) {
 	}
 	if perm := info.Mode().Perm(); perm&0o077 != 0 {
 		t.Fatalf("downloaded file perm = %04o, want owner-only (0600 from os.CreateTemp)", perm)
+	}
+}
+
+func TestRemoveStaleTempFilesPreservesLiveXdlTmpDirWithBackdatedFile(t *testing.T) {
+	root := t.TempDir()
+	liveDir := filepath.Join(root, ".xdl-tmp", "asset-live")
+	oldDir := filepath.Join(root, ".xdl-tmp", "asset-old")
+	if err := os.MkdirAll(liveDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(oldDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	liveFile := filepath.Join(liveDir, "source.jpg")
+	oldFile := filepath.Join(oldDir, "source.jpg")
+	if err := os.WriteFile(liveFile, []byte("live-photo"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(oldFile, []byte("stale-photo"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Backdate the file inside the fresh live staging dir by 24h (simulating os.Chtimes to tweet CreatedAt).
+	dayAgo := time.Now().Add(-24 * time.Hour)
+	if err := os.Chtimes(liveFile, dayAgo, dayAgo); err != nil {
+		t.Fatal(err)
+	}
+	// Age both the stale file and its stale staging directory beyond cutoff.
+	if err := os.Chtimes(oldFile, dayAgo, dayAgo); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(oldDir, dayAgo, dayAgo); err != nil {
+		t.Fatal(err)
+	}
+
+	removed, err := RemoveStaleTempFiles(context.Background(), root, time.Hour)
+	if err != nil {
+		t.Fatalf("RemoveStaleTempFiles: %v", err)
+	}
+	if removed != 1 {
+		t.Fatalf("removed = %d, want 1", removed)
+	}
+	if got, err := os.ReadFile(liveFile); err != nil || string(got) != "live-photo" {
+		t.Fatalf("live .xdl-tmp file with backdated mtime was lost: %q, err=%v", got, err)
+	}
+	if _, err := os.Stat(oldFile); !os.IsNotExist(err) {
+		t.Fatalf("stale .xdl-tmp file should have been removed: %v", err)
+	}
+	if _, err := os.Stat(oldDir); !os.IsNotExist(err) {
+		t.Fatalf("empty stale .xdl-tmp dir should have been removed: %v", err)
+	}
+}
+
+func TestDownloadSyncsTempFileAndFailsOnSyncError(t *testing.T) {
+	origSync := syncTempFile
+	t.Cleanup(func() { syncTempFile = origSync })
+
+	payload := []byte("durable-media-payload")
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "video/mp4")
+		_, _ = w.Write(payload)
+	}))
+	defer server.Close()
+
+	var syncCalls atomic.Int32
+	syncTempFile = func(f *os.File) error {
+		syncCalls.Add(1)
+		return f.Sync()
+	}
+
+	dir := t.TempDir()
+	if _, err := newTestDownloader().Download(context.Background(), server.URL+"/ok.mp4", dir, "ok"); err != nil {
+		t.Fatalf("Download: %v", err)
+	}
+	if syncCalls.Load() != 1 {
+		t.Fatalf("syncCalls = %d, want 1", syncCalls.Load())
+	}
+
+	// Inject a Sync error: download must fail and clean up its temp file without publishing.
+	injected := errors.New("injected fsync failure")
+	syncTempFile = func(*os.File) error { return injected }
+
+	failDir := t.TempDir()
+	_, err := newTestDownloader().Download(context.Background(), server.URL+"/fail.mp4", failDir, "fail")
+	if !errors.Is(err, injected) {
+		t.Fatalf("Download err = %v, want %v", err, injected)
+	}
+	if entries, readErr := os.ReadDir(failDir); readErr != nil || len(entries) != 0 {
+		t.Fatalf("failed fsync download left files: %v, err=%v", entries, readErr)
+	}
+}
+
+func TestDownloadRejectsSVGJSProblemJSONAndUTF8BOMNonMedia(t *testing.T) {
+	bom := "\xEF\xBB\xBF"
+	for _, tc := range []struct{ name, ct, body string }{
+		{"svg-type", "image/svg+xml", "<svg></svg>"},
+		{"text-js-type", "text/javascript; charset=utf-8", "alert(1)"},
+		{"app-js-type", "application/javascript", "console.log(1)"},
+		{"problem-json-type", "application/problem+json", `{"title":"err"}`},
+		{"bom-html", "video/mp4", bom + "<!DOCTYPE html><html>err</html>"},
+		{"bom-short-html", "video/mp4", bom + "<html>"},
+		{"bom-xml", "image/jpeg", bom + `<?xml version="1.0"?><Error/>`},
+		{"bom-json", "application/octet-stream", bom + `{"error":"denied"}`},
+		{"bom-spaced-json", "video/mp4", bom + "   [1,2,3]"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", tc.ct)
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			defer server.Close()
+			dir := t.TempDir()
+			if _, err := newTestDownloader().Download(context.Background(), server.URL+"/movie.mp4", dir, "movie"); err == nil {
+				t.Fatalf("%s was accepted as media", tc.name)
+			}
+			if entries, err := os.ReadDir(dir); err != nil || len(entries) != 0 {
+				t.Fatalf("rejected %s left files: %v, %v", tc.name, entries, err)
+			}
+		})
+	}
+
+	// Verify byte-by-byte streaming into nonMediaSniffer strips UTF-8 BOM without false decisions.
+	var sniffer nonMediaSniffer
+	payload := []byte(bom + `{"error":"chunked"}`)
+	var sniffErr error
+	for i := range payload {
+		if _, err := sniffer.Write(payload[i : i+1]); err != nil {
+			sniffErr = err
+			break
+		}
+	}
+	if !errors.Is(sniffErr, errNonMediaPayload) {
+		t.Fatalf("byte-by-byte BOM JSON sniffer err = %v, want errNonMediaPayload", sniffErr)
+	}
+
+	// Binary payload starting with 0xEF 0x01 must not be falsely flagged.
+	var binSniffer nonMediaSniffer
+	if _, err := binSniffer.Write([]byte{0xEF}); err != nil {
+		t.Fatalf("first byte 0xEF err = %v", err)
+	}
+	if _, err := binSniffer.Write([]byte{0x01, 0x02, 0x03}); err != nil {
+		t.Fatalf("binary payload err = %v", err)
+	}
+	if binSniffer.isNonMedia() {
+		t.Fatal("binary payload starting with 0xEF 0x01 falsely flagged as non-media")
+	}
+}
+
+type timeoutNetErr struct{ msg string }
+
+func (e timeoutNetErr) Error() string   { return e.msg }
+func (e timeoutNetErr) Timeout() bool   { return true }
+func (e timeoutNetErr) Temporary() bool { return true }
+
+func TestShouldRetryOpenErrorRedirectAndPolicyMessages(t *testing.T) {
+	ctx := context.Background()
+	for _, msg := range []string{
+		"重定向次数过多",
+		"拒绝重定向到 evil.example",
+		"拒绝 HTTPS 降级重定向: http://pbs.twimg.com/a.jpg",
+		"拒绝非 HTTP 重定向: file",
+		"重定向目标无效",
+		"proxyconnect tcp: refused",
+	} {
+		// Wrap with timeoutNetErr to prove the urlErr.Err message check short-circuits
+		// before net.Error.Timeout() fallback.
+		err := &url.Error{Op: "Get", URL: "https://pbs.twimg.com/a.jpg", Err: timeoutNetErr{msg: msg}}
+		if shouldRetryOpenError(ctx, err) {
+			t.Fatalf("shouldRetryOpenError(%q) = true, want false", msg)
+		}
+	}
+	if !shouldRetryOpenError(ctx, io.EOF) {
+		t.Fatal("expected io.EOF to be retryable")
+	}
+	if !shouldRetryOpenError(ctx, syscall.ECONNRESET) {
+		t.Fatal("expected ECONNRESET to be retryable")
 	}
 }

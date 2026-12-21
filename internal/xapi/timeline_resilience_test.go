@@ -127,3 +127,135 @@ func TestWalkUserMediaPagesPageZeroDeletedStopIDAndUntaggedPinned(t *testing.T) 
 		}
 	})
 }
+
+func TestWalkUserTweetsDoesNotTruncateOnFilteredPages(t *testing.T) {
+	pages := make([]string, 0, MaxConsecutiveEmptyPages+2)
+	for i := 0; i < MaxConsecutiveEmptyPages+1; i++ {
+		pages = append(pages, fullTweetPage(fmt.Sprintf(`[{"__typename":"TimelineAddEntries","entries":[%s,{"content":{"__typename":"TimelineTimelineCursor","cursor_type":"Bottom","value":"cur-%d"}}]}]`,
+			fullTweetEntry(fmt.Sprintf("%d", 500-i), "other-user"), i+1)))
+	}
+	pages = append(pages, fullTweetPage(`[{"__typename":"TimelineAddEntries","entries":[`+fullTweetEntry("101", "42")+`]}]`))
+
+	req := &fakeRequester{pages: pages}
+	var got []parser.TweetData
+	var last TweetTimelinePage
+	err := WalkUserTweets(context.Background(), req, User{ID: "42", ScreenName: "author"}, TweetTimelineOptions{}, func(p TweetTimelinePage) error {
+		last = p
+		got = append(got, p.Tweets...)
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("WalkUserTweets unexpectedly failed: %v", err)
+	}
+	if req.calls != len(pages) || !last.Complete || len(got) != 1 || got[0].ID != "101" {
+		t.Fatalf("filtered pages truncated timeline: calls=%d last=%+v tweets=%+v", req.calls, last, got)
+	}
+}
+
+func TestWalkUserTweetsPausesResumablyOnConsecutiveUnavailablePages(t *testing.T) {
+	unavailableEntry := `{"content":{"__typename":"TimelineTimelineItem","content":{"__typename":"TimelineTweet","tweet_results":{"result":{"__typename":"TweetUnavailable"}}}}}`
+	pages := make([]string, 0, MaxConsecutiveEmptyPages+1)
+	for i := 0; i < MaxConsecutiveEmptyPages; i++ {
+		pages = append(pages, fullTweetPage(fmt.Sprintf(`[{"__typename":"TimelineAddEntries","entries":[%s,{"content":{"__typename":"TimelineTimelineCursor","cursor_type":"Bottom","value":"next-%d"}}]}]`, unavailableEntry, i+1)))
+	}
+	pages = append(pages, fullTweetPage(`[{"__typename":"TimelineAddEntries","entries":[`+fullTweetEntry("77", "42")+`]}]`))
+
+	req := &fakeRequester{pages: pages}
+	var last TweetTimelinePage
+	save := func(p TweetTimelinePage) error {
+		last = p
+		return nil
+	}
+	err := WalkUserTweets(context.Background(), req, User{ID: "42", ScreenName: "author"}, TweetTimelineOptions{}, save)
+	wantCursor := fmt.Sprintf("next-%d", MaxConsecutiveEmptyPages)
+	if err == nil || req.calls != MaxConsecutiveEmptyPages || last.Complete || last.Cursor != wantCursor {
+		t.Fatalf("expected resumable pause: calls=%d last=%+v err=%v", req.calls, last, err)
+	}
+
+	if err := WalkUserTweets(context.Background(), req, User{ID: "42", ScreenName: "author"}, TweetTimelineOptions{Cursor: last.Cursor}, save); err != nil {
+		t.Fatalf("resume failed: %v", err)
+	}
+	if !last.Complete || len(last.Tweets) != 1 || last.Tweets[0].ID != "77" {
+		t.Fatalf("resumed walk lost older tweet: %+v", last)
+	}
+}
+
+func TestWalkUserTweetsAllParseFailedNotBypassedByStopID(t *testing.T) {
+	brokenNew := `{"content":{"__typename":"TimelineTimelineItem","content":{"__typename":"TimelineTweet","tweet_results":{"result":{"rest_id":"120"}}}}}`
+	for _, tc := range []struct {
+		name    string
+		entries string
+	}{
+		{
+			name:    "exact StopID owner tweet",
+			entries: brokenNew + `,` + fullTweetEntry("100", "42"),
+		},
+		{
+			name:    "deleted StopID with older owner and other-author tweets",
+			entries: brokenNew + `,` + fullTweetEntry("90", "other") + `,` + fullTweetEntry("80", "42"),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			payload := fullTweetPage(`[{"__typename":"TimelineAddEntries","entries":[` + tc.entries + `]}]`)
+			req := &fakeRequester{pages: []string{payload}}
+			saved := false
+			err := WalkUserTweets(context.Background(), req, User{ID: "42", ScreenName: "author"}, TweetTimelineOptions{StopID: "100"}, func(TweetTimelinePage) error {
+				saved = true
+				return nil
+			})
+			if err == nil || !strings.Contains(err.Error(), "全部解析失败") {
+				t.Fatalf("err = %v, want all-parse-failed error", err)
+			}
+			if saved {
+				t.Fatal("save callback must not run when all new tweets failed to parse")
+			}
+		})
+	}
+}
+
+func TestWalkUserMediaPagesAllParseFailedNotBypassedByDeletedStopID(t *testing.T) {
+	brokenNew := `{"content":{"entryType":"TimelineTimelineItem","itemContent":{"tweet_results":{"result":{"rest_id":"120"}}}}}`
+	validMedia := func(id string) string {
+		return fmt.Sprintf(`{"content":{"entryType":"TimelineTimelineItem","itemContent":{"tweet_results":{"result":{"rest_id":%q,"legacy":{"id_str":%q,"full_text":"hi","extended_entities":{"media":[{"id_str":"m%s","type":"photo","media_url_https":"https://pbs.twimg.com/media/%s.jpg"}]}}}}}}}`, id, id, id, id)
+	}
+	validText := func(id string) string {
+		return fmt.Sprintf(`{"content":{"entryType":"TimelineTimelineItem","itemContent":{"tweet_results":{"result":{"rest_id":%q,"legacy":{"id_str":%q,"full_text":"old text"}}}}}}`, id, id)
+	}
+	wrap := func(entries ...string) string {
+		return fmt.Sprintf(`{"data":{"user":{"result":{"timeline_v2":{"timeline":{"instructions":[{"type":"TimelineAddEntries","entries":[%s]}]}}}}}}`, strings.Join(entries, ","))
+	}
+
+	for _, tc := range []struct {
+		name    string
+		payload string
+	}{
+		{
+			name: "deleted StopID page-0 filtering drops old media and text tweets",
+			payload: wrap(
+				brokenNew,
+				validMedia("90"),
+				validText("80"),
+				`{"content":{"entryType":"TimelineTimelineCursor","cursorType":"Bottom","value":"page-2"}}`,
+			),
+		},
+		{
+			name:    "untagged pinned old media tweet precedes malformed new tweet and exact StopID",
+			payload: wrap(validMedia("50"), brokenNew, validMedia("100")),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := &fakeRequester{pages: []string{tc.payload}}
+			saved := false
+			_, err := WalkUserMediaPages(context.Background(), req, User{ID: "u1", ScreenName: "alice"}, UserMediaTimelineOptions{StopID: "100"}, func(UserMediaTimelinePage) error {
+				saved = true
+				return nil
+			})
+			if err == nil || !strings.Contains(err.Error(), "全部解析失败") {
+				t.Fatalf("err = %v, want all-parse-failed error", err)
+			}
+			if saved {
+				t.Fatal("save callback must not run when all new tweets failed to parse")
+			}
+		})
+	}
+}

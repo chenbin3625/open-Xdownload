@@ -15,7 +15,7 @@ describe("Semi 默认主题", () => {
 
   it("业务颜色和圆角引用 Semi 变量，不再维护独立色板", () => {
     const tokens = sources.find(source => source.name === "tokens.css")!.css;
-    expect(tokens).not.toMatch(/#[\da-f]{3,8}\b|\brgba?\(/i);
+    expect(tokens).not.toMatch(/#[\da-f]{3,8}\b|\brgba?\(\s*(?!var\(--semi-)/i);
     expect(tokens).toContain("--color-brand-500: var(--semi-color-primary);");
     expect(tokens).toContain("--color-danger: var(--semi-color-danger);");
     expect(tokens).toContain("--radius-card: var(--semi-border-radius-medium);");

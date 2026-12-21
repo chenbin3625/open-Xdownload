@@ -122,6 +122,23 @@ func (m *Manager) processAssetMigration(ctx, saveCtx context.Context, job storag
 	m.save(saveCtx, job)
 }
 
+// verifyMigrationStoredAsset 校验迁移目标上已有对象是否仍与资产记录一致。
+// 先用 HEAD/stat 检查存在与大小（避免仅因大小不符就对 S3 发起整对象 GET），
+// 大小一致时必须再校验 SHA-256，防止数据库哈希命中但实际内容已损坏/被替换。
+func verifyMigrationStoredAsset(ctx context.Context, target config.StorageTarget, asset storage.Asset) (bool, error) {
+	size, ok, statErr := filestore.StatAsset(ctx, target, asset.Key)
+	if statErr != nil {
+		if isAssetNotExistError(statErr) {
+			return false, nil
+		}
+		return false, statErr
+	}
+	if !ok || size != asset.Size {
+		return false, nil
+	}
+	return verifyStoredAsset(ctx, target, asset)
+}
+
 func (m *Manager) migrateDownloadAsset(ctx, saveCtx context.Context, job storage.Job, document config.StorageDocument, record storage.DownloadRecord, roots []string) error {
 	return m.migrateDownloadAssetWithRoots(ctx, saveCtx, job, document, record, roots, nil)
 }
@@ -169,22 +186,36 @@ func (m *Manager) migrateDownloadAssetWithRoots(ctx, saveCtx context.Context, jo
 		if hash == "" || hasDestTargetErr != nil {
 			return false, nil
 		}
-		existing, findErr := m.store.FindAssetHash(saveCtx, hash, kind, destTarget, document.Version)
-		if findErr != nil || existing == nil || existing.PolicyVersion != document.Version {
+		candidates, findErr := m.store.FindAssetsByHash(saveCtx, hash, kind)
+		if findErr != nil {
 			return false, findErr
 		}
-		// 只按数据库里的历史哈希匹配不够：目标对象可能已被替换或损坏，
-		// 必须校验实际大小与内容，校验不通过时走重新写入流程。
-		if ok, verifyErr := verifyStoredAsset(ctx, destTarget, *existing); verifyErr != nil || !ok {
-			return false, verifyErr
+		for i := range candidates {
+			existing := candidates[i]
+			if existing.TargetID != destTarget.ID || existing.TargetVersion != destTarget.Version || existing.PolicyVersion != document.Version {
+				continue
+			}
+			// 只按数据库里的历史哈希匹配不够：最旧的同哈希行可能对应被替换/损坏的
+			// 对象，必须逐个校验实际大小与 SHA-256，健康的其它副本可直接复用。
+			ok, verifyErr := verifyMigrationStoredAsset(ctx, destTarget, existing)
+			if verifyErr != nil {
+				if ctx.Err() != nil {
+					return false, ctx.Err()
+				}
+				return false, verifyErr
+			}
+			if !ok {
+				continue
+			}
+			if err := m.store.LinkDownloadAsset(saveCtx, record.ID, kind, existing.ID); err != nil {
+				return false, err
+			}
+			if err := m.store.SetMediaAsset(saveCtx, storage.MediaAsset{MediaKey: key, Kind: kind, AssetID: existing.ID, JobID: job.ID, Status: "ready"}); err != nil {
+				return false, err
+			}
+			return true, nil
 		}
-		if err := m.store.LinkDownloadAsset(saveCtx, record.ID, kind, existing.ID); err != nil {
-			return false, err
-		}
-		if err := m.store.SetMediaAsset(saveCtx, storage.MediaAsset{MediaKey: key, Kind: kind, AssetID: existing.ID, JobID: job.ID, Status: "ready"}); err != nil {
-			return false, err
-		}
-		return true, nil
+		return false, nil
 	}
 
 	source := assetInput{}
@@ -196,17 +227,21 @@ func (m *Manager) migrateDownloadAssetWithRoots(ctx, saveCtx context.Context, jo
 		}
 		if original.PolicyVersion == document.Version {
 			if target, found := findStorageTarget(document, original.TargetID, original.TargetVersion); found {
-				file, size, openErr := filestore.OpenAsset(ctx, target, original.Key)
-				if openErr == nil {
-					file.Close()
-					if size == original.Size {
-						if err := m.store.SetMediaAsset(saveCtx, storage.MediaAsset{MediaKey: key, Kind: kind, AssetID: original.ID, JobID: job.ID, Status: "ready"}); err != nil {
-							return err
-						}
-						return nil
+				ok, verifyErr := verifyMigrationStoredAsset(ctx, target, original)
+				if verifyErr != nil {
+					if isAssetNotExistError(verifyErr) {
+						ok = false
+					} else if ctx.Err() != nil {
+						return ctx.Err()
+					} else {
+						return verifyErr
 					}
-				} else if !isAssetNotExistError(openErr) {
-					return openErr
+				}
+				if ok {
+					if err := m.store.SetMediaAsset(saveCtx, storage.MediaAsset{MediaKey: key, Kind: kind, AssetID: original.ID, JobID: job.ID, Status: "ready"}); err != nil {
+						return err
+					}
+					return nil
 				}
 			}
 			original = storage.Asset{}
@@ -297,7 +332,8 @@ func (m *Manager) migrateDownloadAssetWithRoots(ctx, saveCtx context.Context, jo
 				file.Close()
 				return createErr
 			}
-			copiedSize, copyErr := io.Copy(out, &migrationReader{ctx: ctx, source: file})
+			secondHasher := sha256.New()
+			copiedSize, copyErr := io.Copy(io.MultiWriter(out, secondHasher), &migrationReader{ctx: ctx, source: file})
 			if copyErr == nil {
 				copyErr = out.Sync()
 			}
@@ -311,6 +347,11 @@ func (m *Manager) migrateDownloadAssetWithRoots(ctx, saveCtx context.Context, jo
 				if copiedSize != size {
 					_ = os.Remove(tmpPath)
 					return fmt.Errorf("迁移复制期间源文件大小发生变化: 预期 %d 字节，实际 %d 字节", size, copiedSize)
+				}
+				copiedHash := hex.EncodeToString(secondHasher.Sum(nil))
+				if copiedHash != hash {
+					_ = os.Remove(tmpPath)
+					return fmt.Errorf("迁移复制期间源文件内容发生变化: 哈希不一致")
 				}
 				source = assetInput{path: tmpPath, hash: hash, size: size, tempOwned: true}
 			} else {

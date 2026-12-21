@@ -50,7 +50,10 @@ func (s *Server) executeStorageCleanup(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, storage.ErrValidation("请确认执行清理操作"))
 		return
 	}
-	isVacuum := req.Mode == storage.CleanupModeCache && cleanupHasCacheTarget(req.CacheTargets, "vacuum")
+	// 与 storage.normalizeCleanupRequest 保持一致的模式归一化，防止 "CACHE"/" cache "
+	// 绕过 VACUUM 与在线备份的互斥锁。
+	mode := strings.ToLower(strings.TrimSpace(string(req.Mode)))
+	isVacuum := mode == string(storage.CleanupModeCache) && cleanupHasCacheTarget(req.CacheTargets, "vacuum")
 	release, conflictMsg := s.tryBeginCleanup(isVacuum)
 	if release == nil {
 		writeError(w, http.StatusConflict, &storage.UserFacingError{

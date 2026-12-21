@@ -1,4 +1,4 @@
-import React, { createContext, forwardRef, useContext, useId, useState } from "react";
+import React, { createContext, forwardRef, useCallback, useContext, useId, useRef, useState } from "react";
 // 只取 Label：整个 Form 入口会连带 Upload/Cascader/Slider 等字段组件（约 300 KB）。
 import FormLabel from "@douyinfe/semi-ui/lib/es/form/label";
 import "@douyinfe/semi-foundation/lib/es/form/form.css";
@@ -47,6 +47,18 @@ export const Input = forwardRef<HTMLInputElement, InputProps>(function Input({ s
   const value = isControlled ? controlledValue : internalValue;
   const generatedId = useId();
   const inputId = id ?? fieldId ?? generatedId;
+  const inputRef = useRef<HTMLInputElement | null>(null);
+  const setRefs = useCallback(
+    (node: HTMLInputElement | null) => {
+      inputRef.current = node;
+      if (typeof ref === "function") {
+        ref(node);
+      } else if (ref) {
+        ref.current = node;
+      }
+    },
+    [ref],
+  );
   const actions = (
     <>
       {allowClear && value !== "" && !props.disabled && !readOnly && (
@@ -59,13 +71,27 @@ export const Input = forwardRef<HTMLInputElement, InputProps>(function Input({ s
           onClick={() => {
             if (!isControlled) setInternalValue("");
             onClear?.();
-            const target = { value: "" } as HTMLInputElement;
-            onChange?.({
-              target,
-              currentTarget: target,
-              preventDefault: () => {},
-              stopPropagation: () => {},
-            } as React.ChangeEvent<HTMLInputElement>);
+            const input = inputRef.current;
+            if (input) {
+              input.value = "";
+              onChange?.({
+                target: input,
+                currentTarget: input,
+                type: "change",
+                preventDefault: () => {},
+                stopPropagation: () => {},
+              } as React.ChangeEvent<HTMLInputElement>);
+              input.focus();
+            } else {
+              const target = { value: "" } as HTMLInputElement;
+              onChange?.({
+                target,
+                currentTarget: target,
+                type: "change",
+                preventDefault: () => {},
+                stopPropagation: () => {},
+              } as React.ChangeEvent<HTMLInputElement>);
+            }
           }}
         />
       )}
@@ -95,7 +121,7 @@ export const Input = forwardRef<HTMLInputElement, InputProps>(function Input({ s
       suffix={allowClear || mode || suffix ? actions : undefined}
       onChange={(v, event) => { if (!isControlled) setInternalValue(v); onChange?.(event); }}
       onEnterPress={e => { if (!e.nativeEvent.isComposing) onPressEnter?.(e); }}
-      ref={ref}
+      ref={setRefs}
     />
   );
 });

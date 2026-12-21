@@ -593,7 +593,7 @@ func TestArchiveMediaTimelineStaleCursorUnauthorizedRestartsFromTop(t *testing.T
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := store.SaveMediaSync(ctx, storage.MediaSync{UserID: user.ID, Cursor: "stale-cursor", Status: "interrupted"}); err != nil {
+	if err := store.SaveMediaSync(ctx, storage.MediaSync{UserID: mediaSyncKey(job.ID, user.ID), Cursor: "stale-cursor", Status: "interrupted"}); err != nil {
 		t.Fatal(err)
 	}
 

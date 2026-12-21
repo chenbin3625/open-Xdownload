@@ -130,14 +130,9 @@ func (w *streamingResponseWriter) FlushError() error {
 	if !w.wroteHeader {
 		w.WriteHeader(http.StatusOK)
 	}
-	if f, ok := w.ResponseWriter.(interface{ FlushError() error }); ok {
-		return f.FlushError()
-	}
-	if f, ok := w.ResponseWriter.(http.Flusher); ok {
-		f.Flush()
-		return nil
-	}
-	return http.ErrNotSupported
+	// ResponseController 会沿 Unwrap 链找到真正的 Flusher，兼容中间件包装的
+	// ResponseWriter，并统一返回 http.ErrNotSupported。
+	return http.NewResponseController(w.ResponseWriter).Flush()
 }
 
 func (w *streamingResponseWriter) Flush() {
@@ -266,10 +261,12 @@ func (g *sniffCompressWriter) Write(p []byte) (int, error) {
 	if g.buffer.Len()+len(p) > maxBufferedJSON {
 		g.forceRaw = true
 		g.emitRaw()
-		if _, err := g.ResponseWriter.Write(g.buffer.Bytes()); err != nil {
+		buffered := g.buffer.Bytes()
+		// 先清空缓冲区再写出：即使底层写入失败，后续 Flush/finish 也不会重复输出旧内容。
+		g.buffer.Reset()
+		if _, err := g.ResponseWriter.Write(buffered); err != nil {
 			return 0, err
 		}
-		g.buffer.Reset()
 		return g.ResponseWriter.Write(p)
 	}
 	return g.buffer.Write(p)
@@ -333,13 +330,19 @@ func (g *sniffCompressWriter) finish() {
 	}
 	body := g.buffer.Bytes()
 	noBody := statusForbidsBody(g.handlerStatus)
-	if g.encoding != "" && !noBody && len(body) >= minCompressJSON && isJSONContentType(g.contentType) {
+	header := g.ResponseWriter.Header()
+	// 处理器已经自行设置了 Content-Encoding（例如预压缩内容）时不得二次压缩。
+	alreadyEncoded := strings.TrimSpace(header.Get("Content-Encoding")) != ""
+	if g.encoding != "" && !noBody && !alreadyEncoded && len(body) >= minCompressJSON && isJSONContentType(g.contentType) {
 		compressed := httpx.AcquireBuffer()
 		defer httpx.ReleaseBuffer(compressed)
 		if err := writeCompressed(compressed, g.encoding, body); err == nil {
-			header := g.ResponseWriter.Header()
 			header.Set("Content-Encoding", g.encoding)
 			header.Set("Content-Length", strconv.Itoa(compressed.Len()))
+			// 压缩后的字节表示已变化，强 ETag 必须弱化，避免共享缓存把两种表示混为一谈。
+			if etag := strings.TrimSpace(header.Get("ETag")); etag != "" && !strings.HasPrefix(etag, "W/") {
+				header.Set("ETag", "W/"+etag)
+			}
 			g.emitted = true
 			g.ResponseWriter.WriteHeader(g.handlerStatus)
 			if !g.isHead && compressed.Len() > 0 {
@@ -349,7 +352,6 @@ func (g *sniffCompressWriter) finish() {
 		}
 	}
 
-	header := g.ResponseWriter.Header()
 	if !noBody {
 		header.Set("Content-Length", strconv.Itoa(len(body)))
 	}

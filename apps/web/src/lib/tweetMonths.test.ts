@@ -29,10 +29,24 @@ it("groups months by year in the timeline direction", () => {
 });
 
 it("encodes month anchors as page params", async () => {
-  const { anchorMonthOf, anchorPageParam } = await import("./tweetMonths");
+  const { anchorMonthOf, anchorPageParam, formatTweetMonth } = await import("./tweetMonths");
   expect(anchorMonthOf(anchorPageParam("2026-01"))).toBe("2026-01");
   expect(anchorMonthOf("")).toBe("");
   expect(anchorMonthOf("eyJ2IjoxfQ")).toBe("");
   expect(anchorMonthOf("at:2026-1")).toBe("");
+  expect(anchorMonthOf("at:2026-00")).toBe("");
+  expect(anchorMonthOf("at:2026-13")).toBe("");
   expect(anchorMonthOf(undefined)).toBe("");
+
+  expect(groupTweetMonths([
+    { month: "2026-00", count: 5 },
+    { month: "2026-13", count: 5 },
+    { month: "2026-12", count: 2 },
+  ], false)).toEqual([
+    { year: "2026", count: 2, months: [{ month: "2026-12", count: 2 }] },
+  ]);
+
+  expect(formatTweetMonth("2026-13", "en", "long")).toBe("2026-13");
+  expect(formatTweetMonth("invalid", "en", "short")).toBe("invalid");
+  expect(formatTweetMonth("2026-01", "en", "short")).toBe("Jan");
 });

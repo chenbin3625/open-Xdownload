@@ -153,3 +153,27 @@ it("allows toggling theme and password visibility on the login screen", async ()
   localStorage.removeItem("open-xdownload-theme");
   document.body.removeAttribute("theme-mode");
 });
+
+it("surfaces loadError with Retry when session bootstrap times out with AbortError or TimeoutError", async () => {
+  vi.mocked(api.getLoginSession)
+    .mockRejectedValueOnce(new DOMException("The operation timed out.", "AbortError"))
+    .mockRejectedValueOnce(new DOMException("The operation timed out.", "TimeoutError"))
+    .mockResolvedValueOnce({ configured: true, authenticated: false });
+
+  const user = userEvent.setup();
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  renderWithProviders(
+    <QueryClientProvider client={client}>
+      <AuthGate><div>app</div></AuthGate>
+    </QueryClientProvider>,
+  );
+
+  // Must not spin forever when a fallback timeout throws AbortError while controller.signal is not aborted
+  expect((await screen.findByRole("alert")).textContent).toContain("The operation timed out.");
+  await user.click(screen.getByRole("button", { name: "重试" }));
+
+  expect((await screen.findByRole("alert")).textContent).toContain("The operation timed out.");
+  await user.click(screen.getByRole("button", { name: "重试" }));
+
+  expect(await screen.findByRole("heading", { name: "登录" })).toBeTruthy();
+});

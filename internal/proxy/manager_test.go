@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -553,5 +554,139 @@ func TestSelectExcludingPurposeAndRolloverDoesNotBillOldPending(t *testing.T) {
 	}
 	if stored.PeriodStart != wantPeriod || stored.UsedBytes != 0 {
 		t.Fatalf("rolled proxy = period %q used %d, want %q and 0", stored.PeriodStart, stored.UsedBytes, wantPeriod)
+	}
+}
+
+func TestRefreshSerializesWithFlushAndDoesNotDoubleCount(t *testing.T) {
+	t.Setenv("OPEN_XDOWNLOAD_PROXY_URL", "")
+	store := openProxyStore(t)
+	ctx := context.Background()
+	m := NewManager(store)
+	now := time.Now().UTC()
+	m.now = func() time.Time { return now }
+
+	p := createTestProxy(t, store, storage.Proxy{
+		Name: "并发计费", URL: "http://127.0.0.1:18301", API: true, Enabled: true,
+		ResetDay: 1, TrafficLimitBytes: 1 << 40,
+	})
+	if err := m.Refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	// Refresh must wait for an in-flight Flush (they share flushMu).
+	m.flushMu.Lock()
+	refreshDone := make(chan error, 1)
+	go func() { refreshDone <- m.Refresh(ctx) }()
+	select {
+	case err := <-refreshDone:
+		m.flushMu.Unlock()
+		t.Fatalf("Refresh completed while flushMu was held: %v", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+	m.flushMu.Unlock()
+	select {
+	case err := <-refreshDone:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Refresh did not finish after flushMu released")
+	}
+
+	// Concurrent Refresh + Flush must persist and retain the pending delta exactly once.
+	m.mu.Lock()
+	m.pending[p.ID] = 500
+	m.mu.Unlock()
+	var wg sync.WaitGroup
+	for range 20 {
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			if err := m.Flush(ctx); err != nil {
+				t.Errorf("Flush: %v", err)
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			if err := m.Refresh(ctx); err != nil {
+				t.Errorf("Refresh: %v", err)
+			}
+		}()
+	}
+	wg.Wait()
+	if err := m.Flush(ctx); err != nil {
+		t.Fatal(err)
+	}
+	stored, err := store.GetProxy(ctx, p.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored.UsedBytes != 500 {
+		t.Fatalf("persisted used_bytes = %d, want 500 (no double count)", stored.UsedBytes)
+	}
+	if used := m.Usage(p); used != 500 {
+		t.Fatalf("in-memory usage = %d, want 500", used)
+	}
+}
+
+func TestFlushStaleResetDayDoesNotOverwriteNewPeriod(t *testing.T) {
+	t.Setenv("OPEN_XDOWNLOAD_PROXY_URL", "")
+	store := openProxyStore(t)
+	ctx := context.Background()
+	m := NewManager(store)
+	now := time.Now().UTC()
+	m.now = func() time.Time { return now }
+
+	// Pick an old/new reset day pair such that the new period moves backward to the
+	// previous date so the old WHERE period_start <= ? condition would match.
+	oldResetDay := min(now.Day(), storage.ProxyMaxResetDay)
+	newResetDay := 1
+	if oldResetDay == 1 {
+		newResetDay = 2
+	}
+	p := createTestProxy(t, store, storage.Proxy{
+		Name: "重置日防护", URL: "http://127.0.0.1:18302", API: true, Enabled: true,
+		ResetDay: oldResetDay, TrafficLimitBytes: 1 << 40,
+	})
+	if err := m.Refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.UpdateProxy(ctx, p.ID, storage.ProxyPatch{ResetDay: &newResetDay}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate an in-flight Flush that still carries the old snapshot (old reset day/period).
+	m.mu.Lock()
+	m.pending[p.ID] = 4096
+	m.mu.Unlock()
+	if err := m.Flush(ctx); err != nil {
+		t.Fatal(err)
+	}
+	got, err := store.GetProxy(ctx, p.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantNewPeriod := storage.ProxyPeriodStart(newResetDay, now)
+	if got.ResetDay != newResetDay || got.PeriodStart != wantNewPeriod || got.UsedBytes != 0 {
+		t.Fatalf("stale flush corrupted proxy: reset_day=%d period=%q used=%d, want reset_day=%d period=%q used=0",
+			got.ResetDay, got.PeriodStart, got.UsedBytes, newResetDay, wantNewPeriod)
+	}
+
+	// After Refresh picks up the new reset day, usage is billed normally to the new period.
+	if err := m.Refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+	m.mu.Lock()
+	m.pending[p.ID] = 777
+	m.mu.Unlock()
+	if err := m.Flush(ctx); err != nil {
+		t.Fatal(err)
+	}
+	got, err = store.GetProxy(ctx, p.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.PeriodStart != wantNewPeriod || got.UsedBytes != 777 {
+		t.Fatalf("usage after reset_day change = period %q used %d, want %q and 777", got.PeriodStart, got.UsedBytes, wantNewPeriod)
 	}
 }

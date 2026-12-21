@@ -890,3 +890,235 @@ func TestMediaURLPatternTightBoundaries(t *testing.T) {
 		}
 	}
 }
+
+func TestSyndicationWrappedUnavailableRelationsAndBodyMissingStubs(t *testing.T) {
+	// Wrapped tombstones under quoted_status_result / retweeted_status_result must retain IDs from unwrapped result.
+	wrappedTombstones := gjson.Parse(`{
+		"id_str": "1422692337499660290",
+		"text": "main tweet",
+		"created_at": "2026-11-10T12:00:00.000Z",
+		"user": {"id_str": "1", "screen_name": "alice"},
+		"quoted_status_result": {"result": {"__typename": "TweetUnavailable", "id_str": "701"}},
+		"retweeted_status_result": {"result": {"__typename": "TweetTombstone", "rest_id": "702"}}
+	}`)
+	tweet, err := tweetFromSyndication("", "alice", "1422692337499660290", wrappedTombstones, ParseOptions{RequireRelated: true})
+	if err != nil {
+		t.Fatalf("wrapped tombstones failed: %v", err)
+	}
+	if tweet.QuotedTweetID != "701" || tweet.RetweetedTweetID != "702" {
+		t.Fatalf("wrapped tombstone IDs lost: quoted=%q retweeted=%q", tweet.QuotedTweetID, tweet.RetweetedTweetID)
+	}
+	if len(tweet.Related) != 0 {
+		t.Fatalf("unavailable relations should not be added to Related: %+v", tweet.Related)
+	}
+
+	// Body-less top-level syndication stub under RequireRelated must fail with errTweetBodyMissing.
+	bodyless := gjson.Parse(`{"id_str": "1422678915915583489"}`)
+	if _, err := tweetFromSyndication("", "alice", "", bodyless, ParseOptions{RequireRelated: true}); !errors.Is(err, errTweetBodyMissing) {
+		t.Fatalf("body-less top-level syndication err = %v, want errTweetBodyMissing", err)
+	}
+
+	// Top-level syndication tweet with article and no text field must still succeed under RequireRelated.
+	articleOnly := gjson.Parse(`{
+		"id_str": "1422678915915583489",
+		"created_at": "2026-11-10T12:00:00.000Z",
+		"article": {"title": "Article Only"}
+	}`)
+	if artTweet, err := tweetFromSyndication("", "alice", "", articleOnly, ParseOptions{RequireRelated: true}); err != nil || artTweet.Text != "Article Only" {
+		t.Fatalf("article-only syndication under RequireRelated: tweet=%+v err=%v", artTweet, err)
+	}
+
+	// Nested body-less syndication stub under RequireRelated must keep relation ID without failing or archiving stub.
+	nestedStub := gjson.Parse(`{
+		"id_str": "1422692337499660290",
+		"text": "main tweet",
+		"created_at": "2026-11-10T12:00:00.000Z",
+		"quoted_status_result": {"result": {"id_str": "1422678915915583489"}}
+	}`)
+	tweet, err = tweetFromSyndication("", "alice", "", nestedStub, ParseOptions{RequireRelated: true})
+	if err != nil {
+		t.Fatalf("nested body-less syndication stub failed parent: %v", err)
+	}
+	if tweet.QuotedTweetID != "1422678915915583489" || len(tweet.Related) != 0 {
+		t.Fatalf("nested stub result: quoted=%q related=%+v", tweet.QuotedTweetID, tweet.Related)
+	}
+}
+
+func TestCollectSyndicationMediaIncludesWrappedResultKeys(t *testing.T) {
+	for _, key := range []string{
+		"quoted_status_result",
+		"quoted_tweet_result",
+		"retweeted_status_result",
+		"retweeted_tweet_result",
+	} {
+		t.Run(key, func(t *testing.T) {
+			payload := gjson.Parse(`{
+				"id_str": "600",
+				"text": "outer",
+				"created_at": "2026-11-10T12:00:00.000Z",
+				"` + key + `": {"result": {
+					"id_str": "601",
+					"text": "inner",
+					"created_at": "2026-11-10T11:00:00.000Z",
+					"mediaDetails": [{"id_str": "m1", "type": "photo", "media_url_https": "https://pbs.twimg.com/media/wrapped.jpg"}]
+				}}
+			}`)
+			if items := parseSyndicationMedia(payload, ParseOptions{IncludeNestedTweets: false}); len(items) != 0 {
+				t.Fatalf("IncludeNestedTweets=false produced %+v, want empty", items)
+			}
+			items := parseSyndicationMedia(payload, ParseOptions{IncludeNestedTweets: true})
+			if len(items) != 1 || items[0].BestURL != "https://pbs.twimg.com/media/wrapped.jpg" {
+				t.Fatalf("IncludeNestedTweets=true for %s = %+v, want wrapped.jpg", key, items)
+			}
+		})
+	}
+}
+
+func TestParseUnifiedCardMediaIteratesObjectContainersInOrder(t *testing.T) {
+	// destination_objects appears first in JSON, component_objects second; both are JSON objects.
+	// Iterating component_objects before destination_objects should pick comp-1 before dest-1.
+	unifiedCard := `{
+		"destination_objects": {
+			"dest-obj": {"data": {"media_id": "dest-1"}}
+		},
+		"component_objects": {
+			"comp-obj": {"data": {"media_id": "comp-1"}}
+		}
+	}`
+	card := gjson.Parse(`{
+		"legacy": {
+			"media_entities": {
+				"comp-1": {"id_str": "comp-1", "type": "photo", "media_url_https": "https://pbs.twimg.com/media/comp.jpg"},
+				"dest-1": {"id_str": "dest-1", "type": "photo", "media_url_https": "https://pbs.twimg.com/media/dest.jpg"}
+			},
+			"binding_values": [
+				{"key": "unified_card", "value": {"string_value": ` + strconv.Quote(unifiedCard) + `}}
+			]
+		}
+	}`)
+	media := parseCardMedia(card)
+	if len(media) != 2 {
+		t.Fatalf("media count = %d (%+v), want 2", len(media), media)
+	}
+	if media[0].ID != "comp-1" || media[1].ID != "dest-1" {
+		t.Fatalf("media order = [%s, %s], want [comp-1, dest-1]", media[0].ID, media[1].ID)
+	}
+}
+
+func TestAppendUniqueMediaPlayableVideoReplacesUnplayableHLSOnly(t *testing.T) {
+	thumbURL := "https://pbs.twimg.com/ext_tw_video_thumb/42/pu/img/thumb.jpg"
+	hlsURL := "https://video.twimg.com/ext_tw_video/42/pl/playlist.m3u8"
+	mp4URL := "https://video.twimg.com/ext_tw_video/42/pu/vid/1280x720/clip.mp4"
+
+	t.Run("match_by_snowflake_id", func(t *testing.T) {
+		items := []Media{}
+		seen := map[string]struct{}{}
+		appendUniqueMedia(&items, seen, []Media{{
+			ID:         "42",
+			Type:       MediaVideo,
+			URL:        thumbURL,
+			PreviewURL: thumbURL,
+			BestURL:    "",
+			Variants:   []MediaVariant{{URL: hlsURL, ContentType: "application/x-mpegURL"}},
+		}})
+		appendUniqueMedia(&items, seen, []Media{{
+			ID:         "42",
+			Type:       MediaVideo,
+			URL:        thumbURL,
+			PreviewURL: thumbURL,
+			BestURL:    mp4URL,
+			Variants:   []MediaVariant{{URL: mp4URL, ContentType: "video/mp4", Bitrate: 2176000}},
+		}})
+		if len(items) != 1 || items[0].BestURL != mp4URL {
+			t.Fatalf("items = %+v, want single playable video", items)
+		}
+	})
+
+	t.Run("match_by_preview_url_without_snowflake_id", func(t *testing.T) {
+		items := []Media{}
+		seen := map[string]struct{}{}
+		appendUniqueMedia(&items, seen, []Media{{
+			ID:         "url-hls-only",
+			Type:       MediaVideo,
+			URL:        thumbURL,
+			PreviewURL: thumbURL,
+			BestURL:    "",
+			Variants:   []MediaVariant{{URL: hlsURL, ContentType: "application/x-mpegURL"}},
+		}})
+		appendUniqueMedia(&items, seen, []Media{{
+			ID:         "url-playable",
+			Type:       MediaVideo,
+			URL:        thumbURL,
+			PreviewURL: thumbURL,
+			BestURL:    mp4URL,
+		}})
+		if len(items) != 1 || items[0].BestURL != mp4URL {
+			t.Fatalf("items = %+v, want single playable video replacing HLS-only by PreviewURL", items)
+		}
+	})
+
+	t.Run("playable_first_ignores_later_unplayable", func(t *testing.T) {
+		items := []Media{}
+		seen := map[string]struct{}{}
+		appendUniqueMedia(&items, seen, []Media{{
+			ID:         "42",
+			Type:       MediaVideo,
+			URL:        thumbURL,
+			PreviewURL: thumbURL,
+			BestURL:    mp4URL,
+		}})
+		appendUniqueMedia(&items, seen, []Media{{
+			ID:       "42",
+			Type:     MediaVideo,
+			BestURL:  "",
+			Variants: []MediaVariant{{URL: hlsURL, ContentType: "application/x-mpegURL"}},
+		}})
+		if len(items) != 1 || items[0].BestURL != mp4URL {
+			t.Fatalf("items = %+v, want playable video preserved without duplicate unplayable", items)
+		}
+	})
+}
+
+func TestTweetFromResultLegacyIDFallbackAndSkipSelfReferencingRelations(t *testing.T) {
+	// Missing rest_id falls back to legacy.id_str.
+	legacyIDOnly := gjson.Parse(`{
+		"legacy": {
+			"id_str": "800",
+			"full_text": "legacy id tweet",
+			"created_at": "Tue Jan 12 23:02:33 +0000 2021"
+		}
+	}`)
+	tweet, err := TweetFromGraphQLResultWithOptions("", "alice", "", legacyIDOnly, ParseOptions{RequireRelated: true})
+	if err != nil || tweet.ID != "800" {
+		t.Fatalf("legacy.id_str fallback: tweet=%+v err=%v", tweet, err)
+	}
+
+	// Self-referencing quoted relation (both full tweet and unavailable stub) must not set QuotedTweetID or Related.
+	selfRefGQL := gjson.Parse(`{
+		"rest_id": "801",
+		"legacy": {"full_text": "self ref", "created_at": "Tue Jan 12 23:02:33 +0000 2021"},
+		"quoted_status_result": {"result": {"rest_id": "801", "legacy": {"full_text": "self ref", "created_at": "Tue Jan 12 23:02:33 +0000 2021"}}},
+		"retweeted_status_result": {"result": {"__typename": "TweetUnavailable", "rest_id": "801"}}
+	}`)
+	tweet, err = TweetFromGraphQLResultWithOptions("", "alice", "", selfRefGQL, ParseOptions{RequireRelated: true})
+	if err != nil {
+		t.Fatalf("selfRefGQL failed: %v", err)
+	}
+	if tweet.QuotedTweetID != "" || tweet.RetweetedTweetID != "" || len(tweet.Related) != 0 {
+		t.Fatalf("self-referencing GraphQL relations not skipped: quoted=%q retweeted=%q related=%+v", tweet.QuotedTweetID, tweet.RetweetedTweetID, tweet.Related)
+	}
+
+	selfRefSyn := gjson.Parse(`{
+		"id_str": "802",
+		"text": "self ref syn",
+		"created_at": "2026-11-10T12:00:00.000Z",
+		"quoted_status_result": {"result": {"__typename": "TweetUnavailable", "id_str": "802"}}
+	}`)
+	synTweet, err := tweetFromSyndication("", "alice", "", selfRefSyn, ParseOptions{RequireRelated: true})
+	if err != nil {
+		t.Fatalf("selfRefSyn failed: %v", err)
+	}
+	if synTweet.QuotedTweetID != "" || len(synTweet.Related) != 0 {
+		t.Fatalf("self-referencing syndication relation not skipped: quoted=%q related=%+v", synTweet.QuotedTweetID, synTweet.Related)
+	}
+}

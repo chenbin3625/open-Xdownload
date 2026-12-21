@@ -24,6 +24,7 @@ import Select from "@douyinfe/semi-ui/lib/es/select";
 import type { DownloadRecord, TweetData } from "../../lib/api";
 import type { ArchivedTweet, TweetAuthor, TweetMonth } from "../../lib/archive";
 import { t, useTranslation } from "../../lib/i18n";
+import { handleSPALinkClick } from "../../lib/navigation";
 import { formatTweetMonth, tweetMonthOf } from "../../lib/tweetMonths";
 import { resolveTweetDisplay, splitRelatedDownloads } from "../../lib/tweetDisplay";
 import { copyToClipboard, formatDateTime } from "../common/CommonUI";
@@ -32,6 +33,7 @@ import { IconButton } from "../semi/button";
 import { Tag } from "../semi/data";
 import { Alert, Empty, ListSkeleton } from "../semi/feedback";
 import { Drawer } from "../semi/overlays";
+import { isSafeHttpUrl } from "./mediaUrl";
 import {
   ArticleCard,
   MediaGrid,
@@ -425,6 +427,7 @@ export interface TweetTimelineListProps {
   virtualizerRef: React.MutableRefObject<Virtualizer<HTMLElement, HTMLDivElement> | null>;
   scrollElementRef: React.MutableRefObject<HTMLElement | null>;
   feedItems: ArchivedTweet[];
+  feedPageCount?: number;
   feedReady: boolean;
   feedHasData: boolean;
   feedIsLoading: boolean;
@@ -488,6 +491,7 @@ export const TweetTimelineList = React.memo(function TweetTimelineList({
   virtualizerRef,
   scrollElementRef,
   feedItems,
+  feedPageCount = 0,
   feedReady,
   feedHasData,
   feedIsLoading,
@@ -614,13 +618,46 @@ export const TweetTimelineList = React.memo(function TweetTimelineList({
   const listPaddingBottom = virtualRows.length > 0 ? Math.max(0, totalVirtualSize - (virtualRows[virtualRows.length - 1].end - listOffsets.margin)) : 0;
   const lastVirtualIndex = virtualRows.length > 0 ? virtualRows[virtualRows.length - 1].index : -1;
 
-  // 渲染到距末尾 FEED_PREFETCH_THRESHOLD 条以内时加载下一页；跳转月份或整条刷新进行中不追加。
+  const prefetchStartRef = useRef<{ items: number; pages: number } | null>(null);
+  const wasFetchingNextPageRef = useRef(false);
+  const lastSeenPageCountRef = useRef(feedPageCount);
+  const [autoPrefetchStalled, setAutoPrefetchStalled] = useState(false);
+  const autoPrefetchStalledRef = useRef(false);
+
+  // 整条刷新、切筛选、月份跳转或页数回落时清除零增长保护状态。
   useEffect(() => {
-    if (jumpingMonth) return;
+    const pagesReset = feedPageCount < lastSeenPageCountRef.current;
+    lastSeenPageCountRef.current = feedPageCount;
+    if (!hasNextPage || jumpingMonth || (feedFetching && !isFetchingNextPage) || feedIsPlaceholderData || pagesReset) {
+      autoPrefetchStalledRef.current = false;
+      prefetchStartRef.current = null;
+      setAutoPrefetchStalled(false);
+    }
+  }, [hasNextPage, jumpingMonth, feedFetching, isFetchingNextPage, feedIsPlaceholderData, feedPageCount]);
+
+  // 渲染到距末尾 FEED_PREFETCH_THRESHOLD 条以内时加载下一页；跳转月份、整条刷新或零增长时停止自动追加。
+  useEffect(() => {
+    const finishedNextPage = wasFetchingNextPageRef.current && !isFetchingNextPage;
+    wasFetchingNextPageRef.current = isFetchingNextPage;
+    const start = prefetchStartRef.current;
+    if (start !== null && !isFetchingNextPage && (finishedNextPage || feedPageCount > start.pages)) {
+      prefetchStartRef.current = null;
+      if (!isFetchNextPageError) {
+        if (feedItems.length <= start.items) {
+          autoPrefetchStalledRef.current = true;
+          setAutoPrefetchStalled(true);
+          return;
+        }
+        autoPrefetchStalledRef.current = false;
+        setAutoPrefetchStalled(false);
+      }
+    }
+    if (jumpingMonth || autoPrefetchStalledRef.current) return;
     if (!feedReady || !hasNextPage || feedFetching || isFetchingNextPage || isFetchNextPageError) return;
     if (lastVirtualIndex < 0 || lastVirtualIndex < feedItems.length - FEED_PREFETCH_THRESHOLD) return;
+    prefetchStartRef.current = { items: feedItems.length, pages: feedPageCount };
     void fetchNextPage();
-  }, [jumpingMonth, feedReady, hasNextPage, feedFetching, isFetchingNextPage, isFetchNextPageError, lastVirtualIndex, feedItems.length, fetchNextPage]);
+  }, [jumpingMonth, feedReady, hasNextPage, feedFetching, isFetchingNextPage, isFetchNextPageError, lastVirtualIndex, feedItems.length, feedPageCount, fetchNextPage]);
 
   const timelineAnchorRow = feedItems.length > 0
     ? virtualizer.getVirtualItemForOffset((virtualizer.scrollOffset ?? 0) + listOffsets.stickyHeader + 1)
@@ -661,6 +698,7 @@ export const TweetTimelineList = React.memo(function TweetTimelineList({
                   name={activeAuthorProfile.name}
                   screenName={activeAuthorProfile.screenName}
                   avatarUrl={activeAuthorProfile.avatarUrl}
+                  offlineThumbnails={offlineThumbnails}
                 />
                 <div className="tweet-author-banner-info">
                   <div className="tweet-author-banner-name">{activeAuthorProfile.name || activeAuthorProfile.screenName}</div>
@@ -859,6 +897,21 @@ export const TweetTimelineList = React.memo(function TweetTimelineList({
                   <span>{t("加载更多失败")}{feedErrorMessage ? `：${feedErrorMessage}` : ""}</span>
                   <Button size="small" type="tertiary" onClick={fetchNextPage}>{t("重试")}</Button>
                 </div>
+              ) : autoPrefetchStalled && hasNextPage && feedReady ? (
+                <div className="tweet-feed-footer-more">
+                  <Button
+                    size="small"
+                    type="tertiary"
+                    onClick={() => {
+                      autoPrefetchStalledRef.current = false;
+                      prefetchStartRef.current = { items: feedItems.length, pages: feedPageCount };
+                      setAutoPrefetchStalled(false);
+                      void fetchNextPage();
+                    }}
+                  >
+                    {t("加载更多")}
+                  </Button>
+                </div>
               ) : !hasNextPage && feedReady ? (
                 <div className="tweet-feed-footer-end">{t("已经到底了")}</div>
               ) : null}
@@ -918,7 +971,7 @@ export const TweetDetailDrawer = React.memo(function TweetDetailDrawer({
       {detail && detailShown && detailDisplay && (
         <div className="tweet-detail-view space-y-4">
           <div className="tweet-detail-author-row">
-            <TweetAvatar name={detailShown.author?.name} screenName={detailShown.author?.screenName} avatarUrl={detailShown.author?.avatarUrl} />
+            <TweetAvatar name={detailShown.author?.name} screenName={detailShown.author?.screenName} avatarUrl={detailShown.author?.avatarUrl} offlineThumbnails={offlineThumbnails} />
             <div className="min-w-0 flex-1">
               <div className="font-semibold text-fg truncate" title={detailShown.author?.name || detailShown.author?.screenName}>
                 {detailShown.author?.name || detailShown.author?.screenName}
@@ -944,14 +997,17 @@ export const TweetDetailDrawer = React.memo(function TweetDetailDrawer({
             />
           </div>
 
-          {detailDisplay.replyTo && (
-            <blockquote className="tweet-related">
-              <a href={`/tweets?id=${encodeURIComponent(detailDisplay.replyTo.id)}`}>
-                @{detailDisplay.replyTo.author?.screenName ?? ""}
-              </a>
-              <TweetText text={detailDisplay.replyTo.text} compact={false} highlight={highlight} />
-            </blockquote>
-          )}
+          {detailDisplay.replyTo && (() => {
+            const replyHref = `/tweets?id=${encodeURIComponent(detailDisplay.replyTo.id)}`;
+            return (
+              <blockquote className="tweet-related">
+                <a href={replyHref} onClick={handleSPALinkClick(replyHref)}>
+                  @{detailDisplay.replyTo.author?.screenName ?? ""}
+                </a>
+                <TweetText text={detailDisplay.replyTo.text} compact={false} highlight={highlight} />
+              </blockquote>
+            );
+          })()}
 
           <div className="tweet-detail-body">
             <TweetText text={detailShown.text} compact={false} highlight={highlight} />
@@ -989,12 +1045,15 @@ export const TweetDetailDrawer = React.memo(function TweetDetailDrawer({
                   if (idx >= 0) onOpenPreview(detail, idx);
                 }}
               />
-            ) : (
-              <blockquote className="tweet-related" key={related.id}>
-                <a href={`/tweets?id=${encodeURIComponent(related.id)}`}>@{related.author?.screenName ?? ""}</a>
-                <TweetText text={related.text} compact={false} highlight={highlight} />
-              </blockquote>
-            );
+            ) : (() => {
+              const relatedHref = `/tweets?id=${encodeURIComponent(related.id)}`;
+              return (
+                <blockquote className="tweet-related" key={related.id}>
+                  <a href={relatedHref} onClick={handleSPALinkClick(relatedHref)}>@{related.author?.screenName ?? ""}</a>
+                  <TweetText text={related.text} compact={false} highlight={highlight} />
+                </blockquote>
+              );
+            })();
           })}
 
           <div className="tweet-detail-meta-bar">
@@ -1050,7 +1109,7 @@ export const TweetDetailDrawer = React.memo(function TweetDetailDrawer({
                 {t("查看长串对话")}
               </Button>
             )}
-            {/^https?:\/\//i.test(detail.url) && (
+            {isSafeHttpUrl(detail.url) && (
               <a
                 href={detail.url}
                 target="_blank"
@@ -1061,15 +1120,19 @@ export const TweetDetailDrawer = React.memo(function TweetDetailDrawer({
                 <span>{t("archive.original")}</span>
               </a>
             )}
-            {detail.downloads[0] && (
-              <a
-                href={`/gallery?q=${encodeURIComponent(detail.downloads[0].filePath.split(/[\\/]/).pop() || "")}`}
-                className="semi-button semi-button-light semi-button-tertiary semi-button-size-default"
-              >
-                <FolderPlus size={14} />
-                <span>{t("定位媒体库")}</span>
-              </a>
-            )}
+            {detail.downloads[0] && (() => {
+              const galleryHref = `/gallery?q=${encodeURIComponent(detail.downloads[0].filePath.split(/[\\/]/).pop() || "")}`;
+              return (
+                <a
+                  href={galleryHref}
+                  onClick={handleSPALinkClick(galleryHref)}
+                  className="semi-button semi-button-light semi-button-tertiary semi-button-size-default"
+                >
+                  <FolderPlus size={14} />
+                  <span>{t("定位媒体库")}</span>
+                </a>
+              );
+            })()}
           </div>
         </div>
       )}
@@ -1122,7 +1185,7 @@ export const TweetThreadDrawer = React.memo(function TweetThreadDrawer({
               <div key={item.id} className={`tweet-thread-node${isFocal ? " tweet-thread-node-focal" : ""}`}>
                 <div className="tweet-avatar-col">
                   {hasTop && <span className="tweet-thread-line tweet-thread-line-top" aria-hidden="true" />}
-                  <TweetAvatar name={itemShown.author?.name} screenName={itemShown.author?.screenName} avatarUrl={itemShown.author?.avatarUrl} />
+                  <TweetAvatar name={itemShown.author?.name} screenName={itemShown.author?.screenName} avatarUrl={itemShown.author?.avatarUrl} offlineThumbnails={offlineThumbnails} />
                   {hasBottom && <span className="tweet-thread-line tweet-thread-line-bottom" aria-hidden="true" />}
                 </div>
                 <div className="tweet-main tweet-thread-body">
@@ -1138,7 +1201,7 @@ export const TweetThreadDrawer = React.memo(function TweetThreadDrawer({
                       <span className="tweet-thread-index">#{idx + 1}</span>
                     </div>
                   </div>
-                  <TweetText text={itemShown.text} compact={false} />
+                  <TweetText text={itemShown.text} compact={false} highlight={highlight} />
                   {itemShown.article && <ArticleCard article={itemShown.article} compact={false} />}
                   {itemShown.poll && <PollCard poll={itemShown.poll} />}
                   {itemMedia.main.length > 0 && (

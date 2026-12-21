@@ -26,10 +26,12 @@ export interface TweetMonthYear {
   months: Array<{ month: string; count: number }>;
 }
 
+const STRICT_MONTH_PATTERN = /^\d{4}-(0[1-9]|1[0-2])$/;
+
 /** 按年分组；ascending 为 true 时年份与月份都从早到晚排列，与时间线方向一致。 */
 export function groupTweetMonths(months: ReadonlyArray<{ month: string; count: number }>, ascending: boolean): TweetMonthYear[] {
   const sorted = [...months]
-    .filter(item => /^\d{4}-\d{2}$/.test(item.month) && item.count > 0)
+    .filter(item => STRICT_MONTH_PATTERN.test(item.month) && item.count > 0)
     .sort((left, right) => (ascending ? left.month.localeCompare(right.month) : right.month.localeCompare(left.month)));
   const years: TweetMonthYear[] = [];
   for (const item of sorted) {
@@ -55,18 +57,21 @@ export function anchorPageParam(month: string) {
 export function anchorMonthOf(pageParam: unknown) {
   if (typeof pageParam !== "string" || !pageParam.startsWith(ANCHOR_PREFIX)) return "";
   const month = pageParam.slice(ANCHOR_PREFIX.length);
-  return /^\d{4}-\d{2}$/.test(month) ? month : "";
+  return STRICT_MONTH_PATTERN.test(month) ? month : "";
 }
 
 const monthFormatters = new Map<string, Intl.DateTimeFormat>();
 
 /** "short" 用于导航里的月份（1月 / Jan），"long" 用于提示条（2026年1月 / January 2026）。 */
 export function formatTweetMonth(month: string, language: string, style: "short" | "long") {
+  if (!STRICT_MONTH_PATTERN.test(month)) return month;
+  const date = new Date(`${month}-01T00:00:00Z`);
+  if (Number.isNaN(date.getTime())) return month;
   const key = `${language}|${style}`;
   let formatter = monthFormatters.get(key);
   if (!formatter) {
     formatter = new Intl.DateTimeFormat(language, style === "short" ? { timeZone: "UTC", month: "short" } : { timeZone: "UTC", year: "numeric", month: "long" });
     monthFormatters.set(key, formatter);
   }
-  return formatter.format(new Date(`${month}-01T00:00:00Z`));
+  return formatter.format(date);
 }

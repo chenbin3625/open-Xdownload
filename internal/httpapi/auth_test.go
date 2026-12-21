@@ -367,6 +367,7 @@ func TestAuthenticationValidationAndArbitraryHosts(t *testing.T) {
 func TestSessionCookieUsesHTTPSProxy(t *testing.T) {
 	for _, target := range []string{"https://downloads.example", "http://backend.internal"} {
 		r := httptest.NewRequest("GET", target, nil)
+		r.RemoteAddr = "127.0.0.1:43210"
 		if r.TLS == nil {
 			r.Header.Set("X-Forwarded-Proto", "https")
 		}
@@ -375,5 +376,14 @@ func TestSessionCookieUsesHTTPSProxy(t *testing.T) {
 		if cookies := w.Result().Cookies(); len(cookies) != 1 || !cookies[0].Secure {
 			t.Fatalf("HTTPS session cookie must be Secure: %s %+v", target, cookies)
 		}
+	}
+	// 非受信任来源伪造 X-Forwarded-Proto 不得让 cookie 被标记 Secure。
+	r := httptest.NewRequest("GET", "http://backend.internal", nil)
+	r.RemoteAddr = "198.51.100.10:43210"
+	r.Header.Set("X-Forwarded-Proto", "https")
+	w := httptest.NewRecorder()
+	setSessionCookie(w, r, "session-token")
+	if cookies := w.Result().Cookies(); len(cookies) != 1 || cookies[0].Secure {
+		t.Fatalf("untrusted X-Forwarded-Proto must not set Secure: %+v", cookies)
 	}
 }

@@ -1,7 +1,7 @@
 import { t, useTranslation } from "../../lib/i18n";
 import { AlertCircle, RotateCcw, Trash2 } from "lucide-react";
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   deleteFailedTweet,
   getFailedTweets,
@@ -33,6 +33,8 @@ export function FailedTweetQueue({ total }: { total: number }) {
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(10);
   const [deletingIds, setDeletingIds] = useState<Set<number>>(() => new Set());
+  const deletingIdsRef = useRef<Set<number>>(new Set());
+  const retryAllPendingRef = useRef(false);
 
   const failedTweetsQuery = useQuery({
     queryKey: [...failedTweetQueryRoot, page, pageSize],
@@ -51,13 +53,14 @@ export function FailedTweetQueue({ total }: { total: number }) {
   const pagination = failedTweetsQuery.data?.pagination ?? fallbackPagination;
 
   useEffect(() => {
+    if (!failedTweetsQuery.data || failedTweetsQuery.isPlaceholderData) return;
     const maxPage = Math.max(1, pagination.totalPages);
     if (page > maxPage) {
       setPage(maxPage);
     } else if (failedTweetsQuery.isSuccess && !failedTweetsQuery.isFetching && page > 1 && pageItems.length === 0) {
       setPage((current) => Math.max(1, current - 1));
     }
-  }, [page, pagination.totalPages, failedTweetsQuery.isSuccess, failedTweetsQuery.isFetching, pageItems.length]);
+  }, [page, pagination.totalPages, failedTweetsQuery.data, failedTweetsQuery.isPlaceholderData, failedTweetsQuery.isSuccess, failedTweetsQuery.isFetching, pageItems.length]);
 
   const refreshFailedTweets = (includeJobs = false) => {
     queryClient.invalidateQueries({ queryKey: failedTweetQueryRoot });
@@ -77,34 +80,37 @@ export function FailedTweetQueue({ total }: { total: number }) {
       });
     },
     onError: notifyError(t("重试失败")),
+    onSettled: () => {
+      retryAllPendingRef.current = false;
+    },
   });
 
   const removeOne = useMutation({
     mutationFn: deleteFailedTweet,
-    onMutate: (id) => {
-      setDeletingIds((prev) => {
-        const next = new Set(prev);
-        next.add(id);
-        return next;
-      });
-    },
     onSettled: (_data, _error, id) => {
-      setDeletingIds((prev) => {
-        if (!prev.has(id)) return prev;
-        const next = new Set(prev);
-        next.delete(id);
-        return next;
-      });
+      if (deletingIdsRef.current.delete(id)) {
+        setDeletingIds(new Set(deletingIdsRef.current));
+      }
     },
     onSuccess: () => {
-      if (page > 1 && pageItems.length <= 1) {
-        setPage((current) => Math.max(1, current - 1));
-      }
       refreshFailedTweets();
       toast.success({ message: t("失败记录已删除") });
     },
     onError: notifyError(t("删除失败")),
   });
+
+  const handleRetryAll = () => {
+    if (pagination.total === 0 || retryAllPendingRef.current) return;
+    retryAllPendingRef.current = true;
+    retryAll.mutate();
+  };
+
+  const handleDeleteOne = (id: number) => {
+    if (deletingIdsRef.current.has(id)) return;
+    deletingIdsRef.current.add(id);
+    setDeletingIds(new Set(deletingIdsRef.current));
+    removeOne.mutate(id);
+  };
 
   return (
     <div className="failed-tweet-queue flex w-full flex-col gap-3">
@@ -123,7 +129,7 @@ export function FailedTweetQueue({ total }: { total: number }) {
             loading={retryAll.isPending}
             disabled={pagination.total === 0 || retryAll.isPending}
             aria-busy={retryAll.isPending}
-            onClick={() => retryAll.mutate()}
+            onClick={handleRetryAll}
           >
             {t("全部重试")}</Button>
         </div>
@@ -193,9 +199,7 @@ export function FailedTweetQueue({ total }: { total: number }) {
                     okText={t("删除")}
                     cancelText={t("取消")}
                     disabled={deletingIds.has(item.id)}
-                    onConfirm={() => {
-                      if (!deletingIds.has(item.id)) removeOne.mutate(item.id);
-                    }}
+                    onConfirm={() => handleDeleteOne(item.id)}
                   >
                     <IconButton
                       theme="borderless"

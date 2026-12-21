@@ -4,7 +4,13 @@ import Card from "@douyinfe/semi-ui/lib/es/card";
 import List from "@douyinfe/semi-ui/lib/es/list";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Copy, Eye, Film, FolderOpen, HardDrive, Image, Pencil, Plus, RefreshCw, Save, Server, SlidersHorizontal, Trash2 } from "lucide-react";
-import { api, type AssetKind, type TweetData } from "../../lib/api";
+import {
+  api,
+  cleanupOptionsQueryRoot,
+  maintenanceStatsQueryRoot,
+  type AssetKind,
+  type TweetData,
+} from "../../lib/api";
 import { getStorage, getTweets, migrateStorage, saveStorage, storageQueryKey, type AssetRule, type StorageDocument, type StorageTarget } from "../../lib/archive";
 import { t, useTranslation } from "../../lib/i18n";
 import { Alert, ListSkeleton } from "../semi/feedback";
@@ -21,6 +27,79 @@ const LocalDirectoryPicker = React.lazy(() =>
 );
 
 const kinds: AssetKind[] = ["image", "video"];
+const SECRET_PLACEHOLDER = "********";
+const CLEAR_SECRET_SENTINEL = "__CLEAR__";
+const S3_CREDENTIAL_ENV_PATTERN = /^OPEN_XDOWNLOAD_S3_[A-Z0-9_]+$/;
+
+type S3SecretField = "accessKey" | "secretKey" | "sessionToken";
+
+interface SecretFieldState {
+  hasSaved: boolean;
+  clear: boolean;
+  value: string;
+}
+
+type S3SecretsState = Record<S3SecretField, SecretFieldState>;
+
+function emptyS3Secrets(): S3SecretsState {
+  return {
+    accessKey: { hasSaved: false, clear: false, value: "" },
+    secretKey: { hasSaved: false, clear: false, value: "" },
+    sessionToken: { hasSaved: false, clear: false, value: "" },
+  };
+}
+
+function initS3SecretState(draftVal: string | undefined, serverVal: string | undefined): SecretFieldState {
+  if (draftVal === CLEAR_SECRET_SENTINEL) {
+    return { hasSaved: true, clear: true, value: "" };
+  }
+  if (draftVal === SECRET_PLACEHOLDER || ((draftVal ?? "") === "" && serverVal === SECRET_PLACEHOLDER)) {
+    return { hasSaved: true, clear: false, value: "" };
+  }
+  return { hasSaved: false, clear: false, value: draftVal ?? "" };
+}
+
+function initS3Secrets(target: StorageTarget, serverTarget?: StorageTarget): S3SecretsState {
+  return {
+    accessKey: initS3SecretState(target.accessKey, serverTarget?.accessKey),
+    secretKey: initS3SecretState(target.secretKey, serverTarget?.secretKey),
+    sessionToken: initS3SecretState(target.sessionToken, serverTarget?.sessionToken),
+  };
+}
+
+function resolveS3SecretValue(state: SecretFieldState): string {
+  const trimmed = state.value.trim();
+  if (trimmed !== "") return trimmed;
+  if (state.clear) return CLEAR_SECRET_SENTINEL;
+  return "";
+}
+
+function isValidS3CredentialEnvName(value: string | undefined): boolean {
+  const trimmed = (value ?? "").trim();
+  return trimmed === "" || S3_CREDENTIAL_ENV_PATTERN.test(trimmed);
+}
+
+function isValidS3Endpoint(endpoint: string | undefined): boolean {
+  const trimmed = (endpoint ?? "").trim();
+  if (!trimmed) return false;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
+    if (!parsed.hostname) return false;
+    if (parsed.username || parsed.password || parsed.search || parsed.hash) return false;
+    if (parsed.pathname && parsed.pathname !== "/") return false;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function sanitizeStorageDocumentForPreview(document: StorageDocument): StorageDocument {
+  return {
+    ...document,
+    targets: document.targets.map(({ accessKey: _a, secretKey: _s, sessionToken: _t, ...rest }) => rest),
+  };
+}
 
 function nextTargetId(targets: StorageTarget[]): string {
   const used = new Set(targets.map((item) => item.id));
@@ -51,7 +130,17 @@ function StoragePathPreview({ document, kind }: { document: StorageDocument; kin
     const index = tweet.media.findIndex(media => video ? media.type !== "photo" : media.type === "photo");
     const media = tweet.media[index] ?? { id: video ? "video-1" : "image-1", type: video ? "video" : "photo" };
     const extension = kind === "video" ? "mp4" : "jpg";
-    return api<{ location: string }>("/api/storage/preview", { method: "POST", body: JSON.stringify({ document: submitted, kind, tweet, media, index: Math.max(0, index), extension }) });
+    return api<{ location: string }>("/api/storage/preview", {
+      method: "POST",
+      body: JSON.stringify({
+        document: sanitizeStorageDocumentForPreview(submitted),
+        kind,
+        tweet,
+        media,
+        index: Math.max(0, index),
+        extension,
+      }),
+    });
   }, onSuccess: (value, submitted) => { if (current.current === submitted) setLocation(value.location); } });
   return <div className="mt-3 flex flex-wrap items-center gap-2">
     <Button type="tertiary" size="small" icon={<Eye size={14} />} aria-label={`${t(`storage.kind.${kind}`)} ${t("storage.preview")}`} loading={preview.isPending} disabled={preview.isPending} onClick={() => preview.mutate(document)}>{t("storage.preview")}</Button>
@@ -75,6 +164,7 @@ export const StorageManagement = React.memo(function StorageManagement() {
   const pickingDirectoryRef = useRef(pickingDirectory); pickingDirectoryRef.current = pickingDirectory;
   const [targetsModalOpen, setTargetsModalOpen] = useState(false);
   const [editingTarget, setEditingTarget] = useState<StorageTarget | null>(null);
+  const [editingSecrets, setEditingSecrets] = useState<S3SecretsState>(emptyS3Secrets);
   const [isNewTarget, setIsNewTarget] = useState(false);
   const baseDirectoryOptions = useMemo(
     () => [
@@ -113,6 +203,8 @@ export const StorageManagement = React.memo(function StorageManagement() {
   function update(next: StorageDocument) { setDraft({ ...next, enabled: true }); setDirty(true); }
   const save = useMutation({ mutationFn: saveStorage, onSuccess: (document, submitted) => {
     client.setQueryData(storageQueryKey, document);
+    void client.invalidateQueries({ queryKey: cleanupOptionsQueryRoot });
+    void client.invalidateQueries({ queryKey: maintenanceStatsQueryRoot });
     const edited = currentDraft.current !== submitted;
     setDraft(current => edited && current ? { ...current, version: document.version, targets: current.targets.map(target => ({ ...target, version: document.targets.find(saved => saved.id === target.id)?.version ?? target.version })) } : document);
     setDirty(edited); toast.success({ message: t("storage.saved") });
@@ -282,6 +374,7 @@ export const StorageManagement = React.memo(function StorageManagement() {
             icon={<Plus size={14} />}
             onClick={() => {
               setIsNewTarget(true);
+              setEditingSecrets(emptyS3Secrets());
               setEditingTarget({
                 id: nextTargetId(draft.targets),
                 name: "",
@@ -293,6 +386,7 @@ export const StorageManagement = React.memo(function StorageManagement() {
                 bucket: "",
                 accessKey: "",
                 secretKey: "",
+                sessionToken: "",
                 accessKeyEnv: "",
                 secretKeyEnv: "",
               });
@@ -334,7 +428,12 @@ export const StorageManagement = React.memo(function StorageManagement() {
                         type="tertiary"
                         icon={<Pencil size={14} />}
                         aria-label={`${t("编辑存储目标")} ${item.name || item.id}`}
-                        onClick={() => { setIsNewTarget(false); setEditingTarget({ ...item }); }}
+                        onClick={() => {
+                          const serverTarget = query.data?.targets.find((saved) => saved.id === item.id);
+                          setIsNewTarget(false);
+                          setEditingSecrets(initS3Secrets(item, serverTarget));
+                          setEditingTarget({ ...item, accessKey: "", secretKey: "", sessionToken: "" });
+                        }}
                       />
                     </Tooltip>
                     {!inUse && draft.targets.length > 1 && (
@@ -368,141 +467,262 @@ export const StorageManagement = React.memo(function StorageManagement() {
           }}
         />
 
-        {editingTarget && (
-          <Card header={<h3 className="m-0 text-sm font-semibold leading-5 text-fg">{isNewTarget ? t("新增存储目标") : t("编辑存储目标")}</h3>}>
-            <div className="flex flex-col gap-4">
-              <div className="grid gap-4 md:grid-cols-3">
-                <Field label={t("目标 ID")}>
-                  <Input
-                    value={editingTarget.id}
-                    disabled={!isNewTarget}
-                    onChange={(e) => setEditingTarget({ ...editingTarget, id: e.target.value })}
-                    placeholder="s3-archive"
-                  />
-                </Field>
-                <Field label={t("显示名称")}>
-                  <Input
-                    value={editingTarget.name}
-                    onChange={(e) => setEditingTarget({ ...editingTarget, name: e.target.value })}
-                    placeholder={t("例如：Cloudflare R2")}
-                  />
-                </Field>
-                <Field label={t("存储类型")}>
-                  <Select
-                    ariaLabel={t("存储类型")}
-                    value={editingTarget.type}
-                    onChange={(type) => setEditingTarget({ ...editingTarget, type: type as StorageTarget["type"] })}
-                    options={storageTypeOptions}
-                  />
-                </Field>
+        {editingTarget && (() => {
+          const isS3 = editingTarget.type === "s3";
+          const endpointTrimmed = (editingTarget.endpoint ?? "").trim();
+          const endpointValid = !isS3 || isValidS3Endpoint(endpointTrimmed);
+          const accessKeyEnvValid = !isS3 || isValidS3CredentialEnvName(editingTarget.accessKeyEnv);
+          const secretKeyEnvValid = !isS3 || isValidS3CredentialEnvName(editingTarget.secretKeyEnv);
+          const canApplyTarget =
+            Boolean(editingTarget.id.trim()) &&
+            (isS3
+              ? endpointValid && Boolean(editingTarget.bucket?.trim()) && accessKeyEnvValid && secretKeyEnvValid
+              : Boolean(editingTarget.root?.trim()));
+
+          const updateSecretField = (field: S3SecretField, value: string) => {
+            setEditingSecrets((prev) => ({
+              ...prev,
+              [field]: {
+                ...prev[field],
+                value,
+                clear: value !== "" ? false : prev[field].clear,
+              },
+            }));
+          };
+
+          const setSecretClear = (field: S3SecretField, clear: boolean) => {
+            setEditingSecrets((prev) => ({
+              ...prev,
+              [field]: {
+                ...prev[field],
+                clear,
+                value: clear ? "" : prev[field].value,
+              },
+            }));
+          };
+
+          const renderSecretStatus = (field: S3SecretField, label: string) => {
+            const state = editingSecrets[field];
+            if (!state.hasSaved) return null;
+            return (
+              <div className="mt-1 flex flex-wrap items-center justify-between gap-2 text-xs">
+                {state.clear ? (
+                  <>
+                    <span className="font-medium text-warning">{t("保存后将清除已保存凭据")}</span>
+                    <Button
+                      size="small"
+                      type="tertiary"
+                      theme="borderless"
+                      aria-label={`${t("撤销清除")} ${label}`}
+                      onClick={() => setSecretClear(field, false)}
+                    >
+                      {t("撤销清除")}
+                    </Button>
+                  </>
+                ) : (
+                  <>
+                    <span className="text-fg-muted">{t("已保存 · 留空保持不变")}</span>
+                    <Button
+                      size="small"
+                      type="danger"
+                      theme="borderless"
+                      aria-label={`${t("清除")} ${label}`}
+                      onClick={() => setSecretClear(field, true)}
+                    >
+                      {t("清除")}
+                    </Button>
+                  </>
+                )}
               </div>
-              {editingTarget.type === "s3" ? (
-                <div className="grid gap-4 md:grid-cols-2">
-                  <Field label={t("S3 Endpoint")}>
+            );
+          };
+
+          return (
+            <Card header={<h3 className="m-0 text-sm font-semibold leading-5 text-fg">{isNewTarget ? t("新增存储目标") : t("编辑存储目标")}</h3>}>
+              <div className="flex flex-col gap-4">
+                <div className="grid gap-4 md:grid-cols-3">
+                  <Field label={t("目标 ID")}>
                     <Input
-                      value={editingTarget.endpoint ?? ""}
-                      onChange={(e) => setEditingTarget({ ...editingTarget, endpoint: e.target.value })}
-                      placeholder="https://<account>.r2.cloudflarestorage.com"
+                      value={editingTarget.id}
+                      disabled={!isNewTarget}
+                      onChange={(e) => setEditingTarget({ ...editingTarget, id: e.target.value })}
+                      placeholder="s3-archive"
                     />
                   </Field>
-                  <Field label={t("Bucket 名称")}>
+                  <Field label={t("显示名称")}>
                     <Input
-                      value={editingTarget.bucket ?? ""}
-                      onChange={(e) => setEditingTarget({ ...editingTarget, bucket: e.target.value })}
-                      placeholder="x-archive"
+                      value={editingTarget.name}
+                      onChange={(e) => setEditingTarget({ ...editingTarget, name: e.target.value })}
+                      placeholder={t("例如：Cloudflare R2")}
                     />
                   </Field>
-                  <Field label={t("Region")}>
-                    <Input
-                      value={editingTarget.region ?? ""}
-                      onChange={(e) => setEditingTarget({ ...editingTarget, region: e.target.value })}
-                      placeholder="auto / us-east-1"
+                  <Field label={t("存储类型")}>
+                    <Select
+                      ariaLabel={t("存储类型")}
+                      value={editingTarget.type}
+                      onChange={(type) => setEditingTarget({ ...editingTarget, type: type as StorageTarget["type"] })}
+                      options={storageTypeOptions}
                     />
-                  </Field>
-                  <Field label={t("Access Key")}>
-                    <Input
-                      value={editingTarget.accessKey ?? ""}
-                      onChange={(e) => setEditingTarget({ ...editingTarget, accessKey: e.target.value })}
-                      placeholder={t("或通过下方环境变量提供")}
-                    />
-                  </Field>
-                  <Field label={t("Secret Key")}>
-                    <PasswordInput
-                      value={editingTarget.secretKey ?? ""}
-                      onChange={(e) => setEditingTarget({ ...editingTarget, secretKey: e.target.value })}
-                      placeholder={t("或通过下方环境变量提供")}
-                    />
-                  </Field>
-                  <Field label={t("凭证环境变量名 (可选，Access / Secret)")}>
-                    <div className="grid grid-cols-2 gap-2">
-                      <Input
-                        value={editingTarget.accessKeyEnv ?? ""}
-                        onChange={(e) => setEditingTarget({ ...editingTarget, accessKeyEnv: e.target.value })}
-                        placeholder="AWS_ACCESS_KEY_ID"
-                      />
-                      <Input
-                        value={editingTarget.secretKeyEnv ?? ""}
-                        onChange={(e) => setEditingTarget({ ...editingTarget, secretKeyEnv: e.target.value })}
-                        placeholder="AWS_SECRET_ACCESS_KEY"
-                      />
-                    </div>
                   </Field>
                 </div>
-              ) : (
-                <Field label={t("根目录路径")}>
-                  <Input
-                    value={editingTarget.root ?? ""}
-                    onChange={(e) => setEditingTarget({ ...editingTarget, root: e.target.value })}
-                    placeholder="/mnt/nas/x-archive"
-                  />
-                </Field>
-              )}
-              <div className="flex flex-wrap justify-end gap-2">
-                <Button size="small" type="tertiary" onClick={() => setEditingTarget(null)}>{t("取消")}</Button>
-                <Button
-                  size="small"
-                  theme="solid"
-                  disabled={!editingTarget.id.trim() || (editingTarget.type === "s3" ? !editingTarget.bucket?.trim() : !editingTarget.root?.trim())}
-                  onClick={() => {
-                    const id = editingTarget.id.trim();
-                    const normalizedTarget: StorageTarget =
-                      editingTarget.type === "s3"
-                        ? {
-                            ...editingTarget,
-                            id,
-                            name: editingTarget.name.trim() || id,
-                            root: "",
-                          }
-                        : {
-                            ...editingTarget,
-                            id,
-                            name: editingTarget.name.trim() || id,
-                            endpoint: "",
-                            region: "",
-                            bucket: "",
-                            accessKey: "",
-                            secretKey: "",
-                            accessKeyEnv: "",
-                            secretKeyEnv: "",
-                          };
-                    const exists = draft.targets.some((item) => item.id === id);
-                    if (isNewTarget && exists) {
-                      toast.error({ message: t("目标 ID 已存在") });
-                      return;
-                    }
-                    const nextTargets = exists
-                      ? draft.targets.map((item) => (item.id === id ? normalizedTarget : item))
-                      : [...draft.targets, normalizedTarget];
-                    update({ ...draft, targets: nextTargets });
-                    setEditingTarget(null);
-                  }}
-                >
-                  {t("应用目标变更")}
-                </Button>
+                {isS3 ? (
+                  <div className="grid gap-4 md:grid-cols-2">
+                    <Field label={t("S3 Endpoint")}>
+                      <Input
+                        value={editingTarget.endpoint ?? ""}
+                        onChange={(e) => setEditingTarget({ ...editingTarget, endpoint: e.target.value })}
+                        placeholder="https://<account>.r2.cloudflarestorage.com"
+                      />
+                      {endpointTrimmed !== "" && !endpointValid && (
+                        <p className="m-0 mt-1 text-xs font-medium text-danger">
+                          {t("S3 Endpoint 必须为有效的 http:// 或 https:// 地址（不含路径或查询参数）")}
+                        </p>
+                      )}
+                    </Field>
+                    <Field label={t("Bucket 名称")}>
+                      <Input
+                        value={editingTarget.bucket ?? ""}
+                        onChange={(e) => setEditingTarget({ ...editingTarget, bucket: e.target.value })}
+                        placeholder="x-archive"
+                      />
+                    </Field>
+                    <Field label={t("Region")}>
+                      <Input
+                        value={editingTarget.region ?? ""}
+                        onChange={(e) => setEditingTarget({ ...editingTarget, region: e.target.value })}
+                        placeholder="auto / us-east-1"
+                      />
+                    </Field>
+                    <Field label={t("Access Key")}>
+                      <Input
+                        value={editingSecrets.accessKey.value}
+                        autoComplete="off"
+                        onChange={(e) => updateSecretField("accessKey", e.target.value)}
+                        placeholder={
+                          editingSecrets.accessKey.hasSaved && !editingSecrets.accessKey.clear
+                            ? t("已保存 · 留空保持不变")
+                            : t("或通过下方环境变量提供")
+                        }
+                      />
+                      {renderSecretStatus("accessKey", t("Access Key"))}
+                    </Field>
+                    <Field label={t("Secret Key")}>
+                      <PasswordInput
+                        value={editingSecrets.secretKey.value}
+                        autoComplete="new-password"
+                        onChange={(e) => updateSecretField("secretKey", e.target.value)}
+                        placeholder={
+                          editingSecrets.secretKey.hasSaved && !editingSecrets.secretKey.clear
+                            ? t("已保存 · 留空保持不变")
+                            : t("或通过下方环境变量提供")
+                        }
+                      />
+                      {renderSecretStatus("secretKey", t("Secret Key"))}
+                    </Field>
+                    <Field label={t("Session Token")}>
+                      <PasswordInput
+                        value={editingSecrets.sessionToken.value}
+                        autoComplete="new-password"
+                        onChange={(e) => updateSecretField("sessionToken", e.target.value)}
+                        placeholder={
+                          editingSecrets.sessionToken.hasSaved && !editingSecrets.sessionToken.clear
+                            ? t("已保存 · 留空保持不变")
+                            : t("可选，临时凭证会话令牌")
+                        }
+                      />
+                      {renderSecretStatus("sessionToken", t("Session Token"))}
+                    </Field>
+                    <Field label={t("凭证环境变量名 (可选，Access / Secret)")} className="md:col-span-2">
+                      <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                        <Input
+                          aria-label={t("Access Key 环境变量名")}
+                          value={editingTarget.accessKeyEnv ?? ""}
+                          onChange={(e) => setEditingTarget({ ...editingTarget, accessKeyEnv: e.target.value })}
+                          placeholder="OPEN_XDOWNLOAD_S3_ACCESS_KEY"
+                        />
+                        <Input
+                          aria-label={t("Secret Key 环境变量名")}
+                          value={editingTarget.secretKeyEnv ?? ""}
+                          onChange={(e) => setEditingTarget({ ...editingTarget, secretKeyEnv: e.target.value })}
+                          placeholder="OPEN_XDOWNLOAD_S3_SECRET_KEY"
+                        />
+                      </div>
+                      <p className="m-0 mt-1 text-xs leading-4 text-fg-muted">
+                        {t("仅允许 OPEN_XDOWNLOAD_S3_ 前缀的环境变量名（如 OPEN_XDOWNLOAD_S3_ACCESS_KEY / OPEN_XDOWNLOAD_S3_SECRET_KEY）。")}
+                      </p>
+                      {(!accessKeyEnvValid || !secretKeyEnvValid) && (
+                        <p className="m-0 mt-1 text-xs font-medium text-danger">
+                          {t("凭证环境变量名需以 OPEN_XDOWNLOAD_S3_ 开头，且仅包含大写字母、数字和下划线")}
+                        </p>
+                      )}
+                    </Field>
+                  </div>
+                ) : (
+                  <Field label={t("根目录路径")}>
+                    <Input
+                      value={editingTarget.root ?? ""}
+                      onChange={(e) => setEditingTarget({ ...editingTarget, root: e.target.value })}
+                      placeholder="/mnt/nas/x-archive"
+                    />
+                  </Field>
+                )}
+                <div className="flex flex-wrap justify-end gap-2">
+                  <Button size="small" type="tertiary" onClick={() => setEditingTarget(null)}>{t("取消")}</Button>
+                  <Button
+                    size="small"
+                    theme="solid"
+                    disabled={!canApplyTarget}
+                    onClick={() => {
+                      if (!canApplyTarget) return;
+                      const id = editingTarget.id.trim();
+                      const normalizedTarget: StorageTarget =
+                        editingTarget.type === "s3"
+                          ? {
+                              ...editingTarget,
+                              id,
+                              name: editingTarget.name.trim() || id,
+                              root: "",
+                              endpoint: endpointTrimmed,
+                              region: (editingTarget.region ?? "").trim(),
+                              bucket: (editingTarget.bucket ?? "").trim(),
+                              accessKey: resolveS3SecretValue(editingSecrets.accessKey),
+                              secretKey: resolveS3SecretValue(editingSecrets.secretKey),
+                              sessionToken: resolveS3SecretValue(editingSecrets.sessionToken),
+                              accessKeyEnv: (editingTarget.accessKeyEnv ?? "").trim(),
+                              secretKeyEnv: (editingTarget.secretKeyEnv ?? "").trim(),
+                            }
+                          : {
+                              ...editingTarget,
+                              id,
+                              name: editingTarget.name.trim() || id,
+                              endpoint: "",
+                              region: "",
+                              bucket: "",
+                              accessKey: "",
+                              secretKey: "",
+                              sessionToken: "",
+                              accessKeyEnv: "",
+                              secretKeyEnv: "",
+                            };
+                      const exists = draft.targets.some((item) => item.id === id);
+                      if (isNewTarget && exists) {
+                        toast.error({ message: t("目标 ID 已存在") });
+                        return;
+                      }
+                      const nextTargets = exists
+                        ? draft.targets.map((item) => (item.id === id ? normalizedTarget : item))
+                        : [...draft.targets, normalizedTarget];
+                      update({ ...draft, targets: nextTargets });
+                      setEditingTarget(null);
+                    }}
+                  >
+                    {t("应用目标变更")}
+                  </Button>
+                </div>
               </div>
-            </div>
-          </Card>
-        )}
+            </Card>
+          );
+        })()}
       </div>
     </Modal>
   </SettingsSection>;

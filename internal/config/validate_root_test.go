@@ -45,3 +45,15 @@ func TestValidateDownloadRootRejectsFilesystemRoot(t *testing.T) {
 		t.Fatal("filesystem root accepted")
 	}
 }
+
+func TestValidateDownloadRootRejectsEmptyAndWhitespace(t *testing.T) {
+	for _, root := range []string{"", " ", "   \t\n  "} {
+		err := ValidateDownloadRoot(root)
+		if err == nil {
+			t.Fatalf("ValidateDownloadRoot(%q) accepted empty/whitespace root", root)
+		}
+		if !errors.Is(err, ErrInvalidDownloadRoot) {
+			t.Fatalf("ValidateDownloadRoot(%q) err = %v, want ErrInvalidDownloadRoot", root, err)
+		}
+	}
+}

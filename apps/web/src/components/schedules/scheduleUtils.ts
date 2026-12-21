@@ -1,7 +1,7 @@
 import type { ArchiveFilter, ArchiveSchedule } from "../../lib/api";
 import { t } from "../../lib/i18n";
 import { formatIntervalMinutes } from "../common/CommonUI";
-import { cleanArchiveFilter } from "../common/ArchiveFilterFields";
+import { cleanArchiveFilter, countArchiveFilterRules } from "../common/ArchiveFilterFields";
 
 export const SCHEDULE_INTERVAL_PRESETS = [30, 60, 360, 720, 1440, 4320, 10080] as const;
 
@@ -119,17 +119,5 @@ export function formatRunDuration(startedAt?: string, finishedAt?: string): stri
 }
 
 export function countActiveFilterRules(filter?: ArchiveFilter | null): number {
-  const cleaned = cleanArchiveFilter(filter);
-  if (!cleaned) return 0;
-  let count = 0;
-  if (cleaned.mediaTypes?.length) count += 1;
-  if (cleaned.excludeReplies) count += 1;
-  if (cleaned.excludeRetweets) count += 1;
-  if (cleaned.minWidth) count += 1;
-  if (cleaned.minHeight) count += 1;
-  if (cleaned.minBytes) count += 1;
-  if (cleaned.sinceDate) count += 1;
-  if (cleaned.untilDate) count += 1;
-  if (cleaned.skipFollowingOverlap) count += 1;
-  return count;
+  return countArchiveFilterRules(cleanArchiveFilter(filter));
 }

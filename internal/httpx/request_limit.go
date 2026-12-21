@@ -58,8 +58,9 @@ func xLimiterForScope(scope string) *xRequestLimiter {
 			item.Lock()
 			idle := len(item.waiters) == 0
 			slowActive := now.Before(item.slowUntil)
+			recent := !item.last.IsZero() && now.Sub(item.last) < time.Second
 			item.Unlock()
-			if !idle || slowActive {
+			if !idle || slowActive || recent {
 				continue
 			}
 			ts := item.lastUsed.Load()

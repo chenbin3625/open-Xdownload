@@ -653,8 +653,14 @@ func TestAPIErrorIgnoresPartialErrorsAlongsideData(t *testing.T) {
 		{
 			// X 常在 200 响应里同时返回完整 data 与针对个别子项（如不可用的引用推文）的错误。
 			name:    "partial error with timeline data",
-			payload: `{"data":{"user":{"result":{"timeline_v2":{"timeline":{"instructions":[]}}}}},"errors":[{"message":"_Missing: No status found with that ID","kind":"NonFatal"}]}`,
+			payload: `{"data":{"user":{"result":{"timeline_v2":{"timeline":{"instructions":[{"type":"TimelineAddEntries","entries":[]}]}}}}},"errors":[{"message":"_Missing: No status found with that ID","kind":"NonFatal"}]}`,
 			wantErr: false,
+		},
+		{
+			// 仅剩嵌套空对象/空数组/null 的 data 不算可用数据，不能把错误吞成空成功。
+			name:    "partial error with nested empty data only",
+			payload: `{"data":{"user":{"result":{"timeline_v2":{"timeline":{"instructions":[]}}}}},"errors":[{"message":"_Missing: No status found with that ID","kind":"NonFatal"}]}`,
+			wantErr: true,
 		},
 		{name: "errors with null data", payload: `{"data":null,"errors":[{"code":88,"message":"Rate limit exceeded"}]}`, wantErr: true},
 		{name: "rate limit with null user", payload: `{"data":{"user":null},"errors":[{"code":88,"message":"Rate limit exceeded"}]}`, wantErr: true},

@@ -5,7 +5,7 @@ import userEvent from "@testing-library/user-event";
 import { beforeEach, expect, it, vi } from "vitest";
 import { renderWithProviders, screen } from "../../test/render";
 import { getStorage, getTweets, migrateStorage, saveStorage, type StorageDocument } from "../../lib/archive";
-import { api } from "../../lib/api";
+import { api, cleanupOptionsQueryRoot, maintenanceStatsQueryRoot } from "../../lib/api";
 import { StorageManagement } from "./StorageManagement";
 
 vi.mock("../../lib/archive", async original => ({ ...await original<typeof import("../../lib/archive")>(), getStorage: vi.fn(), getTweets: vi.fn(), saveStorage: vi.fn(), migrateStorage: vi.fn() }));
@@ -231,4 +231,142 @@ it("fetches sample preview tweets lazily only when clicking preview", async () =
 
   await user.click(screen.getByRole("button", { name: "图片原文件 预览实际路径" }));
   await waitFor(() => expect(getTweets).toHaveBeenCalledTimes(1));
+});
+
+it("validates S3 endpoint and OPEN_XDOWNLOAD_S3_ credential env var names in target modal", async () => {
+  const user = userEvent.setup();
+  renderStorage();
+  await screen.findByRole("combobox", { name: "分类存储策略" });
+
+  await user.click(screen.getByRole("button", { name: /管理存储目标/ }));
+  await user.click(screen.getByRole("button", { name: "新增存储目标" }));
+
+  const applyButton = screen.getByRole("button", { name: "应用目标变更" }) as HTMLButtonElement;
+  expect(applyButton.disabled).toBe(true);
+
+  const accessEnvInput = screen.getByRole("textbox", { name: "Access Key 环境变量名" }) as HTMLInputElement;
+  const secretEnvInput = screen.getByRole("textbox", { name: "Secret Key 环境变量名" }) as HTMLInputElement;
+  expect(accessEnvInput.placeholder).toBe("OPEN_XDOWNLOAD_S3_ACCESS_KEY");
+  expect(secretEnvInput.placeholder).toBe("OPEN_XDOWNLOAD_S3_SECRET_KEY");
+
+  await user.type(screen.getByRole("textbox", { name: "Bucket 名称" }), "x-archive");
+  // Endpoint is still empty -> Apply stays disabled
+  expect(applyButton.disabled).toBe(true);
+
+  const endpointInput = screen.getByRole("textbox", { name: "S3 Endpoint" });
+  await user.type(endpointInput, "ftp://invalid.example.com");
+  expect(screen.getByText(/S3 Endpoint 必须为有效的/)).toBeTruthy();
+  expect(applyButton.disabled).toBe(true);
+
+  await user.clear(endpointInput);
+  await user.type(endpointInput, "https://account.r2.cloudflarestorage.com");
+  expect(applyButton.disabled).toBe(false);
+
+  // Invalid AWS_ACCESS_KEY_ID env var is rejected
+  await user.type(accessEnvInput, "AWS_ACCESS_KEY_ID");
+  expect(screen.getByText(/凭证环境变量名需以 OPEN_XDOWNLOAD_S3_ 开头/)).toBeTruthy();
+  expect(applyButton.disabled).toBe(true);
+
+  await user.clear(accessEnvInput);
+  await user.type(accessEnvInput, "OPEN_XDOWNLOAD_S3_ACCESS_KEY");
+  await user.type(secretEnvInput, "OPEN_XDOWNLOAD_S3_SECRET_KEY");
+  expect(applyButton.disabled).toBe(false);
+});
+
+it("handles masked inline S3 credentials without pre-filling asterisks and supports explicit __CLEAR__", async () => {
+  const s3Doc: StorageDocument = {
+    ...structuredClone(document),
+    targets: [
+      ...structuredClone(document.targets),
+      {
+        id: "r2",
+        name: "R2 Bucket",
+        type: "s3",
+        version: 1,
+        endpoint: "https://acct.r2.cloudflarestorage.com",
+        region: "auto",
+        bucket: "media-bucket",
+        accessKey: "********",
+        secretKey: "********",
+        sessionToken: "********",
+      },
+    ],
+  };
+  vi.mocked(getStorage).mockResolvedValue(s3Doc);
+  vi.mocked(saveStorage).mockImplementation(async (submitted) => ({ ...submitted, version: submitted.version + 1 }));
+  const user = userEvent.setup();
+  const { client } = renderStorage();
+  const invalidateSpy = vi.spyOn(client, "invalidateQueries");
+
+  await screen.findByRole("combobox", { name: "分类存储策略" });
+  await user.click(screen.getByRole("button", { name: /管理存储目标/ }));
+  await user.click(screen.getByRole("button", { name: "编辑存储目标 R2 Bucket" }));
+
+  const accessInput = screen.getByRole("textbox", { name: "Access Key" }) as HTMLInputElement;
+  const secretInput = screen.getByLabelText("Secret Key") as HTMLInputElement;
+  const tokenInput = screen.getByLabelText("Session Token") as HTMLInputElement;
+
+  // Never pre-fill "********" into editable inputs
+  expect(accessInput.value).toBe("");
+  expect(secretInput.value).toBe("");
+  expect(tokenInput.value).toBe("");
+  expect(screen.getAllByText("已保存 · 留空保持不变").length).toBe(3);
+
+  // Leave accessKey untouched (""), clear secretKey ("__CLEAR__"), replace sessionToken
+  await user.click(screen.getByRole("button", { name: "清除 Secret Key" }));
+  await user.type(tokenInput, "new-session-token");
+  await user.click(screen.getByRole("button", { name: "应用目标变更" }));
+
+  // Close targets modal and save storage
+  await user.keyboard("{Escape}");
+  await user.click(screen.getByRole("button", { name: "保存存储设置" }));
+
+  await waitFor(() => expect(saveStorage).toHaveBeenCalledTimes(1));
+  const savedR2 = vi.mocked(saveStorage).mock.calls[0][0].targets.find((item) => item.id === "r2");
+  expect(savedR2).toMatchObject({
+    id: "r2",
+    endpoint: "https://acct.r2.cloudflarestorage.com",
+    bucket: "media-bucket",
+    accessKey: "",
+    secretKey: "__CLEAR__",
+    sessionToken: "new-session-token",
+  });
+  await waitFor(() => {
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: cleanupOptionsQueryRoot });
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: maintenanceStatsQueryRoot });
+  });
+});
+
+it("strips S3 inline credentials before posting to /api/storage/preview", async () => {
+  const s3Doc: StorageDocument = {
+    ...structuredClone(document),
+    targets: [
+      ...structuredClone(document.targets),
+      {
+        id: "r2",
+        name: "R2 Bucket",
+        type: "s3",
+        version: 1,
+        endpoint: "https://acct.r2.cloudflarestorage.com",
+        region: "auto",
+        bucket: "media-bucket",
+        accessKey: "AKIA_SECRET",
+        secretKey: "SUPER_SECRET",
+        sessionToken: "SESSION_SECRET",
+      },
+    ],
+  };
+  vi.mocked(getStorage).mockResolvedValue(s3Doc);
+  vi.mocked(api).mockResolvedValue({ location: "s3://media-bucket/example.jpg" } as never);
+  const user = userEvent.setup();
+  renderStorage();
+
+  await user.click(await screen.findByRole("button", { name: "图片原文件 预览实际路径" }));
+  await waitFor(() => expect(api).toHaveBeenCalledWith("/api/storage/preview", expect.anything()));
+  const body = JSON.parse(vi.mocked(api).mock.calls[0][1]!.body as string) as { document: StorageDocument };
+  const previewR2 = body.document.targets.find((item) => item.id === "r2");
+  expect(previewR2).toBeTruthy();
+  expect("accessKey" in previewR2!).toBe(false);
+  expect("secretKey" in previewR2!).toBe(false);
+  expect("sessionToken" in previewR2!).toBe(false);
 });

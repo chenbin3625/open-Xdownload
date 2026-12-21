@@ -206,3 +206,104 @@ func TestArchiveRunsSummaryDisjointAndErrorLifecycle(t *testing.T) {
 		t.Fatalf("u2 stale error not cleared: %+v", byID["u2"])
 	}
 }
+
+func TestArchiveRunsAbsoluteAndSingleShotNormalization(t *testing.T) {
+	ctx := t.Context()
+	store, err := Open(filepath.Join(t.TempDir(), "runs-abs.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	job, err := store.CreateJob(ctx, JobKindFollowing, "owner", "following")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Single-shot INSERT with Status=completed and Failed>0 must normalize to partial before INSERT.
+	if err := store.RecordArchiveRun(ctx, ArchiveRunUpdate{
+		JobID:      job.ID,
+		UserID:     "single-partial",
+		ScreenName: "p1",
+		Pipeline:   "media",
+		Status:     ArchiveRunCompleted,
+		Media:      3,
+		Failed:     2,
+		Error:      "2 media failed",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// 2. Single-shot INSERT with Status=completed and Failed=0 must clear Error before INSERT.
+	if err := store.RecordArchiveRun(ctx, ArchiveRunUpdate{
+		JobID:      job.ID,
+		UserID:     "single-clean",
+		ScreenName: "c1",
+		Pipeline:   "media",
+		Status:     ArchiveRunCompleted,
+		Media:      4,
+		Error:      "stale warning",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// 3. Single-shot INSERT with Status=unchanged must clear Error before INSERT.
+	if err := store.RecordArchiveRun(ctx, ArchiveRunUpdate{
+		JobID:      job.ID,
+		UserID:     "single-unchanged",
+		ScreenName: "u0",
+		Pipeline:   "media",
+		Status:     ArchiveRunUnchanged,
+		Error:      "stale warning",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// 4. Absolute=true overwrites prior running totals instead of adding.
+	if err := store.RecordArchiveRun(ctx, ArchiveRunUpdate{
+		JobID:      job.ID,
+		UserID:     "abs-user",
+		ScreenName: "abs",
+		Pipeline:   "both",
+		Status:     ArchiveRunRunning,
+		Tweets:     5,
+		Media:      10,
+		Existing:   2,
+		Failed:     1,
+		Error:      "transient",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.RecordArchiveRun(ctx, ArchiveRunUpdate{
+		JobID:      job.ID,
+		UserID:     "abs-user",
+		ScreenName: "abs",
+		Pipeline:   "both",
+		Status:     ArchiveRunCompleted,
+		Tweets:     8,
+		Media:      12,
+		Existing:   3,
+		Failed:     0,
+		Absolute:   true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	page, err := store.ListArchiveRuns(ctx, job.ID, 1, 20, ArchiveRunFilter{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	byID := map[string]ArchiveUserRun{}
+	for _, item := range page.Items {
+		byID[item.UserID] = item
+	}
+	if r := byID["single-partial"]; r.Status != ArchiveRunPartial || r.Failed != 2 || r.Error != "2 media failed" {
+		t.Fatalf("single-partial = %+v", r)
+	}
+	if r := byID["single-clean"]; r.Status != ArchiveRunCompleted || r.Error != "" {
+		t.Fatalf("single-clean = %+v", r)
+	}
+	if r := byID["single-unchanged"]; r.Status != ArchiveRunUnchanged || r.Error != "" {
+		t.Fatalf("single-unchanged = %+v", r)
+	}
+	if r := byID["abs-user"]; r.Status != ArchiveRunCompleted || r.Tweets != 8 || r.Media != 12 || r.Existing != 3 || r.Failed != 0 || r.Error != "" {
+		t.Fatalf("abs-user = %+v, want absolute 8/12/3/0 completed with empty error", r)
+	}
+}

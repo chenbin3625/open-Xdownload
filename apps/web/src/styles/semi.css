@@ -30,6 +30,7 @@
 body .semi-modal-mask,
 body .semi-sidesheet-mask {
   backdrop-filter: blur(4px);
+  -webkit-backdrop-filter: blur(4px);
 }
 
 body .semi-modal-wrap {

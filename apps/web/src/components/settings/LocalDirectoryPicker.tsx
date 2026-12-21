@@ -116,7 +116,9 @@ export function LocalDirectoryPicker({
   useEffect(() => {
     const controller = new AbortController();
     nodeLoadControllerRef.current = controller;
-    return () => controller.abort();
+    return () => {
+      nodeLoadControllerRef.current?.abort();
+    };
   }, [rootPath]);
 
   const loadDirectoryNode = useCallback(async (node: TreeNode) => {

@@ -3,7 +3,6 @@ package storage
 import (
 	"context"
 	"errors"
-	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
@@ -58,11 +57,7 @@ func (s *Store) GetStorageStats(ctx context.Context) (StorageStats, error) {
 		}
 	}
 	if s.dbPath != "" {
-		for _, path := range []string{s.dbPath, s.dbPath + "-wal", s.dbPath + "-shm"} {
-			if info, err := os.Stat(path); err == nil {
-				stats.DatabaseBytes += info.Size()
-			}
-		}
+		stats.DatabaseBytes = databaseBytesAt(s.dbPath)
 	}
 	totalTweets, _, err := s.tweetSummary(ctx)
 	if err != nil {
@@ -119,7 +114,7 @@ HAVING COUNT(DISTINCT file_path) > 1`); err != nil {
 	for _, d := range dups {
 		stats.DuplicateBytes += d.Bytes * int64(d.Paths-1)
 	}
-	users, err := s.ListLibraryUsers(ctx)
+	users, err := s.listLibraryUsersFromSnapshot(ctx, snap)
 	if err != nil {
 		return stats, err
 	}
@@ -127,7 +122,10 @@ HAVING COUNT(DISTINCT file_path) > 1`); err != nil {
 		if users[i].TotalBytes != users[j].TotalBytes {
 			return users[i].TotalBytes > users[j].TotalBytes
 		}
-		return users[i].MediaCount > users[j].MediaCount
+		if users[i].MediaCount != users[j].MediaCount {
+			return users[i].MediaCount > users[j].MediaCount
+		}
+		return users[i].ScreenName < users[j].ScreenName
 	})
 	if len(users) > 15 {
 		users = users[:15]
@@ -159,30 +157,87 @@ func classifyLibraryKind(filePath string) string {
 // videoPosterSuffix 是视频/GIF 本地海报相对媒体文件的固定后缀（见 jobs.posterSuffix）。
 const videoPosterSuffix = ".preview.jpg"
 
+func collectReferenceRootAliases(ctx context.Context, q sqlxContextGetter, documents map[int64]config.StorageDocument, extraRoots []string) []cleanupRootAlias {
+	roots := make([]string, 0, len(extraRoots)+4)
+	roots = append(roots, extraRoots...)
+	if sel, ok := q.(sqlxContextSelector); ok {
+		var dbRoots []string
+		if err := sel.SelectContext(ctx, &dbRoots, `SELECT path FROM download_roots`); err == nil {
+			roots = append(roots, dbRoots...)
+		}
+		var dirs []string
+		if err := sel.SelectContext(ctx, &dirs, `SELECT download_dir FROM app_config LIMIT 1`); err == nil {
+			roots = append(roots, dirs...)
+		}
+	}
+	return buildCleanupRootAliases(roots, documents)
+}
+
+func expandPathCandidates(path string, aliases []cleanupRootAlias) []string {
+	clean := filepath.Clean(path)
+	seen := make(map[string]struct{}, 8)
+	candidates := make([]string, 0, 8)
+	add := func(p string) {
+		p = filepath.Clean(p)
+		if p == "" {
+			return
+		}
+		if _, dup := seen[p]; dup {
+			return
+		}
+		seen[p] = struct{}{}
+		candidates = append(candidates, p)
+	}
+	expandOne := func(p string) {
+		p = filepath.Clean(p)
+		add(p)
+		if abs, err := filepath.Abs(p); err == nil {
+			add(abs)
+		}
+		if resolved, err := filepath.EvalSymlinks(p); err == nil {
+			add(resolved)
+		} else if resolvedDir, dirErr := filepath.EvalSymlinks(filepath.Dir(p)); dirErr == nil {
+			add(filepath.Join(resolvedDir, filepath.Base(p)))
+		}
+		baseCount := len(candidates)
+		for i := 0; i < baseCount; i++ {
+			base := candidates[i]
+			for _, alias := range aliases {
+				rel, err := filepath.Rel(alias.prefix, base)
+				if err == nil && filepath.IsLocal(rel) && rel != "." {
+					add(filepath.Join(alias.target, rel))
+				}
+			}
+		}
+	}
+	expandOne(clean)
+	if media, ok := strings.CutSuffix(clean, videoPosterSuffix); ok {
+		expandOne(media)
+	}
+	if media, ok := strings.CutSuffix(clean, ".json"); ok {
+		expandOne(media)
+	}
+	return candidates
+}
+
 func pathStillReferencedWith(ctx context.Context, q sqlxContextGetter, documents map[int64]config.StorageDocument, path string) (bool, error) {
+	aliases := collectReferenceRootAliases(ctx, q, documents, nil)
+	return pathStillReferencedWithAliases(ctx, q, documents, aliases, path)
+}
+
+func pathStillReferencedWithAliases(ctx context.Context, q sqlxContextGetter, documents map[int64]config.StorageDocument, aliases []cleanupRootAlias, path string) (bool, error) {
 	clean := filepath.Clean(path)
 	if strings.HasPrefix(filepath.Base(clean), ".preview-") {
 		return true, nil
 	}
-	candidates := []string{clean}
-	if resolved, err := filepath.EvalSymlinks(clean); err == nil {
-		resolved = filepath.Clean(resolved)
-		if resolved != clean {
-			candidates = append(candidates, resolved)
-		}
-	}
-	if media, ok := strings.CutSuffix(clean, videoPosterSuffix); ok {
-		candidates = append(candidates, media)
-		if resolved, err := filepath.EvalSymlinks(media); err == nil {
-			resolved = filepath.Clean(resolved)
-			if resolved != media {
-				candidates = append(candidates, resolved)
-			}
-		}
-	}
+	candidates := expandPathCandidates(clean, aliases)
 	for _, candidate := range candidates {
 		var exists bool
-		if err := q.GetContext(ctx, &exists, `SELECT EXISTS(SELECT 1 FROM downloads WHERE file_path = ?)`, candidate); err != nil {
+		if isPathCaseInsensitive(candidate) {
+			if err := q.GetContext(ctx, &exists, `SELECT EXISTS(SELECT 1 FROM downloads WHERE lower(file_path) = ?)`, asciiLowerPath(candidate)); err != nil {
+				return false, err
+			}
+		} else if err := q.GetContext(ctx, &exists, `SELECT EXISTS(SELECT 1 FROM downloads WHERE file_path = ?)`, candidate); err != nil {
 			return false, err
 		}
 		if exists {
@@ -209,6 +264,10 @@ func assetPathReferencedWith(ctx context.Context, q sqlxContextGetter, documents
 		resolvedPath = filepath.Clean(resolvedPath)
 	}
 	query := `SELECT COUNT(*) FROM assets a WHERE a.target_id = ? AND a.target_version = ? AND a.object_key = ?`
+	caseInsensitive := isPathCaseInsensitive(absPath)
+	if caseInsensitive {
+		query = `SELECT COUNT(*) FROM assets a WHERE a.target_id = ? AND a.target_version = ? AND lower(a.object_key) = ?`
+	}
 	if linkedOnly {
 		query += ` AND EXISTS (SELECT 1 FROM download_assets da WHERE da.asset_id = a.id)`
 	}
@@ -249,11 +308,39 @@ func assetPathReferencedWith(ctx context.Context, q sqlxContextGetter, documents
 			if (err != nil || !filepath.IsLocal(rel)) && resolvePathErr == nil && resolvedRoot != "" {
 				rel, err = filepath.Rel(resolvedRoot, resolvedPath)
 			}
-			if err != nil || !filepath.IsLocal(rel) {
+			relOK := err == nil && filepath.IsLocal(rel)
+			if !relOK && caseInsensitive {
+				// 大小写不敏感卷上根目录与路径大小写可能不同，filepath.Rel 失败时改用
+				// 小写正斜杠前缀提取相对路径，再通过 lower(object_key) 匹配。
+				pathFold := libraryMatchPath(absPath)
+				for _, base := range []string{cleanRoot, resolvedRoot} {
+					if base == "" {
+						continue
+					}
+					baseFold := strings.TrimRight(libraryMatchPath(base), "/")
+					if baseFold == "" {
+						baseFold = "/"
+					}
+					prefix := baseFold
+					if !strings.HasSuffix(prefix, "/") {
+						prefix += "/"
+					}
+					if strings.HasPrefix(pathFold, prefix) {
+						rel = filepath.FromSlash(strings.TrimPrefix(pathFold, prefix))
+						relOK = rel != "" && filepath.IsLocal(rel)
+						break
+					}
+				}
+			}
+			if !relOK {
 				continue
 			}
+			objectKey := filepath.ToSlash(rel)
+			if caseInsensitive {
+				objectKey = asciiLowerPath(objectKey)
+			}
 			var n int
-			if err := q.GetContext(ctx, &n, query, target.ID, target.Version, filepath.ToSlash(rel)); err != nil {
+			if err := q.GetContext(ctx, &n, query, target.ID, target.Version, objectKey); err != nil {
 				return false, err
 			}
 			if n > 0 {
@@ -266,28 +353,63 @@ func assetPathReferencedWith(ctx context.Context, q sqlxContextGetter, documents
 
 // CreateOnlineBackup 使用 SQLite VACUUM INTO 生成一致的热备份快照文件（无需停服）。
 func (s *Store) CreateOnlineBackup(ctx context.Context, destPath string) error {
-	clean := filepath.Clean(destPath)
+	if strings.TrimSpace(destPath) == "" || strings.ContainsRune(destPath, 0) {
+		return ErrValidation("备份路径无效")
+	}
+	absDest, err := filepath.Abs(destPath)
+	if err != nil {
+		return ErrValidation("备份路径无效")
+	}
+	clean := filepath.Clean(absDest)
+	if s.dbPath != "" {
+		if absDB, absErr := filepath.Abs(s.dbPath); absErr == nil {
+			livePaths := []string{filepath.Clean(absDB), filepath.Clean(absDB) + "-wal", filepath.Clean(absDB) + "-shm"}
+			if resolvedDB, resolveErr := filepath.EvalSymlinks(absDB); resolveErr == nil {
+				resolvedDB = filepath.Clean(resolvedDB)
+				livePaths = append(livePaths, resolvedDB, resolvedDB+"-wal", resolvedDB+"-shm")
+			}
+			destCandidates := []string{clean}
+			if resolvedDest, resolveErr := filepath.EvalSymlinks(clean); resolveErr == nil {
+				destCandidates = append(destCandidates, filepath.Clean(resolvedDest))
+			} else if resolvedDir, dirErr := filepath.EvalSymlinks(filepath.Dir(clean)); dirErr == nil {
+				destCandidates = append(destCandidates, filepath.Clean(filepath.Join(resolvedDir, filepath.Base(clean))))
+			}
+			for _, dc := range destCandidates {
+				for _, lp := range livePaths {
+					if sameFilesystemPath(dc, lp) {
+						return ErrValidation("备份路径不能指向当前数据库文件")
+					}
+				}
+			}
+		}
+	}
 	if err := os.Remove(clean); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	// VACUUM INTO 不支持绑定参数；此处对单引号进行标准 SQL 转义，路径由服务端受控生成。
-	escaped := strings.ReplaceAll(clean, "'", "''")
-	stmt := fmt.Sprintf(`VACUUM INTO '%s'`, escaped)
+	var execErr error
 	if s.dbPath == "" {
-		_, err := s.db.ExecContext(ctx, stmt)
+		_, execErr = s.db.ExecContext(ctx, `VACUUM INTO ?`, clean)
+	} else {
+		dsn, err := sqliteDSN(s.dbPath)
+		if err != nil {
+			return err
+		}
+		backupDB, err := sqlx.Open("sqlite", dsn)
+		if err != nil {
+			return err
+		}
+		defer backupDB.Close()
+		backupDB.SetMaxOpenConns(1)
+		backupDB.SetMaxIdleConns(1)
+		_, execErr = backupDB.ExecContext(ctx, `VACUUM INTO ?`, clean)
+	}
+	if execErr != nil {
+		_ = os.Remove(clean)
+		return execErr
+	}
+	if err := os.Chmod(clean, 0o600); err != nil {
+		_ = os.Remove(clean)
 		return err
 	}
-	dsn, err := sqliteDSN(s.dbPath)
-	if err != nil {
-		return err
-	}
-	backupDB, err := sqlx.Open("sqlite", dsn)
-	if err != nil {
-		return err
-	}
-	defer backupDB.Close()
-	backupDB.SetMaxOpenConns(1)
-	backupDB.SetMaxIdleConns(1)
-	_, err = backupDB.ExecContext(ctx, stmt)
-	return err
+	return nil
 }

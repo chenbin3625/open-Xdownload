@@ -161,6 +161,11 @@
   scroll-margin-top: 76px;
 }
 
+.settings-form.is-dirty .settings-section,
+.settings-form:has(.settings-sticky-header.is-dirty) .settings-section {
+  scroll-margin-top: 132px;
+}
+
 .settings-section-card.semi-card,
 .settings-overview-card.semi-card {
   border-color: var(--line);
@@ -432,6 +437,11 @@
 
   .settings-section {
     scroll-margin-top: 112px;
+  }
+
+  .settings-form.is-dirty .settings-section,
+  .settings-form:has(.settings-sticky-header.is-dirty) .settings-section {
+    scroll-margin-top: 188px;
   }
 }
 

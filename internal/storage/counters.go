@@ -35,7 +35,9 @@ CREATE TRIGGER trg_jobs_au AFTER UPDATE OF status, history_cleared ON jobs
 WHEN OLD.status != NEW.status OR OLD.history_cleared != NEW.history_cleared
 BEGIN
 	UPDATE dashboard_counters SET
-		total = MAX(0, total + OLD.history_cleared - NEW.history_cleared),
+		total = MAX(0, total
+			- CASE WHEN OLD.history_cleared = 0 THEN 1 ELSE 0 END
+			+ CASE WHEN NEW.history_cleared = 0 THEN 1 ELSE 0 END),
 		active = MAX(0, active
 			- CASE WHEN OLD.history_cleared = 0 AND OLD.status IN (%[1]s) THEN 1 ELSE 0 END
 			+ CASE WHEN NEW.history_cleared = 0 AND NEW.status IN (%[1]s) THEN 1 ELSE 0 END),

@@ -40,6 +40,15 @@ import {
   tokenizeTweetText,
 } from "../../lib/tweetDisplay";
 
+import {
+  isSafeHttpUrl,
+  resolveSafeDownloadUrl,
+  sanitizeMediaSrc,
+  type MediaSourceCandidate,
+} from "./mediaUrl";
+
+export { isSafeHttpUrl, sanitizeMediaSrc };
+
 const avatarColors = ["blue", "cyan", "green", "indigo", "orange", "pink", "purple", "teal", "violet", "amber"] as const;
 function avatarColor(seed: string) {
   let hash = 0;
@@ -47,39 +56,34 @@ function avatarColor(seed: string) {
   return avatarColors[hash % avatarColors.length];
 }
 
-function isSafeHttpUrl(raw?: string): boolean {
-  if (!raw) return false;
-  try {
-    const parsed = new URL(raw);
-    return parsed.protocol === "http:" || parsed.protocol === "https:";
-  } catch {
-    return false;
-  }
-}
-
 export function TweetAvatar({
   name,
   screenName,
   avatarUrl,
   size = "default",
+  offlineThumbnails = false,
 }: {
   name?: string;
   screenName?: string;
   avatarUrl?: string;
   size?: "small" | "default";
+  offlineThumbnails?: boolean;
 }) {
   const initial = (name || screenName || "X").trim().slice(0, 1).toUpperCase() || "X";
   const candidates = useMemo(() => {
-    const list: { url: string; remote: boolean }[] = [];
-    if (screenName && avatarUrl) {
+    const list: MediaSourceCandidate[] = [];
+    const safeAvatar = sanitizeMediaSrc(avatarUrl);
+    if (screenName && safeAvatar) {
       list.push({ url: `/api/avatars/${encodeURIComponent(screenName)}`, remote: false });
     }
-    if (isSafeHttpUrl(avatarUrl)) {
-      list.push({ url: avatarUrl!, remote: true });
+    if (safeAvatar && (!offlineThumbnails || !safeAvatar.remote)) {
+      if (!list.some((item) => item.url === safeAvatar.url)) {
+        list.push(safeAvatar);
+      }
     }
     return list;
-  }, [screenName, avatarUrl]);
-  const sourceKey = `${screenName ?? ""}\0${avatarUrl ?? ""}`;
+  }, [screenName, avatarUrl, offlineThumbnails]);
+  const sourceKey = `${screenName ?? ""}\0${avatarUrl ?? ""}\0${offlineThumbnails}`;
   const [srcState, setSrcState] = useState<{ key: string; index: number }>({ key: sourceKey, index: 0 });
   const srcIndex = srcState.key === sourceKey ? srcState.index : 0;
 
@@ -190,8 +194,12 @@ export function TweetText({
 
 export function ArticleCard({ article, compact }: { article: TweetArticle; compact: boolean }) {
   const [expanded, setExpanded] = useState(false);
+  const bodyId = useId();
+  useEffect(() => { setExpanded(false); }, [article, compact]);
   const bodyText = article.plainText || article.previewText || "";
   if (!article.title && !bodyText) return null;
+  const lineCount = bodyText ? bodyText.split("\n").length : 0;
+  const canExpand = compact && (bodyText.length > 220 || lineCount > 4);
   return (
     <div className="tweet-article-card">
       <div className="tweet-article-badge">
@@ -201,15 +209,17 @@ export function ArticleCard({ article, compact }: { article: TweetArticle; compa
       {article.title && <div className="tweet-article-title">{article.title}</div>}
       {bodyText && (
         <>
-          <p className={`tweet-article-body${compact && !expanded ? " tweet-article-body-clamped" : ""}`}>
+          <p id={bodyId} className={`tweet-article-body${compact && !expanded ? " tweet-article-body-clamped" : ""}`}>
             {bodyText}
           </p>
-          {compact && bodyText.length > 220 && (
+          {canExpand && (
             <Button
               className="tweet-expand"
               size="small"
               theme="borderless"
               icon={expanded ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
+              aria-expanded={expanded}
+              aria-controls={bodyId}
               onClick={() => setExpanded((v) => !v)}
             >
               {expanded ? t("收起文章") : t("展开全文")}
@@ -223,20 +233,25 @@ export function ArticleCard({ article, compact }: { article: TweetArticle; compa
 
 export function PollCard({ poll }: { poll: TweetPoll }) {
   if (!poll.choices?.length) return null;
-  const total = poll.totalVotes || poll.choices.reduce((sum, item) => sum + (item.votes || 0), 0);
-  const maxVotes = poll.choices.reduce((max, item) => Math.max(max, item.votes || 0), 0);
+  const safeVotes = (raw: number | null | undefined) =>
+    typeof raw === "number" && Number.isFinite(raw) && raw > 0 ? raw : 0;
+  const sumVotes = poll.choices.reduce((sum, item) => sum + safeVotes(item.votes), 0);
+  const rawTotal = typeof poll.totalVotes === "number" && Number.isFinite(poll.totalVotes) && poll.totalVotes > 0 ? poll.totalVotes : 0;
+  const total = rawTotal > 0 ? rawTotal : sumVotes;
+  const maxVotes = poll.choices.reduce((max, item) => Math.max(max, safeVotes(item.votes)), 0);
   return (
     <div className="tweet-poll-card">
       <div className="tweet-poll-choices">
         {poll.choices.map((choice, idx) => {
-          const pct = total > 0 ? Math.round((choice.votes / total) * 100) : 0;
-          const isLeading = maxVotes > 0 && choice.votes === maxVotes;
+          const votes = safeVotes(choice.votes);
+          const pct = total > 0 ? Math.min(100, Math.max(0, Math.round((votes / total) * 100))) : 0;
+          const isLeading = maxVotes > 0 && votes === maxVotes;
           return (
             <div key={idx} className={`tweet-poll-choice${isLeading ? " tweet-poll-choice-leading" : ""}`}>
               <div className="tweet-poll-choice-row">
                 <span className="tweet-poll-label">{choice.label}</span>
                 <span className="tweet-poll-pct">
-                  {pct}% ({choice.votes.toLocaleString()})
+                  {pct}% ({votes.toLocaleString()})
                 </span>
               </div>
               <div className="tweet-poll-track">
@@ -282,28 +297,6 @@ export function TweetStatsBar({ metrics }: { metrics: TweetMetrics }) {
 
 const videoFile = /\.(mp4|webm|mov|m4v|ogv)$/i;
 
-interface MediaSourceCandidate {
-  url: string;
-  remote: boolean;
-}
-
-function sanitizeMediaSrc(raw: string | null | undefined): MediaSourceCandidate | undefined {
-  const trimmed = raw?.trim();
-  if (!trimmed) return undefined;
-  if (trimmed.startsWith("/") && !trimmed.startsWith("//")) {
-    return { url: trimmed, remote: false };
-  }
-  try {
-    const parsed = new URL(trimmed);
-    if (parsed.protocol === "http:" || parsed.protocol === "https:") {
-      return { url: parsed.toString(), remote: true };
-    }
-  } catch {
-    return undefined;
-  }
-  return undefined;
-}
-
 function MediaTile({ tweet, mediaIndex, owner, record, overflow = 0, offlineThumbnails = false, naturalRatio, onOpen, onMore }: {
   tweet: TweetData;
   mediaIndex?: Map<string, Media>;
@@ -327,16 +320,19 @@ function MediaTile({ tweet, mediaIndex, owner, record, overflow = 0, offlineThum
         list.push(candidate);
       }
     };
-    const fallbackFile = sanitizeMediaSrc(record.fileUrl) ?? { url: `/api/library/downloads/${record.id}/file`, remote: false };
-    const isLibraryFile = record.id > 0 && fallbackFile.url === `/api/library/downloads/${record.id}/file`;
-    if (offlineThumbnails && record.id > 0) {
-      push({ url: `/api/library/downloads/${record.id}/thumbnail`, remote: false });
-      push(sanitizeMediaSrc(record.assetUrls?.thumbnail));
-      push(fallbackFile);
+    const fallbackFile = resolveSafeDownloadUrl(record);
+    const thumbCandidate = sanitizeMediaSrc(record.assetUrls?.thumbnail);
+    const isLibraryFile = record.id > 0 && fallbackFile?.url === `/api/library/downloads/${record.id}/file`;
+    if (offlineThumbnails) {
+      if (thumbCandidate && !thumbCandidate.remote) push(thumbCandidate);
+      if (record.id > 0) {
+        push({ url: `/api/library/downloads/${record.id}/thumbnail`, remote: false });
+      }
+      if (fallbackFile && !fallbackFile.remote) push(fallbackFile);
     } else {
       // 网格/卡片里优先用 X 图床的小图变体，失败先回退本地缩略图再回退原文件。
       push(sanitizeMediaSrc(smallTwimgUrl(record.previewUrl)));
-      push(sanitizeMediaSrc(record.assetUrls?.thumbnail));
+      push(thumbCandidate);
       if (isLibraryFile) {
         push({ url: `/api/library/downloads/${record.id}/thumbnail`, remote: false });
       }
@@ -347,7 +343,9 @@ function MediaTile({ tweet, mediaIndex, owner, record, overflow = 0, offlineThum
   const imageKey = `${offlineThumbnails}\0${record.id}\0${record.assetUrls?.thumbnail ?? ""}\0${record.fileUrl ?? ""}\0${record.previewUrl ?? ""}`;
   const [imageState, setImageState] = useState<{ key: string; index: number }>({ key: imageKey, index: 0 });
   const imageIndex = imageState.key === imageKey ? imageState.index : 0;
-  const currentImage = imageIndex < imageCandidates.length ? imageCandidates[imageIndex] : imageCandidates[imageCandidates.length - 1];
+  const currentImage = imageCandidates.length > 0
+    ? (imageIndex < imageCandidates.length ? imageCandidates[imageIndex] : imageCandidates[imageCandidates.length - 1])
+    : undefined;
   const posterCandidates = useMemo(() => {
     const list: MediaSourceCandidate[] = [];
     const push = (candidate?: MediaSourceCandidate) => {
@@ -355,7 +353,10 @@ function MediaTile({ tweet, mediaIndex, owner, record, overflow = 0, offlineThum
         list.push(candidate);
       }
     };
-    push(sanitizeMediaSrc(record.assetUrls?.thumbnail));
+    const thumbCandidate = sanitizeMediaSrc(record.assetUrls?.thumbnail);
+    if (thumbCandidate && (!offlineThumbnails || !thumbCandidate.remote)) {
+      push(thumbCandidate);
+    }
     if (record.id > 0) {
       push({ url: `/api/library/downloads/${record.id}/preview`, remote: false });
     }
@@ -385,7 +386,7 @@ function MediaTile({ tweet, mediaIndex, owner, record, overflow = 0, offlineThum
         ) : (
           <span className="flex h-full w-full items-center justify-center bg-media-bg" aria-hidden="true" />
         )
-      ) : (
+      ) : currentImage ? (
         <img
           src={currentImage.url}
           loading="lazy"
@@ -397,6 +398,8 @@ function MediaTile({ tweet, mediaIndex, owner, record, overflow = 0, offlineThum
           })}
           alt={altText || `${owner.screenName} · ${owner.id}`}
         />
+      ) : (
+        <span className="flex h-full w-full items-center justify-center bg-media-bg" aria-hidden="true" />
       )}
       {video && <span className="tweet-play-icon" aria-hidden="true"><Play size={20} fill="currentColor" /></span>}
       {type === "animated_gif" && <span className="tweet-media-badge" aria-hidden="true">GIF</span>}
@@ -481,7 +484,7 @@ export function QuoteCard({ quote, quoteDownloads, compact, highlight, highlight
   const quoteHref = `/tweets?id=${encodeURIComponent(quote.id)}`;
   return <div className="tweet-quote">
     <div className="tweet-quote-header">
-      <TweetAvatar name={quote.author.name} screenName={quote.author.screenName} avatarUrl={quote.author.avatarUrl} size="small" />
+      <TweetAvatar name={quote.author.name} screenName={quote.author.screenName} avatarUrl={quote.author.avatarUrl} size="small" offlineThumbnails={offlineThumbnails} />
       <a className="tweet-quote-author" href={quoteHref} onClick={handleSPALinkClick(quoteHref)}>
         <strong>{quote.author.name || quote.author.screenName}</strong>
         <span>@{quote.author.screenName}</span>
@@ -543,9 +546,14 @@ export const TweetCard = React.memo(function TweetCard({
 }) {
   useTranslation();
   const [copiedText, setCopiedText] = useState(false);
+  const mountedRef = useRef(true);
   const copiedTimerRef = useRef<number | null>(null);
-  useEffect(() => () => {
-    if (copiedTimerRef.current !== null) window.clearTimeout(copiedTimerRef.current);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (copiedTimerRef.current !== null) window.clearTimeout(copiedTimerRef.current);
+    };
   }, []);
   const display = useMemo(() => resolveTweetDisplay(tweet), [tweet]);
   const shown = display.tweet;
@@ -558,7 +566,7 @@ export const TweetCard = React.memo(function TweetCard({
   const owner = { screenName: shown.author.screenName, id: shown.id };
   const hasMedia = shown.media.length > 0 || display.quotes.some(q => q.media.length > 0);
   const retryable = hasMedia && !["completed", "not_requested"].includes(tweet.mediaStatus);
-  const safeOriginalUrl = /^https?:\/\//i.test(shown.url ?? "") ? shown.url : undefined;
+  const safeOriginalUrl = isSafeHttpUrl(shown.url) ? shown.url : undefined;
   const hasThread = Boolean(onOpenThread && (tweet.conversationId || tweet.replyToId));
   const metrics = shown.metrics;
   // 归档元信息收进时间戳 title，详情抽屉里有完整信息。
@@ -569,12 +577,13 @@ export const TweetCard = React.memo(function TweetCard({
     tweet.jobIds.length > 0 ? `${t("来源任务")} ${tweet.jobIds.map(id => `#${id}`).join(", ")}` : "",
   ].filter(Boolean).join("\n");
   const handleCopyText = () => {
-    void copyToClipboard(shown.text, t("正文")).then(() => {
+    void copyToClipboard(shown.text, t("正文")).then((copied) => {
+      if (!copied || !mountedRef.current) return;
       setCopiedText(true);
       if (copiedTimerRef.current !== null) window.clearTimeout(copiedTimerRef.current);
       copiedTimerRef.current = window.setTimeout(() => {
         copiedTimerRef.current = null;
-        setCopiedText(false);
+        if (mountedRef.current) setCopiedText(false);
       }, 1500);
     });
   };
@@ -616,7 +625,7 @@ export const TweetCard = React.memo(function TweetCard({
           aria-label={`@${shown.author.screenName}`}
           onClick={() => onFilterAuthor(shown.author.screenName)}
         >
-          <TweetAvatar name={shown.author.name} screenName={shown.author.screenName} avatarUrl={shown.author.avatarUrl} />
+          <TweetAvatar name={shown.author.name} screenName={shown.author.screenName} avatarUrl={shown.author.avatarUrl} offlineThumbnails={offlineThumbnails} />
         </Button>
         {connectBottom && <span className="tweet-thread-line tweet-thread-line-bottom" aria-hidden="true" />}
       </div>

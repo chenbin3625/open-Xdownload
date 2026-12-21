@@ -179,8 +179,8 @@ func TestStreamingXMPReplaceAndCorruptSafety(t *testing.T) {
 	if !bytes.Equal(after, corruptBytes) {
 		t.Fatal("corrupt PNG was modified")
 	}
-	if _, err := os.Stat(corruptPNG + ".xmp.tmp"); !os.IsNotExist(err) {
-		t.Fatal("stale .xmp.tmp left behind for corrupt PNG")
+	if leftover, err := filepath.Glob(filepath.Join(dir, ".xdl-*.part")); err != nil || len(leftover) != 0 {
+		t.Fatalf("stale .xdl-*.part left behind for corrupt PNG: %v (err=%v)", leftover, err)
 	}
 }
 
@@ -267,5 +267,184 @@ func TestWriteSidecarAndEmbedWithHashAndJPEGAPP0Order(t *testing.T) {
 	_, _, modified, err = WriteSidecarAndEmbedWithHash(corruptPNG, tweet, media)
 	if err != nil || modified {
 		t.Fatalf("corrupt PNG got modified=%v err=%v, want (false, nil)", modified, err)
+	}
+}
+
+func TestEmbedNeverOverwritesTruncatedOrMalformedJPEGAndPNG(t *testing.T) {
+	dir := t.TempDir()
+	tweet := parser.TweetData{
+		ID: "444", URL: "https://x.com/a/status/444", Text: "Safety check",
+		CreatedAt: time.Date(2026, 11, 22, 8, 0, 0, 0, time.UTC),
+		Author:    parser.Author{ID: "1", Name: "Alice", ScreenName: "alice"},
+	}
+	media := parser.Media{ID: "m1", Type: parser.MediaPhoto, URL: "https://pbs.twimg.com/media/malformed.jpg"}
+
+	// 1. Truncated JPEG APP0 (claims length 16, only 4 payload bytes present).
+	// 2. JPEG with invalid segment length < 2.
+	// 3. JPEG with non-0xFF garbage before SOS.
+	// 4. JPEG with truncated DQT segment (no SOS/EOI).
+	jpgCases := []struct {
+		name string
+		data []byte
+	}{
+		{"truncated-app0", []byte{0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 'J', 'F', 'I', 'F'}},
+		{"bad-length-lt-2", []byte{0xFF, 0xD8, 0xFF, 0xFE, 0x00, 0x01, 0xAA, 0xBB}},
+		{"garbage-before-sos", []byte{0xFF, 0xD8, 0x12, 0x34, 0x56, 0x78}},
+		{"truncated-dqt", []byte{0xFF, 0xD8, 0xFF, 0xDB, 0x00, 0x43, 0x00, 0x01, 0x02}},
+	}
+	for _, tc := range jpgCases {
+		t.Run("jpeg-"+tc.name, func(t *testing.T) {
+			p := filepath.Join(dir, tc.name+".jpg")
+			if err := os.WriteFile(p, tc.data, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			hashHex, size, modified, err := WriteSidecarAndEmbedWithHash(p, tweet, media)
+			if err != nil || modified || hashHex != "" || size != 0 {
+				t.Fatalf("got (%q, %d, %v, %v), want (\"\", 0, false, nil)", hashHex, size, modified, err)
+			}
+			after, err := os.ReadFile(p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(after, tc.data) {
+				t.Fatalf("malformed JPEG %s was overwritten/truncated: got %x want %x", tc.name, after, tc.data)
+			}
+			if leftover, _ := filepath.Glob(filepath.Join(dir, ".xdl-*.part")); len(leftover) != 0 {
+				t.Fatalf("leftover temp files: %v", leftover)
+			}
+		})
+	}
+
+	// Build a valid PNG to slice for PNG truncation/malformed cases.
+	img := image.NewRGBA(image.Rect(0, 0, 8, 8))
+	var validPNG bytes.Buffer
+	if err := png.Encode(&validPNG, img); err != nil {
+		t.Fatal(err)
+	}
+	validPNGBytes := validPNG.Bytes()
+	// Signature (8) + IHDR chunk (4 len + 4 type + 13 data + 4 crc = 25) = 33 bytes.
+	ihdrOnly := append([]byte{}, validPNGBytes[:33]...)
+	ihdrWithTrailingTrunc := append(append([]byte{}, ihdrOnly...), 0x00, 0x00, 0x00, 0x05, 'I')
+	nonIHDRFirst := append(append([]byte{}, pngSignature...), buildPNGChunk("tEXt", []byte("k\x00v"))...)
+	nonIHDRFirst = append(nonIHDRFirst, validPNGBytes[8:]...)
+	trailingAfterIEND := append(append([]byte{}, validPNGBytes...), 0xDE, 0xAD, 0xBE)
+
+	pngCases := []struct {
+		name string
+		data []byte
+	}{
+		{"ihdr-no-iend", ihdrOnly},
+		{"ihdr-truncated-trailing", ihdrWithTrailingTrunc},
+		{"non-ihdr-first", nonIHDRFirst},
+		{"trailing-after-iend", trailingAfterIEND},
+	}
+	for _, tc := range pngCases {
+		t.Run("png-"+tc.name, func(t *testing.T) {
+			p := filepath.Join(dir, tc.name+".png")
+			if err := os.WriteFile(p, tc.data, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			hashHex, size, modified, err := WriteSidecarAndEmbedWithHash(p, tweet, media)
+			if err != nil || modified || hashHex != "" || size != 0 {
+				t.Fatalf("got (%q, %d, %v, %v), want (\"\", 0, false, nil)", hashHex, size, modified, err)
+			}
+			after, err := os.ReadFile(p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(after, tc.data) {
+				t.Fatalf("malformed PNG %s was overwritten/truncated", tc.name)
+			}
+			if leftover, _ := filepath.Glob(filepath.Join(dir, ".xdl-*.part")); len(leftover) != 0 {
+				t.Fatalf("leftover temp files: %v", leftover)
+			}
+		})
+	}
+}
+
+func TestEmbedJPEGXMPPreservesExifBeforeXMP(t *testing.T) {
+	dir := t.TempDir()
+	img := image.NewRGBA(image.Rect(0, 0, 12, 12))
+	var baseBuf bytes.Buffer
+	if err := jpeg.Encode(&baseBuf, img, nil); err != nil {
+		t.Fatal(err)
+	}
+	encoded := baseBuf.Bytes()
+
+	makeAPP1 := func(payload []byte) []byte {
+		segLen := len(payload) + 2
+		seg := make([]byte, 4+len(payload))
+		seg[0], seg[1] = 0xFF, 0xE1
+		seg[2], seg[3] = byte(segLen>>8), byte(segLen)
+		copy(seg[4:], payload)
+		return seg
+	}
+
+	app0 := []byte{0xFF, 0xE0, 0x00, 0x10, 'J', 'F', 'I', 'F', 0x00, 0x01, 0x01, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00}
+	// Test both a short Exif payload (< len(jpegXMPHeader)) and a longer Exif payload.
+	shortExif := makeAPP1([]byte("Exif\x00\x00II*\x00\x08\x00\x00\x00"))
+	longExif := makeAPP1(append([]byte("Exif\x00\x00II*\x00\x08\x00\x00\x00"), bytes.Repeat([]byte{0x00}, 40)...))
+
+	tweet1 := parser.TweetData{
+		ID: "555", URL: "https://x.com/a/status/555", Text: "Exif order first",
+		CreatedAt: time.Date(2026, 11, 22, 8, 0, 0, 0, time.UTC),
+		Author:    parser.Author{ID: "1", Name: "Alice", ScreenName: "alice"},
+	}
+	tweet2 := parser.TweetData{
+		ID: "666", URL: "https://x.com/a/status/666", Text: "Exif order re-embed",
+		CreatedAt: time.Date(2026, 11, 23, 8, 0, 0, 0, time.UTC),
+		Author:    parser.Author{ID: "1", Name: "Alice", ScreenName: "alice"},
+	}
+	media := parser.Media{ID: "m1", Type: parser.MediaPhoto, URL: "https://pbs.twimg.com/media/exif.jpg"}
+
+	for _, tc := range []struct {
+		name    string
+		prefix  []byte
+		hasAPP0 bool
+	}{
+		{"exif-only-short", shortExif, false},
+		{"exif-only-long", longExif, false},
+		{"app0-then-exif", append(append([]byte{}, app0...), longExif...), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			jpgPath := filepath.Join(dir, tc.name+".jpg")
+			orig := make([]byte, 0, len(encoded)+len(tc.prefix))
+			orig = append(orig, encoded[:2]...)
+			orig = append(orig, tc.prefix...)
+			orig = append(orig, encoded[2:]...)
+			if err := os.WriteFile(jpgPath, orig, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			for _, tw := range []parser.TweetData{tweet1, tweet2} {
+				_, _, modified, err := WriteSidecarAndEmbedWithHash(jpgPath, tw, media)
+				if err != nil || !modified {
+					t.Fatalf("WriteSidecarAndEmbedWithHash(%s): modified=%v err=%v", tw.ID, modified, err)
+				}
+				after, err := os.ReadFile(jpgPath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				exifPos := bytes.Index(after, []byte(jpegExifHeader))
+				xmpPos := bytes.Index(after, []byte(jpegXMPHeader))
+				if exifPos < 0 || xmpPos < 0 {
+					t.Fatalf("missing Exif (%d) or XMP (%d)", exifPos, xmpPos)
+				}
+				if exifPos >= xmpPos {
+					t.Fatalf("expected Exif (%d) before XMP (%d)", exifPos, xmpPos)
+				}
+				if tc.hasAPP0 {
+					app0Pos := bytes.Index(after, []byte("JFIF\x00"))
+					if app0Pos < 0 || app0Pos >= exifPos {
+						t.Fatalf("expected APP0 (%d) before Exif (%d)", app0Pos, exifPos)
+					}
+				}
+				if bytes.Count(after, []byte(jpegXMPHeader)) != 1 {
+					t.Fatalf("expected 1 XMP segment, got %d", bytes.Count(after, []byte(jpegXMPHeader)))
+				}
+				if _, err := jpeg.Decode(bytes.NewReader(after)); err != nil {
+					t.Fatalf("decoded JPEG failed: %v", err)
+				}
+			}
+		})
 	}
 }

@@ -3,6 +3,7 @@ package httpx
 import (
 	"bytes"
 	"compress/gzip"
+	"io"
 	"strings"
 	"testing"
 
@@ -55,5 +56,60 @@ func TestCompressPoolPruneAndValidateProxyRedaction(t *testing.T) {
 	transportsMu.RUnlock()
 	if exists {
 		t.Fatal("expected pruned proxy transport to be removed")
+	}
+}
+
+func TestAcquireAndReleaseGzipAndBrotliWritersDetachDestination(t *testing.T) {
+	ReleaseGzipWriter(nil)
+	ReleaseBrotliWriter(nil)
+
+	var gzOut bytes.Buffer
+	gz := AcquireGzipWriter(&gzOut)
+	if _, err := gz.Write([]byte("hello-gzip")); err != nil {
+		t.Fatal(err)
+	}
+	if err := gz.Close(); err != nil {
+		t.Fatal(err)
+	}
+	gzLenBeforeRelease := gzOut.Len()
+	ReleaseGzipWriter(gz)
+	// Re-acquire directly from the pool without Reset; writer must be attached to io.Discard, not gzOut.
+	gzReused := GzipWriterPool.Get().(*gzip.Writer)
+	_, _ = gzReused.Write([]byte("should-not-write-to-gzOut"))
+	_ = gzReused.Close()
+	ReleaseGzipWriter(gzReused)
+	if gzOut.Len() != gzLenBeforeRelease {
+		t.Fatalf("ReleaseGzipWriter did not detach destination buffer")
+	}
+	gr, err := gzip.NewReader(&gzOut)
+	if err != nil {
+		t.Fatal(err)
+	}
+	decoded, err := io.ReadAll(gr)
+	_ = gr.Close()
+	if err != nil || string(decoded) != "hello-gzip" {
+		t.Fatalf("gzip roundtrip = %q, err=%v", decoded, err)
+	}
+
+	var brOut bytes.Buffer
+	br := AcquireBrotliWriter(&brOut)
+	if _, err := br.Write([]byte("hello-brotli")); err != nil {
+		t.Fatal(err)
+	}
+	if err := br.Close(); err != nil {
+		t.Fatal(err)
+	}
+	brLenBeforeRelease := brOut.Len()
+	ReleaseBrotliWriter(br)
+	brReused := BrotliWriterPool.Get().(*brotli.Writer)
+	_, _ = brReused.Write([]byte("should-not-write-to-brOut"))
+	_ = brReused.Close()
+	ReleaseBrotliWriter(brReused)
+	if brOut.Len() != brLenBeforeRelease {
+		t.Fatalf("ReleaseBrotliWriter did not detach destination buffer")
+	}
+	decoded, err = io.ReadAll(brotli.NewReader(&brOut))
+	if err != nil || string(decoded) != "hello-brotli" {
+		t.Fatalf("brotli roundtrip = %q, err=%v", decoded, err)
 	}
 }

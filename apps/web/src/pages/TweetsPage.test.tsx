@@ -4,8 +4,8 @@ import { act, fireEvent, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { renderWithProviders, screen } from "../test/render";
-import { batchDeleteTweets, batchDeleteTweetsByFilter, deleteTweet, getTweetAuthors, getTweetMonths, getTweetProgress, getTweets, getTweetThread, retryTweetMedia, setTweetStar, tweetsQueryKey, type ArchivedTweet } from "../lib/archive";
-import { api, type Job } from "../lib/api";
+import { batchDeleteTweets, batchDeleteTweetsByFilter, deleteTweet, getTweetAuthors, getTweetMonths, getTweetProgress, getTweets, getTweetThread, retryTweetMedia, setTweetStar, tweetsFeedQueryRoot, tweetsQueryKey, type ArchivedTweet, type TweetPage } from "../lib/archive";
+import { api, archivedMediaQueryRoot, libraryUsersQueryRoot, type Job } from "../lib/api";
 import { TweetsPage } from "./TweetsPage";
 
 vi.mock("../lib/archive", async original => ({ ...await original<typeof import("../lib/archive")>(), batchDeleteTweets: vi.fn(), batchDeleteTweetsByFilter: vi.fn(), deleteTweet: vi.fn(), getTweetAuthors: vi.fn(), getTweetMonths: vi.fn(), getTweets: vi.fn(), getTweetProgress: vi.fn(), getTweetThread: vi.fn(), retryTweetMedia: vi.fn(), setTweetStar: vi.fn() }));
@@ -1011,4 +1011,275 @@ it("requires explicit confirmation warning when selecting all archived tweets wi
       { deleteFiles: false, deleteAll: true },
     ),
   );
+});
+
+it("sanitizes unsafe fileUrl in lightbox (falls back when id>0, blocks when id===0) and resolves ALT text for retweets and quotes", async () => {
+  const user = userEvent.setup();
+  const retweetWithAlt: ArchivedTweet = {
+    ...tweet,
+    id: "rt-alt",
+    text: "RT @orig: hello",
+    retweetedTweetId: "orig-1",
+    media: [],
+    related: [
+      {
+        id: "orig-1",
+        url: "https://x.com/orig/status/orig-1",
+        text: "original with alt",
+        createdAt: "2026-11-10T12:00:00Z",
+        author: { id: "u-orig", screenName: "orig", name: "Orig" },
+        media: [{
+          id: "m1",
+          type: "photo",
+          url: "https://pbs.twimg.com/media/orig.jpg",
+          previewUrl: "",
+          bestUrl: "",
+          variants: [],
+          altText: "Retweeted image description",
+        }],
+      },
+      {
+        id: "q-alt",
+        url: "https://x.com/bob/status/q-alt",
+        text: "quoted with alt",
+        createdAt: "2026-11-09T12:00:00Z",
+        author: { id: "u-bob", screenName: "bob", name: "Bob" },
+        media: [{
+          id: "m2",
+          type: "photo",
+          url: "https://pbs.twimg.com/media/quoted.jpg",
+          previewUrl: "",
+          bestUrl: "",
+          variants: [],
+          altText: "Quoted image description",
+        }],
+      },
+    ],
+    downloads: [
+      {
+        id: 77,
+        jobId: 9,
+        tweetId: "rt-alt",
+        mediaUrl: "https://pbs.twimg.com/media/orig.jpg",
+        filePath: "/downloads/orig.jpg",
+        fileUrl: "javascript:alert(1)",
+        bytes: 100,
+        createdAt: "2026-11-10T12:00:00Z",
+      },
+      {
+        id: 0,
+        jobId: 9,
+        tweetId: "rt-alt",
+        mediaUrl: "https://pbs.twimg.com/media/quoted.jpg",
+        filePath: "/downloads/quoted.jpg",
+        fileUrl: "//evil.example/payload.jpg",
+        bytes: 100,
+        createdAt: "2026-11-10T12:00:00Z",
+      },
+    ],
+  };
+  vi.mocked(getTweets).mockResolvedValue({
+    items: [retweetWithAlt],
+    pagination: { page: 1, pageSize: 30, total: 1, totalPages: 1 },
+    hasMore: false,
+  });
+
+  renderArchive();
+  await screen.findByText("original with alt");
+  await user.click(screen.getByRole("button", { name: /查看图片.*orig.*orig-1.*77/ }));
+
+  const dialog = within(screen.getByRole("dialog"));
+  expect(dialog.getByRole("img").getAttribute("src")).toBe("/api/library/downloads/77/file");
+  expect(dialog.getByRole("link", { name: "下载原文件" }).getAttribute("href")).toBe("/api/library/downloads/77/file");
+  expect(dialog.getByText("Retweeted image description")).toBeTruthy();
+
+  // Step to second item (id=0 with unsafe // URL) -> blocks image & download link, resolves quoted ALT text
+  await user.click(dialog.getByRole("button", { name: "下一个媒体" }));
+  expect(dialog.queryByRole("img")).toBeNull();
+  expect(dialog.queryByRole("link", { name: "下载原文件" })).toBeNull();
+  expect(dialog.getByText("预览不可用")).toBeTruthy();
+  expect(dialog.getByText("Quoted image description")).toBeTruthy();
+
+  // SPA link in lightbox intercepts plain left click
+  const galleryLink = dialog.getByRole("link", { name: "定位媒体库" });
+  const clickEvent = new MouseEvent("click", { bubbles: true, cancelable: true, button: 0 });
+  galleryLink.dispatchEvent(clickEvent);
+  expect(clickEvent.defaultPrevented).toBe(true);
+});
+
+it("aborts in-flight jumpToMonth on refreshFeed and prevents stale/anchored refresh from overwriting headKey", async () => {
+  const march = Array.from({ length: 30 }, (_, index) => ({
+    ...tweet,
+    id: `m3-${index}`,
+    text: `March tweet ${index}`,
+    createdAt: `2026-03-${String(28 - (index % 28)).padStart(2, "0")}T12:00:00Z`,
+    related: [],
+    downloads: [],
+    media: [],
+  }));
+  const december = [{
+    ...tweet,
+    id: "d12-0",
+    text: "December tweet 0",
+    createdAt: "2025-12-20T12:00:00Z",
+    related: [],
+    downloads: [],
+    media: [],
+  }];
+  let jumpSignal: AbortSignal | undefined;
+  let resolveJump!: (page: TweetPage) => void;
+  let resolveRefresh!: (page: TweetPage) => void;
+  let headCalls = 0;
+
+  vi.mocked(getTweetMonths).mockResolvedValue([{ month: "2026-03", count: 30 }, { month: "2025-12", count: 1 }]);
+  vi.mocked(getTweets).mockImplementation(async (query, signal) => {
+    if (query.get("at") === "2025-12") {
+      jumpSignal = signal;
+      return new Promise((resolve, reject) => {
+        resolveJump = resolve;
+        signal?.addEventListener("abort", () => reject(new DOMException("Aborted", "AbortError")));
+      });
+    }
+    if (query.get("cursor") === "older") return new Promise(() => {});
+    headCalls += 1;
+    if (headCalls === 1) {
+      return { items: march, pagination: { page: 1, pageSize: 30, total: 31, totalPages: 2 }, nextCursor: "older", hasMore: true };
+    }
+    if (headCalls === 2) {
+      return { items: [{ ...march[0], text: "Refreshed March 0" }, ...march.slice(1)], pagination: { page: 1, pageSize: 30, total: 31, totalPages: 2 }, nextCursor: "older", hasMore: true };
+    }
+    return new Promise((resolve) => { resolveRefresh = resolve; });
+  });
+
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const user = userEvent.setup();
+  renderWithProviders(<QueryClientProvider client={client}><TweetsPage /></QueryClientProvider>);
+  const nav = await screen.findByRole("navigation", { name: "时间导航" });
+  await screen.findByText("March tweet 0");
+
+  // Case A: start jumpToMonth, then click refreshFeed -> aborts jump and keeps fresh head
+  await user.click(within(nav).getByRole("button", { name: "2025" }));
+  await waitFor(() => expect(jumpSignal).toBeDefined());
+  expect(jumpSignal?.aborted).toBe(false);
+
+  await user.click(screen.getByRole("button", { name: "刷新数据" }));
+  expect(jumpSignal?.aborted).toBe(true);
+  await screen.findByText("Refreshed March 0");
+
+  // Case B: start refreshFeed, then immediately jumpToMonth -> anchored December page must NOT overwrite headKey
+  await user.click(screen.getByRole("button", { name: "刷新数据" }));
+  await waitFor(() => expect(resolveRefresh).toBeTypeOf("function"));
+  await user.click(within(nav).getByRole("button", { name: "2025" }));
+  await act(async () => {
+    resolveJump({ items: december, pagination: { page: 1, pageSize: 30, total: 0, totalPages: 0 }, hasMore: false });
+  });
+  await screen.findByText("December tweet 0");
+  await act(async () => {
+    resolveRefresh({ items: march, pagination: { page: 1, pageSize: 30, total: 31, totalPages: 2 }, nextCursor: "older", hasMore: true });
+  });
+  const headData = client.getQueryData<{ items: ArchivedTweet[] }>([...tweetsQueryKey, "head", "sort=desc"]);
+  expect(headData?.items[0]?.id).toBe("m3-0");
+});
+
+it("deduplicates overlapping page IDs in patchFeedItems total count, closes stale thread/preview overlays, and invalidates cross-view caches", async () => {
+  const tweetA: ArchivedTweet = { ...tweet, id: "a", text: "Alpha", conversationId: "a", related: [], downloads: [tweet.downloads[0]], media: tweet.media };
+  const tweetB: ArchivedTweet = { ...tweet, id: "b", text: "Beta", conversationId: "b", related: [], downloads: [], media: [] };
+  const tweetC: ArchivedTweet = { ...tweet, id: "c", text: "Gamma", related: [], downloads: [], media: [] };
+  vi.mocked(getTweets).mockImplementation(async (query) =>
+    query.get("cursor") === "next"
+      ? { items: [tweetB, tweetC], pagination: { page: 0, pageSize: 30, total: 0, totalPages: 0 }, hasMore: false }
+      : { items: [tweetA, tweetB], pagination: { page: 1, pageSize: 30, total: 3, totalPages: 2 }, nextCursor: "next", hasMore: true },
+  );
+  vi.mocked(getTweetThread).mockResolvedValue({ items: [tweetB] });
+  vi.mocked(setTweetStar).mockResolvedValue({ starred: true });
+
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  client.setQueryData(archivedMediaQueryRoot, { items: [] });
+  client.setQueryData(libraryUsersQueryRoot, { items: [] });
+  client.setQueryData(["tweet-thread", "b"], { items: [tweetB] });
+
+  const user = userEvent.setup();
+  renderWithProviders(<QueryClientProvider client={client}><TweetsPage /></QueryClientProvider>);
+  await screen.findByText("Gamma");
+  expect(screen.getByText("共 3 条推文")).toBeTruthy();
+
+  // Star tweet A -> invalidates ["tweet-thread"]
+  const rowA = screen.getByText("Alpha").closest(".tweet-entry") as HTMLElement;
+  await user.click(within(rowA).getByRole("button", { name: "收藏推文" }));
+  await waitFor(() => expect(client.getQueryState(["tweet-thread", "b"])?.isInvalidated).toBe(true));
+
+  // Keep subsequent head refetches pending so UI reflects in-place patchFeedItems result
+  vi.mocked(getTweets).mockImplementation(() => new Promise(() => {}));
+
+  // Delete tweet B (present on BOTH page 1 and page 2) -> total decrements by 1 (to 2), not 2!
+  const rowB = screen.getByText("Beta").closest(".tweet-entry") as HTMLElement;
+  await user.click(within(rowB).getByRole("button", { name: "删除归档推文" }));
+  await user.click(within(screen.getByRole("dialog")).getByRole("button", { name: "确认删除" }));
+  await waitFor(() => expect(screen.queryByText("Beta")).toBeNull());
+  const feedData = client.getQueryData<{ pages: TweetPage[] }>([...tweetsFeedQueryRoot, "sort=desc"]);
+  expect(feedData?.pages[0]?.pagination.total).toBe(2);
+  expect(screen.getByText("共 2 条推文")).toBeTruthy();
+  expect(client.getQueryState(archivedMediaQueryRoot)?.isInvalidated).toBe(true);
+  expect(client.getQueryState(libraryUsersQueryRoot)?.isInvalidated).toBe(true);
+  expect(client.getQueryState(["tweet-thread", "b"])?.isInvalidated).toBe(true);
+});
+
+it("stops auto-prefetch loop on zero-growth duplicate/empty pages with hasMore=true", async () => {
+  const pageOne = [{ ...tweet, id: "z-1", text: "Only unique tweet", related: [], downloads: [], media: [] }];
+  let nextCalls = 0;
+  vi.mocked(getTweets).mockImplementation(async (query) => {
+    if (query.get("cursor")) {
+      nextCalls += 1;
+      // Returns empty/duplicate page while still reporting hasMore: true
+      return { items: pageOne, pagination: { page: 0, pageSize: 30, total: 0, totalPages: 0 }, nextCursor: `dup-${nextCalls}`, hasMore: true };
+    }
+    return { items: pageOne, pagination: { page: 1, pageSize: 30, total: 10, totalPages: 2 }, nextCursor: "dup-0", hasMore: true };
+  });
+
+  renderArchive();
+  await screen.findByText("Only unique tweet");
+  const loadMoreBtn = await screen.findByRole("button", { name: "加载更多" });
+  expect(loadMoreBtn).toBeTruthy();
+  // Auto-prefetch ran once, detected zero growth, and halted instead of looping
+  expect(nextCalls).toBe(1);
+});
+
+it("highlights search terms inside TweetThreadDrawer and omits remote avatars when offlineThumbnails fails closed", async () => {
+  const user = userEvent.setup();
+  const threadTweet: ArchivedTweet = {
+    ...tweet,
+    id: "th-1",
+    conversationId: "th-1",
+    text: "Offline keyword inside thread",
+    author: { id: "42", name: "Alice", screenName: "alice", avatarUrl: "https://pbs.twimg.com/profile_images/alice.jpg" },
+    related: [],
+    downloads: [],
+    media: [],
+  };
+  vi.mocked(getTweets).mockResolvedValue({
+    items: [threadTweet],
+    pagination: { page: 1, pageSize: 30, total: 1, totalPages: 1 },
+    hasMore: false,
+  });
+  vi.mocked(getTweetThread).mockResolvedValue({ items: [threadTweet] });
+
+  renderArchive();
+  await screen.findByText("Offline keyword inside thread");
+
+  // Avatar fails closed when config is pending: /api/avatars/alice error falls back to initial, not pbs.twimg.com
+  const avatarImg = document.querySelector<HTMLImageElement>(".tweet-avatar-col img");
+  expect(avatarImg?.getAttribute("src")).toBe("/api/avatars/alice");
+  fireEvent.error(avatarImg!);
+  expect(document.querySelector(".tweet-avatar-col img")).toBeNull();
+
+  await user.type(screen.getByRole("textbox", { name: "搜索正文" }), "keyword");
+  await waitFor(() => expect(document.querySelectorAll(".tweet-body mark").length).toBeGreaterThan(0));
+
+  await user.click(screen.getByRole("button", { name: "查看长串对话" }));
+  const drawer = await screen.findByRole("dialog");
+  await waitFor(() => {
+    const marks = drawer.querySelectorAll(".tweet-body mark");
+    expect(marks.length).toBe(1);
+    expect(marks[0].textContent?.toLowerCase()).toBe("keyword");
+  });
 });

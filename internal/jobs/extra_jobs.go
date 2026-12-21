@@ -84,7 +84,55 @@ func archiveStopID(incremental string, filter *config.ArchiveFilter) string {
 	return incremental
 }
 
-// filterTweetByRules 按归档过滤规则过滤推文与媒体；返回 (保留后的推文, 是否整条保留)。
+// hasContentFilter 表示过滤规则包含影响归档内容的限制（不含仅影响关注重叠的
+// SkipFollowingOverlap）。只有这种任务才允许推进用户共享水位线。
+func hasContentFilter(filter *config.ArchiveFilter) bool {
+	if filter == nil {
+		return false
+	}
+	content := *filter
+	content.SkipFollowingOverlap = false
+	return !content.IsEmpty()
+}
+
+// filterAllowsAnyMedia 判断推文媒体中是否存在满足过滤规则的条目。
+func filterAllowsAnyMedia(filter *config.ArchiveFilter, tweet parser.TweetData) bool {
+	if filter == nil || filter.IsEmpty() {
+		return true
+	}
+	if len(tweet.Media) == 0 {
+		return false
+	}
+	for _, item := range tweet.Media {
+		if mediaAllowedByFilter(filter, item) {
+			return true
+		}
+	}
+	return false
+}
+
+// followingSkipOverlap 综合全局过滤配置与任务自身过滤配置判断是否跳过重叠关注。
+func followingSkipOverlap(cfg config.AppConfig, job storage.Job) bool {
+	if cfg.ArchiveFilter != nil && cfg.ArchiveFilter.SkipFollowingOverlap {
+		return true
+	}
+	if filter := effectiveFilter(cfg, job); filter != nil && filter.SkipFollowingOverlap {
+		return true
+	}
+	if job.Filter != nil && job.Filter.SkipFollowingOverlap {
+		return true
+	}
+	if job.Filter == nil && strings.TrimSpace(job.FilterJSON) != "" {
+		if parsed, err := config.ParseArchiveFilterJSON(job.FilterJSON); err == nil && parsed != nil && parsed.SkipFollowingOverlap {
+			return true
+		}
+	}
+	return false
+}
+
+// filterTweetByRules 按归档过滤规则筛选推文（仅推文级别，例如转推/回复/发布时间）；
+// 返回 (推文, 是否整条保留)。媒体筛选由 mediaAllowedByFilter 单独判断，避免在落库前
+// 裁剪 tweet.Media 导致归档载荷、tweet_media 关联与 media_context 丢失原始媒体索引。
 func filterTweetByRules(tweet parser.TweetData, filter *config.ArchiveFilter) (parser.TweetData, bool) {
 	if filter == nil || filter.IsEmpty() {
 		return tweet, true
@@ -98,20 +146,19 @@ func filterTweetByRules(tweet parser.TweetData, filter *config.ArchiveFilter) (p
 	if !filter.AllowsPublishedAt(tweet.CreatedAt) {
 		return tweet, false
 	}
-	if len(tweet.Media) > 0 && (len(filter.MediaTypes) > 0 || filter.MinWidth > 0 || filter.MinHeight > 0) {
-		kept := make([]parser.Media, 0, len(tweet.Media))
-		for _, item := range tweet.Media {
-			if !filter.AllowsMediaType(string(item.Type)) {
-				continue
-			}
-			if !filter.AllowsDimensions(item.Width, item.Height) {
-				continue
-			}
-			kept = append(kept, item)
-		}
-		tweet.Media = kept
-	}
 	return tweet, true
+}
+
+// mediaAllowedByFilter 判断单条媒体是否满足归档过滤规则。只影响下载选择，
+// 不改变推文本身保存的媒体列表与原始下标。
+func mediaAllowedByFilter(filter *config.ArchiveFilter, item parser.Media) bool {
+	if filter == nil || filter.IsEmpty() {
+		return true
+	}
+	if !filter.AllowsMediaType(string(item.Type)) {
+		return false
+	}
+	return filter.AllowsDimensions(item.Width, item.Height)
 }
 
 // cacheAuthorAvatar 将作者头像下载缓存到 dataDir/avatars，失败不阻断归档流程。
@@ -370,9 +417,7 @@ func (m *Manager) processThread(ctx context.Context, saveCtx context.Context, jo
 		m.fail(saveCtx, job, "", err)
 		return
 	}
-	if job.ArchiveMode == "" {
-		job.ArchiveMode = storage.ArchiveBoth
-	}
+	job.ArchiveMode = job.ArchiveMode.Normalized()
 	job.Status = storage.JobDownloading
 	job.Message = fmt.Sprintf("正在归档长串（%d 条推文）", len(tweets))
 	job.Progress = 0.5
@@ -414,9 +459,7 @@ func (m *Manager) runTimelineStreamJob(
 	syncKey, label string,
 	walk func(opts xapi.TweetTimelineOptions, save func(xapi.TweetTimelinePage) error) error,
 ) {
-	if job.ArchiveMode == "" {
-		job.ArchiveMode = storage.ArchiveBoth
-	}
+	job.ArchiveMode = job.ArchiveMode.Normalized()
 	state, err := m.store.GetTweetSync(saveCtx, syncKey)
 	if err != nil {
 		m.fail(saveCtx, job, "", err)

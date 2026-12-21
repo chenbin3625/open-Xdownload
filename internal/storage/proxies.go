@@ -43,8 +43,12 @@ type Proxy struct {
 
 // ProxyPatch 是 UpdateProxy 的部分更新载荷；nil 表示不修改。
 type ProxyPatch struct {
-	Name              *string
-	URL               *string
+	Name *string
+	URL  *string
+	// URLResolver 非 nil 时在 UpdateProxy 的同一 SQLite 写事务里以当前持久化 URL
+	// 为入参解析最终代理地址（用于打码代理凭据的原子还原，消除先读后写 TOCTOU）。
+	// 优先于 URL 字段。
+	URLResolver       func(currentURL string) (string, error)
 	API               *bool
 	Media             *bool
 	IsDefault         *bool
@@ -124,6 +128,13 @@ func validateProxyURL(raw string) error {
 			return ErrValidation("代理地址无效")
 		}
 		return ErrValidation(err.Error())
+	}
+	if u, err := url.Parse(raw); err == nil && u.User != nil {
+		user := u.User.Username()
+		pass, hasPass := u.User.Password()
+		if strings.Contains(user, config.SecretPlaceholder) || (hasPass && strings.Contains(pass, config.SecretPlaceholder)) {
+			return ErrValidation("代理地址包含脱敏占位符，请填写完整凭据")
+		}
 	}
 	return nil
 }
@@ -515,8 +526,17 @@ func (s *Store) UpdateProxy(ctx context.Context, id int64, patch ProxyPatch) (Pr
 	if patch.Name != nil {
 		next.Name = *patch.Name
 	}
-	if patch.URL != nil {
+	urlProvided := false
+	if patch.URLResolver != nil {
+		resolvedURL, resolveErr := patch.URLResolver(current.URL)
+		if resolveErr != nil {
+			return Proxy{}, resolveErr
+		}
+		next.URL = strings.TrimSpace(resolvedURL)
+		urlProvided = true
+	} else if patch.URL != nil {
 		next.URL = strings.TrimSpace(*patch.URL)
+		urlProvided = true
 	}
 	if patch.API != nil {
 		next.API = *patch.API
@@ -538,7 +558,7 @@ func (s *Store) UpdateProxy(ctx context.Context, id int64, patch ProxyPatch) (Pr
 	}
 
 	urlChanged := next.URL != current.URL
-	if urlChanged {
+	if urlProvided || urlChanged {
 		if err := validateProxyURL(next.URL); err != nil {
 			return Proxy{}, err
 		}
@@ -671,9 +691,30 @@ WHERE id = ? AND period_start <= ?`, periodStart, delta, delta, periodStart, now
 	return err
 }
 
+// AddProxyUsageForResetDay 仅在库内 reset_day 与调用方观察到的重置日一致时计入流量，
+// 防止 UpdateProxy(ResetDay) 修改计费周期后，在途的旧周期 flush 覆盖新 period_start。
+func (s *Store) AddProxyUsageForResetDay(ctx context.Context, id int64, resetDay int, periodStart string, delta int64, now time.Time) error {
+	if delta <= 0 {
+		return nil
+	}
+	_, err := s.db.ExecContext(ctx, `
+UPDATE proxies SET
+  used_bytes = CASE WHEN period_start = ? THEN used_bytes + ? ELSE ? END,
+  period_start = ?,
+  updated_at = ?
+WHERE id = ? AND reset_day = ? AND period_start <= ?`, periodStart, delta, delta, periodStart, now.UTC(), id, resetDay, periodStart)
+	return err
+}
+
 // ResetProxyUsage 进入新计费周期：已用流量清零并记录新的周期起始日。
 func (s *Store) ResetProxyUsage(ctx context.Context, id int64, periodStart string, now time.Time) error {
 	_, err := s.db.ExecContext(ctx, `UPDATE proxies SET used_bytes = 0, period_start = ?, updated_at = ? WHERE id = ? AND period_start < ?`, periodStart, now.UTC(), id, periodStart)
+	return err
+}
+
+// ResetProxyUsageForResetDay 仅在库内 reset_day 与调用方观察到的重置日一致时重置计费周期。
+func (s *Store) ResetProxyUsageForResetDay(ctx context.Context, id int64, resetDay int, periodStart string, now time.Time) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE proxies SET used_bytes = 0, period_start = ?, updated_at = ? WHERE id = ? AND reset_day = ? AND period_start < ?`, periodStart, now.UTC(), id, resetDay, periodStart)
 	return err
 }
 
@@ -696,9 +737,8 @@ WHERE reason IN (?, ?)
 // 回传的脱敏地址，stored 是账号当前绑定代理的真实地址，用于还原 userinfo。
 func (s *Store) ResolveOrCreateAPIProxy(ctx context.Context, submitted, stored string) (Proxy, error) {
 	submitted = strings.TrimSpace(submitted)
-	restored := config.RestoreURLUserinfo(submitted, stored)
-	if err := validateProxyURL(restored); err != nil {
-		return Proxy{}, err
+	if submitted == "" {
+		return Proxy{}, ErrValidation("代理地址不能为空")
 	}
 	tx, err := s.db.BeginTxx(ctx, nil)
 	if err != nil {
@@ -723,21 +763,6 @@ func (s *Store) ResolveOrCreateAPIProxy(ctx context.Context, submitted, stored s
 func resolveOrCreateAPIProxyTx(ctx context.Context, tx *sqlx.Tx, submitted, stored string) (Proxy, bool, error) {
 	submitted = strings.TrimSpace(submitted)
 	stored = strings.TrimSpace(stored)
-	restored := config.RestoreURLUserinfo(submitted, stored)
-	if err := validateProxyURL(restored); err != nil {
-		return Proxy{}, false, err
-	}
-	var exact Proxy
-	err := tx.GetContext(ctx, &exact, `SELECT * FROM proxies WHERE url = ?`, restored)
-	if err == nil {
-		if !exact.API {
-			return Proxy{}, false, ErrValidation("该代理未启用「API 获取」用途，请在「设置 → 代理管理」中勾选后再绑定")
-		}
-		return exact, false, nil
-	}
-	if !errors.Is(err, sql.ErrNoRows) {
-		return Proxy{}, false, err
-	}
 	if stored == "" && strings.Contains(submitted, config.SecretPlaceholder) {
 		var proxies []Proxy
 		if err := tx.SelectContext(ctx, &proxies, `SELECT * FROM proxies ORDER BY id ASC`); err != nil {
@@ -752,12 +777,28 @@ func resolveOrCreateAPIProxyTx(ctx context.Context, tx *sqlx.Tx, submitted, stor
 				matched = &proxies[i]
 			}
 		}
-		if matched != nil {
-			if !matched.API {
-				return Proxy{}, false, ErrValidation("该代理未启用「API 获取」用途，请在「设置 → 代理管理」中勾选后再绑定")
-			}
-			return *matched, false, nil
+		if matched == nil {
+			return Proxy{}, false, ErrValidation("脱敏代理地址未匹配到已有代理，请直接选择代理或填写完整地址")
 		}
+		if !matched.API {
+			return Proxy{}, false, ErrValidation("该代理未启用「API 获取」用途，请在「设置 → 代理管理」中勾选后再绑定")
+		}
+		return *matched, false, nil
+	}
+	restored := config.RestoreURLUserinfo(submitted, stored)
+	if err := validateProxyURL(restored); err != nil {
+		return Proxy{}, false, err
+	}
+	var exact Proxy
+	err := tx.GetContext(ctx, &exact, `SELECT * FROM proxies WHERE url = ?`, restored)
+	if err == nil {
+		if !exact.API {
+			return Proxy{}, false, ErrValidation("该代理未启用「API 获取」用途，请在「设置 → 代理管理」中勾选后再绑定")
+		}
+		return exact, false, nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return Proxy{}, false, err
 	}
 	now := time.Now().UTC()
 	created := Proxy{}

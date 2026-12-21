@@ -49,6 +49,32 @@ var accountTransports = struct {
 	items map[string]*cachedAccountTransport
 }{items: make(map[string]*cachedAccountTransport)}
 
+func init() {
+	httpx.RegisterProxyPruneHook(pruneAccountTransports)
+}
+
+// pruneAccountTransports 清理已被 httpx.PruneProxies 移除的代理对应的账号克隆 Transport，
+// 避免旧 Transport/keep-alive 连接继续使用已摘除的流量计数器。直连键 "" 不绑定代理，予以保留。
+func pruneAccountTransports(active map[string]struct{}) {
+	var stale []*http.Transport
+	accountTransports.Lock()
+	for key, entry := range accountTransports.items {
+		if key == "" {
+			continue
+		}
+		if _, keep := active[strings.TrimSpace(key)]; !keep {
+			stale = append(stale, entry.transport)
+			delete(accountTransports.items, key)
+		}
+	}
+	accountTransports.Unlock()
+	for _, tr := range stale {
+		if tr != nil {
+			tr.CloseIdleConnections()
+		}
+	}
+}
+
 func accountTransportForProxy(proxyURL string) (*http.Transport, error) {
 	key := strings.TrimSpace(proxyURL)
 	shared, err := httpx.Transport(key)
@@ -66,13 +92,18 @@ func accountTransportForProxy(proxyURL string) (*http.Transport, error) {
 	if len(accountTransports.items) >= maxAccountTransports {
 		var oldestKey string
 		var oldestTime time.Time
+		found := false
 		for k, entry := range accountTransports.items {
-			if oldestKey == "" || entry.lastUsed.Before(oldestTime) {
+			if k == "" {
+				continue
+			}
+			if !found || entry.lastUsed.Before(oldestTime) {
 				oldestKey = k
 				oldestTime = entry.lastUsed
+				found = true
 			}
 		}
-		if oldestKey != "" {
+		if found {
 			accountTransports.items[oldestKey].transport.CloseIdleConnections()
 			delete(accountTransports.items, oldestKey)
 		}

@@ -5,7 +5,7 @@ import React from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import * as api from "../../lib/api";
 import { detectQuickInputTab } from "../../lib/quickInput";
-import { act, renderWithProviders, screen, waitFor } from "../../test/render";
+import { act, fireEvent, renderWithProviders, screen, waitFor } from "../../test/render";
 import { toast } from "../semi";
 import { CreateJobModal, parseBatchInput, parseScreenName } from "./CreateJobModal";
 
@@ -396,6 +396,154 @@ describe("CreateJobModal", () => {
     await user.click(toggle);
     expect(toggle.getAttribute("aria-expanded")).toBe("true");
     expect((screen.getByRole("checkbox", { name: "跳过转推" }) as HTMLInputElement).checked).toBe(true);
+  });
+
+  it("H35.5: splits space-separated plain usernames for user/following without splitting invalid phrases or list text", () => {
+    const users = parseBatchInput("elonmusk sama @OpenAI 44196397", "user");
+    expect(users.items.map(item => item.input)).toEqual(["elonmusk", "sama", "OpenAI", "44196397"]);
+    expect(users.invalid).toBe(0);
+
+    const following = parseBatchInput("alice bob", "following");
+    expect(following.items.map(item => item.input)).toEqual(["alice", "bob"]);
+
+    const invalidLine = parseBatchInput("invalid handle!", "user");
+    expect(invalidLine.items).toEqual([]);
+    expect(invalidLine.invalid).toBe(1);
+
+    const listText = parseBatchInput("foo bar", "list");
+    expect(listText.items).toEqual([]);
+    expect(listText.invalid).toBe(1);
+  });
+
+  it("H35.5: sanitizes invalid intervalMinutes in Cron schedule payloads", async () => {
+    const user = userEvent.setup();
+    vi.mocked(api.createArchiveSchedule).mockResolvedValue({
+      id: 7, name: "Cron", enabled: true, intervalMinutes: 360, cronExpr: "0 3 * * *", timezone: "UTC",
+      items: [], nextRunAt: "", lastJobIds: [], createdAt: "", updatedAt: "",
+    });
+    renderModal({ initialKind: "schedule" });
+
+    await user.type(screen.getByPlaceholderText(/elonmusk/), "alice");
+    await user.click(screen.getByRole("combobox", { name: "常用执行频率" }));
+    await user.click(screen.getByRole("option", { name: "自定义" }));
+    const intervalInput = screen.getByRole("spinbutton", { name: "调度频率 (分钟)" });
+    await user.clear(intervalInput);
+    await user.type(intervalInput, "2");
+
+    // Switch directly to Cron without blurring InputNumber (so intervalMinutes remains 2 in state)
+    fireEvent.click(screen.getByRole("radio", { name: "Cron" }));
+    await user.click(screen.getByRole("button", { name: /保存定时计划/ }));
+
+    await waitFor(() => expect(api.createArchiveSchedule).toHaveBeenCalledWith(expect.objectContaining({
+      intervalMinutes: 360,
+      cronExpr: "0 3 * * *",
+    })));
+  });
+
+  it("M31: stale onSuccess does not wipe a newly edited draft after closing again", async () => {
+    let resolveFirst!: (job: api.Job) => void;
+    vi.mocked(api.createJob).mockImplementation(() => new Promise(resolve => { resolveFirst = resolve; }));
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    function Harness() {
+      const [open, setOpen] = React.useState(true);
+      return <>
+        <button onClick={() => setOpen(true)}>Reopen</button>
+        <CreateJobModal open={open} initialKind="tweet_link" onClose={() => setOpen(false)} />
+      </>;
+    }
+    renderWithProviders(<QueryClientProvider client={client}><Harness /></QueryClientProvider>);
+    const user = userEvent.setup();
+
+    await user.type(screen.getByPlaceholderText("https://x.com/username/status/1234567890"), "https://x.com/first/status/1");
+    await user.click(screen.getByRole("button", { name: /立即下载/ }));
+    await waitFor(() => expect(api.createJob).toHaveBeenCalledTimes(1));
+
+    // Close -> reopen -> edit draft -> close AGAIN before first submission resolves
+    await user.click(screen.getByRole("button", { name: "取消" }));
+    await user.click(screen.getByRole("button", { name: "Reopen" }));
+    const input = screen.getByPlaceholderText("https://x.com/username/status/1234567890");
+    await user.clear(input);
+    await user.type(input, "https://x.com/second/status/2");
+    await user.click(screen.getByRole("button", { name: "取消" }));
+    expect(screen.queryByRole("dialog")).toBeNull();
+
+    await act(async () => {
+      resolveFirst({ id: 1, kind: "tweet_link", status: "pending", input: "", title: "", progress: 0, message: "", createdAt: "", updatedAt: "" });
+    });
+
+    // Reopen and confirm the second draft was NOT wiped by the stale onSuccess
+    await user.click(screen.getByRole("button", { name: "Reopen" }));
+    expect((screen.getByPlaceholderText("https://x.com/username/status/1234567890") as HTMLInputElement).value).toBe("https://x.com/second/status/2");
+  });
+
+  it("M31 & Low: applies new initialKind cleanly and normalizes numeric tweet IDs, likes profile URLs, empty bookmarks folder:, and invalid date ranges", async () => {
+    const user = userEvent.setup();
+    vi.mocked(api.createJob).mockResolvedValue({
+      id: 30, kind: "tweet_link", status: "pending", input: "", title: "", progress: 0, message: "", createdAt: "", updatedAt: "",
+    });
+    vi.mocked(api.createJobsBatch).mockResolvedValue([
+      { id: 31, kind: "likes", status: "pending", input: "OpenAI", title: "", progress: 0, message: "", createdAt: "", updatedAt: "" },
+    ]);
+
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    function Harness() {
+      const [open, setOpen] = React.useState(true);
+      const [kind, setKind] = React.useState<api.JobKind | "schedule">("user");
+      return <>
+        <button onClick={() => { setKind("likes"); setOpen(true); }}>OpenLikes</button>
+        <CreateJobModal open={open} initialKind={kind} onClose={() => setOpen(false)} />
+      </>;
+    }
+    const { unmount } = renderWithProviders(<QueryClientProvider client={client}><Harness /></QueryClientProvider>);
+
+    // Type a draft in user tab, close, then reopen with initialKind="likes" -> switches cleanly to likes tab
+    await user.type(screen.getByPlaceholderText(/elonmusk/), "alice");
+    await user.click(screen.getByRole("button", { name: "取消" }));
+    await user.click(screen.getByRole("button", { name: "OpenLikes" }));
+    expect(screen.getByRole("tab", { name: /点赞归档/, selected: true })).toBeTruthy();
+
+    // Likes profile URL normalizes to screen name
+    await user.type(screen.getByRole("textbox", { name: "目标账号 (可选)" }), "https://x.com/OpenAI/likes");
+    await user.click(screen.getByRole("button", { name: /批量下载 \(1\)/ }));
+    await waitFor(() => expect(api.createJobsBatch).toHaveBeenCalledWith({
+      items: [expect.objectContaining({ kind: "likes", input: "OpenAI", title: "点赞 @OpenAI" })],
+    }));
+    unmount();
+
+    // Single tweet numeric ID normalizes to full status URL
+    const view2 = renderModal({ initialKind: "tweet_link" });
+    await user.type(screen.getByPlaceholderText("https://x.com/username/status/1234567890"), "1888888888888888888");
+    expect(screen.getByText("有效推文链接")).toBeTruthy();
+    await user.click(screen.getByRole("button", { name: /立即下载/ }));
+    await waitFor(() => expect(api.createJob).toHaveBeenCalledWith(
+      "tweet_link",
+      "https://x.com/i/status/1888888888888888888",
+      expect.any(String),
+      { archiveMode: "both", backfill: false },
+    ));
+    view2.unmount();
+
+    // Bookmarks "folder:" normalizes to "all"
+    const view3 = renderModal({ initialKind: "bookmarks" });
+    await user.type(screen.getByRole("textbox", { name: "书签文件夹 ID (可选)" }), "folder:   ");
+    await user.click(screen.getByRole("button", { name: /批量下载 \(1\)/ }));
+    await waitFor(() => expect(api.createJobsBatch).toHaveBeenLastCalledWith({
+      items: [expect.objectContaining({ kind: "bookmarks", input: "all" })],
+    }));
+    view3.unmount();
+
+    // Rejects sinceDate > untilDate
+    const errorToast = vi.spyOn(toast, "error");
+    renderModal({ initialKind: "user" });
+    await user.type(screen.getByPlaceholderText(/elonmusk/), "alice");
+    await user.type(screen.getByLabelText("发布开始日期"), "2026-10-10");
+    await user.type(screen.getByLabelText("发布结束日期"), "2026-09-01");
+    await user.click(screen.getByRole("button", { name: /批量下载 \(1\)/ }));
+    await waitFor(() => expect(errorToast).toHaveBeenCalledWith(expect.objectContaining({
+      description: "开始日期不能晚于结束日期",
+    })));
+    expect(api.createJobsBatch).toHaveBeenCalledTimes(2);
+    errorToast.mockRestore();
   });
 
 });

@@ -22,6 +22,7 @@ import {
   type ArchiveScheduleStats,
 } from "../../lib/api";
 import { t, useTranslation } from "../../lib/i18n";
+import { handleSPALinkClick } from "../../lib/navigation";
 import { AppPagination, formatDateTime, getErrorMessage, JobKindIcon, kindLabel } from "../common/CommonUI";
 import { Tag, type Tone } from "../semi/data";
 import { Alert, Empty, ListSkeleton } from "../semi/feedback";
@@ -104,7 +105,11 @@ function ArchiveScheduleRunJobRow({ job }: { job: ArchiveScheduleRunJob }) {
   return (
     <div className={`schedule-run-job ${job.error ? "is-error" : ""}`}>
       <div className="schedule-run-job-main">
-        <a href={`/tasks?q=${job.jobId}`} className="schedule-run-job-id text-brand-600 tabular-nums">
+        <a
+          href={`/tasks?q=${job.jobId}`}
+          className="schedule-run-job-id text-brand-600 tabular-nums"
+          onClick={handleSPALinkClick(`/tasks?q=${job.jobId}`)}
+        >
           #{job.jobId}
         </a>
         <span className="schedule-run-job-kind">
@@ -202,7 +207,7 @@ export interface ScheduleDetailDrawerProps {
 
 export const ScheduleDetailDrawer = React.memo(function ScheduleDetailDrawer({
   detail,
-  timeZone,
+  timeZone: _timeZone,
   runPending,
   runningScheduleId,
   editDisabled,
@@ -314,7 +319,7 @@ export const ScheduleDetailDrawer = React.memo(function ScheduleDetailDrawer({
                   <Globe size={13} aria-hidden="true" />
                   <span>{t("时区")}</span>
                 </dt>
-                <dd>{detail.timezone || timeZone}</dd>
+                <dd>{detail.timezone || "UTC"}</dd>
               </div>
             </dl>
 
@@ -445,7 +450,7 @@ export const ScheduleDetailDrawer = React.memo(function ScheduleDetailDrawer({
               <h2 className="schedule-detail-heading text-sm font-semibold text-fg">
                 {t("最近执行任务")}
               </h2>
-              <a href="/tasks" className="schedule-last-jobs-link">
+              <a href="/tasks" className="schedule-last-jobs-link" onClick={handleSPALinkClick("/tasks")}>
                 <span className="tabular-nums">{detail.lastJobIds.map((id) => `#${id}`).join(", ")}</span>
                 <ExternalLink size={13} aria-hidden="true" />
               </a>

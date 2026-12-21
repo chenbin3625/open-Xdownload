@@ -108,6 +108,11 @@ func ValidateAssetTemplate(value string, filename bool) error {
 	if len(value) > 600 || strings.Contains(value, "\\") || strings.HasPrefix(value, "/") || strings.Contains(value, ":") {
 		return fmt.Errorf("模板路径无效")
 	}
+	for _, r := range value {
+		if r < 0x20 || r == 0x7f {
+			return fmt.Errorf("模板不能包含控制字符")
+		}
+	}
 	for _, part := range strings.Split(value, "/") {
 		if part == ".." || part == "." {
 			return fmt.Errorf("模板不能越出存储目录")

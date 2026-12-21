@@ -1,9 +1,14 @@
+import crypto from "node:crypto";
+import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 import { defineConfig } from "@playwright/test";
 
-const configDir = path.dirname(fileURLToPath(import.meta.url));
-const storageStatePath = path.resolve(configDir, ".playwright-auth.json");
+const storageStatePath =
+  process.env.OPEN_XDOWNLOAD_E2E_STORAGE_STATE ||
+  (process.env.OPEN_XDOWNLOAD_E2E_STORAGE_STATE = path.join(
+    os.tmpdir(),
+    `open-xdownload-playwright-auth-${process.pid}-${crypto.randomUUID()}.json`,
+  ));
 const useNoSandbox = Boolean(process.env.CI) || process.getuid?.() === 0;
 
 export default defineConfig({
@@ -13,6 +18,7 @@ export default defineConfig({
   fullyParallel: false,
   workers: 1,
   globalSetup: "./e2e/global-setup.ts",
+  globalTeardown: "./e2e/global-teardown.ts",
   reporter: [["list"], ["html", { outputFolder: "playwright-report", open: "never" }]],
   use: {
     baseURL: process.env.OPEN_XDOWNLOAD_PREVIEW_URL ?? "http://127.0.0.1:8787",

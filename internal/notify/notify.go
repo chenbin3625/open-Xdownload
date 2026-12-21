@@ -14,10 +14,12 @@ import (
 	"log"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/chenbin3625/open-Xdownload/internal/httpx"
 	"github.com/chenbin3625/open-Xdownload/internal/storage"
@@ -160,7 +162,7 @@ func (d *Dispatcher) dispatch(ev Event) {
 	}
 	proxyURL := ""
 	if cfg, err := d.store.GetConfig(lookupCtx); err == nil {
-		proxyURL = cfg.ProxyURL
+		proxyURL = resolveWebhookProxy(cfg.ProxyURL)
 	}
 	cancelLookup()
 
@@ -201,7 +203,7 @@ func (d *Dispatcher) SendTest(ctx context.Context, wh storage.Webhook) error {
 	proxyURL := ""
 	if d.store != nil {
 		if cfg, err := d.store.GetConfig(ctx); err == nil {
-			proxyURL = cfg.ProxyURL
+			proxyURL = resolveWebhookProxy(cfg.ProxyURL)
 		}
 	}
 	ev := Event{
@@ -227,6 +229,20 @@ func webhookSubscribes(wh storage.Webhook, eventType string) bool {
 	return false
 }
 
+func resolveWebhookProxy(proxyURL string) string {
+	proxyURL = strings.TrimSpace(proxyURL)
+	if proxyURL == "" {
+		return ""
+	}
+	if err := httpx.ValidateProxyURL(proxyURL); err != nil {
+		return ""
+	}
+	if err := httpx.CheckProxy(proxyURL); err != nil {
+		return ""
+	}
+	return proxyURL
+}
+
 func (d *Dispatcher) httpClient(proxyURL string) *http.Client {
 	d.mu.Lock()
 	custom := d.client
@@ -241,9 +257,49 @@ func (d *Dispatcher) httpClient(proxyURL string) *http.Client {
 	return client
 }
 
+var (
+	webhookURLRe         = regexp.MustCompile(`[a-zA-Z][a-zA-Z0-9+.-]*://[^\s"'<>]+`)
+	webhookBasicAuthRe   = regexp.MustCompile(`\b[^\s/@:]+:[^\s/@:]+@`)
+	webhookAuthHeaderRe  = regexp.MustCompile(`(?i)\b((?:proxy-)?authorization)([=:\s]+)(?:(?:bearer|basic|token|digest)\s+)?[^\s&"',;]+`)
+	webhookSecretParamRe = regexp.MustCompile(`(?i)\b([a-z0-9_-]*(?:token|key|secret|password|passwd|sig|sign|bearer))([=:\s]+)[^\s&"',;]+`)
+)
+
+func sanitizeWebhookText(raw string) string {
+	msg := strings.TrimSpace(raw)
+	if msg == "" {
+		return ""
+	}
+	msg = webhookURLRe.ReplaceAllString(msg, "<url>")
+	msg = webhookBasicAuthRe.ReplaceAllString(msg, "<redacted>@")
+	msg = webhookAuthHeaderRe.ReplaceAllString(msg, "$1$2<redacted>")
+	msg = webhookSecretParamRe.ReplaceAllString(msg, "$1$2<redacted>")
+	var b strings.Builder
+	b.Grow(min(len(msg), 256))
+	runes := 0
+	for _, r := range msg {
+		if unicode.IsControl(r) {
+			b.WriteByte(' ')
+		} else {
+			b.WriteRune(r)
+		}
+		runes++
+		if runes >= 256 {
+			break
+		}
+	}
+	return strings.TrimSpace(b.String())
+}
+
 func sanitizeWebhookError(err error) string {
+	return sanitizeWebhookErrorDepth(err, 0)
+}
+
+func sanitizeWebhookErrorDepth(err error, depth int) string {
 	if err == nil {
 		return ""
+	}
+	if depth >= 8 {
+		return "请求失败"
 	}
 	var urlErr *url.Error
 	if errors.As(err, &urlErr) {
@@ -252,8 +308,8 @@ func sanitizeWebhookError(err error) string {
 			target = parsed.Scheme + "://" + parsed.Host
 		}
 		inner := ""
-		if urlErr.Err != nil {
-			inner = urlErr.Err.Error()
+		if urlErr.Err != nil && urlErr.Err != err {
+			inner = sanitizeWebhookErrorDepth(urlErr.Err, depth+1)
 		}
 		if urlErr.Op != "" {
 			if inner != "" {
@@ -266,7 +322,33 @@ func sanitizeWebhookError(err error) string {
 		}
 		return target
 	}
-	return err.Error()
+	return sanitizeWebhookText(err.Error())
+}
+
+func checkWebhookAppError(kind string, body []byte) (int64, bool) {
+	switch strings.ToLower(strings.TrimSpace(kind)) {
+	case "dingtalk", "wecom":
+		var res struct {
+			ErrCode *int64 `json:"errcode"`
+		}
+		if err := json.Unmarshal(body, &res); err == nil && res.ErrCode != nil && *res.ErrCode != 0 {
+			return *res.ErrCode, true
+		}
+	case "feishu":
+		var res struct {
+			Code       *int64 `json:"code"`
+			StatusCode *int64 `json:"StatusCode"`
+		}
+		if err := json.Unmarshal(body, &res); err == nil {
+			if res.Code != nil && *res.Code != 0 {
+				return *res.Code, true
+			}
+			if res.StatusCode != nil && *res.StatusCode != 0 {
+				return *res.StatusCode, true
+			}
+		}
+	}
+	return 0, false
 }
 
 func (d *Dispatcher) recordDelivery(wh storage.Webhook, status, errMsg string) {
@@ -285,7 +367,17 @@ func (d *Dispatcher) deliverOne(ctx context.Context, wh storage.Webhook, ev Even
 		d.recordDelivery(wh, "failed", msg)
 		return errors.New(msg)
 	}
-	client := d.httpClient(proxyURL)
+	if req.URL == nil || (!strings.EqualFold(req.URL.Scheme, "http") && !strings.EqualFold(req.URL.Scheme, "https")) || req.URL.Hostname() == "" {
+		msg := "Webhook 地址无效"
+		d.recordDelivery(wh, "failed", msg)
+		return errors.New(msg)
+	}
+	if httpx.BlockedHost(req.URL.Hostname()) {
+		msg := fmt.Sprintf("拒绝访问受限地址: %s", req.URL.Hostname())
+		d.recordDelivery(wh, "failed", msg)
+		return errors.New(msg)
+	}
+	client := d.httpClient(resolveWebhookProxy(proxyURL))
 	resp, err := client.Do(req)
 	if err != nil {
 		msg := sanitizeWebhookError(err)
@@ -293,11 +385,17 @@ func (d *Dispatcher) deliverOne(ctx context.Context, wh storage.Webhook, ev Even
 		return errors.New(msg)
 	}
 	defer resp.Body.Close()
-	bodyBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-	if resp.StatusCode >= 300 {
-		errMsg := fmt.Sprintf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(bodyBytes)))
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		errMsg := fmt.Sprintf("上游返回 HTTP %d", resp.StatusCode)
 		d.recordDelivery(wh, "failed", errMsg)
-		return fmt.Errorf("%s", errMsg)
+		return errors.New(errMsg)
+	}
+	bodyBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	if code, failed := checkWebhookAppError(wh.Kind, bodyBytes); failed {
+		errMsg := fmt.Sprintf("上游业务错误 (code %d)", code)
+		d.recordDelivery(wh, "failed", errMsg)
+		return errors.New(errMsg)
 	}
 	d.recordDelivery(wh, "ok", "")
 	return nil

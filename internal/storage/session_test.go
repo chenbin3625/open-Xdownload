@@ -3,6 +3,7 @@ package storage
 import (
 	"context"
 	"crypto/sha256"
+	"fmt"
 	"path/filepath"
 	"testing"
 	"time"
@@ -65,5 +66,42 @@ func TestConcurrentSessionTouchesDoNotRejectOlderRequests(t *testing.T) {
 	var lastSeen int64
 	if err := store.db.Get(&lastSeen, `SELECT last_seen_at FROM app_sessions`); err != nil || lastSeen != now.Add(time.Second).UnixMilli() {
 		t.Fatalf("last activity moved backwards: %d err=%v", lastSeen, err)
+	}
+}
+
+func TestCreateSessionEvictsOldestBeyondMaxActiveSessions(t *testing.T) {
+	store, err := Open(filepath.Join(t.TempDir(), "session-evict.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	ctx := context.Background()
+
+	base := time.Now().UTC().Add(-2 * time.Hour)
+	total := MaxActiveSessions + 10
+	for i := 0; i < total; i++ {
+		tok := fmt.Sprintf("token-%03d", i)
+		if err := store.CreateSession(ctx, tok, base.Add(time.Duration(i)*time.Second)); err != nil {
+			t.Fatalf("CreateSession(%d): %v", i, err)
+		}
+	}
+
+	var count int
+	if err := store.db.Get(&count, `SELECT COUNT(*) FROM app_sessions`); err != nil || count != MaxActiveSessions {
+		t.Fatalf("app_sessions count = %d, want %d (err=%v)", count, MaxActiveSessions, err)
+	}
+
+	checkAt := base.Add(time.Duration(total) * time.Second)
+	for i := 0; i < 10; i++ {
+		tok := fmt.Sprintf("token-%03d", i)
+		if valid, err := store.SessionValidReadOnly(ctx, tok, checkAt); err != nil || valid {
+			t.Fatalf("evicted session %s still valid=%v err=%v", tok, valid, err)
+		}
+	}
+	for i := 10; i < total; i++ {
+		tok := fmt.Sprintf("token-%03d", i)
+		if valid, err := store.SessionValidReadOnly(ctx, tok, checkAt); err != nil || !valid {
+			t.Fatalf("retained session %s valid=%v err=%v, want true", tok, valid, err)
+		}
 	}
 }

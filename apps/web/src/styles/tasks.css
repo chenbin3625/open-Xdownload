@@ -405,6 +405,7 @@
   border-radius: var(--semi-border-radius-medium);
   background: color-mix(in srgb, var(--semi-color-primary-light-default) 84%, var(--surface));
   backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
   box-shadow: 0 6px 18px color-mix(in srgb, var(--semi-color-black) 9%, transparent);
 }
 
@@ -1543,6 +1544,7 @@
     line-height: 24px;
   }
 
+  .task-detail-drawer .task-details-meta,
   .task-details-meta {
     grid-template-columns: minmax(0, 1fr);
   }

@@ -5,7 +5,7 @@ import userEvent from "@testing-library/user-event";
 import { useState } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { TooltipProvider } from "../components/semi";
-import { configQueryRoot, type DownloadRecord } from "../lib/api";
+import { archivedMediaQueryRoot, configQueryRoot, type DownloadRecord } from "../lib/api";
 import { tweetAuthorsQueryKey, tweetsFeedQueryRoot } from "../lib/archive";
 import { invalidateWorkbenchQueries } from "../lib/useDashboardEvents";
 import { defaultGalleryFilter, type GalleryRouteState } from "../lib/useRouteState";
@@ -536,6 +536,7 @@ it("never falls back to a remote video poster in offline mode", async () => {
 
 it("retries video posters when their source changes after a failed load", async () => {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  client.setQueryData(configQueryRoot, { offlineThumbnails: false });
   let previewUrl = "https://pbs.twimg.com/old.jpg";
   vi.stubGlobal(
     "fetch",
@@ -812,7 +813,15 @@ it("sets no-referrer on remote twimg card thumbnails, encodes tweetId links, and
     }]);
   });
   vi.stubGlobal("fetch", fetchMock);
-  renderGallery();
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  client.setQueryData(configQueryRoot, { offlineThumbnails: false });
+  render(
+    <QueryClientProvider client={client}>
+      <TooltipProvider>
+        <GalleryPage />
+      </TooltipProvider>
+    </QueryClientProvider>,
+  );
 
   const img = await screen.findByRole("img", { name: "shared.jpg" });
   expect(img.getAttribute("referrerpolicy")).toBe("no-referrer");
@@ -1015,6 +1024,7 @@ it("searches users from the Browse by user card without switching away from medi
 it("buffers gallery search input locally and updates thumbnails reactively when offlineThumbnails changes", async () => {
   vi.stubGlobal("fetch", vi.fn(async () => pagedResponse([{ ...records[0], previewUrl: "https://pbs.twimg.com/media/ABC.jpg" }])));
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  client.setQueryData(configQueryRoot, { offlineThumbnails: false });
   const onFilterChange = vi.fn();
   render(
     <QueryClientProvider client={client}>
@@ -1185,4 +1195,217 @@ it("aborts in-flight media zip export on unmount", async () => {
 
   view.unmount();
   expect(exportSignal?.aborted).toBe(true);
+});
+
+it("sanitizes unsafe fileUrl/previewUrl/avatarUrl across cards, lightbox, downloadSelected, and UserCard", async () => {
+  const unsafeItems: DownloadRecord[] = [
+    {
+      ...records[0],
+      id: 51,
+      filePath: "/downloads/registered.jpg",
+      fileUrl: "javascript:alert(1)",
+      previewUrl: "data:text/html,<script>alert(1)</script>",
+    },
+    {
+      ...records[2],
+      id: 0,
+      filePath: "/downloads/orphan-unsafe.jpg",
+      fileUrl: "//evil.example/payload.jpg",
+      previewUrl: "javascript:alert(2)",
+    },
+    {
+      ...mediaRecords[0],
+      id: 52,
+      filePath: "/downloads/clip-unsafe.mp4",
+      fileUrl: "data:video/mp4,bad",
+      previewUrl: "javascript:alert(3)",
+    },
+  ];
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+    const url = new URL(String(input), "http://localhost");
+    if (url.pathname === "/api/library/users") {
+      return Response.json({
+        items: [{
+          screenName: "mallory",
+          displayName: "Mallory",
+          avatarUrl: "javascript:alert(9)",
+          mediaCount: 1,
+          totalBytes: 100,
+          latestAt: "2026-09-01T00:00:00Z",
+        }],
+        pagination: { page: 1, pageSize: 48, total: 1, totalPages: 1 },
+      });
+    }
+    return pagedResponse(unsafeItems);
+  }));
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  client.setQueryData(configQueryRoot, { offlineThumbnails: false });
+  const clickedHrefs: string[] = [];
+  const clickSpy = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(function (this: HTMLAnchorElement) {
+    clickedHrefs.push(this.getAttribute("href") ?? "");
+  });
+  try {
+    render(
+      <QueryClientProvider client={client}>
+        <TooltipProvider>
+          <GalleryPage />
+        </TooltipProvider>
+      </QueryClientProvider>,
+    );
+    await screen.findByText("registered.jpg");
+
+    // No rendered img may ever have an unsafe src
+    for (const img of Array.from(document.querySelectorAll("img"))) {
+      expect(img.getAttribute("src") ?? "").not.toMatch(/^(javascript:|data:|\/\/)/i);
+    }
+
+    // Registered items fall back to /api/library/downloads/:id/file; unsafe orphan omits download link
+    const downloadLinks = screen.getAllByRole("link", { name: "下载原文件" });
+    expect(downloadLinks.map((a) => a.getAttribute("href"))).toEqual([
+      "/api/library/downloads/51/file",
+      "/api/library/downloads/52/file",
+    ]);
+
+    // Lightbox uses sanitized fallback for registered item
+    await userEvent.click(screen.getByRole("button", { name: "查看图片 registered.jpg" }));
+    const dialog = within(screen.getByRole("dialog"));
+    expect(dialog.getByRole("img", { name: "registered.jpg" }).getAttribute("src")).toBe("/api/library/downloads/51/file");
+    expect(dialog.getByRole("link", { name: "下载原文件" }).getAttribute("href")).toBe("/api/library/downloads/51/file");
+    await userEvent.keyboard("{Escape}");
+
+    // downloadSelected skips unsafe orphan (id === 0) and uses safe fallback for registered items
+    await userEvent.click(screen.getByRole("checkbox", { name: "选择本页" }));
+    await userEvent.click(screen.getByRole("button", { name: "批量下载" }));
+    expect(clickedHrefs).toEqual(["/api/library/downloads/51/file"]);
+
+    // UserCard blocks unsafe javascript: avatarUrl and falls back to initial
+    await userEvent.click(screen.getByRole("radio", { name: "按账号" }));
+    await screen.findByText("@mallory");
+    expect(document.querySelector(".gallery-user-card img")).toBeNull();
+  } finally {
+    clickSpy.mockRestore();
+  }
+});
+
+it("fails closed for offlineThumbnails while config is pending and omits remote UserCard avatars", async () => {
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+    const url = new URL(String(input), "http://localhost");
+    if (url.pathname === "/api/library/users") {
+      return Response.json({
+        items: [{
+          screenName: "alice",
+          displayName: "Alice",
+          avatarUrl: "https://pbs.twimg.com/profile_images/alice.jpg",
+          mediaCount: 1,
+          totalBytes: 100,
+          latestAt: "2026-09-01T00:00:00Z",
+        }],
+        pagination: { page: 1, pageSize: 48, total: 1, totalPages: 1 },
+      });
+    }
+    return pagedResponse([{ ...records[0], previewUrl: "https://pbs.twimg.com/media/ABC.jpg" }]);
+  }));
+  // Config is NOT seeded (pending state) -> must fail closed (offlineThumbnails = true)
+  renderGallery();
+
+  const img = await screen.findByRole("img", { name: "shared.jpg" });
+  expect(img.getAttribute("src")).toBe("/api/library/downloads/1/thumbnail");
+
+  await userEvent.click(screen.getByRole("radio", { name: "按账号" }));
+  await screen.findByText("@alice");
+  const avatar = document.querySelector<HTMLImageElement>(".gallery-user-card-avatar");
+  expect(avatar?.getAttribute("src")).toBe("/api/avatars/alice");
+  fireEvent.error(avatar!);
+  // Must NOT fall back to https://pbs.twimg.com/profile_images/alice.jpg
+  expect(document.querySelector(".gallery-user-card img")).toBeNull();
+});
+
+it("drives libraryQuery directly from filter.search without spurious page=2 or stale-search requests", async () => {
+  const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+    const params = requestParams(input);
+    return pagedResponse(records, { page: Number(params.get("page") ?? "1"), total: 121, totalPages: 3 });
+  });
+  vi.stubGlobal("fetch", fetchMock);
+  renderControlled({ page: 2 });
+  await screen.findByText("shared.jpg");
+  fetchMock.mockClear();
+
+  const searchInput = screen.getByRole("textbox", { name: "搜索文件名、推文 ID..." });
+  fireEvent.change(searchInput, { target: { value: "shared" } });
+
+  await waitFor(() => {
+    expect(fetchMock.mock.calls.some(([req]) => requestParams(req).get("search") === "shared")).toBe(true);
+  });
+  const searchCalls = fetchMock.mock.calls.map(([req]) => ({
+    page: requestParams(req).get("page"),
+    search: requestParams(req).get("search") ?? "",
+  }));
+  expect(searchCalls.some((call) => call.page === "2" && call.search === "shared")).toBe(false);
+  expect(searchCalls).toEqual([{ page: "1", search: "shared" }]);
+});
+
+it("scopes Shift+Click capture to checkbox wrapper, warns on mixed ZIP export, clears stale cachedUserOptions, and invalidates archivedMediaQueryRoot on delete", async () => {
+  const threeRecords: DownloadRecord[] = [
+    { ...records[0], id: 11, filePath: "/downloads/p1.jpg", fileUrl: "/api/library/downloads/11/file" },
+    { ...records[0], id: 12, filePath: "/downloads/p2.jpg", fileUrl: "/api/library/downloads/12/file" },
+    { ...records[0], id: 0, filePath: "/downloads/p3-orphan.jpg", fileUrl: "/api/library/file?path=%2Fdownloads%2Fp3-orphan.jpg" },
+  ];
+  let currentUsers = [{ value: "alice", label: "Alice (@alice)" }];
+  let currentItems = threeRecords;
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = new URL(String(input), "http://localhost");
+    if (url.pathname === "/api/export/media-zip") {
+      return new Response(new Blob(["zip"]), { status: 200 });
+    }
+    if (url.pathname === "/api/library/downloads/11" && init?.method === "DELETE") {
+      currentItems = currentItems.filter((item) => item.id !== 11);
+      currentUsers = [];
+      return Response.json({ deletedRecords: 1, deletedFiles: 0, skippedFiles: 0 });
+    }
+    return pagedResponse(currentItems, { users: url.searchParams.get("omitUsers") === "1" ? [] : currentUsers });
+  }));
+  const createURL = vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:zip");
+  const clickSpy = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
+  try {
+    const { client } = renderControlled();
+    client.setQueryData(archivedMediaQueryRoot, { items: [] });
+
+    await screen.findByText("p1.jpg");
+    const nav = within(screen.getByRole("complementary", { name: "媒体库用户导航" }));
+    expect(nav.getByRole("button", { name: "Alice" })).toBeTruthy();
+
+    // Shift-clicking the card body (outside checkbox wrapper) must NOT leak shift state into next plain click
+    const cb1 = screen.getByRole("checkbox", { name: "选择文件 p1.jpg" }) as HTMLInputElement;
+    const cb2 = screen.getByRole("checkbox", { name: "选择文件 p2.jpg" }) as HTMLInputElement;
+    const cb3 = screen.getByRole("checkbox", { name: "选择文件 p3-orphan.jpg" }) as HTMLInputElement;
+    fireEvent.click(cb1);
+    expect(cb1.checked).toBe(true);
+    fireEvent.click(screen.getByText("p3-orphan.jpg"), { shiftKey: true });
+    fireEvent.click(cb3);
+    expect(cb2.checked).toBe(false);
+    expect(cb3.checked).toBe(true);
+
+    // Mixed ZIP export (id=11 + id=0) succeeds and warns about 1 omitted unregistered file
+    await userEvent.click(screen.getByRole("button", { name: "打包 ZIP" }));
+    await screen.findByText("已忽略 1 个未登记文件，其余文件已开始打包下载");
+
+    // SPA link in card uses pushState without full navigation
+    const tweetLink = screen.getAllByRole("link", { name: "推文归档" })[0];
+    const clickEvent = new MouseEvent("click", { bubbles: true, cancelable: true, button: 0 });
+    tweetLink.dispatchEvent(clickEvent);
+    expect(clickEvent.defaultPrevented).toBe(true);
+
+    // Deleting a media item invalidates archivedMediaQueryRoot and non-omitUsers response with users: [] clears cachedUserOptions
+    const cardHeading = screen.getByText("p1.jpg").closest<HTMLElement>(".gallery-card-heading")!;
+    await userEvent.click(within(cardHeading).getByRole("button", { name: "删除媒体" }));
+    const dialog = within(await screen.findByRole("dialog", { name: "删除媒体" }));
+    await userEvent.click(dialog.getByRole("radio", { name: "保留关联推文的本地归档" }));
+    await userEvent.click(dialog.getByRole("button", { name: "确认删除" }));
+    await waitFor(() => expect(screen.queryByText("p1.jpg")).toBeNull());
+    expect(client.getQueryState(archivedMediaQueryRoot)?.isInvalidated).toBe(true);
+    await waitFor(() => expect(nav.queryByRole("button", { name: "Alice" })).toBeNull());
+  } finally {
+    clickSpy.mockRestore();
+    createURL.mockRestore();
+  }
 });

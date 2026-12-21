@@ -1,4 +1,4 @@
-import { test, expect, type Page } from "@playwright/test";
+import { test, expect, type Locator, type Page } from "@playwright/test";
 
 async function assertTweetLayout(page: Page) {
   const overflow = await page.evaluate(() => {
@@ -12,6 +12,23 @@ async function assertTweetLayout(page: Page) {
     return Math.min(copy.right, media.right) - Math.max(copy.left, media.left) > 2 && Math.min(copy.bottom, media.bottom) - Math.max(copy.top, media.top) > 2;
   }));
   expect(overlapping).toBe(false);
+}
+
+async function scrollToFind(page: Page, locator: Locator, maxSteps = 20) {
+  for (let step = 0; step < maxSteps && (await locator.count()) === 0; step++) {
+    await page.evaluate(() => {
+      const scroller = document.querySelector<HTMLElement>(".app-main") ?? document.scrollingElement;
+      scroller?.scrollBy(0, 600);
+    });
+    await page.waitForTimeout(100);
+  }
+}
+
+async function scrollToTop(page: Page) {
+  await page.evaluate(() => {
+    const scroller = document.querySelector<HTMLElement>(".app-main") ?? document.scrollingElement;
+    if (scroller) scroller.scrollTop = 0;
+  });
 }
 
 test("tweet density, long text and repost filters work with archived data", async ({ page }, info) => {
@@ -36,19 +53,25 @@ test("tweet density, long text and repost filters work with archived data", asyn
     }).length);
     expect(visible).toBeGreaterThanOrEqual(3);
   }
-  const image = page.locator(".tweet-media img").first();
-  await expect.poll(() => image.evaluate((node: HTMLImageElement) => node.complete && node.naturalWidth > 0)).toBe(true);
-  await page.screenshot({ path: info.outputPath("tweets-compact.png"), fullPage: true });
 
-  const expand = page.getByRole("button", { name: en ? "Show full text" : "展开全文", exact: true }).first();
+  const expand = page.locator(".tweet-text").getByRole("button", { name: en ? "Show full text" : "展开全文", exact: true }).first();
+  await scrollToFind(page, expand);
   await expect(expand).toBeVisible();
   const bodyId = await expand.getAttribute("aria-controls");
+  expect(bodyId).toBeTruthy();
   const body = page.locator(`[id="${bodyId}"]`);
   const clippedHeight = await body.evaluate(node => node.clientHeight);
   await expand.click();
-  await expect(page.getByRole("button", { name: en ? "Show less" : "收起全文", exact: true })).toBeVisible();
+  const collapse = page.locator(".tweet-text").getByRole("button", { name: en ? "Show less" : "收起全文", exact: true }).first();
+  await expect(collapse).toBeVisible();
   expect(await body.evaluate(node => node.clientHeight)).toBeGreaterThan(clippedHeight);
-  await page.getByRole("button", { name: en ? "Show less" : "收起全文", exact: true }).click();
+  await collapse.click();
+
+  await scrollToTop(page);
+  const image = page.locator(".tweet-media img").first();
+  await scrollToFind(page, image);
+  await expect.poll(() => image.evaluate((node: HTMLImageElement) => node.complete && node.naturalWidth > 0)).toBe(true);
+  await page.screenshot({ path: info.outputPath("tweets-compact.png"), fullPage: true });
 
   await image.click();
   const modal = page.getByRole("dialog");
@@ -56,7 +79,10 @@ test("tweet density, long text and repost filters work with archived data", asyn
   await expect.poll(() => modal.locator("img").evaluate((node: HTMLImageElement) => node.complete && node.naturalWidth > 0)).toBe(true);
   await page.keyboard.press("Escape");
   await expect(modal).toHaveCount(0);
-  await page.getByRole("button", { name: new RegExp(en ? "^Play video" : "^播放视频") }).first().click();
+
+  const playVideo = page.getByRole("button", { name: new RegExp(en ? "^Play video" : "^播放视频") }).first();
+  await scrollToFind(page, playVideo);
+  await playVideo.click();
   const video = page.getByRole("dialog").locator("video");
   await video.evaluate((node: HTMLVideoElement) => node.play());
   await expect.poll(() => video.evaluate((node: HTMLVideoElement) => node.currentTime)).toBeGreaterThan(0);
@@ -64,24 +90,37 @@ test("tweet density, long text and repost filters work with archived data", asyn
   await video.evaluate((node: HTMLVideoElement) => node.pause());
   await page.keyboard.press("Escape");
 
+  await scrollToTop(page);
   await page.getByText(en ? "Comfortable" : "舒适", { exact: true }).click();
   await expect(page).toHaveURL(/view=comfortable/);
-  expect(await entries.first().evaluate(node => node.getBoundingClientRect().height)).toBeGreaterThan(compactHeight);
+  await expect.poll(() => entries.first().evaluate(node => node.getBoundingClientRect().height)).toBeGreaterThan(compactHeight);
   await assertTweetLayout(page);
   await page.getByText(en ? "Compact" : "紧凑", { exact: true }).click();
 
-  const all = await page.request.get("/api/archive/tweets?pageSize=1").then(response => response.json());
-  const reposts = await page.request.get("/api/archive/tweets?retweets=only&pageSize=100").then(response => response.json());
+  const allResponse = await page.request.get("/api/archive/tweets?pageSize=1");
+  expect(allResponse.ok()).toBe(true);
+  const all = await allResponse.json();
+  const repostsResponse = await page.request.get("/api/archive/tweets?retweets=only&pageSize=30");
+  expect(repostsResponse.ok()).toBe(true);
+  const reposts = await repostsResponse.json();
   expect(reposts.pagination.total).toBeGreaterThan(0);
+  const onlyRepostsResponse = page.waitForResponse(response => response.url().includes("/api/archive/tweets?") && response.url().includes("retweets=only") && response.ok());
   await page.getByText(en ? "Reposts only" : "仅转推", { exact: true }).click();
   await expect(page).toHaveURL(/retweets=only/);
-  await expect(entries).toHaveCount(Math.min(20, reposts.pagination.total));
+  const onlyReposts = await (await onlyRepostsResponse).json();
+  expect(onlyReposts.pagination.total).toBe(reposts.pagination.total);
+  expect(onlyReposts.items.length).toBe(Math.min(30, reposts.pagination.total));
+  await expect(entries.first()).toBeVisible();
+  await expect(page.locator(".archive-result-count")).toContainText(String(reposts.pagination.total));
+  const mountedReposts = await entries.count();
+  expect(mountedReposts).toBeGreaterThan(0);
+  expect(mountedReposts).toBeLessThanOrEqual(reposts.pagination.total);
   await assertTweetLayout(page);
   await page.screenshot({ path: info.outputPath("tweets-reposts.png"), fullPage: true });
 
   const hiddenResponse = page.waitForResponse(response => response.url().includes("/api/archive/tweets?") && response.url().includes("retweets=exclude") && response.ok());
   await page.getByText(en ? "Hide reposts" : "隐藏转推", { exact: true }).click();
-  const hidden = await hiddenResponse.then(response => response.json());
+  const hidden = await (await hiddenResponse).json();
   expect(hidden.pagination.total + reposts.pagination.total).toBe(all.pagination.total);
   expect(hidden.items.every((tweet: { retweetedTweetId?: string }) => !tweet.retweetedTweetId)).toBe(true);
   await page.reload();

@@ -114,7 +114,7 @@ func NewEngine(store *storage.Store, opts Options) *Engine {
 	if apiBaseURL == "" {
 		apiBaseURL = defaultAPIBaseURL
 	}
-	return &Engine{
+	e := &Engine{
 		store:      store,
 		opts:       opts,
 		baseURL:    baseURL,
@@ -122,6 +122,8 @@ func NewEngine(store *storage.Store, opts Options) *Engine {
 		now:        time.Now,
 		sleep:      sleepContext,
 	}
+	httpx.RegisterProxyPruneHook(e.onProxyPrune)
+	return e
 }
 
 // Source 返回绑定到当前全局配置（全局代理等）的 xapi.Source，签名与
@@ -235,22 +237,50 @@ func wrapDialTimeout(tr *http.Transport) *http.Transport {
 }
 
 // metaProxyFor 返回 xtid / queryId 元数据抓取应使用的代理：优先全局代理，
-// 未配置全局代理时复用已绑定的 tidProxy 或回退到当前账号的代理，避免无全局代理时
-// 元数据请求直连 x.com 失败。
+// 未配置全局代理时仅复用仍被活跃账号使用且代理解除闸门限制的粘性 tidProxy，
+// 否则回退到当前账号的代理，避免已删除代理/故障账号把元数据永久钉死在坏代理上。
 func (e *Engine) metaProxyFor(accountProxy string) string {
+	return e.metaProxyForContext(context.Background(), accountProxy)
+}
+
+func (e *Engine) metaProxyForContext(ctx context.Context, accountProxy string) string {
 	if global := e.proxyFor(""); global != "" {
 		return global
 	}
 	e.tidMu.Lock()
-	sticky := e.tidProxy
+	sticky := strings.TrimSpace(e.tidProxy)
 	e.tidMu.Unlock()
-	if sticky != "" && httpx.CheckProxy(sticky) == nil {
+	if sticky != "" && httpx.CheckProxy(sticky) == nil && e.proxyInUseByActiveAccount(ctx, sticky) {
 		return sticky
 	}
 	return strings.TrimSpace(accountProxy)
 }
 
-// generatorFor 返回绑定到指定代理的 xtid 生成器；代理变化时重建。
+func (e *Engine) proxyInUseByActiveAccount(ctx context.Context, proxy string) bool {
+	if e.store == nil || proxy == "" {
+		return false
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	accounts, err := e.store.ListXAccounts(ctx)
+	if err != nil {
+		return false
+	}
+	for _, account := range accounts {
+		if !account.Active {
+			continue
+		}
+		if strings.TrimSpace(account.Proxy) == proxy {
+			return true
+		}
+	}
+	return false
+}
+
+// generatorFor 返回绑定到指定代理的 xtid 生成器；代理变化时替换。
+// 建 transport 失败时返回 nil（不再把绑定旧代理的生成器误用于新代理）；
+// 替换前 Invalidate 旧生成器，取消其进行中的抓取并丢弃旧代理下的缓存结果。
 func (e *Engine) generatorFor(proxy string) TransactionIDGenerator {
 	if e.opts.TransactionIDs != nil {
 		return e.opts.TransactionIDs
@@ -263,11 +293,84 @@ func (e *Engine) generatorFor(proxy string) TransactionIDGenerator {
 	}
 	transport, err := e.transport(proxy)
 	if err != nil {
-		return e.tid
+		return nil
 	}
-	e.tid = xtid.New(newHTTPClient(e.assetRoundTripper(proxy, transport)), e.baseURL, xapi.UserAgent)
+	next := xtid.New(newHTTPClient(e.assetRoundTripper(proxy, transport)), e.baseURL, xapi.UserAgent)
+	if e.tid != nil {
+		e.tid.Invalidate()
+	}
+	e.tid = next
 	e.tidProxy = proxy
-	return e.tid
+	return next
+}
+
+// evictTidProxy 在确认 proxy 传输失败/被删除时清退指向它的粘性 xtid 生成器，
+// 让后续元数据请求重新选择当前健康账号使用的代理。
+func (e *Engine) evictTidProxy(proxy string) {
+	proxy = strings.TrimSpace(proxy)
+	if proxy == "" {
+		return
+	}
+	e.tidMu.Lock()
+	if strings.TrimSpace(e.tidProxy) != proxy {
+		e.tidMu.Unlock()
+		return
+	}
+	old := e.tid
+	e.tid = nil
+	e.tidProxy = ""
+	e.tidMu.Unlock()
+	if old != nil && e.opts.TransactionIDs == nil {
+		old.Invalidate()
+	}
+}
+
+// onProxyPrune 是 httpx.PruneProxies 的联动回调：关闭并删除已剪枝代理对应的克隆
+// Transport（避免旧 keep-alive 连接继续写入已摘除的流量计数器），并清退失效的
+// 粘性 xtid 代理/生成器。
+func (e *Engine) onProxyPrune(active map[string]struct{}) {
+	var stale []*http.Transport
+	e.transportMu.Lock()
+	for key, tr := range e.transports {
+		if key == "" {
+			continue
+		}
+		if _, ok := active[key]; !ok {
+			stale = append(stale, tr)
+			delete(e.transports, key)
+		}
+	}
+	if len(e.transportOrder) > 0 {
+		order := make([]string, 0, len(e.transports))
+		for _, key := range e.transportOrder {
+			if _, ok := e.transports[key]; ok {
+				order = append(order, key)
+			}
+		}
+		e.transportOrder = order
+	}
+	e.transportMu.Unlock()
+	for _, tr := range stale {
+		tr.CloseIdleConnections()
+	}
+
+	e.tidMu.Lock()
+	pruned := e.tidProxy != ""
+	if pruned {
+		if _, ok := active[strings.TrimSpace(e.tidProxy)]; ok || strings.TrimSpace(e.tidProxy) == "" {
+			pruned = false
+		}
+	}
+	var old TransactionIDGenerator
+	if pruned {
+		old = e.tid
+		e.tid = nil
+		e.tidProxy = ""
+	}
+	e.tidMu.Unlock()
+	if pruned && old != nil && e.opts.TransactionIDs == nil {
+		old.Invalidate()
+	}
 }
 
 // currentGenerator 返回已有的生成器（可能为 nil），不会新建。账号探测只在已有

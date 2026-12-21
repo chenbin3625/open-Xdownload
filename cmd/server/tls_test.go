@@ -161,3 +161,61 @@ func TestEnsureDevTLSHardensKeyModeAndECDSAKeyUsage(t *testing.T) {
 		t.Fatalf("ECDSA cert should not set KeyUsageKeyEncipherment: %v", cert.KeyUsage)
 	}
 }
+
+func TestEnsureDevTLSDeduplicatesSANsAndWritesAtomically(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	certFile, keyFile, err := ensureDevTLS(
+		dir,
+		"127.0.0.1",
+		"::1",
+		"localhost",
+		"LOCALHOST",
+		"10.0.0.5",
+		"10.0.0.5",
+		"dev.local",
+		"DEV.LOCAL",
+		"0.0.0.0",
+		"  ",
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range []string{certFile, keyFile} {
+		info, err := os.Stat(f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Mode().Perm() != 0o600 {
+			t.Fatalf("%s mode = %o, want 0600", f, info.Mode().Perm())
+		}
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 2 {
+		t.Fatalf("expected only dev.crt and dev.key in %s, got %d entries", dir, len(entries))
+	}
+	certPEM, err := os.ReadFile(certFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	block, _ := pem.Decode(certPEM)
+	cert, err := x509.ParseCertificate(block.Bytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cert.IPAddresses) != 3 {
+		t.Fatalf("IPAddresses = %v (len %d), want 3 deduplicated IPs", cert.IPAddresses, len(cert.IPAddresses))
+	}
+	if len(cert.DNSNames) != 2 {
+		t.Fatalf("DNSNames = %v (len %d), want 2 deduplicated DNS names", cert.DNSNames, len(cert.DNSNames))
+	}
+	if err := cert.VerifyHostname("10.0.0.5"); err != nil {
+		t.Fatalf("10.0.0.5: %v", err)
+	}
+	if err := cert.VerifyHostname("dev.local"); err != nil {
+		t.Fatalf("dev.local: %v", err)
+	}
+}

@@ -18,10 +18,10 @@
   --color-fg-subtle: var(--fg-subtle);
   --color-success: var(--semi-color-success);
   --color-success-soft: var(--semi-color-success-light-default);
-  --color-success-strong: var(--semi-color-success);
+  --color-success-strong: var(--success-strong);
   --color-warning: var(--semi-color-warning);
   --color-warning-soft: var(--semi-color-warning-light-default);
-  --color-warning-strong: var(--semi-color-warning);
+  --color-warning-strong: var(--warning-strong);
   --color-danger: var(--semi-color-danger);
   --color-danger-soft: var(--semi-color-danger-light-default);
   --color-danger-strong: var(--semi-color-danger);
@@ -47,7 +47,15 @@ body {
   --fg-body: var(--semi-color-text-1);
   --fg-muted: var(--semi-color-text-2);
   --fg-subtle: var(--semi-color-text-2);
+  --success-strong: rgba(var(--semi-green-7, 37, 119, 47), 1);
+  --warning-strong: rgba(var(--semi-orange-7, 168, 74, 0), 1);
+  --app-header-height: 68px;
   --z-sticky: 10;
   --z-mobile-nav: 20;
   --z-loading: 1200;
+}
+
+body[theme-mode="dark"] {
+  --success-strong: rgba(var(--semi-green-6, 127, 209, 132), 1);
+  --warning-strong: rgba(var(--semi-orange-6, 255, 199, 114), 1);
 }

@@ -6,6 +6,7 @@ import {
   dashboardMetaQueryRoot,
   failedTweetQueryRoot,
   getDashboardMeta,
+  jobArchiveRunsQueryRoot,
   jobFilesQueryRoot,
   libraryDownloadsQueryRoot,
   libraryUsersQueryRoot,
@@ -41,6 +42,8 @@ export function invalidateWorkbenchQueries(queryClient: QueryClient) {
     queryClient.invalidateQueries({ queryKey: jobsQueryRoot }),
     queryClient.invalidateQueries({ queryKey: dashboardMetaQueryRoot }),
     queryClient.invalidateQueries({ queryKey: archiveScheduleQueryRoot }),
+    queryClient.invalidateQueries({ queryKey: jobFilesQueryRoot }),
+    queryClient.invalidateQueries({ queryKey: jobArchiveRunsQueryRoot }),
     ...sharedMediaQueryRoots.map((queryKey) => queryClient.invalidateQueries({ queryKey })),
   ]);
 }
@@ -50,7 +53,6 @@ export function invalidateAfterReconnect(queryClient: QueryClient) {
   return Promise.all([
     invalidateWorkbenchQueries(queryClient),
     queryClient.invalidateQueries({ queryKey: failedTweetQueryRoot }),
-    queryClient.invalidateQueries({ queryKey: jobFilesQueryRoot }),
   ]);
 }
 
@@ -413,7 +415,9 @@ export function prependJobsToCaches(queryClient: QueryClient, jobs: Job[]) {
     if (!current || current.page !== 1) return current;
     return {
       ...current,
-      items: [...fresh, ...current.items].slice(0, current.pageSize),
+      items: [...fresh, ...current.items]
+        .sort((left, right) => Date.parse(right.createdAt) - Date.parse(left.createdAt) || right.id - left.id)
+        .slice(0, current.pageSize),
       total: current.total === undefined ? undefined : current.total + fresh.length,
       counts: current.counts ? { ...current.counts, all: current.counts.all + fresh.length, active: current.counts.active + fresh.length } : undefined,
     };
@@ -565,6 +569,8 @@ export function applyDashboardEvent(
     const terminal = isJobTerminal(event.payload.status);
     if (terminal) {
       scheduleTerminalDataRefresh(queryClient);
+      void queryClient.invalidateQueries({ queryKey: [...jobFilesQueryRoot, event.payload.id] });
+      void queryClient.invalidateQueries({ queryKey: [...jobArchiveRunsQueryRoot, event.payload.id] });
     } else if (patched.needsFullRefresh || !patched.found) {
       // 非终态跨桶（如失败任务重试回到 pending）或未在缓存中命中时，立即失效筛选视图避免旧状态残留。
       void queryClient.invalidateQueries({
@@ -574,7 +580,6 @@ export function applyDashboardEvent(
     }
     if (patched.found) {
       if (terminal) {
-        void queryClient.invalidateQueries({ queryKey: [...jobFilesQueryRoot, event.payload.id] });
         return applyEventMeta() ? "handled" : "refresh-files-meta";
       }
       // 状态跨桶迁移（如 active → failed）会改变统计分布，必须补一次统计刷新。
@@ -586,6 +591,16 @@ export function applyDashboardEvent(
     return applyEventMeta() ? "handled" : "refresh-meta";
   }
   return "refresh-workbench";
+}
+
+function isJobStaleInCaches(queryClient: QueryClient, updatedJob: Job): boolean {
+  for (const [, current] of queryClient.getQueriesData<JobsPage>({ queryKey: jobsQueryRoot })) {
+    const existing = current?.items.find((job) => job.id === updatedJob.id);
+    if (existing && isStaleJobUpdate(existing, updatedJob)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 // EventSource 只在网络中断时自动重连；服务端返回非 200（订阅数达上限时后端回 503）
@@ -640,8 +655,8 @@ export function useDashboardEvents(queryClient: QueryClient, onRefresh: () => vo
         metaRefreshPending = false;
         void getDashboardMeta(controller.signal)
           .then((meta) => { if (!disposed) applyDashboardMeta(queryClient, meta); })
-          .catch((error: unknown) => {
-            if (!(error instanceof Error && error.name === "AbortError")) scheduleRefresh();
+          .catch(() => {
+            if (!disposed && !controller.signal.aborted) scheduleRefresh();
           })
           .finally(() => {
             if (metaController === controller) metaController = null;
@@ -667,25 +682,63 @@ export function useDashboardEvents(queryClient: QueryClient, onRefresh: () => vo
       }
     };
 
-    // 缓冲按任务 id 合并，只保留最新的 payload；迟到的旧事件不覆盖已缓冲的新状态，
-    // 但它附带的 meta 仍然要留下。flush 时逐条走原来的 applyDashboardEvent，
-    // stale 判断、needsFullRefresh 与终态失效去抖都保持原样。
-    const jobUpdates = new Map<number, DashboardEvent>();
+    // 缓冲按任务 id 合并，只保留最新的 payload；迟到的旧事件不覆盖已缓冲的新状态。
+    // 独立按到达顺序记录最新权威 meta（仅在非迟到事件自带 meta 时更新，不从迟到或已被覆盖的事件嫁接），
+    // flush 时先逐条应用任务补丁，再在末尾一次性写入最新 meta，避免 Map 键原地覆盖导致旧 meta 覆盖新 meta。
+    const jobUpdates = new Map<number, { event: DashboardEvent; seq: number }>();
+    let latestBufferedMeta: DashboardMeta | null = null;
+    let latestBufferedMetaSeq = 0;
+    let latestBufferedMetaJobId: number | null = null;
+    let bufferedEventSeq = 0;
     let jobUpdateTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const clearBufferedMeta = () => {
+      latestBufferedMeta = null;
+      latestBufferedMetaSeq = 0;
+      latestBufferedMetaJobId = null;
+    };
 
     const flushJobUpdates = () => {
       if (jobUpdateTimer) {
         clearTimeout(jobUpdateTimer);
         jobUpdateTimer = null;
       }
-      if (jobUpdates.size === 0) return;
+      if (jobUpdates.size === 0 && !latestBufferedMeta) return;
       const pending = [...jobUpdates.values()];
+      let bufferedMeta = latestBufferedMeta;
+      const bufferedMetaSeq = latestBufferedMetaSeq;
+      const bufferedMetaJobId = latestBufferedMetaJobId;
       jobUpdates.clear();
+      clearBufferedMeta();
       // 一次 flush 可能写几十条缓存；合并成一次订阅通知，列表只重渲染一遍。
       notifyManager.batch(() => {
-        for (const event of pending) {
+        let needsWorkbenchRefresh = false;
+        let needsMetaRefresh = false;
+        let hasUncoveredMetaNeed = false;
+        for (const entry of pending) {
           if (disposed) return;
-          handleEventResult(applyDashboardEvent(queryClient, event));
+          const job = entry.event.payload as Job;
+          if (bufferedMeta && entry.seq === bufferedMetaSeq && job.id === bufferedMetaJobId && isJobStaleInCaches(queryClient, job)) {
+            bufferedMeta = null;
+          }
+          const result = applyDashboardEvent(queryClient, entry.event);
+          if (result === "refresh-workbench") {
+            needsWorkbenchRefresh = true;
+          } else if (result === "refresh-meta" || result === "refresh-files-meta") {
+            needsMetaRefresh = true;
+            if (!bufferedMeta || entry.seq > bufferedMetaSeq) {
+              hasUncoveredMetaNeed = true;
+            }
+          }
+        }
+        if (disposed) return;
+        if (bufferedMeta && !hasUncoveredMetaNeed) {
+          applyDashboardMeta(queryClient, bufferedMeta);
+        }
+        if (needsWorkbenchRefresh) {
+          scheduleRefresh();
+        } else if (needsMetaRefresh && (!bufferedMeta || hasUncoveredMetaNeed)) {
+          scheduleMetaRefresh();
         }
       });
     };
@@ -693,14 +746,20 @@ export function useDashboardEvents(queryClient: QueryClient, onRefresh: () => vo
     const enqueueJobUpdate = (event: DashboardEvent) => {
       const job = event.payload as Job;
       const previous = jobUpdates.get(job.id);
-      if (previous && isDashboardJobPayload(previous.payload)) {
-        if (isStaleJobUpdate(previous.payload, job)) {
-          if (event.meta && !previous.meta) jobUpdates.set(job.id, { ...previous, meta: event.meta });
-          return;
+      if (previous && isDashboardJobPayload(previous.event.payload) && isStaleJobUpdate(previous.event.payload, job)) {
+        return;
+      }
+      const seq = ++bufferedEventSeq;
+      const { meta: _ignoredMeta, ...eventWithoutMeta } = event;
+      jobUpdates.set(job.id, { event: eventWithoutMeta, seq });
+      if (isDashboardMeta(event.meta)) {
+        if (!isJobStaleInCaches(queryClient, job)) {
+          latestBufferedMeta = event.meta;
+          latestBufferedMetaSeq = seq;
+          latestBufferedMetaJobId = job.id;
         }
-        jobUpdates.set(job.id, previous.meta && !event.meta ? { ...event, meta: previous.meta } : event);
-      } else {
-        jobUpdates.set(job.id, event);
+      } else if (latestBufferedMetaJobId === job.id) {
+        clearBufferedMeta();
       }
       if (!jobUpdateTimer) {
         jobUpdateTimer = setTimeout(flushJobUpdates, JOB_UPDATE_FLUSH_MS);
@@ -751,6 +810,14 @@ export function useDashboardEvents(queryClient: QueryClient, onRefresh: () => vo
           jobUpdates.delete(deletedId);
         }
       }
+      if (
+        event.type === "job.deleted" ||
+        event.type === "job.created" ||
+        event.type === "jobs.created" ||
+        event.type === "failed_tweet.deleted"
+      ) {
+        clearBufferedMeta();
+      }
       flushJobUpdates();
       handleEventResult(applyDashboardEvent(queryClient, event));
     };
@@ -763,6 +830,7 @@ export function useDashboardEvents(queryClient: QueryClient, onRefresh: () => vo
       if (retryTimer) clearTimeout(retryTimer);
       if (jobUpdateTimer) clearTimeout(jobUpdateTimer);
       jobUpdates.clear();
+      clearBufferedMeta();
       metaController?.abort();
       cancelScheduledTerminalRefresh(queryClient);
       cancelScheduledDeleteRefresh(queryClient);

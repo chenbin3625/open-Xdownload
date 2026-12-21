@@ -621,11 +621,87 @@ func TestRestoreURLUserinfoUnparseableAndOpaque(t *testing.T) {
 	}
 
 	// Standalone placeholder must never corrupt ProxyURL into "********" when
-	// stored does not itself redact to the standalone placeholder.
-	for _, stored := range []string{"", "http://proxy.local:3128", "http://alice:s3cret@proxy.local:3128"} {
-		if got := RestoreURLUserinfo(SecretPlaceholder, stored); got != "" {
-			t.Fatalf("RestoreURLUserinfo(placeholder, %q) = %q, want empty", stored, got)
+	// nothing is stored, and must preserve stored proxy URLs when present.
+	if got := RestoreURLUserinfo(SecretPlaceholder, ""); got != "" {
+		t.Fatalf("RestoreURLUserinfo(placeholder, \"\") = %q, want empty", got)
+	}
+	for _, stored := range []string{"http://proxy.local:3128", "http://alice:s3cret@proxy.local:3128"} {
+		if got := RestoreURLUserinfo(SecretPlaceholder, stored); got != stored {
+			t.Fatalf("RestoreURLUserinfo(placeholder, %q) = %q, want %q", stored, got, stored)
 		}
+	}
+}
+
+func TestRestoreURLUserinfoClearSentinelAndSecretPlaceholder(t *testing.T) {
+	storedValues := []string{
+		"",
+		"http://proxy.local:3128",
+		"http://alice:s3cret@proxy.local:3128",
+		"socks5://user:pass@127.0.0.1:1080",
+	}
+	for _, stored := range storedValues {
+		if got := RestoreURLUserinfo(ClearSentinel, stored); got != "" {
+			t.Fatalf("RestoreURLUserinfo(ClearSentinel, %q) = %q, want empty", stored, got)
+		}
+		if got := RestoreURLUserinfo(SecretPlaceholder, stored); got != stored {
+			t.Fatalf("RestoreURLUserinfo(SecretPlaceholder, %q) = %q, want %q", stored, got, stored)
+		}
+
+		// Verify end-to-end through ResolveSubmission as well.
+		cleared, err := ResolveSubmission(AppConfig{ProxyURL: ClearSentinel}, AppConfig{ProxyURL: stored})
+		if err != nil {
+			t.Fatalf("ResolveSubmission(ClearSentinel, %q) error: %v", stored, err)
+		}
+		if cleared.ProxyURL != "" {
+			t.Fatalf("ResolveSubmission(ClearSentinel, %q).ProxyURL = %q, want empty", stored, cleared.ProxyURL)
+		}
+		kept, err := ResolveSubmission(AppConfig{ProxyURL: SecretPlaceholder}, AppConfig{ProxyURL: stored})
+		if err != nil {
+			t.Fatalf("ResolveSubmission(SecretPlaceholder, %q) error: %v", stored, err)
+		}
+		if kept.ProxyURL != stored {
+			t.Fatalf("ResolveSubmission(SecretPlaceholder, %q).ProxyURL = %q, want %q", stored, kept.ProxyURL, stored)
+		}
+	}
+}
+
+func TestParseCookiePairsStripsCookieHeaderPrefix(t *testing.T) {
+	cases := []struct {
+		name string
+		raw  string
+		want []AuthCookie
+	}{
+		{
+			name: "Title-case Cookie header",
+			raw:  "Cookie: auth_token=at1; ct0=ct1",
+			want: []AuthCookie{{AuthToken: "at1", CSRFToken: "ct1"}},
+		},
+		{
+			name: "lowercase cookie header",
+			raw:  "cookie: guest_id=g1; auth_token=at2; ct0=ct2",
+			want: []AuthCookie{{AuthToken: "at2", CSRFToken: "ct2"}},
+		},
+		{
+			name: "uppercase COOKIE header with multiple lines",
+			raw:  "COOKIE: auth_token=at3; ct0=ct3\n- Cookie: auth_token=at4; ct0=ct4",
+			want: []AuthCookie{
+				{AuthToken: "at3", CSRFToken: "ct3"},
+				{AuthToken: "at4", CSRFToken: "ct4"},
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := ParseCookiePairs(tc.raw)
+			if len(got) != len(tc.want) {
+				t.Fatalf("ParseCookiePairs(%q) = %+v, want %+v", tc.raw, got, tc.want)
+			}
+			for i := range tc.want {
+				if got[i].AuthToken != tc.want[i].AuthToken || got[i].CSRFToken != tc.want[i].CSRFToken {
+					t.Fatalf("pair[%d] = %+v, want %+v", i, got[i], tc.want[i])
+				}
+			}
+		})
 	}
 }
 

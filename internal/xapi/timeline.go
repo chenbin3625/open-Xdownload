@@ -56,6 +56,9 @@ func WalkUserMediaPages(ctx context.Context, requester Requester, user User, opt
 	}
 	cursor := options.Cursor
 	seenCursor := map[string]struct{}{}
+	if cursor != "" {
+		seenCursor[cursor] = struct{}{}
+	}
 	seenTweetIDs := map[string]struct{}{}
 	parseCandidates := 0
 	failedParseCount := 0
@@ -146,13 +149,17 @@ func WalkUserMediaPages(ctx context.Context, requester Requester, user User, opt
 					continue
 				}
 			}
+			archived := options.StopID != "" && id != "" && !TweetIDNewerThan(id, options.StopID)
 			tweet, err := parser.TweetFromGraphQLResultWithOptions("", user.ScreenName, "", result, options.Parse)
 			if errors.Is(err, parser.ErrTweetUnavailable) {
 				unavailable++
 				continue
 			}
-			parseCandidates++
 			if err != nil {
+				if archived {
+					continue
+				}
+				parseCandidates++
 				// 单条推文解析失败只跳过并计数：不再让整个用户的时间线归档失败
 				// （否则一条无法解析的推文会让增量游标永远无法推进）。
 				stats.SkippedTweets++
@@ -160,6 +167,12 @@ func WalkUserMediaPages(ctx context.Context, requester Requester, user User, opt
 				stats.SkippedTweetIDs = append(stats.SkippedTweetIDs, id)
 				log.Printf("xclient: 跳过无法解析的推文 %s (user=%s): %v", id, user.ID, err)
 				continue
+			}
+			if !archived && options.StopID != "" && tweet.ID != "" && !TweetIDNewerThan(tweet.ID, options.StopID) {
+				archived = true
+			}
+			if !archived {
+				parseCandidates++
 			}
 			if len(tweet.Media) == 0 {
 				// 转推外层仍可解析，但原推可能只剩 ID。不要把普通无媒体推文计入。
@@ -171,7 +184,7 @@ func WalkUserMediaPages(ctx context.Context, requester Requester, user User, opt
 			pageTweets = append(pageTweets, tweet)
 		}
 		if page == 0 && options.StopID != "" {
-			if reachedStop && TweetIDNewerThan(lastTweetID, options.StopID) {
+			if reachedStop && lastTweetID != "" && TweetIDNewerThan(lastTweetID, options.StopID) {
 				reachedStop = false
 			} else if !reachedStop && lastTweetID != "" && !TweetIDNewerThan(lastTweetID, options.StopID) {
 				// StopID 推文已被删除导致首页未精确命中，但页尾非置顶推文已不新于 StopID：
@@ -196,7 +209,11 @@ func WalkUserMediaPages(ctx context.Context, requester Requester, user User, opt
 				complete = true
 			}
 		}
-		parsedTweets += len(pageTweets)
+		for _, tw := range pageTweets {
+			if options.StopID == "" || TweetIDNewerThan(tw.ID, options.StopID) {
+				parsedTweets++
+			}
+		}
 		if complete {
 			// 安全检查：timeline 返回了推文条目但全部被解析失败跳过。这通常意味着 X 改了
 			// 推文结构或 legacy 字段缺失，而非"该用户没有媒体推文"。若当成正常空结果返回，
@@ -244,11 +261,18 @@ var userTweetsRelayVars = map[string]bool{
 // WalkUserTweets 逐页抓取全文时间线。全文有独立的 operation 和持久化页边界，
 // 不能复用 UserMedia 的水位线。
 func WalkUserTweets(ctx context.Context, requester Requester, user User, options TweetTimelineOptions, save func(TweetTimelinePage) error) error {
+	if !user.Visible() {
+		return nil
+	}
 	endpoint := UserTweetsPath()
 	cursor, head := options.Cursor, options.HeadID
 	seen := map[string]bool{}
 	seenCursors := map[string]bool{}
+	if cursor != "" {
+		seenCursors[cursor] = true
+	}
 	consecutiveEmpty := 0
+	unavailablePages := 0
 	parseCandidates := 0
 	failedParseCount := 0
 	parsedValid := 0
@@ -287,29 +311,47 @@ func WalkUserTweets(ctx context.Context, requester Requester, user User, options
 		batch := TweetTimelinePage{Tweets: []parser.TweetData{}, HeadID: head}
 		reached := false
 		lastOwnerID := ""
+		unavailableCount := 0
+		pageParsedValid := 0
 		for _, result := range items {
 			rawID := TweetResultID(result.Result)
+			archived := options.StopID != "" && rawID != "" && !TweetIDNewerThan(rawID, options.StopID)
 			tweet, err := parser.TweetFromGraphQLResultWithOptions("", user.ScreenName, "", result.Result, options.Parse)
 			if errors.Is(err, parser.ErrTweetUnavailable) {
+				unavailableCount++
 				continue
 			}
-			parseCandidates++
 			if err != nil {
+				if archived {
+					continue
+				}
+				parseCandidates++
 				failedParseCount++
 				skippedIDs = append(skippedIDs, rawID)
 				log.Printf("xapi: 全文时间线跳过无法解析的推文 %s (user=%s): %v", rawID, user.ID, err)
 				ceiling.parseFailed(rawID, options.StopID)
 				continue
 			}
+			if tweet.ID == "" {
+				continue
+			}
 			if tweet.Author.ID == "" {
+				if options.StopID != "" && !TweetIDNewerThan(tweet.ID, options.StopID) {
+					continue
+				}
+				parseCandidates++
 				failedParseCount++
 				skippedIDs = append(skippedIDs, tweet.ID)
 				log.Printf("xapi: 全文时间线跳过缺少作者 ID 的推文 %s (user=%s)", tweet.ID, user.ID)
 				ceiling.parseFailed(tweet.ID, options.StopID)
 				continue
 			}
-			parsedValid++
 			if tweet.Author.ID != user.ID {
+				if options.StopID == "" || TweetIDNewerThan(tweet.ID, options.StopID) {
+					parseCandidates++
+					parsedValid++
+					pageParsedValid++
+				}
 				continue
 			}
 			if !result.Pinned {
@@ -322,6 +364,9 @@ func WalkUserTweets(ctx context.Context, requester Requester, user User, options
 				}
 				continue
 			}
+			parseCandidates++
+			parsedValid++
+			pageParsedValid++
 			if seen[tweet.ID] {
 				continue
 			}
@@ -330,12 +375,12 @@ func WalkUserTweets(ctx context.Context, requester Requester, user User, options
 			batch.Tweets = append(batch.Tweets, tweet)
 		}
 		// A pinned older post cannot terminate a page that still contains newer posts.
-		if page == 0 && reached && TweetIDNewerThan(lastOwnerID, options.StopID) {
+		if page == 0 && reached && lastOwnerID != "" && TweetIDNewerThan(lastOwnerID, options.StopID) {
 			reached = false
 		}
 		batch.HeadID = ceiling.cap(head)
 		batch.Cursor = next
-		if len(batch.Tweets) == 0 {
+		if len(items) == 0 {
 			consecutiveEmpty++
 		} else {
 			consecutiveEmpty = 0
@@ -357,6 +402,14 @@ func WalkUserTweets(ctx context.Context, requester Requester, user User, options
 		}
 		if batch.Complete {
 			return nil
+		}
+		if len(items) > 0 && unavailableCount > 0 && (unavailableCount == len(items) || pageParsedValid == 0) {
+			unavailablePages++
+			if unavailablePages >= MaxConsecutiveEmptyPages {
+				return fmt.Errorf("全文时间线连续 %d 页只有不可用推文，保留游标稍后继续", unavailablePages)
+			}
+		} else {
+			unavailablePages = 0
 		}
 		seenCursors[next] = true
 		cursor = next
@@ -650,8 +703,12 @@ func GetFollowing(ctx context.Context, requester Requester, user User) ([]User, 
 
 // FetchUserPage 抓取成员/关注分页的一页。调用方负责选定账号并补上 ViewerKey。
 func FetchUserPage(ctx context.Context, requester Requester, path, instructions string, variables map[string]any, cursor string) (UserPage, error) {
-	variables["cursor"] = cursor
-	values := url.Values{"variables": {EncodeVariables(variables)}, "features": {TimelineFeatures}}
+	vars := make(map[string]any, len(variables)+1)
+	for k, v := range variables {
+		vars[k] = v
+	}
+	vars["cursor"] = cursor
+	values := url.Values{"variables": {EncodeVariables(vars)}, "features": {TimelineFeatures}}
 	payload, err := requester.GraphQL(ctx, path, values)
 	if err != nil {
 		if cursor != "" && isInvalidCursorError(err) {
@@ -674,6 +731,9 @@ func FetchUserPage(ctx context.Context, requester Requester, path, instructions 
 }
 
 func isInvalidCursorError(err error) bool {
+	if IsRateLimitError(err) || IsPermanentClientError(err) || IsWAFChallengeError(err) || IsTransientError(err) {
+		return false
+	}
 	var httpErr *HTTPError
 	if errors.As(err, &httpErr) && httpErr.StatusCode == http.StatusBadRequest {
 		return mentionsInvalidCursor(httpErr.Payload)

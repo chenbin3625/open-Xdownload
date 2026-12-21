@@ -22,6 +22,7 @@ import (
 	"sync"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/chenbin3625/open-Xdownload/internal/config"
 	"github.com/chenbin3625/open-Xdownload/internal/httpx"
@@ -53,19 +54,25 @@ const (
 )
 
 type Server struct {
-	store       *storage.Store
-	parser      *parser.Service
-	manager     *jobs.Manager
-	eventBus    *jobs.EventBus
+	store    *storage.Store
+	parser   *parser.Service
+	manager  *jobs.Manager
+	eventBus *jobs.EventBus
+	// authMu 只保护内存中的 authChanged 通道轮换，不跨任何 SQLite I/O 持有。
 	authMu      sync.RWMutex
 	authChanged chan struct{}
+	// authWriteMu 串行化账号/会话的写操作（登录建会话、注销、改密、初始化账号），
+	// 读请求不获取该锁，避免写 I/O 期间冻结全站鉴权。
+	authWriteMu sync.Mutex
 	// accountCache 缓存单例账号（仅缓存非 nil 账号），由 accountCacheGen 防止并发修改回填陈旧值。
 	accountCacheMu  sync.RWMutex
 	cachedAccount   *storage.Account
 	accountCacheGen uint64
 	// sessionCache 短 TTL（30s）缓存已校验通过的会话 token 哈希，避免高频请求反复查库。
-	sessionCacheMu sync.RWMutex
-	sessionCache   map[[sha256.Size]byte]time.Time
+	// sessionCacheGen 单调递增，注销/改密清缓存后，并发复检完成的旧结果不得回填。
+	sessionCacheMu  sync.RWMutex
+	sessionCacheGen uint64
+	sessionCache    map[[sha256.Size]byte]time.Time
 	// 登录限速按来源地址分桶，检查时即预留额度，成功后清零。
 	loginMu          sync.Mutex
 	loginAttempts    map[string][]time.Time
@@ -76,7 +83,9 @@ type Server struct {
 	homeProber xapi.HomeProber
 	// xAccountMu 串行化账号代理还原更新与探测结果写回，避免并发 TOCTOU 覆写。
 	xAccountMu sync.Mutex
-	notifier   *notify.Dispatcher
+	// xAccountCheckAllMu 防止多个 /api/x-accounts/check-all 请求并发放大探测风暴。
+	xAccountCheckAllMu sync.Mutex
+	notifier           *notify.Dispatcher
 	// proxyPool 是代理池（internal/proxy.Manager）；nil 表示未注入（测试），回退配置全局代理。
 	proxyPool *proxy.Manager
 
@@ -164,11 +173,54 @@ func (s *Server) SetHomeProber(prober xapi.HomeProber) {
 	s.homeProber = prober
 }
 
+// isHiddenMediaLibraryJob 判断任务是否为不应出现在任务中心的隐藏补下载任务。
+func isHiddenMediaLibraryJob(job storage.Job) bool {
+	return job.HistoryCleared && job.Source == storage.JobSourceMediaLibrary
+}
+
+func visibleJobsForEvent(items []storage.Job) []storage.Job {
+	visible := make([]storage.Job, 0, len(items))
+	for _, job := range items {
+		if !isHiddenMediaLibraryJob(job) {
+			visible = append(visible, job)
+		}
+	}
+	return visible
+}
+
 func (s *Server) publish(event jobs.Event) {
 	if s == nil || s.eventBus == nil {
 		return
 	}
+	// 隐藏的 media_library 任务不应广播到前端（HistoryCleared 不参与 JSON 序列化，
+	// 前端无法识别时会渲染出点开即 404 的幽灵任务）。
+	switch event.Type {
+	case "job.created":
+		if job, ok := event.Payload.(storage.Job); ok && isHiddenMediaLibraryJob(job) {
+			return
+		}
+	case "jobs.created":
+		if list, ok := event.Payload.([]storage.Job); ok {
+			visible := visibleJobsForEvent(list)
+			if len(visible) == 0 {
+				return
+			}
+			event.Payload = visible
+		}
+	}
 	s.eventBus.Publish(event)
+}
+
+// publishJobsCreated 广播可见的新建任务事件；全部为隐藏任务时不查询 meta 也不广播。
+func (s *Server) publishJobsCreated(ctx context.Context, created []storage.Job) {
+	if s == nil || s.eventBus == nil || !s.eventBus.HasSubscribers() {
+		return
+	}
+	visible := visibleJobsForEvent(created)
+	if len(visible) == 0 {
+		return
+	}
+	s.publish(s.withMeta(ctx, jobs.Event{Type: "jobs.created", Payload: visible}))
 }
 
 func (s *Server) withMeta(ctx context.Context, event jobs.Event) jobs.Event {
@@ -737,6 +789,13 @@ func (s *Server) parseTweetLink(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
+	if s.parser == nil {
+		writeError(w, http.StatusServiceUnavailable, &storage.UserFacingError{
+			Status:  http.StatusServiceUnavailable,
+			Message: "推文解析服务不可用",
+		})
+		return
+	}
 	// 单推解析请求把配置的代理注入本次请求用客户端（M1），使解析链路与 timeline/下载
 	// 一致地走代理（httpx.Client 空代理时尊重环境变量）。
 	parseOpts := parserOptionsFromConfig(cfg)
@@ -803,7 +862,12 @@ func (s *Server) createJobsBatch(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, err)
 			return
 		}
-		key := string(kind) + "\x00" + strings.ToLower(input)
+		dedupeInput := input
+		if kind != storage.JobKindMediaURL {
+			// 媒体 URL 的路径/查询可能大小写敏感，不能折叠去重。
+			dedupeInput = strings.ToLower(input)
+		}
+		key := string(kind) + "\x00" + dedupeInput
 		if _, ok := seen[key]; ok {
 			continue
 		}
@@ -823,9 +887,7 @@ func (s *Server) createJobsBatch(w http.ResponseWriter, r *http.Request) {
 	if s.manager != nil {
 		s.manager.Notify()
 	}
-	if s.eventBus != nil && s.eventBus.HasSubscribers() {
-		s.publish(s.withMeta(r.Context(), jobs.Event{Type: "jobs.created", Payload: created}))
-	}
+	s.publishJobsCreated(r.Context(), created)
 	writeJSON(w, http.StatusCreated, created)
 }
 
@@ -983,6 +1045,11 @@ func archiveScheduleFromRequest(req archiveScheduleRequest) storage.ArchiveSched
 	}
 }
 
+const (
+	maxJobInputBytes = 2048
+	maxJobTitleRunes = 200
+)
+
 func (s *Server) prepareJob(req jobRequest) (storage.JobKind, string, string, error) {
 	if !req.ArchiveMode.Valid() {
 		return "", "", "", storage.ErrValidation("无效的归档模式")
@@ -994,6 +1061,12 @@ func (s *Server) prepareJob(req jobRequest) (storage.JobKind, string, string, er
 		req.Kind = storage.JobKindTweetLink
 	}
 	req.Input = strings.TrimSpace(req.Input)
+	if len(req.Input) > maxJobInputBytes {
+		return "", "", "", storage.ErrValidation("任务输入过长")
+	}
+	if utf8.RuneCountInString(strings.TrimSpace(req.Title)) > maxJobTitleRunes {
+		return "", "", "", storage.ErrValidation("任务标题过长")
+	}
 	switch req.Kind {
 	case storage.JobKindBookmarks:
 		if req.Input == "" {
@@ -1086,7 +1159,11 @@ func (s *Server) prepareJob(req jobRequest) (storage.JobKind, string, string, er
 	default:
 		return "", "", "", fmt.Errorf("不支持的任务类型: %s", req.Kind)
 	}
-	return req.Kind, req.Input, strings.TrimSpace(req.Title), nil
+	title := strings.TrimSpace(req.Title)
+	if utf8.RuneCountInString(title) > maxJobTitleRunes {
+		title = truncateRunes(title, maxJobTitleRunes)
+	}
+	return req.Kind, req.Input, title, nil
 }
 
 type localDirectoryListing struct {
@@ -1339,6 +1416,11 @@ func (s *Server) events(w http.ResponseWriter, r *http.Request) {
 			lastAuthCheck = time.Now()
 			if account, err := s.requestAccountReadOnly(r); err != nil || account == nil {
 				return false
+			}
+			select {
+			case <-session.revoked:
+				return false
+			default:
 			}
 		}
 		_ = rc.SetWriteDeadline(time.Now().Add(10 * time.Second))
@@ -1748,14 +1830,21 @@ type posterFetchCall struct {
 }
 
 func (g *posterFetchSingleFlight) Do(ctx context.Context, key string, fn func() error) error {
+	_, err := g.do(ctx, key, fn)
+	return err
+}
+
+// do 与 Do 相同，但额外报告当前调用是否为执行 fn 的 leader。
+// 等待者因自身 ctx 取消而返回时，leader=false 且 err=ctx.Err()。
+func (g *posterFetchSingleFlight) do(ctx context.Context, key string, fn func() error) (leader bool, err error) {
 	g.mu.Lock()
 	if call, ok := g.calls[key]; ok {
 		g.mu.Unlock()
 		select {
 		case <-call.done:
-			return call.err
+			return false, call.err
 		case <-ctx.Done():
-			return ctx.Err()
+			return false, ctx.Err()
 		}
 	}
 	call := &posterFetchCall{done: make(chan struct{})}
@@ -1777,7 +1866,7 @@ func (g *posterFetchSingleFlight) Do(ctx context.Context, key string, fn func() 
 	}()
 	call.err = fn()
 	completed = true
-	return call.err
+	return true, call.err
 }
 
 var posterFetchGroup = &posterFetchSingleFlight{}

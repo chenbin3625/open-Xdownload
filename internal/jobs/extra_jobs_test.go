@@ -43,8 +43,14 @@ func TestFilterTweetByRules(t *testing.T) {
 		},
 	}
 	kept, ok := filterTweetByRules(mixed, filter)
-	if !ok || len(kept.Media) != 1 || kept.Media[0].ID != "big" {
-		t.Fatalf("unexpected kept media: ok=%v media=%+v", ok, kept.Media)
+	if !ok || len(kept.Media) != len(mixed.Media) || kept.Media[0].ID != "small" || kept.Media[1].ID != "big" || kept.Media[2].ID != "vid" {
+		t.Fatalf("tweet-level filter must not mutate media: ok=%v media=%+v", ok, kept.Media)
+	}
+	for i, media := range mixed.Media {
+		want := i == 1
+		if got := mediaAllowedByFilter(filter, media); got != want {
+			t.Fatalf("mediaAllowedByFilter(%s) = %v, want %v", media.ID, got, want)
+		}
 	}
 }
 

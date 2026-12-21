@@ -134,11 +134,15 @@ func (s *Server) InjectIndexHTML(r *http.Request, html []byte) []byte {
 	if s == nil || s.store == nil {
 		return html
 	}
-	s.authMu.RLock()
+	revoked := s.authChangedSnapshot()
 	account, err := s.requestAccount(r)
-	s.authMu.RUnlock()
 	if err != nil || account == nil {
 		return html
+	}
+	select {
+	case <-revoked:
+		return html
+	default:
 	}
 	page, pageSize := parseWorkbenchPage(r)
 	payload := s.loadAppBootstrap(r.Context(), r.URL.Path, page, pageSize)

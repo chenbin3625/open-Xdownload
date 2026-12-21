@@ -167,6 +167,21 @@ def preflight(cfg: dict, args: argparse.Namespace, version: str, tag: str) -> No
     need_tools(tools)
     assert_hooks(cfg)
 
+    docker = cfg.get("docker") or {}
+    if docker.get("enabled") and not args.skip_docker and not args.build_only and not args.resume:
+        if shutil.which("docker") is None:
+            die("docker is required for this repository; install it or rerun with --skip-docker")
+        proc = run(["docker", "buildx", "version"], capture=True, check=False)
+        if proc.returncode != 0:
+            die("docker buildx is not available; install buildx or rerun with --skip-docker")
+
+    if cfg.get("provider") == "github" and not args.build_only:
+        if shutil.which("gh") is None:
+            die("missing required tools: gh")
+        proc = run(["gh", "auth", "status"], capture=True, check=False)
+        if proc.returncode != 0:
+            die("gh is not authenticated; run `gh auth login` first")
+
     paths = dirty_paths()
     if paths and not (args.allow_dirty or args.build_only or args.dry_run):
         die("working tree is dirty; commit or stash first:\n  " + "\n  ".join(paths))
@@ -331,9 +346,21 @@ def docker_release(cfg: dict, tag: str, version: str, commit: str, date: str, ou
     return {"image": image, "tags": tags, "digest": digest}
 
 
-def write_notes(cfg: dict, tag: str, version: str, outdir: Path, docker_info: dict | None) -> Path:
+def previous_tag() -> str:
     proc = run(["git", "describe", "--tags", "--abbrev=0", "HEAD"], capture=True, check=False)
-    previous = (proc.stdout or "").strip()
+    return (proc.stdout or "").strip()
+
+
+def write_notes(
+    cfg: dict,
+    tag: str,
+    version: str,
+    outdir: Path,
+    docker_info: dict | None,
+    previous: str | None = None,
+) -> Path:
+    if previous is None:
+        previous = previous_tag()
     lines = [f"## {tag}", ""]
     if previous and previous != tag:
         log_args = [f"{previous}..HEAD"]
@@ -459,7 +486,7 @@ def print_plan(cfg: dict, args: argparse.Namespace, version: str, tag: str, prer
     log(f"  build      : bash {cfg['build_hook']} {version} {tag}")
     if docker.get("enabled"):
         log(f"  docker     : {docker.get('image')}:{tag} [{','.join(docker.get('platforms', []))}]")
-    log("  steps      : preflight -> prepare -> verify -> commit -> build -> docker -> manifest -> tag/push -> draft -> upload -> verify -> publish")
+    log("  steps      : preflight -> prepare -> verify -> commit -> build -> tag/push -> docker -> manifest -> draft -> upload -> verify -> publish")
     if args.build_only:
         log("  mode       : build-only (no commit, tag, push, docker, or release)")
 
@@ -563,26 +590,31 @@ def main() -> None:
     if not top_level_files(outdir):
         die(f"build hook produced no files in {outdir}")
 
-    docker_info = None
     if args.build_only:
         # build-only 不得产生任何外部副作用；docker_release 总是 --push，因此整步跳过。
         if (cfg.get("docker") or {}).get("enabled"):
             log("build-only: skipping docker build and push")
-    elif args.skip_docker:
-        warn("skipping docker build and push")
-    elif (cfg.get("docker") or {}).get("enabled"):
-        docker_info = docker_release(cfg, tag, version, commit, date, outdir, prerelease)
-
-    write_notes(cfg, tag, version, outdir, docker_info)
-    write_manifest(cfg, version, tag, commit, epoch, outdir, docker_info)
-    write_checksums(outdir)
-
-    if args.build_only:
+        write_notes(cfg, tag, version, outdir, None)
+        write_manifest(cfg, version, tag, commit, epoch, outdir, None)
+        write_checksums(outdir)
         log(f"build-only complete: {outdir}")
         log(f"done in {time.time() - started:.1f}s")
         return
 
+    # 先打 tag 并推送到远端，再推送 Docker :latest，避免容器镜像指向未推送/未打标的提交。
+    prev_tag = previous_tag()
     release_tag(cfg, tag)
+
+    docker_info = None
+    if args.skip_docker:
+        warn("skipping docker build and push")
+    elif (cfg.get("docker") or {}).get("enabled"):
+        docker_info = docker_release(cfg, tag, version, commit, date, outdir, prerelease)
+
+    write_notes(cfg, tag, version, outdir, docker_info, previous=prev_tag)
+    write_manifest(cfg, version, tag, commit, epoch, outdir, docker_info)
+    write_checksums(outdir)
+
     if cfg["provider"] == "github":
         publish_github(cfg, tag, version, prerelease, outdir, resume=False)
     elif cfg["provider"] == "none":

@@ -1,5 +1,5 @@
-const tweetStatusPattern = /\/status\/\d+/;
-const listLinkPattern = /(?:^|\/)(?:i\/)?lists\/\d+/;
+const tweetStatusPattern = /\/status(?:es)?\/\d+/i;
+const listLinkPattern = /(?:^|\/)(?:i\/)?lists\/\d+/i;
 
 // 顶部快捷输入框的分流：推文链接 → 单条推文，列表链接 → 列表，其余（含纯数字用户 ID）→ 用户。
 export function detectQuickInputTab(input: string): "tweet_link" | "list" | "user" {

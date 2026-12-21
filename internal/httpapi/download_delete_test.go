@@ -79,18 +79,21 @@ func TestDeleteDownloadAssociatedTweetAPI(t *testing.T) {
 	if ids := libraryIDs(); !slices.Contains(ids, targetID) || slices.Contains(ids, otherTweetID) {
 		t.Fatalf("expected latest shared download in library, got %v", ids)
 	}
-	if result := deleteDownload(keepTweetID, ""); result != (storage.DeleteResult{DeletedRecords: 1}) {
-		t.Fatalf("media-only delete = %+v", result)
+	checkResult := func(got, want storage.DeleteResult) {
+		t.Helper()
+		if got.DeletedRecords != want.DeletedRecords || got.DeletedFiles != want.DeletedFiles ||
+			got.SkippedFiles != want.SkippedFiles || got.DeletedTweetID != want.DeletedTweetID {
+			t.Fatalf("delete result = %+v, want %+v", got, want)
+		}
 	}
+	checkResult(deleteDownload(keepTweetID, ""), storage.DeleteResult{DeletedRecords: 1})
 	if _, err := os.Stat(keepTweetPath); err != nil {
 		t.Fatalf("retained media file missing: %v", err)
 	}
 	if tweet, err := store.GetTweet(ctx, "301"); err != nil || len(tweet.Downloads) != 2 {
 		t.Fatalf("expected archive with two remaining downloads, got %+v (%v)", tweet.Downloads, err)
 	}
-	if result := deleteDownload(targetID, "deleteFiles=1&deleteTweet=1"); result != (storage.DeleteResult{DeletedRecords: 1, SkippedFiles: 1, DeletedTweetID: "301"}) {
-		t.Fatalf("combined delete = %+v", result)
-	}
+	checkResult(deleteDownload(targetID, "deleteFiles=1&deleteTweet=1"), storage.DeleteResult{DeletedRecords: 1, SkippedFiles: 1, DeletedTweetID: "301"})
 	if _, err := store.GetTweet(ctx, "301"); !errors.Is(err, sql.ErrNoRows) {
 		t.Fatalf("expected associated tweet to be deleted, got %v", err)
 	}
@@ -100,9 +103,7 @@ func TestDeleteDownloadAssociatedTweetAPI(t *testing.T) {
 	if _, err := os.Stat(sharedPath); err != nil {
 		t.Fatalf("shared file missing: %v", err)
 	}
-	if result := deleteDownload(unarchivedID, "deleteFiles=1&deleteTweet=true"); result != (storage.DeleteResult{DeletedRecords: 1, DeletedFiles: 1}) {
-		t.Fatalf("unarchived media delete = %+v", result)
-	}
+	checkResult(deleteDownload(unarchivedID, "deleteFiles=1&deleteTweet=true"), storage.DeleteResult{DeletedRecords: 1, DeletedFiles: 1})
 	if ids := libraryIDs(); len(ids) != 2 || !slices.Contains(ids, siblingID) || !slices.Contains(ids, otherTweetID) {
 		t.Fatalf("expected sibling and unrelated downloads in refreshed library, got %v", ids)
 	}

@@ -673,14 +673,14 @@ func upsertEnvXAccount(ctx context.Context, tx *sqlx.Tx, account EnvXAccount, no
 		ID     int64  `db:"id"`
 		CT0    string `db:"ct0"`
 		Source string `db:"source"`
-		Failed bool   `db:"failed"`
+		Active bool   `db:"active"`
 	}
-	prevErr := tx.GetContext(ctx, &prev, `SELECT id, ct0, source, (active = 0 AND error_msg <> '') AS failed FROM x_accounts WHERE auth_token = ?`, authToken)
+	prevErr := tx.GetContext(ctx, &prev, `SELECT id, ct0, source, active FROM x_accounts WHERE auth_token = ?`, authToken)
 	if prevErr != nil && !errors.Is(prevErr, sql.ErrNoRows) {
 		return prevErr
 	}
 	credentialsChanged := prevErr == nil && (prev.CT0 != ct0 || prev.Source != xAccountSourceEnv)
-	if prev.Failed && !credentialsChanged {
+	if prevErr == nil && !prev.Active && !credentialsChanged {
 		account.Primary = false
 	}
 

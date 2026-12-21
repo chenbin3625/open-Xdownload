@@ -27,11 +27,27 @@ import { SettingsSection } from "./SettingsSection";
 const GB = 1024 ** 3;
 
 export function proxyHostname(url: string) {
+  const trimmed = url.trim();
+  if (!trimmed || /\s/.test(trimmed)) return "";
   try {
-    return new URL(url).host;
+    const parsed = new URL(trimmed);
+    if (parsed.host) return parsed.host;
   } catch {
-    return url;
+    // Malformed URL: extract only host[:port] without leaking embedded userinfo/credentials.
   }
+  const schemeMatch = trimmed.match(/^[a-z][a-z0-9+.-]*:\/\/(.*)$/i);
+  const rest = schemeMatch ? schemeMatch[1] : trimmed;
+  const authority = rest.split(/[/?#]/, 1)[0] ?? "";
+  if (!authority) return "";
+  const atIndex = authority.lastIndexOf("@");
+  const hostPort = atIndex >= 0 ? authority.slice(atIndex + 1) : schemeMatch ? authority : "";
+  if (!hostPort || hostPort.includes("@")) return "";
+  if (!hostPort.startsWith("[")) {
+    const parts = hostPort.split(":");
+    if (parts.length > 2) return "";
+    if (parts.length === 2 && !/^\d+$/.test(parts[1])) return "";
+  }
+  return hostPort;
 }
 
 export function proxyDisplayName(proxy: Pick<ProxyView, "name" | "url">) {
@@ -45,7 +61,9 @@ function gbToBytes(gb: number | null) {
 
 function bytesToGb(bytes: number) {
   if (!bytes || bytes <= 0) return null;
-  return Math.round((bytes / GB) * 100) / 100;
+  const gb = bytes / GB;
+  const rounded = Math.round(gb * 10_000) / 10_000;
+  return rounded > 0 ? rounded : Number(gb.toPrecision(4));
 }
 
 function isSupportedProxyUrl(url: string) {
@@ -118,6 +136,7 @@ export const ProxySettings = React.memo(function ProxySettings() {
   const [modalOpen, setModalOpen] = useState(false);
   const [editing, setEditing] = useState<ProxyView | null>(null);
   const [draft, setDraft] = useState<ProxyDraft>(emptyDraft);
+  const [trafficLimitDirty, setTrafficLimitDirty] = useState(false);
   const [defaultingIds, setDefaultingIds] = useState<Set<number>>(() => new Set());
   const [deletingIds, setDeletingIds] = useState<Set<number>>(() => new Set());
 
@@ -139,23 +158,33 @@ export const ProxySettings = React.memo(function ProxySettings() {
 
   const saveMutation = useMutation({
     mutationFn: () => {
-      const request: ProxyCreateRequest = {
-        name: draft.name.trim() || proxyHostname(trimmedUrl),
+      const baseRequest: ProxyCreateRequest = {
+        name: draft.name.trim(),
         url: trimmedUrl,
         api: draft.api,
         media: draft.media,
         isDefault: draft.isDefault,
         enabled: draft.enabled,
-        trafficLimitBytes: gbToBytes(draft.trafficLimitGb),
         resetDay: draft.resetDay ?? 1,
       };
-      return editing ? updateProxy(editing.id, request) : createProxy(request);
+      if (editing) {
+        const patch: Partial<ProxyCreateRequest> = { ...baseRequest };
+        if (trafficLimitDirty) {
+          patch.trafficLimitBytes = gbToBytes(draft.trafficLimitGb);
+        }
+        return updateProxy(editing.id, patch);
+      }
+      return createProxy({
+        ...baseRequest,
+        trafficLimitBytes: gbToBytes(draft.trafficLimitGb),
+      });
     },
     onSuccess: () => {
       const wasEditing = editing !== null;
       setModalOpen(false);
       setEditing(null);
       setDraft(emptyDraft());
+      setTrafficLimitDirty(false);
       void queryClient.invalidateQueries({ queryKey: proxiesQueryRoot });
       void queryClient.invalidateQueries({ queryKey: xAccountsQueryRoot });
       toast.success({ message: wasEditing ? t("代理已更新") : t("代理已添加") });
@@ -195,12 +224,14 @@ export const ProxySettings = React.memo(function ProxySettings() {
   function openCreate() {
     setEditing(null);
     setDraft(emptyDraft());
+    setTrafficLimitDirty(false);
     setModalOpen(true);
   }
 
   function openEdit(proxy: ProxyView) {
     setEditing(proxy);
     setDraft(draftFromProxy(proxy));
+    setTrafficLimitDirty(false);
     setModalOpen(true);
   }
 
@@ -209,6 +240,7 @@ export const ProxySettings = React.memo(function ProxySettings() {
     setModalOpen(false);
     setEditing(null);
     setDraft(emptyDraft());
+    setTrafficLimitDirty(false);
   }
 
   return (
@@ -463,7 +495,12 @@ export const ProxySettings = React.memo(function ProxySettings() {
           <Field label={t("流量上限（GB）")}>
             <NumberInput
               value={draft.trafficLimitGb}
-              onChange={(value) => setDraft((c) => ({ ...c, trafficLimitGb: value }))}
+              onChange={(value) => {
+                if (value !== draft.trafficLimitGb) {
+                  setTrafficLimitDirty(true);
+                }
+                setDraft((c) => ({ ...c, trafficLimitGb: value }));
+              }}
               min={0}
               step={0.1}
               placeholder={t("留空或 0 表示不限")}

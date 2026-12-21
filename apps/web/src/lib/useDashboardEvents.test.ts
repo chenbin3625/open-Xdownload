@@ -25,6 +25,7 @@ import {
   failedTweetQueryRoot,
   libraryDownloadsQueryRoot,
   jobsQueryRoot,
+  jobArchiveRunsQueryRoot,
   jobFilesQueryRoot,
   type DashboardMeta,
   type Job,
@@ -58,13 +59,24 @@ function makeMeta(jobs: Job[]): DashboardMeta {
   };
 }
 
-it("refreshes open job files after an SSE reconnect", async () => {
+it("refreshes open job files and archive runs on manual refresh and after an SSE reconnect", async () => {
   const queryClient = new QueryClient();
   queryClient.setQueryData([...jobFilesQueryRoot, 1], { downloads: [], failed: [] });
+  queryClient.setQueryData([...jobArchiveRunsQueryRoot, 1], { items: [] });
 
-  await invalidateAfterReconnect(queryClient);
+  await invalidateWorkbenchQueries(queryClient);
 
   expect(isInvalidated(queryClient, [...jobFilesQueryRoot, 1])).toBe(true);
+  expect(isInvalidated(queryClient, [...jobArchiveRunsQueryRoot, 1])).toBe(true);
+
+  const reconnectClient = new QueryClient();
+  reconnectClient.setQueryData([...jobFilesQueryRoot, 2], { downloads: [], failed: [] });
+  reconnectClient.setQueryData([...jobArchiveRunsQueryRoot, 2], { items: [] });
+
+  await invalidateAfterReconnect(reconnectClient);
+
+  expect(isInvalidated(reconnectClient, [...jobFilesQueryRoot, 2])).toBe(true);
+  expect(isInvalidated(reconnectClient, [...jobArchiveRunsQueryRoot, 2])).toBe(true);
 });
 
 describe("applyDashboardMeta", () => {
@@ -197,6 +209,23 @@ describe("prependJobsToCaches", () => {
     expect(queryClient.getQueryData<DashboardMeta>(dashboardMetaQueryRoot)?.stats.total).toBe(2);
   });
 
+  it("sorts prepended jobs by createdAt DESC, id DESC before slicing to pageSize", () => {
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const existing = makeJob({ id: 5, status: "pending", createdAt: "2024-01-01T00:05:00Z" });
+    queryClient.setQueryData([...jobsQueryRoot, 1, 3], { items: [existing], page: 1, pageSize: 3 });
+
+    prependJobsToCaches(queryClient, [
+      makeJob({ id: 2, status: "pending", createdAt: "2024-01-01T00:01:00Z" }),
+      makeJob({ id: 6, status: "pending", createdAt: "2024-01-01T00:10:00Z" }),
+      makeJob({ id: 7, status: "pending", createdAt: "2024-01-01T00:10:00Z" }),
+    ]);
+
+    const page = queryClient.getQueryData<JobsPage>([...jobsQueryRoot, 1, 3]);
+    expect(page?.items.map((job) => job.id)).toEqual([7, 6, 5]);
+  });
+
   it("不把新任务插入服务端筛选页，并更新未筛选页的计数", () => {
     const queryClient = new QueryClient();
     queryClient.setQueryData([...jobsQueryRoot, 1, 20, "all", "all", ""], { ...makeJobsPage([]), total: 2, counts: { all: 2, active: 1, completed: 1, failed: 0, withErrors: 0 } });
@@ -238,7 +267,7 @@ describe("applyDashboardEvent", () => {
     expect(result).toBe("handled");
     expect(isDashboardJobList(created)).toBe(true);
     const page = queryClient.getQueryData<JobsPage>([...jobsQueryRoot, 1, 20]);
-    expect(page?.items.map((job) => job.id)).toEqual([2, 3, 1]);
+    expect(page?.items.map((job) => job.id)).toEqual([3, 2, 1]);
     const meta = queryClient.getQueryData<DashboardMeta>(dashboardMetaQueryRoot);
     expect(meta?.stats).toEqual({ total: 3, active: 3, completed: 0, failed: 0, withErrors: 0 });
   });
@@ -479,6 +508,23 @@ describe("terminal job.updated", () => {
       meta: { stats: { total: 1, active: 0, completed: 1, failed: 0, withErrors: 0 }, failedTweetCount: 0 },
     });
     expect(isInvalidated(queryClient, [...libraryDownloadsQueryRoot, "all"])).toBe(true);
+  });
+
+  it("invalidates both job files and archive runs on terminal updates even when the job is not on cached page 1", () => {
+    const queryClient = new QueryClient();
+    queryClient.setQueryData([...jobsQueryRoot, 1, 20], makeJobsPage([makeJob({ id: 99, status: "downloading" })]));
+    queryClient.setQueryData([...jobFilesQueryRoot, 42], { downloads: [], failed: [] });
+    queryClient.setQueryData([...jobArchiveRunsQueryRoot, 42], { items: [] });
+
+    applyDashboardEvent(queryClient, {
+      type: "job.updated",
+      payload: makeJob({ id: 42, status: "completed", progress: 1, updatedAt: "2024-01-01T00:00:10Z" }),
+      meta: { stats: { total: 2, active: 1, completed: 1, failed: 0, withErrors: 0 }, failedTweetCount: 0 },
+    });
+
+    expect(isInvalidated(queryClient, [...jobFilesQueryRoot, 42])).toBe(true);
+    expect(isInvalidated(queryClient, [...jobArchiveRunsQueryRoot, 42])).toBe(true);
+    cancelScheduledTerminalRefresh(queryClient);
   });
 
   it("任务终态使计划结果和服务端筛选页失效", () => {

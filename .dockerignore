@@ -13,14 +13,27 @@ internal/webui/dist
 *.db
 *.db-shm
 *.db-wal
+*.db.lock
+**/*.db
+**/*.db-shm
+**/*.db-wal
+**/*.db.lock
 .env
 .env.*
 **/.env
 **/.env.*
 *.pem
 *.key
+*.crt
 *.p12
 *.pfx
+**/*.pem
+**/*.key
+**/*.crt
+**/*.p12
+**/*.pfx
+.playwright-auth.json
+**/.playwright-auth.json
 # 本地产物：go test -c / go build 的默认输出，避免 20MB+ 二进制进入构建上下文
 httpapi.test
 /server

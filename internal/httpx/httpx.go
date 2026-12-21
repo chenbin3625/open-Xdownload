@@ -62,10 +62,19 @@ func IsBlockedTargetError(err error) bool {
 var (
 	awsIPv6IMDS     = netip.MustParseAddr("fd00:ec2::254")
 	alibabaIMDSIPv4 = netip.MustParseAddr("100.100.100.200")
+	ipv4ThisNetwork = netip.MustParsePrefix("0.0.0.0/8")
+
+	blockedIMDSHosts = map[string]struct{}{
+		"metadata.google.internal":   {},
+		"metadata.goog":              {},
+		"metadata.tencentyun.com":    {},
+		"instance-data":              {},
+		"instance-data.ec2.internal": {},
+	}
 )
 
 // BlockedIP 报告 ip 是否为禁止访问的目标地址：链路本地地址（169.254.0.0/16、fe80::/10）、
-// 未指定地址（0.0.0.0、::）、以及云元数据专用地址（AWS IPv6 IMDS fd00:ec2::254、
+// 未指定与当前网络地址（0.0.0.0/8、::）、以及云元数据专用地址（AWS IPv6 IMDS fd00:ec2::254、
 // 阿里云 IMDS 100.100.100.200）。环回地址与普通私网地址不拦截。
 func BlockedIP(ip net.IP) bool {
 	if len(ip) == 0 {
@@ -76,15 +85,15 @@ func BlockedIP(ip net.IP) bool {
 	}
 	if addr, ok := netip.AddrFromSlice(ip); ok {
 		unmapped := addr.Unmap()
-		if unmapped.IsUnspecified() || unmapped == awsIPv6IMDS || unmapped == alibabaIMDSIPv4 {
+		if unmapped.IsUnspecified() || ipv4ThisNetwork.Contains(unmapped) || unmapped == awsIPv6IMDS || unmapped == alibabaIMDSIPv4 {
 			return true
 		}
 	}
 	return false
 }
 
-// BlockedHost 报告主机字面量是否为受禁 IP（含 IPv6 Zone、IPv4-mapped IPv6）或
-// 非规范数值 IPv4（如十进制/十六进制/八进制简写），供 S3Client 等调用方复用一致策略。
+// BlockedHost 报告主机字面量是否为受禁 IP（含 IPv6 Zone、IPv4-mapped IPv6）、
+// 云元数据静态域名、或非规范数值 IPv4（如十进制/十六进制/八进制简写），供 S3Client 等调用方复用一致策略。
 func BlockedHost(host string) bool {
 	return blockedLiteralOrNonCanonicalHost(host)
 }
@@ -191,7 +200,16 @@ func guardedDial(ctx context.Context, network string, address string, timeout ti
 	if err != nil {
 		return nil, err
 	}
-	addrs, err := lookupIPAddrs(ctx, host)
+	if blockedLiteralOrNonCanonicalHost(host) {
+		return nil, &blockedTargetError{host: host}
+	}
+	dialCtx := ctx
+	var cancelDial context.CancelFunc
+	if timeout > 0 {
+		dialCtx, cancelDial = context.WithTimeout(ctx, timeout)
+		defer cancelDial()
+	}
+	addrs, err := lookupIPAddrs(dialCtx, host)
 	if err != nil {
 		return nil, err
 	}
@@ -203,12 +221,6 @@ func guardedDial(ctx context.Context, network string, address string, timeout ti
 	}
 	if len(allowed) == 0 {
 		return nil, &blockedTargetError{host: host}
-	}
-	dialCtx := ctx
-	var cancelDial context.CancelFunc
-	if timeout > 0 {
-		dialCtx, cancelDial = context.WithTimeout(ctx, timeout)
-		defer cancelDial()
 	}
 	dialer := &net.Dialer{
 		Timeout:   timeout,
@@ -342,11 +354,13 @@ func Transport(proxyURL string) (*http.Transport, error) {
 	}
 	transportsMu.RUnlock()
 
+	var evicted *http.Transport
 	transportsMu.Lock()
-	defer transportsMu.Unlock()
 	if entry, ok := transports[proxyURL]; ok {
 		entry.lastUsed.Store(nowNano)
-		return entry.transport, nil
+		transport := entry.transport
+		transportsMu.Unlock()
+		return transport, nil
 	}
 	transport := &http.Transport{
 		Proxy:                 http.ProxyFromEnvironment,
@@ -361,6 +375,7 @@ func Transport(proxyURL string) (*http.Transport, error) {
 	if proxyURL != "" {
 		parsed, err := url.Parse(proxyURL)
 		if err != nil {
+			transportsMu.Unlock()
 			return nil, errors.New("代理地址无效")
 		}
 		transport.Proxy = http.ProxyURL(parsed)
@@ -384,13 +399,17 @@ func Transport(proxyURL string) (*http.Transport, error) {
 			}
 		}
 		if !first {
-			transports[oldestKey].transport.CloseIdleConnections()
+			evicted = transports[oldestKey].transport
 			delete(transports, oldestKey)
 		}
 	}
 	entry := &transportEntry{transport: transport}
 	entry.lastUsed.Store(nowNano)
 	transports[proxyURL] = entry
+	transportsMu.Unlock()
+	if evicted != nil {
+		evicted.CloseIdleConnections()
+	}
 	return transport, nil
 }
 
@@ -459,9 +478,12 @@ func blockedLiteralOrNonCanonicalHost(host string) bool {
 	if strings.HasPrefix(trimmed, "[") && strings.HasSuffix(trimmed, "]") {
 		trimmed = trimmed[1 : len(trimmed)-1]
 	}
-	trimmed = strings.TrimSuffix(trimmed, ".")
+	trimmed = strings.TrimRight(trimmed, ".")
 	if trimmed == "" {
 		return false
+	}
+	if _, blocked := blockedIMDSHosts[strings.ToLower(trimmed)]; blocked {
+		return true
 	}
 	if addr, err := netip.ParseAddr(trimmed); err == nil {
 		unmapped := addr.Unmap()

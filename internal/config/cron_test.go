@@ -84,3 +84,32 @@ func TestCronScheduleNext(t *testing.T) {
 		}
 	}
 }
+
+func TestCronRejectsInvalidAndOverflowSteps(t *testing.T) {
+	invalid := []string{
+		"58-59/9223372036854775807 * * * *",
+		"*/9223372036854775807 * * * *",
+		"*/61 * * * *",
+		"*/0 * * * *",
+		"*/-1 * * * *",
+		"0 */25 * * *",
+		"0 0 */32 * *",
+		"0 0 * */13 *",
+		"0 0 * * */9",
+	}
+	for _, expr := range invalid {
+		if _, err := ParseCron(expr); err == nil {
+			t.Fatalf("ParseCron(%q) succeeded, want step validation error", expr)
+		}
+	}
+
+	// Maximum valid step equals field range width (max-min+1).
+	sched, err := ParseCron("*/60 */24 * * *")
+	if err != nil {
+		t.Fatalf("ParseCron max valid step failed: %v", err)
+	}
+	if !sched.minutes[0] || sched.minutes[1] || !sched.hours[0] || sched.hours[1] {
+		t.Fatalf("unexpected schedule for max valid steps: min0=%v min1=%v hr0=%v hr1=%v",
+			sched.minutes[0], sched.minutes[1], sched.hours[0], sched.hours[1])
+	}
+}

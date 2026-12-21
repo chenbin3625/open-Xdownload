@@ -628,3 +628,134 @@ func TestDeleteMissingProxyNotFound(t *testing.T) {
 		t.Fatalf("err = %v, want UserFacingError", err)
 	}
 }
+
+func TestProxyUsageForResetDayGuardsAgainstStaleResetDay(t *testing.T) {
+	store := openProxyTestStore(t)
+	ctx := context.Background()
+
+	p := mustCreateProxy(t, store, Proxy{
+		Name:     "metered",
+		URL:      "http://127.0.0.1:7201",
+		API:      true,
+		Enabled:  true,
+		ResetDay: 5,
+	})
+	// Move reset_day from 5 -> 20 via UpdateProxy.
+	newResetDay := 20
+	updated, err := store.UpdateProxy(ctx, p.ID, ProxyPatch{ResetDay: &newResetDay})
+	if err != nil {
+		t.Fatalf("UpdateProxy ResetDay: %v", err)
+	}
+	wantPeriod := updated.PeriodStart
+	now := time.Now().UTC()
+
+	// Stale in-flight flush from old reset_day=5 with a later periodStart must NOT overwrite period_start or used_bytes.
+	if err := store.AddProxyUsageForResetDay(ctx, p.ID, 5, "2099-01-05", 4096, now); err != nil {
+		t.Fatalf("AddProxyUsageForResetDay stale: %v", err)
+	}
+	if err := store.ResetProxyUsageForResetDay(ctx, p.ID, 5, "2099-02-05", now); err != nil {
+		t.Fatalf("ResetProxyUsageForResetDay stale: %v", err)
+	}
+	got, err := store.GetProxy(ctx, p.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.ResetDay != 20 || got.PeriodStart != wantPeriod || got.UsedBytes != 0 {
+		t.Fatalf("stale reset_day flush corrupted proxy: %+v (want reset_day=20 period=%s used=0)", got, wantPeriod)
+	}
+
+	// Matching reset_day=20 MUST record usage and allow rollover reset.
+	if err := store.AddProxyUsageForResetDay(ctx, p.ID, 20, wantPeriod, 1234, now); err != nil {
+		t.Fatalf("AddProxyUsageForResetDay matching: %v", err)
+	}
+	got, err = store.GetProxy(ctx, p.ID)
+	if err != nil || got.UsedBytes != 1234 || got.PeriodStart != wantPeriod {
+		t.Fatalf("matching AddProxyUsageForResetDay = %+v err=%v", got, err)
+	}
+	if err := store.ResetProxyUsageForResetDay(ctx, p.ID, 20, "2099-03-20", now); err != nil {
+		t.Fatalf("ResetProxyUsageForResetDay matching: %v", err)
+	}
+	got, err = store.GetProxy(ctx, p.ID)
+	if err != nil || got.UsedBytes != 0 || got.PeriodStart != "2099-03-20" {
+		t.Fatalf("matching ResetProxyUsageForResetDay = %+v err=%v", got, err)
+	}
+}
+
+func TestUpdateProxyURLResolverAtomicAndRejectsPlaceholder(t *testing.T) {
+	store := openProxyTestStore(t)
+	ctx := context.Background()
+
+	// CreateProxy must reject SecretPlaceholder inside URL userinfo.
+	for _, bad := range []string{
+		"http://" + config.SecretPlaceholder + "@proxy.local:8080",
+		"http://alice:" + config.SecretPlaceholder + "@proxy.local:8080",
+		"http://" + config.SecretPlaceholder + ":pass@proxy.local:8080",
+	} {
+		if _, err := store.CreateProxy(ctx, Proxy{URL: bad, API: true, Enabled: true}); !isValidationError(err) {
+			t.Fatalf("CreateProxy(%q) err = %v, want validation error", bad, err)
+		}
+	}
+
+	p := mustCreateProxy(t, store, Proxy{
+		Name:    "auth-proxy",
+		URL:     "http://alice:s3cret@proxy.local:8080",
+		API:     true,
+		Enabled: true,
+	})
+
+	// UpdateProxy with raw placeholder in patch.URL must be rejected.
+	badPatch := "http://alice:" + config.SecretPlaceholder + "@proxy.local:8080"
+	if _, err := store.UpdateProxy(ctx, p.ID, ProxyPatch{URL: &badPatch}); !isValidationError(err) {
+		t.Fatalf("UpdateProxy raw placeholder err = %v, want validation error", err)
+	}
+
+	// UpdateProxy with URLResolver atomically sees current DB URL and restores credentials.
+	var seenCurrent string
+	updated, err := store.UpdateProxy(ctx, p.ID, ProxyPatch{
+		URLResolver: func(currentURL string) (string, error) {
+			seenCurrent = currentURL
+			return config.RestoreURLUserinfo("http://"+config.SecretPlaceholder+"@proxy.local:8080/path", currentURL), nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("UpdateProxy URLResolver: %v", err)
+	}
+	if seenCurrent != "http://alice:s3cret@proxy.local:8080" || updated.URL != "http://alice:s3cret@proxy.local:8080/path" {
+		t.Fatalf("URLResolver seen=%q updated=%q", seenCurrent, updated.URL)
+	}
+}
+
+func TestResolveOrCreateAPIProxyRedactedMatchingFirst(t *testing.T) {
+	store := openProxyTestStore(t)
+	ctx := context.Background()
+
+	// Seed an unauthenticated proxy at host.local:8080.
+	mustCreateProxy(t, store, Proxy{URL: "http://host.local:8080", API: true, Enabled: true})
+
+	// Submitting a redacted URL with stored == "" must NOT match the unauthenticated proxy
+	// or fall through to INSERT; it must return ErrValidation when 0 authenticated proxies match.
+	redacted := "http://" + config.SecretPlaceholder + "@host.local:8080"
+	if _, err := store.ResolveOrCreateAPIProxy(ctx, redacted, ""); !isValidationError(err) {
+		t.Fatalf("ResolveOrCreateAPIProxy(0 redacted matches) err = %v, want validation error", err)
+	}
+	proxies, err := store.ListProxies(ctx)
+	if err != nil || len(proxies) != 1 {
+		t.Fatalf("unexpected proxy created on failed redacted match: %+v err=%v", proxies, err)
+	}
+
+	// Unmatched redacted URL on brand-new host must also fail validation without INSERT.
+	if _, err := store.ResolveOrCreateAPIProxy(ctx, "http://"+config.SecretPlaceholder+"@brandnew.local:8080", ""); !isValidationError(err) {
+		t.Fatalf("ResolveOrCreateAPIProxy(brandnew redacted) err = %v, want validation error", err)
+	}
+	proxies, err = store.ListProxies(ctx)
+	if err != nil || len(proxies) != 1 {
+		t.Fatalf("brandnew redacted match should not insert proxy: %+v err=%v", proxies, err)
+	}
+
+	// Add one authenticated proxy at host.local:8080 -> redacted match now succeeds uniquely.
+	authed := mustCreateProxy(t, store, Proxy{URL: "http://user1:pass1@host.local:8080", API: true, Enabled: true})
+	resolved, err := store.ResolveOrCreateAPIProxy(ctx, redacted, "")
+	if err != nil || resolved.ID != authed.ID {
+		t.Fatalf("ResolveOrCreateAPIProxy(unique redacted match) = %+v err=%v, want ID %d", resolved, err, authed.ID)
+	}
+}

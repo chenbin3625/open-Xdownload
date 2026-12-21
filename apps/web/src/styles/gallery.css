@@ -132,7 +132,7 @@ body {
   top: var(--gallery-user-nav-top);
   display: flex;
   min-width: 0;
-  height: calc(100dvh - 68px - var(--gallery-user-nav-top) - 16px);
+  height: calc(100dvh - var(--app-header-height) - 32px);
   flex-direction: column;
   gap: 8px;
   padding: 12px 10px 10px;
@@ -278,6 +278,11 @@ body {
   color: var(--semi-color-white);
 }
 
+body[theme-mode="dark"] .gallery-user-nav-item-active .gallery-user-nav-avatar {
+  background: var(--semi-color-primary);
+  color: var(--semi-color-bg-0);
+}
+
 .gallery-user-nav-empty {
   padding: 18px 8px;
   color: var(--fg-muted);
@@ -399,7 +404,7 @@ body {
 .gallery-result-bar-active {
   position: sticky;
   top: 10px;
-  z-index: 12;
+  z-index: 30;
   border-color: color-mix(in srgb, var(--semi-color-primary) 48%, var(--line));
   background: color-mix(in srgb, var(--semi-color-primary-light-default) 84%, var(--surface));
   backdrop-filter: blur(12px) saturate(140%);
@@ -452,6 +457,11 @@ body {
   font-weight: 700;
   font-variant-numeric: tabular-nums;
   line-height: 1;
+}
+
+body[theme-mode="dark"] .gallery-selected-count {
+  background: var(--semi-color-primary);
+  color: var(--semi-color-bg-0);
 }
 
 /* ---------------- 视图容器 ---------------- */
@@ -507,7 +517,7 @@ body {
   position: absolute;
   top: 9px;
   left: 9px;
-  z-index: 25;
+  z-index: 3;
   display: inline-flex;
   width: 26px;
   height: 26px;
@@ -801,6 +811,7 @@ body {
 /* ---------------- 媒体卡片 ---------------- */
 
 .gallery-card.gallery-card {
+  isolation: isolate;
   overflow: hidden;
   border: 1px solid var(--line);
   border-radius: var(--gallery-card-radius);
@@ -1323,11 +1334,11 @@ body .gallery-preview-nav.semi-button:hover:not(:disabled) {
   border-color: rgba(255, 255, 255, 0.36);
   background: rgba(18, 20, 26, 0.86);
   color: #fff;
-  transform: translateY(-50%) scale(1.06);
+  transform: scale(1.06);
 }
 
 body .gallery-preview-nav.semi-button:active:not(:disabled) {
-  transform: translateY(-50%) scale(0.97);
+  transform: scale(0.97);
 }
 
 .gallery-preview-frame button:disabled {
@@ -1651,6 +1662,10 @@ body .gallery-preview-nav.semi-button:active:not(:disabled) {
     gap: 10px;
   }
 
+  .gallery-grid:not(.gallery-media-stream) {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
   .gallery-card-actions {
     column-gap: 0;
   }
@@ -1695,7 +1710,7 @@ body .gallery-preview-nav.semi-button:active:not(:disabled) {
 
   body .gallery-preview-nav.semi-button:hover:not(:disabled),
   body .gallery-preview-nav.semi-button:active:not(:disabled) {
-    transform: translateY(-50%);
+    transform: none;
   }
 }
 

@@ -6,9 +6,11 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/chenbin3625/open-Xdownload/internal/config"
+	"github.com/chenbin3625/open-Xdownload/internal/fsutil"
 )
 
 func TestNewReturnsLocalStoreForDefaultConfig(t *testing.T) {
@@ -316,5 +318,90 @@ func TestLocalStoreRenamePropagatesOtherIOErrors(t *testing.T) {
 	}
 	if _, statErr := os.Stat(oldPath); statErr != nil {
 		t.Fatalf("source lost after failed rename: %v", statErr)
+	}
+}
+
+func TestRenameNoOverwriteUsesPublishNoReplaceWhenHardLinksUnsupported(t *testing.T) {
+	origRenameNoReplace := renameNoReplaceFn
+	origLink := linkPathFn
+	t.Cleanup(func() {
+		renameNoReplaceFn = origRenameNoReplace
+		linkPathFn = origLink
+	})
+	renameNoReplaceFn = func(string, string) error { return fsutil.ErrNoReplaceUnsupported }
+	linkPathFn = func(string, string) error { return errors.ErrUnsupported }
+
+	dir := t.TempDir()
+	src := filepath.Join(dir, "src.txt")
+	dst := filepath.Join(dir, "dst.txt")
+	if err := os.WriteFile(src, []byte("new-content"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(dst, []byte("existing-content"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Must refuse to overwrite existing dst even when RenameNoReplace & os.Link are unsupported.
+	if err := renameNoOverwrite(src, dst, false); !os.IsExist(err) {
+		t.Fatalf("renameNoOverwrite fallback existing target err = %v, want os.IsExist", err)
+	}
+	if got, err := os.ReadFile(dst); err != nil || string(got) != "existing-content" {
+		t.Fatalf("existing dst overwritten: %q, err=%v", got, err)
+	}
+	if _, err := os.Stat(src); err != nil {
+		t.Fatalf("src missing after conflict: %v", err)
+	}
+
+	// Non-existing destination must succeed via PublishNoReplace.
+	freshDst := filepath.Join(dir, "fresh.txt")
+	if err := renameNoOverwrite(src, freshDst, false); err != nil {
+		t.Fatalf("renameNoOverwrite fallback fresh target err = %v, want nil", err)
+	}
+	if got, err := os.ReadFile(freshDst); err != nil || string(got) != "new-content" {
+		t.Fatalf("freshDst = %q, err=%v", got, err)
+	}
+}
+
+func TestRenameCaseVariantRollbackFailureReturnsDescriptiveIOError(t *testing.T) {
+	origRename := renameNoOverwriteFn
+	t.Cleanup(func() { renameNoOverwriteFn = origRename })
+
+	dir := t.TempDir()
+	oldPath := filepath.Join(dir, "alice")
+	newPath := filepath.Join(dir, "Alice")
+	if err := os.WriteFile(oldPath, []byte("data"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var capturedTmp string
+	step := 0
+	renameNoOverwriteFn = func(oldP, newP string, isDir bool) error {
+		step++
+		switch step {
+		case 1:
+			capturedTmp = newP
+			return os.Rename(oldP, newP)
+		case 2:
+			return &os.LinkError{Op: "rename", Old: oldP, New: newP, Err: fs.ErrExist}
+		case 3:
+			return errors.New("rollback disk error")
+		default:
+			t.Fatalf("unexpected renameNoOverwrite call %d", step)
+			return nil
+		}
+	}
+
+	handled, err := renameCaseVariant(oldPath, newPath, oldPath, newPath, false)
+	if !handled {
+		t.Fatal("expected handled = true")
+	}
+	if err == nil {
+		t.Fatal("expected error when both rename and rollback fail")
+	}
+	if errors.Is(err, ErrTargetExists) || errors.Is(err, fs.ErrExist) || errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("rollback failure must not be classified as ErrTargetExists/ErrExist/ErrNotExist: %v", err)
+	}
+	msg := err.Error()
+	if !strings.Contains(msg, capturedTmp) || !strings.Contains(msg, "file already exists") || !strings.Contains(msg, "rollback disk error") {
+		t.Fatalf("error %q should name tmpPath (%q) and both errors", msg, capturedTmp)
 	}
 }

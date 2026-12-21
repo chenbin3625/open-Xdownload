@@ -60,12 +60,20 @@ func (e *RateLimitedError) Error() string {
 	return fmt.Sprintf("%s（最早 %s 恢复）", ErrAllClientsRateLimited.Error(), e.RetryAt.Format(time.RFC3339))
 }
 
-func (e *RateLimitedError) Unwrap() error { return e.Cause }
+func (e *RateLimitedError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Cause
+}
 
 // Is 保持原有分类：调用方仍可用 errors.Is(err, ErrAllClientsRateLimited) 判断
 // “全部账号限流”，从而中止逐个用户的批量归档。
 func (e *RateLimitedError) Is(target error) bool {
-	return target == ErrAllClientsRateLimited && (e.PoolExhausted || (e.Cause == nil && !e.DailyBudget) || errors.Is(e.Cause, ErrAllClientsRateLimited))
+	if e == nil || target != ErrAllClientsRateLimited || e.Pacing {
+		return false
+	}
+	return e.PoolExhausted || (e.Cause == nil && !e.DailyBudget) || errors.Is(e.Cause, ErrAllClientsRateLimited)
 }
 
 // IsAllClientsRateLimited 报告 err 是否属于"账号池全部限流"。
@@ -173,10 +181,10 @@ func IsTransientError(err error) bool {
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ErrClientDisabled) {
 		return false
 	}
-	// 响应体超限、限流器连续等待失败、代理不可用、目标被拦截、限流、WAF 挑战都不适合原地重试。
+	// 响应体超限、限流器连续等待失败、代理不可用、目标被拦截、重定向被拦截、限流、WAF 挑战都不适合原地重试。
 	if errors.Is(err, httpx.ErrBodyTooLarge) || errors.Is(err, ErrRateLimitBusyWait) ||
 		errors.Is(err, httpx.ErrProxyDisabled) || errors.Is(err, httpx.ErrProxyQuotaExceeded) ||
-		httpx.IsBlockedTargetError(err) {
+		errors.Is(err, ErrRedirectBlocked) || httpx.IsBlockedTargetError(err) {
 		return false
 	}
 	if IsRateLimitError(err) || IsWAFChallengeError(err) {

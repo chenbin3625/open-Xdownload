@@ -16,7 +16,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 	"unicode"
 
@@ -212,7 +211,7 @@ func TemplatePath(rule config.AssetRule, kind config.AssetKind, tweet parser.Twe
 }
 
 func safeAssetSegment(value string) string {
-	return fsutil.TruncateUTF8Bytes(cleanAssetSegment(value), 220)
+	return finalizeAssetSegment(fsutil.TruncateUTF8Bytes(cleanAssetSegment(value), 220))
 }
 
 func cleanAssetSegment(value string) string {
@@ -228,6 +227,10 @@ func cleanAssetSegment(value string) string {
 		}
 		return r
 	}, value)
+	return finalizeAssetSegment(value)
+}
+
+func finalizeAssetSegment(value string) string {
 	value = strings.TrimFunc(value, func(r rune) bool {
 		return r == '.' || unicode.IsSpace(r) || unicode.Is(unicode.Cf, r)
 	})
@@ -535,15 +538,42 @@ func putAsset(ctx context.Context, target config.StorageTarget, key, source, con
 		if err != nil {
 			return "", err
 		}
+		_ = root.Remove(temp)
+		syncRootDir(root, parentDir)
 		return candidate, nil
 	}
 	return "", fmt.Errorf("资源命名冲突过多")
 }
 
+func syncRootDir(root *os.Root, relDir string) {
+	if relDir == "" {
+		relDir = "."
+	}
+	dir, err := root.Open(filepath.FromSlash(relDir))
+	if err != nil {
+		return
+	}
+	_ = dir.Sync()
+	_ = dir.Close()
+}
+
 func relPathWithinRoot(rootDir, source string) (string, bool) {
 	cleanRoot := filepath.Clean(rootDir)
 	cleanSource := filepath.Clean(source)
-	rel, err := filepath.Rel(cleanRoot, cleanSource)
+	evalRoot, err := filepath.EvalSymlinks(cleanRoot)
+	if err != nil {
+		return "", false
+	}
+	evalSourceDir, err := filepath.EvalSymlinks(filepath.Dir(cleanSource))
+	if err != nil {
+		return "", false
+	}
+	info, err := os.Lstat(cleanSource)
+	if err != nil || !info.Mode().IsRegular() {
+		return "", false
+	}
+	evalSource := filepath.Join(evalSourceDir, filepath.Base(cleanSource))
+	rel, err := filepath.Rel(evalRoot, evalSource)
 	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
 		return "", false
 	}
@@ -552,7 +582,7 @@ func relPathWithinRoot(rootDir, source string) (string, bool) {
 
 // publishRootFile 尝试将 root 内部的临时文件零拷贝发布为不覆盖的候选资产 key，
 // 成功时统一消费 relSource（Link 成功后删除源路径，与 Rename 回退语义一致）。
-// 遇到 EXDEV 时返回 ( "", false, nil ) 交由调用方退回跨卷复制。
+// 遇到跨设备错误（EXDEV / ERROR_NOT_SAME_DEVICE）时返回 ( "", false, nil ) 交由调用方退回跨卷复制。
 func publishRootFile(root *os.Root, relSource, key, safeID string) (string, bool, error) {
 	for attempt := 0; attempt < 10; attempt++ {
 		candidate := assetCollisionCandidate(key, safeID, attempt)
@@ -563,9 +593,10 @@ func publishRootFile(root *os.Root, relSource, key, safeID string) (string, bool
 		err := root.Link(relSource, targetRel)
 		if err == nil {
 			_ = root.Remove(relSource)
+			syncRootDir(root, path.Dir(candidate))
 			return candidate, true, nil
 		}
-		if errors.Is(err, syscall.EXDEV) {
+		if fsutil.IsCrossDevice(err) {
 			return "", false, nil
 		}
 		if fsutil.IsHardLinkUnsupported(err) {
@@ -579,7 +610,7 @@ func publishRootFile(root *os.Root, relSource, key, safeID string) (string, bool
 				err = root.Rename(relSource, targetRel)
 				if err != nil {
 					_ = root.Remove(targetRel)
-					if errors.Is(err, syscall.EXDEV) {
+					if fsutil.IsCrossDevice(err) {
 						return "", false, nil
 					}
 				}
@@ -591,6 +622,7 @@ func publishRootFile(root *os.Root, relSource, key, safeID string) (string, bool
 		if err != nil {
 			return "", true, err
 		}
+		syncRootDir(root, path.Dir(candidate))
 		return candidate, true, nil
 	}
 	return "", true, fmt.Errorf("资源命名冲突过多")
@@ -616,7 +648,10 @@ func AssetHash(ctx context.Context, source string) (string, int64, error) {
 	defer f.Close()
 	h := sha256.New()
 	size, err := io.Copy(h, &contextAssetReader{ctx: ctx, reader: f})
-	return hex.EncodeToString(h.Sum(nil)), size, err
+	if err != nil {
+		return "", 0, err
+	}
+	return hex.EncodeToString(h.Sum(nil)), size, nil
 }
 
 // RegularFileSize checks the metadata of a legacy download without reading its contents.
@@ -628,7 +663,7 @@ func RegularFileSize(path string, expectedSize int64) (size int64, available boo
 	if err != nil {
 		return 0, false, err
 	}
-	return info.Size(), info.Mode().IsRegular() && (expectedSize <= 0 || info.Size() == expectedSize), nil
+	return info.Size(), info.Mode().IsRegular() && info.Size() > 0 && (expectedSize <= 0 || info.Size() == expectedSize), nil
 }
 
 // LocalAssetSize reads file metadata inside a local or NAS storage root.
@@ -695,10 +730,10 @@ func openLocalAssetRoot(path string) (*os.Root, error) {
 // RemoveAsset 从存储目标安全删除单个资产对象（本地/NAS 走 os.OpenRoot 防止路径穿越，
 // S3 走 minio RemoveObject）。对象不存在时返回 nil（幂等）。
 func RemoveAsset(ctx context.Context, target config.StorageTarget, key string) error {
+	if !validAssetKey(key) {
+		return fmt.Errorf("无效的资产 key")
+	}
 	if target.Type == "s3" {
-		if strings.TrimSpace(key) == "" {
-			return nil
-		}
 		client, err := S3Client(target)
 		if err != nil {
 			return err
@@ -713,11 +748,11 @@ func RemoveAsset(ctx context.Context, target config.StorageTarget, key string) e
 		}
 		return err
 	}
-	if !validAssetKey(key) {
-		return fmt.Errorf("无效的资产 key")
-	}
 	root, err := openLocalAssetRoot(target.Root)
 	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
 		return err
 	}
 	defer root.Close()
