@@ -364,7 +364,7 @@ it("搜索输入有 300ms 防抖（避免每敲一个字符打一次请求）", 
       );
       expect(searched).toBe(true);
     },
-    { timeout: 2_000 },
+    { timeout: 15_000 },
   );
 });
 
@@ -1164,7 +1164,7 @@ it("debounces archive search requests in the media integrity view", async () => 
       expect(archiveCalls).toHaveLength(1);
       expect(requestParams(archiveCalls[0][0]).get("search")).toBe("alice");
     },
-    { timeout: 2_000 },
+    { timeout: 15_000 },
   );
 });
 

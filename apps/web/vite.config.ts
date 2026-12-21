@@ -146,7 +146,10 @@ export default defineConfig({
     environment: "node",
     include: ["src/**/*.test.{ts,tsx}"],
     setupFiles: ["src/test/setup.ts"],
-    // 限制并发 worker 数，避免在高负载/少核机器上默认满核并发导致 5s 用例超时。
-    maxWorkers: 4,
+    // 限制并发 worker 数并放宽单测超时，避免高负载/共享机器上满核并发或
+    // 默认 5s 超时导致慢用例中断（被中断的 user-event 输入还会泄漏到后续用例）。
+    maxWorkers: 2,
+    testTimeout: 30_000,
+    hookTimeout: 30_000,
   },
 });

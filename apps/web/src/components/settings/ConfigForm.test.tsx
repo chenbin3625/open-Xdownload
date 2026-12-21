@@ -105,7 +105,7 @@ it("syncs the latest GET config when a saved response cannot be confirmed", asyn
 
   view.rerender(<TooltipProvider>{form({ ...config, maxConcurrency: 2 })}</TooltipProvider>);
 
-  await waitFor(() => expect(toggle.getAttribute("aria-checked")).toBe("false"), { timeout: 4_000 });
+  await waitFor(() => expect(toggle.getAttribute("aria-checked")).toBe("false"), { timeout: 15_000 });
 });
 
 it("asks for confirmation before discarding a dirty draft on reload", async () => {

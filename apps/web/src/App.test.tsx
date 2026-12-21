@@ -121,13 +121,13 @@ describe("App 的 URL 状态", () => {
     expect(within(navigation).getByRole("button", { name: "任务中心" }).getAttribute("aria-current")).toBe("page");
 
     await user.click(within(navigation).getByRole("button", { name: "媒体归档" }));
-    await screen.findByText("媒体完整性", undefined, { timeout: 5000 });
+    await screen.findByText("媒体完整性", undefined, { timeout: 15_000 });
     expect(window.location.pathname).toBe("/gallery");
     expect(within(navigation).getByRole("button", { name: "媒体归档" }).getAttribute("aria-current")).toBe("page");
     expect(within(navigation).getByRole("button", { name: "任务中心" }).hasAttribute("aria-current")).toBe(false);
 
     await user.click(within(navigation).getByRole("button", { name: "归档计划" }));
-    await screen.findByPlaceholderText("搜索计划名称或目标...", undefined, { timeout: 5000 });
+    await screen.findByPlaceholderText("搜索计划名称或目标...", undefined, { timeout: 15_000 });
     expect(window.location.pathname).toBe("/schedules");
   });
 

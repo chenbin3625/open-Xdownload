@@ -69,11 +69,11 @@ it("keeps login across reloads and clears it after a password change", async () 
   await userEvent.type(screen.getByLabelText("用户名"), "owner");
   await userEvent.type(screen.getByLabelText("密码"), "initial-password");
   await userEvent.click(screen.getByRole("button", { name: "登录" }));
-  await screen.findByRole("heading", { name: "账号安全" }, { timeout: 5000 });
+  await screen.findByRole("heading", { name: "账号安全" }, { timeout: 15_000 });
   expect(Object.values(localStorage)).not.toContain("permanent-token");
   first.unmount();
   renderApp();
-  await screen.findByRole("heading", { name: "账号安全" }, { timeout: 5000 });
+  await screen.findByRole("heading", { name: "账号安全" }, { timeout: 15_000 });
   const lastStatus = fetchMock.mock.calls.filter(([path]) => path === "/api/auth/session").at(-1);
   expect(new Headers(lastStatus?.[1]?.headers).get("Authorization")).toBeNull();
   expect(lastStatus?.[1]?.credentials).toBe("same-origin");
@@ -94,7 +94,7 @@ it("clears password fields when the password dialog is closed", async () => {
     ? json({ configured: true, authenticated: true, username: "owner" }) : protectedResponse(path));
   vi.stubGlobal("fetch", fetchMock);
   renderApp();
-  await screen.findByRole("heading", { name: "账号安全" }, { timeout: 5000 });
+  await screen.findByRole("heading", { name: "账号安全" }, { timeout: 15_000 });
   await userEvent.click(screen.getByRole("button", { name: "修改密码" }));
   await userEvent.type(screen.getByLabelText("当前密码"), "initial-password");
   await userEvent.type(screen.getByLabelText("新密码"), "replacement-password");

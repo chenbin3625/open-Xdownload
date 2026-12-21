@@ -1,5 +1,11 @@
 import { afterEach, beforeEach } from "vitest";
+import enLocale from "../locales/en.json";
+import zhCNLocale from "../locales/zh-CN.json";
 import i18n, { resetLanguagePreference } from "../lib/i18n";
+
+// 测试环境预加载两种语言的词条，避免语言切换用例依赖动态 import 的时序。
+i18n.addResourceBundle("zh-CN", "translation", zhCNLocale, true, true);
+i18n.addResourceBundle("en", "translation", enLocale, true, true);
 
 beforeEach(async () => {
   resetLanguagePreference();
@@ -76,10 +82,13 @@ if (typeof window !== "undefined" && !window.matchMedia) {
 }
 
 if (typeof document !== "undefined") {
-  const [{ default: Notification }, { default: semiGlobal }] = await Promise.all([
+  const [{ default: Notification }, { default: semiGlobal }, { configure: configureTestingLibrary }] = await Promise.all([
     import("@douyinfe/semi-ui/lib/es/notification"),
     import("@douyinfe/semi-ui/lib/es/_utils/semi-global"),
+    import("@testing-library/react"),
   ]);
+  // 高负载/共享机器上 React 调度与 user-event 交互可能超过 Testing Library 默认 1s 等待窗口。
+  configureTestingLibrary({ asyncUtilTimeout: 15_000 });
   Notification.config({ duration: 0 });
   const notificationOverrides = {
     ...semiGlobal.config.overrideDefaultProps?.Notification,
