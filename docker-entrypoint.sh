@@ -129,11 +129,30 @@ fix_data_files_owner() {
       fi
     fi
   done
+  tls_dir="$dir/tls"
+  if [ -d "$tls_dir" ] && [ ! -L "$tls_dir" ]; then
+    current="$(stat -c '%u:%g' -- "$tls_dir" 2>/dev/null || true)"
+    if [ "$current" != "$PUID:$PGID" ]; then
+      if ! chown -h "$PUID:$PGID" -- "$tls_dir"; then
+        echo "warning: chown $PUID:$PGID $tls_dir failed; continuing with existing ownership" >&2
+      fi
+    fi
+    for file in "$tls_dir"/*; do
+      [ -f "$file" ] && [ ! -L "$file" ] || continue
+      current="$(stat -c '%u:%g' -- "$file" 2>/dev/null || true)"
+      if [ "$current" != "$PUID:$PGID" ]; then
+        if ! chown -h "$PUID:$PGID" -- "$file"; then
+          echo "warning: chown $PUID:$PGID $file failed; continuing with existing ownership" >&2
+        fi
+      fi
+    done
+  fi
 }
 
+validate_dir "$OPEN_XDOWNLOAD_DATA_DIR"
+validate_dir "$OPEN_XDOWNLOAD_DOWNLOAD_DIR"
+
 if [ "$PUID" -ne 0 ] || [ "$PGID" -ne 0 ]; then
-  validate_dir "$OPEN_XDOWNLOAD_DATA_DIR"
-  validate_dir "$OPEN_XDOWNLOAD_DOWNLOAD_DIR"
   fix_owner "$OPEN_XDOWNLOAD_DATA_DIR"
   fix_data_files_owner "$OPEN_XDOWNLOAD_DATA_DIR"
   fix_owner "$OPEN_XDOWNLOAD_DOWNLOAD_DIR"

@@ -10,10 +10,11 @@ RUN npm run build
 
 FROM --platform=$BUILDPLATFORM golang:1.26.11-alpine AS build
 WORKDIR /src
-RUN apk add --no-cache ca-certificates
 COPY go.mod go.sum ./
 RUN --mount=type=cache,target=/go/pkg/mod go mod download
-COPY . .
+COPY cmd ./cmd
+COPY internal ./internal
+COPY scripts/sync-webui.sh ./scripts/sync-webui.sh
 COPY --from=web /src/apps/web/dist ./apps/web/dist
 RUN sh scripts/sync-webui.sh
 ARG VERSION=dev
@@ -70,10 +71,10 @@ STOPSIGNAL SIGTERM
 # 自签证书可直接探测）。start-period 放宽到 20s，给首次迁移留时间。
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
   CMD sh -c 'port="${OPEN_XDOWNLOAD_ADDR##*:}"; port="${port:-8787}"; \
-    wget -q -O /dev/null "http://127.0.0.1:${port}/api/health" \
-    || wget -q -O /dev/null "https://127.0.0.1:${port}/api/health" \
-    || wget -q -O /dev/null "http://[::1]:${port}/api/health" \
-    || wget -q -O /dev/null "https://[::1]:${port}/api/health" \
+    wget -q -T 2 -O /dev/null "http://127.0.0.1:${port}/api/health" \
+    || wget -q -T 2 -O /dev/null "https://127.0.0.1:${port}/api/health" \
+    || wget -q -T 2 -O /dev/null "http://[::1]:${port}/api/health" \
+    || wget -q -T 2 -O /dev/null "https://[::1]:${port}/api/health" \
     || exit 1'
 
 ENTRYPOINT ["docker-entrypoint.sh"]

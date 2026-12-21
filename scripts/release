@@ -177,7 +177,8 @@ def preflight(cfg: dict, args: argparse.Namespace, version: str, tag: str) -> No
         branch = current_branch()
         if branch != cfg["branch"]:
             die(f"on branch {branch!r}, expected {cfg['branch']!r}")
-        run(["git", "fetch", "origin", "--tags", "--prune"])
+        if not args.dry_run:
+            run(["git", "fetch", "origin", "--tags", "--prune"])
         head = git_out("rev-parse", "HEAD")
         remote = git_out("rev-parse", f"origin/{cfg['branch']}")
         if head != remote:
@@ -521,10 +522,11 @@ def main() -> None:
     if args.resume:
         if not tag_exists_local(tag):
             die(f"cannot resume: local tag {tag} does not exist")
+        if not tag_exists_remote(tag):
+            die(f"cannot resume: remote tag {tag} does not exist on origin")
         outdir = ROOT / "dist" / "release" / version
         if not (outdir / "SHA256SUMS").is_file():
             die(f"cannot resume: {outdir}/SHA256SUMS is missing")
-        commit = git_out("rev-parse", "HEAD")
         if not args.skip_docker and (cfg.get("docker") or {}).get("enabled"):
             warn("resume skips docker; the digest from the first run stays in the draft notes")
         publish_github(cfg, tag, version, prerelease, outdir, resume=True)

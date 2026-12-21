@@ -18,6 +18,7 @@ test -f internal/webui/dist/index.html || {
 }
 
 mkdir -p "$outdir"
+outdir="$(cd "$outdir" && pwd)"
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 
@@ -47,6 +48,7 @@ for spec in "${targets[@]}"; do
   if [ "$archive" = "tar.gz" ]; then
     (cd "$package" && tar --sort=name --mtime="@$SOURCE_DATE_EPOCH" --owner=0 --group=0 --numeric-owner -cf - . | gzip -n -9 > "$outdir/$name")
   else
+    rm -f "$outdir/$name"
     (cd "$package" && TZ=UTC zip -X -q -r "$outdir/$name" .)
   fi
   (cd "$outdir" && sha256sum "$name" > "$name.sha256")

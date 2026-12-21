@@ -29,31 +29,48 @@ backend_pid=""
 frontend_pid=""
 
 kill_tree() {
-  [ -n "${1:-}" ] || return 0
-  for _child in $(ps -eo pid=,ppid= 2>/dev/null | awk -v p="$1" '$2 == p { print $1 }' || true); do
-    kill_tree "$_child"
+  _pid="${1:-}"
+  _sig="${2:-TERM}"
+  [ -n "$_pid" ] || return 0
+  for _child in $(ps -eo pid=,ppid= 2>/dev/null | awk -v p="$_pid" '$2 == p { print $1 }' || true); do
+    kill_tree "$_child" "$_sig"
   done
-  if kill -0 "$1" 2>/dev/null; then
-    kill -TERM "$1" 2>/dev/null || true
+  if kill -0 "$_pid" 2>/dev/null; then
+    kill "-$_sig" "$_pid" 2>/dev/null || true
   fi
+}
+
+stop_tree() {
+  _root_pid="${1:-}"
+  [ -n "$_root_pid" ] || return 0
+  kill_tree "$_root_pid" TERM
+  _i=0
+  while [ "$_i" -lt 30 ] && kill -0 "$_root_pid" 2>/dev/null; do
+    sleep 0.1
+    _i=$((_i + 1))
+  done
+  if kill -0 "$_root_pid" 2>/dev/null; then
+    kill_tree "$_root_pid" KILL
+  fi
+  wait "$_root_pid" 2>/dev/null || true
 }
 
 cleanup() {
   trap - INT TERM EXIT
   if [ -n "$frontend_pid" ]; then
-    kill_tree "$frontend_pid"
-    wait "$frontend_pid" 2>/dev/null || true
+    stop_tree "$frontend_pid"
   fi
   if [ -n "$backend_pid" ]; then
-    kill_tree "$backend_pid"
-    wait "$backend_pid" 2>/dev/null || true
+    stop_tree "$backend_pid"
   fi
   if [ -n "$backend_bin" ]; then
     rm -f "$backend_bin"
   fi
 }
 
-trap cleanup INT TERM EXIT
+trap 'cleanup; exit 130' INT
+trap 'cleanup; exit 143' TERM
+trap cleanup EXIT
 
 backend_bin=$(mktemp "${TMPDIR:-/tmp}/open-xdownload-dev.XXXXXX")
 echo "Building backend..."

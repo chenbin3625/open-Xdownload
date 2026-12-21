@@ -15,7 +15,8 @@ import sys
 
 versions = []
 for path in sys.argv[1:]:
-    data = json.load(open(path, encoding="utf-8"))
+    with open(path, encoding="utf-8") as handle:
+        data = json.load(handle)
     versions.append(data.get("version"))
     if path.endswith("package-lock.json"):
         versions.append((data.get("packages") or {}).get("", {}).get("version"))
@@ -28,7 +29,9 @@ PY
     [ $# -eq 2 ] || { echo "usage: $0 set <version>" >&2; exit 2; }
     python3 - "$2" "$root_pkg" "$web_pkg" "$web_lock" <<'PY'
 import json
+import os
 import sys
+import tempfile
 
 new_version = sys.argv[1]
 for path in sys.argv[2:]:
@@ -39,8 +42,18 @@ for path in sys.argv[2:]:
     if path.endswith("package-lock.json"):
         packages = data.setdefault("packages", {})
         packages.setdefault("", {})["version"] = new_version
-    with open(path, "w", encoding="utf-8") as handle:
-        handle.write(json.dumps(data, indent=2, ensure_ascii=False) + "\n")
+    target_dir = os.path.dirname(os.path.abspath(path))
+    fd, tmp_path = tempfile.mkstemp(prefix=".version-", suffix=".tmp", dir=target_dir)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(json.dumps(data, indent=2, ensure_ascii=False) + "\n")
+        os.replace(tmp_path, path)
+    except Exception:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
 PY
     ;;
   *)
