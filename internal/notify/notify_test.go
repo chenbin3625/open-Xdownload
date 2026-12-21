@@ -112,22 +112,33 @@ func TestDispatcherConcurrentDeliveryDoesNotStarveFastWebhooks(t *testing.T) {
 	}
 	defer store.Close()
 
-	fastDone := make(chan time.Time, 1)
+	fastDone := make(chan struct{}, 1)
 	slowStart := make(chan struct{}, 1)
+	releaseSlow := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() {
+		releaseOnce.Do(func() { close(releaseSlow) })
+	}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/slow" {
 			select {
 			case slowStart <- struct{}{}:
 			default:
 			}
-			time.Sleep(250 * time.Millisecond)
+			// 阻塞 slow webhook 直到测试确认 fast webhook 已完成（或请求被取消），
+			// 避免用绝对耗时阈值判断并发性（高负载/race 下会假阳性）。
+			select {
+			case <-releaseSlow:
+			case <-r.Context().Done():
+			}
 			w.WriteHeader(http.StatusOK)
 			return
 		}
-		fastDone <- time.Now()
+		fastDone <- struct{}{}
 		w.WriteHeader(http.StatusOK)
 	}))
 	defer srv.Close()
+	defer release()
 
 	if _, err := store.CreateWebhook(ctx, storage.Webhook{
 		Name: "Slow", Kind: "generic", URL: srv.URL + "/slow",
@@ -143,19 +154,22 @@ func TestDispatcherConcurrentDeliveryDoesNotStarveFastWebhooks(t *testing.T) {
 	}
 
 	disp := NewDispatcher(store)
+	defer disp.Close()
+	defer release()
 	disp.SetHTTPClient(srv.Client())
-	start := time.Now()
 	disp.Emit(Event{Type: "job.failed", Title: "Failed", Message: "err", Severity: "error"})
 
 	select {
-	case fastAt := <-fastDone:
-		if fastAt.Sub(start) >= 200*time.Millisecond {
-			t.Fatalf("fast webhook waited %v behind slow webhook, want concurrent delivery", fastAt.Sub(start))
-		}
+	case <-slowStart:
 	case <-time.After(2 * time.Second):
-		t.Fatal("timed out waiting for fast webhook")
+		t.Fatal("timed out waiting for slow webhook to start")
 	}
-	disp.Close()
+	select {
+	case <-fastDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("fast webhook starved while slow webhook is still in flight")
+	}
+	release()
 }
 
 func TestSanitizeWebhookErrorAndRedirectDisabled(t *testing.T) {
