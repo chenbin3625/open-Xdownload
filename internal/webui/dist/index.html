@@ -8,27 +8,39 @@
       content="open-Xdownload：本地运行的 X/Twitter 媒体归档工具，支持多账号 Cookie 池、增量归档、失败重试与媒体库管理。"
     />
     <meta name="theme-color" content="#ffffff" />
+    <script>
+      (function () {
+        try {
+          var pref = localStorage.getItem("open-xdownload-theme");
+          var dark =
+            pref === "dark" ||
+            (pref !== "light" &&
+              window.matchMedia("(prefers-color-scheme: dark)").matches);
+          document.documentElement.style.colorScheme = dark ? "dark" : "light";
+          var meta = document.querySelector('meta[name="theme-color"]');
+          if (meta) meta.setAttribute("content", dark ? "#16161a" : "#ffffff");
+        } catch (_) {}
+      })();
+    </script>
     <link rel="icon" type="image/svg+xml" href="/icon.svg" />
     <title>open-Xdownload</title>
-    <script type="module" crossorigin src="/assets/index-Cajx6dLB.js"></script>
+    <script type="module" crossorigin src="/assets/index-6iZW4ajm.js"></script>
     <link rel="modulepreload" crossorigin href="/assets/rolldown-runtime-XKyaHtl9.js">
     <link rel="modulepreload" crossorigin href="/assets/query-DS9ymXiU.js">
-    <link rel="modulepreload" crossorigin href="/assets/vendor-DSuNK8BA.js">
-    <link rel="modulepreload" crossorigin href="/assets/api-l30lZYlG.js">
+    <link rel="modulepreload" crossorigin href="/assets/vendor-CbIIvX3-.js">
     <link rel="modulepreload" crossorigin href="/assets/react-DXMcWR8l.js">
     <link rel="modulepreload" crossorigin href="/assets/buildMatchPatternFn-CnOvWE05.js">
-    <link rel="modulepreload" crossorigin href="/assets/object-B2oU53-S.js">
-    <link rel="modulepreload" crossorigin href="/assets/radio-CifrZ08F.js">
-    <link rel="modulepreload" crossorigin href="/assets/pagination-5L8NKbuy.js">
-    <link rel="modulepreload" crossorigin href="/assets/CommonUI-CwJ25kWj.js">
-    <link rel="modulepreload" crossorigin href="/assets/controls-BVSL_pLU.js">
-    <link rel="stylesheet" crossorigin href="/assets/object-DrYMoz8i.css">
-    <link rel="stylesheet" crossorigin href="/assets/radio-DqeKhxVz.css">
-    <link rel="stylesheet" crossorigin href="/assets/CommonUI-DHZ5rNfz.css">
-    <link rel="stylesheet" crossorigin href="/assets/controls-D4Hw4Xzb.css">
-    <link rel="stylesheet" crossorigin href="/assets/index-Dxydmops.css">
+    <link rel="modulepreload" crossorigin href="/assets/input-UMf5Cs0J.js">
+    <link rel="modulepreload" crossorigin href="/assets/space-Ctw8SCX2.js">
+    <link rel="modulepreload" crossorigin href="/assets/toInteger-IQQsw01o.js">
+    <link rel="modulepreload" crossorigin href="/assets/field-DYU0sbw9.js">
+    <link rel="stylesheet" crossorigin href="/assets/input-DrYMoz8i.css">
+    <link rel="stylesheet" crossorigin href="/assets/space-DfwSi-KX.css">
+    <link rel="stylesheet" crossorigin href="/assets/field-D26mUv13.css">
+    <link rel="stylesheet" crossorigin href="/assets/index-CqGbfh7Q.css">
   </head>
   <body class="antialiased">
+    <script>try{if(document.documentElement.style.colorScheme==="dark")document.body.setAttribute("theme-mode","dark");}catch(_){}</script>
     <div id="root"></div>
     <noscript>
       <div style="margin: 12vh auto; max-width: 32rem; padding: 0 1.5rem; font-family: system-ui, sans-serif; line-height: 1.7;">
