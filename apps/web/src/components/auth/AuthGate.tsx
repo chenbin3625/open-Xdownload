@@ -1,12 +1,14 @@
 import { t, useTranslation } from "../../lib/i18n";
 import { useQueryClient } from "@tanstack/react-query";
-import { LogIn, RefreshCw, UserPlus } from "lucide-react";
+import { AlertCircle, Info, Lock, LogIn, Monitor, Moon, RefreshCw, Sun, User, UserPlus } from "lucide-react";
 import React, { createContext, useCallback, useEffect, useRef, useState } from "react";
 import { ApiError, getLoginSession, loginAccount, type LoginSession } from "../../lib/api";
 import { noteSessionChange, sessionChangedKey, sessionInvalidatedEvent } from "../../lib/session";
+import { readThemePreference, setThemePreference, subscribeTheme, type ThemePreference } from "../../lib/theme";
 import Button from "@douyinfe/semi-ui/lib/es/button";
 import Card from "@douyinfe/semi-ui/lib/es/card";
-import { Field, Input } from "../semi/field";
+import Tooltip from "@douyinfe/semi-ui/lib/es/tooltip";
+import { Field, Input, PasswordInput } from "../semi/field";
 import { Spinner } from "../semi/feedback";
 
 export const AccountContext = createContext("");
@@ -22,9 +24,20 @@ export function AuthGate({ children, initialSession = null }: { children: React.
   sessionRef.current = session;
   const [loadError, setLoadError] = useState("");
   const [notice, setNotice] = useState("");
+  const [themePref, setThemePref] = useState<ThemePreference>(() => readThemePreference());
   const sessionCheck = useRef(0);
   const lastFocusCheckRef = useRef(0);
   const checkAbortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => subscribeTheme(setThemePref), []);
+
+  const cycleTheme = () => {
+    const order: ThemePreference[] = ["system", "light", "dark"];
+    const next = order[(order.indexOf(themePref) + 1) % order.length];
+    setThemePreference(next);
+  };
+  const themeLabel = themePref === "dark" ? t("深色模式") : themePref === "light" ? t("浅色模式") : t("跟随系统");
+  const themeIcon = themePref === "dark" ? <Moon className="size-4" /> : themePref === "light" ? <Sun className="size-4" /> : <Monitor className="size-4" />;
 
   const checkSession = useCallback(async () => {
     checkAbortRef.current?.abort();
@@ -115,39 +128,64 @@ export function AuthGate({ children, initialSession = null }: { children: React.
   }
 
   return (
-    <main className="auth-page flex min-h-dvh items-center justify-center bg-canvas px-4 py-10">
-      <Card className="auth-card w-full max-w-[26rem]">
-        <div className="mb-7 flex items-center gap-3">
-          <img src="/icon.svg" alt="" className="size-10 shrink-0" />
-          <div className="min-w-0">
-            <span className="block min-w-0 break-words text-xl font-semibold leading-7 text-fg">open-Xdownload</span>
-            <p className="mt-0.5 text-xs text-fg-muted">{t("推文多媒体归档工作台")}</p>
-          </div>
-        </div>
-        {loadError ? (
-          <div className="space-y-4">
-            <p role="alert" className="break-words text-sm text-danger-strong">{loadError}</p>
-            <Button type="tertiary" icon={<RefreshCw className="size-4" />} onClick={() => void checkSession()}>{t("重试")}</Button>
-          </div>
-        ) : session ? (
-          <LoginForm
-            setup={!session.configured}
-            notice={notice}
-            onConfigured={() => setSession({ configured: true, authenticated: false })}
-            onLogin={(username) => {
-              sessionCheck.current += 1;
-              noteSessionChange();
-              queryClient.clear();
-              setNotice("");
-              setSession({ configured: true, authenticated: true, username });
-            }}
+    <main className="auth-page flex min-h-dvh flex-col items-center justify-center bg-canvas px-4 py-10">
+      <div className="fixed top-4 right-4 z-10">
+        <Tooltip content={`${t("切换外观")}: ${themeLabel}`}>
+          <Button
+            theme="borderless"
+            type="tertiary"
+            icon={themeIcon}
+            onClick={cycleTheme}
+            aria-label={`${t("切换外观")}: ${themeLabel}`}
           />
-        ) : (
-          <div role="status" aria-label={t("正在检查登录状态")} className="flex justify-center py-8">
-            <Spinner className="size-5 text-brand-500" />
+        </Tooltip>
+      </div>
+
+      <div className="flex w-full max-w-[26rem] flex-col items-center gap-4">
+        <Card className="auth-card w-full max-w-[26rem]" bodyStyle={{ padding: "28px 26px" }}>
+          <div className="mb-6 flex items-center gap-3.5 border-b border-line pb-5">
+            <div className="auth-brand-icon">
+              <img src="/icon.svg" alt="" className="size-7 shrink-0 rounded-[6px]" />
+            </div>
+            <div className="min-w-0">
+              <span className="block min-w-0 break-words text-xl font-semibold leading-7 tracking-[-0.015em] text-fg">
+                open-Xdownload
+              </span>
+              <p className="mt-0.5 text-xs text-fg-muted">{t("推文多媒体归档工作台")}</p>
+            </div>
           </div>
-        )}
-      </Card>
+          {loadError ? (
+            <div className="space-y-4">
+              <div role="alert" className="flex items-start gap-2.5 rounded-card border border-danger/25 bg-danger-soft/60 px-3.5 py-3 text-sm text-danger-strong">
+                <AlertCircle className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
+                <p className="min-w-0 break-words">{loadError}</p>
+              </div>
+              <Button type="tertiary" block icon={<RefreshCw className="size-4" />} onClick={() => void checkSession()}>
+                {t("重试")}
+              </Button>
+            </div>
+          ) : session ? (
+            <LoginForm
+              setup={!session.configured}
+              notice={notice}
+              onConfigured={() => setSession({ configured: true, authenticated: false })}
+              onLogin={(username) => {
+                sessionCheck.current += 1;
+                noteSessionChange();
+                queryClient.clear();
+                setNotice("");
+                setSession({ configured: true, authenticated: true, username });
+              }}
+            />
+          ) : (
+            <div role="status" aria-label={t("正在检查登录状态")} className="flex flex-col items-center justify-center gap-3 py-8">
+              <Spinner className="size-5 text-brand-500" />
+              <span className="text-xs text-fg-muted">{t("正在检查登录状态")}</span>
+            </div>
+          )}
+        </Card>
+        <p className="font-mono text-xs text-fg-muted opacity-75">v{__APP_VERSION__}</p>
+      </div>
     </main>
   );
 }
@@ -192,22 +230,71 @@ function LoginForm({ setup, notice, onLogin, onConfigured }: {
   }
 
   return (
-    <form onSubmit={submit} className="space-y-5">
-      <h1 className="text-lg font-semibold text-fg">{setup ? t("创建账号") : t("登录")}</h1>
-      {notice && <p role="status" className="rounded-control bg-surface-muted px-3 py-2 text-xs text-fg-muted">{notice}</p>}
+    <form onSubmit={submit} className="space-y-4">
+      <h1 className="text-lg font-semibold tracking-[-0.01em] text-fg">{setup ? t("创建账号") : t("登录")}</h1>
+      {notice && (
+        <div role="status" className="flex items-start gap-2 rounded-control border border-line bg-surface-muted/80 px-3 py-2.5 text-xs text-fg-body">
+          <Info className="mt-0.5 size-3.5 shrink-0 text-fg-muted" aria-hidden="true" />
+          <span>{notice}</span>
+        </div>
+      )}
       <Field label={t("用户名")}>
-        <Input autoComplete="username" value={username} onChange={(e) => setUsername(e.target.value)} required maxLength={64} autoFocus disabled={pending} />
+        <Input
+          autoComplete="username"
+          prefix={<User className="size-4" />}
+          value={username}
+          onChange={(e) => setUsername(e.target.value)}
+          required
+          maxLength={64}
+          autoFocus
+          disabled={pending}
+        />
       </Field>
       <Field label={t("密码")}>
-        <Input key={setup ? "setup" : "login"} type="password" autoComplete={setup ? "new-password" : "current-password"} value={password} onChange={(e) => setPassword(e.target.value)} minLength={setup ? 8 : undefined} required disabled={pending} />
+        <PasswordInput
+          key={setup ? "setup" : "login"}
+          autoComplete={setup ? "new-password" : "current-password"}
+          prefix={<Lock className="size-4" />}
+          value={password}
+          onChange={(e) => setPassword(e.target.value)}
+          minLength={setup ? 8 : undefined}
+          required
+          disabled={pending}
+        />
       </Field>
-      {setup && <Field label={t("确认密码")}>
-        <Input type="password" autoComplete="new-password" value={confirmation} onChange={(e) => setConfirmation(e.target.value)} minLength={8} required disabled={pending} />
-      </Field>}
-      {error && <p role="alert" className="break-words text-sm text-danger-strong">{error}</p>}
-      <Button htmlType="submit" theme="solid" block loading={pending} disabled={pending} aria-busy={pending} icon={setup ? <UserPlus className="size-4" /> : <LogIn className="size-4" />}>
-        {setup ? t("创建账号") : t("登录")}
-      </Button>
+      {setup && (
+        <Field label={t("确认密码")}>
+          <PasswordInput
+            autoComplete="new-password"
+            prefix={<Lock className="size-4" />}
+            value={confirmation}
+            onChange={(e) => setConfirmation(e.target.value)}
+            minLength={8}
+            required
+            disabled={pending}
+          />
+        </Field>
+      )}
+      {error && (
+        <div role="alert" className="flex items-start gap-2 rounded-control border border-danger/25 bg-danger-soft/60 px-3 py-2.5 text-sm text-danger-strong">
+          <AlertCircle className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
+          <p className="min-w-0 break-words">{error}</p>
+        </div>
+      )}
+      <div className="pt-1">
+        <Button
+          htmlType="submit"
+          theme="solid"
+          size="large"
+          block
+          loading={pending}
+          disabled={pending}
+          aria-busy={pending}
+          icon={setup ? <UserPlus className="size-4" /> : <LogIn className="size-4" />}
+        >
+          {setup ? t("创建账号") : t("登录")}
+        </Button>
+      </div>
     </form>
   );
 }

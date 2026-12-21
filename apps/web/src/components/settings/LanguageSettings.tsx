@@ -19,12 +19,14 @@ export const LanguageSettings = React.memo(function LanguageSettings() {
       <label
         id="interface-language-label"
         htmlFor="interface-language"
-        className="m-0 flex items-center gap-2 text-base font-semibold leading-6 text-fg"
+        className="m-0 flex items-center gap-2.5 text-base font-semibold leading-6 text-fg"
       >
-        <Languages size={16} className="shrink-0 text-brand-500" aria-hidden="true" />
+        <span className="settings-section-icon" aria-hidden="true">
+          <Languages size={16} />
+        </span>
         <span>{t("language.label")}</span>
       </label>
-      <div className="mt-3">
+      <div className="mt-3.5">
         <Select
           id="interface-language"
           value={preference}

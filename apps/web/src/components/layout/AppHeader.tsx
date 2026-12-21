@@ -1,5 +1,20 @@
 import { t, useTranslation } from "../../lib/i18n";
-import { ArrowRight, Bell, Menu, Monitor, Moon, RefreshCw, Search, Sun, TriangleAlert, WifiOff } from "lucide-react";
+import {
+  ArrowRight,
+  AtSign,
+  Bell,
+  CheckCircle2,
+  Link2,
+  List,
+  Menu,
+  Monitor,
+  Moon,
+  RefreshCw,
+  Search,
+  Sun,
+  TriangleAlert,
+  WifiOff,
+} from "lucide-react";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import Badge from "@douyinfe/semi-ui/lib/es/badge";
 import Button from "@douyinfe/semi-ui/lib/es/button";
@@ -7,6 +22,7 @@ import Input from "@douyinfe/semi-ui/lib/es/input";
 import Popover from "@douyinfe/semi-ui/lib/es/popover";
 import Tag from "@douyinfe/semi-ui/lib/es/tag";
 import Tooltip from "@douyinfe/semi-ui/lib/es/tooltip";
+import { cn } from "../../lib/cn";
 import { isKeyboardOwnedTarget } from "../../lib/keyboard";
 import { detectQuickInputTab } from "../../lib/quickInput";
 import { readThemePreference, setThemePreference, subscribeTheme, type ThemePreference } from "../../lib/theme";
@@ -83,6 +99,16 @@ export const AppHeader = React.memo(function AppHeader({
         : detectedKind === "user"
           ? t("用户归档")
           : "";
+  const quickPrefixIcon =
+    detectedKind === "tweet_link" ? (
+      <Link2 size={16} />
+    ) : detectedKind === "list" ? (
+      <List size={16} />
+    ) : detectedKind === "user" ? (
+      <AtSign size={16} />
+    ) : (
+      <Search size={16} />
+    );
 
   const handleSubmit = () => {
     if (!trimmedInput) return;
@@ -94,7 +120,7 @@ export const AppHeader = React.memo(function AppHeader({
     <header className="app-header sticky top-0 z-20 shrink-0 border-b border-line bg-surface">
       <div className="header-inner">
         <div className="header-brand">
-          <img src="/icon.svg" alt="" className="size-6" />
+          <img src="/icon.svg" alt="" className="size-6 rounded-[5px]" />
           <span>open-Xdownload</span>
         </div>
         {showMenuButton && (
@@ -109,7 +135,7 @@ export const AppHeader = React.memo(function AppHeader({
           </span>
         )}
 
-        <div className="header-quick-submit">
+        <div className="header-quick-submit" data-detected={detectedKind ?? undefined}>
           <Input
             ref={quickInputRef}
             value={quickInput}
@@ -129,7 +155,7 @@ export const AppHeader = React.memo(function AppHeader({
             showClear
             clearIcon={<ClearIcon />}
             className="min-w-0 flex-1"
-            prefix={<Search size={16} />}
+            prefix={quickPrefixIcon}
             suffix={
               trimmedInput ? (
                 <span className="header-quick-suffix hidden sm:inline-flex" title={t("识别为：{{value0}}", { value0: detectedLabel })}>
@@ -146,7 +172,7 @@ export const AppHeader = React.memo(function AppHeader({
           />
           <Button
             theme={trimmedInput ? "solid" : "light"}
-            icon={<ArrowRight size={16} />}
+            icon={<ArrowRight size={15} />}
             iconPosition="right"
             disabled={!trimmedInput}
             onClick={handleSubmit}
@@ -157,7 +183,7 @@ export const AppHeader = React.memo(function AppHeader({
 
         {/* 右侧运行状态与操作 */}
         <div className="header-actions">
-          <div className="flex items-center gap-1 sm:gap-2">
+          <div className="flex items-center gap-1 sm:gap-1.5">
             {realtimeDisconnected && (
               <Button
                 theme="light"
@@ -165,15 +191,22 @@ export const AppHeader = React.memo(function AppHeader({
                 onClick={onReconnectRealtime}
                 title={t("实时更新已断开，点击重连")}
                 aria-label={t("实时更新已断开，点击重连")}
-                icon={<WifiOff size={16} />}
+                icon={
+                  <span className="inline-flex items-center gap-1.5">
+                    <span className="header-realtime-dot" aria-hidden="true" />
+                    <WifiOff size={15} />
+                  </span>
+                }
               >
                 <span className="hidden lg:inline">{t("实时更新已断开")}</span>
               </Button>
             )}
 
-            <Tag color="blue" className="hidden font-mono sm:inline-flex">
+            <Tag color="blue" className="header-version-tag hidden font-mono sm:inline-flex">
               v{__APP_VERSION__}
             </Tag>
+
+            <span className="header-divider hidden sm:inline-block" aria-hidden="true" />
 
             <Tooltip content={`${t("切换外观")}: ${themeLabel}`}>
               <Button
@@ -189,8 +222,7 @@ export const AppHeader = React.memo(function AppHeader({
               <Button
                 theme="borderless"
                 type="tertiary"
-                icon={<RefreshCw className="size-4" />}
-                loading={refreshPending}
+                icon={<RefreshCw className={cn("size-4", refreshPending && "motion-safe:animate-spin")} />}
                 disabled={refreshPending}
                 aria-busy={refreshPending}
                 onClick={onRefresh}
@@ -206,28 +238,48 @@ export const AppHeader = React.memo(function AppHeader({
             visible={notificationsOpen}
             onVisibleChange={setNotificationsOpen}
             content={
-              <section aria-label={t("通知中心")} style={{ width: "min(20rem, calc(100vw - 1.5rem))" }}>
-                <div className="border-b border-line px-4 py-3 text-sm font-semibold text-fg">
-                  {t("通知中心")}
+              <section aria-label={t("通知中心")} style={{ width: "min(20.5rem, calc(100vw - 1.5rem))" }}>
+                <div className="flex items-center justify-between gap-2 border-b border-line px-4 py-3">
+                  <span className="text-sm font-semibold text-fg">{t("通知中心")}</span>
+                  {failedTweetCount > 0 && (
+                    <Tag size="small" color="red" className="tabular-nums">
+                      {failedTweetCount > 99 ? "99+" : failedTweetCount}
+                    </Tag>
+                  )}
                 </div>
                 {failedTweetCount > 0 ? (
-                  <div className="flex items-start gap-3 p-4">
-                    <TriangleAlert className="mt-0.5 size-4 shrink-0 text-danger" />
-                    <div className="min-w-0 flex-1">
-                      <div className="text-sm font-semibold text-fg">{t("失败队列")}</div>
-                      <p className="mt-1 mb-3 text-xs text-fg-muted">
-                        {t("{{count}} 条待处理", { count: failedTweetCount })}
-                      </p>
-                      <Button type="danger" onClick={() => {
-                        setNotificationsOpen(false);
-                        onOpenFailedDrawer();
-                      }}>
-                        {t("处理失败")}
-                      </Button>
+                  <div className="p-3.5">
+                    <div className="flex items-start gap-3 rounded-card border border-danger/20 bg-danger-soft/50 p-3">
+                      <div className="flex size-8 shrink-0 items-center justify-center rounded-control bg-danger-soft text-danger">
+                        <TriangleAlert className="size-4" />
+                      </div>
+                      <div className="min-w-0 flex-1">
+                        <div className="text-sm font-semibold text-fg">{t("失败队列")}</div>
+                        <p className="mt-0.5 mb-3 text-xs text-fg-muted tabular-nums">
+                          {t("{{count}} 条待处理", { count: failedTweetCount })}
+                        </p>
+                        <Button
+                          type="danger"
+                          theme="solid"
+                          block
+                          size="small"
+                          onClick={() => {
+                            setNotificationsOpen(false);
+                            onOpenFailedDrawer();
+                          }}
+                        >
+                          {t("处理失败")}
+                        </Button>
+                      </div>
                     </div>
                   </div>
                 ) : (
-                  <p className="px-4 py-8 text-center text-sm text-fg-muted">{t("暂无通知")}</p>
+                  <div className="flex flex-col items-center justify-center gap-2 px-4 py-8 text-center">
+                    <div className="flex size-10 items-center justify-center rounded-full bg-surface-muted text-fg-muted">
+                      <CheckCircle2 className="size-5" aria-hidden="true" />
+                    </div>
+                    <p className="text-sm text-fg-muted">{t("暂无通知")}</p>
+                  </div>
                 )}
               </section>
             }

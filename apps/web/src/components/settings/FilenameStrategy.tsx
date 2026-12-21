@@ -87,20 +87,20 @@ export function FilenameStrategy({ value, onChange, disabled, labelPrefix }: {
       internalValueRef.current = nextValue;
       onChange(nextValue);
     }} />
-    {custom && <div className="flex min-w-0 flex-wrap items-center gap-2">
+    {custom && <div className="flex min-w-0 flex-wrap items-center gap-1.5 pt-1">
       {parts.map((part, index) => {
         const label = fields.find(item => item.value === part)!.label;
-        return <div className="flex max-w-full min-w-0 items-center gap-0.5 rounded border border-line bg-surface-muted px-1.5 py-1" key={`${part}-${index}`}>
-          <span className="min-w-0 flex-1 break-all text-xs">{label}</span>
+        return <div className="settings-token-chip" key={`${part}-${index}`}>
+          <span className="min-w-0 flex-1 break-all text-xs font-medium text-fg">{label}</span>
           {([-1, 1] as const).map(direction => {
             const action = t(direction < 0 ? "上移" : "下移");
-            return <Tooltip content={action} key={direction}><Button size="small" type="tertiary" theme="borderless" icon={direction < 0 ? <ArrowUp size={14} /> : <ArrowDown size={14} />} aria-label={aria(`${label} ${action}`)} disabled={disabled || index + direction < 0 || index + direction >= parts.length} onClick={() => {
+            return <Tooltip content={action} key={direction}><Button size="small" type="tertiary" theme="borderless" icon={direction < 0 ? <ArrowUp size={13} /> : <ArrowDown size={13} />} aria-label={aria(`${label} ${action}`)} disabled={disabled || index + direction < 0 || index + direction >= parts.length} onClick={() => {
               const next = [...parts];
               [next[index], next[index + direction]] = [next[index + direction], next[index]];
               changeParts(next);
             }} /></Tooltip>;
           })}
-          <Tooltip content={t("移除")}><Button size="small" type="tertiary" theme="borderless" icon={<X size={14} />} aria-label={aria(`${label} ${t("移除")}`)} disabled={disabled || parts.length === 1} onClick={() => changeParts(parts.filter((_, position) => position !== index))} /></Tooltip>
+          <Tooltip content={t("移除")}><Button size="small" type="tertiary" theme="borderless" icon={<X size={13} />} aria-label={aria(`${label} ${t("移除")}`)} disabled={disabled || parts.length === 1} onClick={() => changeParts(parts.filter((_, position) => position !== index))} /></Tooltip>
         </div>;
       })}
       {availableFields.length > 0 && <Select className="w-full" motion={false} disabled={disabled} ariaLabel={aria(t("添加命名字段"))} placeholder={t("添加命名字段")} value="" options={availableFields} onChange={part => changeParts([...parts, part])} />}

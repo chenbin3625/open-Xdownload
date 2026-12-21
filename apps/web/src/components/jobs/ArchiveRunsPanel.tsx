@@ -1,5 +1,5 @@
 import { t, useTranslation } from "../../lib/i18n";
-import { AlertTriangle, History } from "lucide-react";
+import { AlertTriangle, Download, History, X } from "lucide-react";
 import { keepPreviousData, useQuery } from "@tanstack/react-query";
 import { useState } from "react";
 import Button from "@douyinfe/semi-ui/lib/es/button";
@@ -13,6 +13,7 @@ import {
   type ArchiveUserRun,
   type Job,
 } from "../../lib/api";
+import { cn } from "../../lib/cn";
 import { formatDateTime, getErrorMessage } from "../../lib/format";
 import { isJobTerminal } from "../../lib/jobStatus";
 import { handleSPALinkClick } from "../../lib/navigation";
@@ -104,24 +105,28 @@ function ArchiveUserHistory({ jobId, userId }: { jobId: number; userId: string }
   if (items.length === 0) return <p className="text-xs text-fg-muted">{t("暂无归档历史")}</p>;
   return (
     <ol className="archive-run-history" aria-label={t("归档历史")}>
-      {items.map(item => (
-        <li key={item.jobId} className="archive-run-history-item flex flex-wrap items-center gap-x-3 gap-y-1 text-xs">
-          <span className="tabular-nums text-fg-muted">{formatDateTime(item.finishedAt ?? item.startedAt)}</span>
-          <Tag tone={item.incremental ? "info" : "default"} size="sm">{runModeLabel(item)}</Tag>
-          <span className={collected(item) === 0 ? "font-semibold text-danger" : "text-fg"}>{countText(item)}</span>
-          <Tag tone={statusMeta[item.status]?.tone ?? "default"} size="sm">{t(statusMeta[item.status]?.label ?? item.status)}</Tag>
-          {item.jobId !== jobId && (
-            <a
-              href={`/tasks?q=${item.jobId}`}
-              className="text-brand-600 tabular-nums"
-              onClick={handleSPALinkClick(`/tasks?q=${item.jobId}`)}
-            >
-              #{item.jobId}
-            </a>
-          )}
-          {item.error && <span className="min-w-0 break-all text-fg-subtle">{item.error}</span>}
-        </li>
-      ))}
+      {items.map(item => {
+        const tone = statusMeta[item.status]?.tone ?? "default";
+        return (
+          <li key={item.jobId} className="archive-run-history-item flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs">
+            <span className={cn("archive-run-history-dot", `archive-run-history-dot--${tone}`)} aria-hidden="true" />
+            <span className="tabular-nums text-fg-muted">{formatDateTime(item.finishedAt ?? item.startedAt)}</span>
+            <Tag tone={item.incremental ? "info" : "default"} size="sm">{runModeLabel(item)}</Tag>
+            <span className={cn("tabular-nums", collected(item) === 0 ? "font-semibold text-danger" : "font-medium text-fg")}>{countText(item)}</span>
+            <Tag tone={tone} size="sm">{t(statusMeta[item.status]?.label ?? item.status)}</Tag>
+            {item.jobId !== jobId && (
+              <a
+                href={`/tasks?q=${item.jobId}`}
+                className="archive-run-history-job tabular-nums"
+                onClick={handleSPALinkClick(`/tasks?q=${item.jobId}`)}
+              >
+                #{item.jobId}
+              </a>
+            )}
+            {item.error && <span className="min-w-0 break-all text-fg-subtle">{item.error}</span>}
+          </li>
+        );
+      })}
     </ol>
   );
 }
@@ -193,25 +198,33 @@ function ArchiveRunsPanelContent({ job }: { job: Job }) {
   const showTweets = job.archiveMode === "tweets" || job.archiveMode === "both";
   const changeShow = (value: ArchiveRunShow) => { setShow(value); setPage(1); };
 
+  const hasFilter = show !== "all" || search.trim() !== "";
+  const clearFilters = () => { setSearch(""); setShow("all"); setPage(1); };
+
   if (query.isLoading) return <ListSkeleton rows={4} avatar={false} />;
   if (query.isError && !query.data) {
     return <Alert type="error" message={t("读取目标用户记录失败")} description={getErrorMessage(query.error)} action={<Button type="tertiary" onClick={() => void query.refetch()}>{t("重试")}</Button>} />;
   }
   if (!summary || summary.users === 0) {
-    return <Empty description={active ? t("任务开始归档用户后，这里会显示每个用户的采集情况") : t("该任务没有逐用户采集记录（早于此功能的任务不会补录）")} />;
+    return <Empty className="task-detail-empty" description={active ? t("任务开始归档用户后，这里会显示每个用户的采集情况") : t("该任务没有逐用户采集记录（早于此功能的任务不会补录）")} />;
   }
   return (
     <div className="archive-runs-panel">
       <div className="archive-runs-summary">
-        <Tag tone="default">{t("目标用户 {{value0}}", { value0: summary.users })}</Tag>
-        <Tag tone="success">{t("已完成首次 {{value0}}/{{value1}}", { value0: summary.firstDone, value1: summary.users })}</Tag>
-        {summary.incremental > 0 && <Tag tone="info">{t("本次增量 {{value0}}", { value0: summary.incremental })}</Tag>}
-        {summary.firstZero > 0 && <Tag tone="danger">{t("首次为 0：{{value0}}", { value0: summary.firstZero })}</Tag>}
-        {summary.failed > 0 && <Tag tone="warning">{t("失败 {{value0}}", { value0: summary.failed })}</Tag>}
-        {summary.running > 0 && <Tag tone="brand">{t("进行中 {{value0}}", { value0: summary.running })}</Tag>}
+        <div className="archive-runs-summary-tags">
+          <Tag tone="default" className="tabular-nums">{t("目标用户 {{value0}}", { value0: summary.users })}</Tag>
+          <Tag tone="success" className="tabular-nums">{t("已完成首次 {{value0}}/{{value1}}", { value0: summary.firstDone, value1: summary.users })}</Tag>
+          {summary.incremental > 0 && <Tag tone="info" className="tabular-nums">{t("本次增量 {{value0}}", { value0: summary.incremental })}</Tag>}
+          {summary.firstZero > 0 && <Tag tone="danger" className="tabular-nums">{t("首次为 0：{{value0}}", { value0: summary.firstZero })}</Tag>}
+          {summary.failed > 0 && <Tag tone="warning" className="tabular-nums">{t("失败 {{value0}}", { value0: summary.failed })}</Tag>}
+          {summary.running > 0 && <Tag tone="brand" className="tabular-nums">{t("进行中 {{value0}}", { value0: summary.running })}</Tag>}
+        </div>
         <span className="archive-runs-collected">
-          {t("本次采集：")}{showTweets ? `${t("推文 {{value0}}", { value0: summary.tweets })} · ` : ""}{t("媒体 {{value0}}", { value0: summary.media })}
-          {summary.existing > 0 && ` · ${t("已存在 {{value0}}", { value0: summary.existing })}`}
+          <Download className="size-3.5 shrink-0" aria-hidden="true" />
+          <span>
+            {t("本次采集：")}{showTweets ? `${t("推文 {{value0}}", { value0: summary.tweets })} · ` : ""}{t("媒体 {{value0}}", { value0: summary.media })}
+            {summary.existing > 0 && ` · ${t("已存在 {{value0}}", { value0: summary.existing })}`}
+          </span>
         </span>
       </div>
       {summary.firstZero > 0 && (
@@ -249,13 +262,34 @@ function ArchiveRunsPanelContent({ job }: { job: Job }) {
         </div>
       </div>
       <LoadingSurface loading={query.isFetching && query.isPlaceholderData}>
-        {items.length === 0 ? <Empty description={t("没有匹配的用户")} /> : (
+        {items.length === 0 ? (
+          <Empty className="task-detail-empty" description={t("没有匹配的用户")}>
+            {hasFilter && (
+              <Button size="small" type="tertiary" icon={<X className="size-3.5" />} onClick={clearFilters}>
+                {t("清除筛选")}
+              </Button>
+            )}
+          </Empty>
+        ) : (
           <div className="archive-runs-list">
-            {items.map(run => (
-              <div key={run.userId} className="archive-run-item">
-                <ArchiveRunRow run={run} jobId={job.id} />
-              </div>
-            ))}
+            {items.map(run => {
+              const firstZero = Boolean(run.first && collected(run.first) === 0);
+              const rowAccent =
+                run.status === "failed" || run.status === "suspended" || firstZero
+                  ? "danger"
+                  : run.status === "partial"
+                    ? "warning"
+                    : run.status === "running"
+                      ? "brand"
+                      : run.status === "completed"
+                        ? "success"
+                        : "neutral";
+              return (
+                <div key={run.userId} className={cn("archive-run-item", `archive-run-item--${rowAccent}`)}>
+                  <ArchiveRunRow run={run} jobId={job.id} />
+                </div>
+              );
+            })}
           </div>
         )}
       </LoadingSurface>

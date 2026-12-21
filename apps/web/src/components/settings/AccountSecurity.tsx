@@ -50,15 +50,17 @@ export const AccountSecurity = React.memo(function AccountSecurity() {
 
   return (
     <section className="min-w-0">
-      <h2 className="m-0 flex items-center gap-2 text-base font-semibold leading-6 text-fg">
-        <KeyRound size={16} className="shrink-0 text-brand-500" aria-hidden="true" />
+      <h2 className="m-0 flex items-center gap-2.5 text-base font-semibold leading-6 text-fg">
+        <span className="settings-section-icon" aria-hidden="true">
+          <KeyRound size={16} />
+        </span>
         <span>{t("账号安全")}</span>
       </h2>
-      <div className="mt-3 flex flex-wrap items-center justify-between gap-3">
-        <Tag size="sm" icon={<User className="size-3" aria-hidden="true" />}>{username}</Tag>
+      <div className="mt-3.5 flex flex-wrap items-center justify-between gap-3">
+        <Tag tone="brand" size="sm" icon={<User className="size-3" aria-hidden="true" />}>{username}</Tag>
         <div className="flex flex-wrap items-center gap-2">
           <Button type="tertiary" icon={<KeyRound className="size-4" />} disabled={logoutPending} onClick={() => { setError(""); setOpen(true); }}>{t("修改密码")}</Button>
-          <Button type="tertiary" icon={<LogOut className="size-4" />} loading={logoutPending} disabled={logoutPending || pending} aria-busy={logoutPending} onClick={async () => {
+          <Button type="danger" theme="light" icon={<LogOut className="size-4" />} loading={logoutPending} disabled={logoutPending || pending} aria-busy={logoutPending} onClick={async () => {
             setLogoutPending(true);
             setLogoutError("");
             try {

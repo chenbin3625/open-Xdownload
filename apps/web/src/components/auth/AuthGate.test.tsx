@@ -126,3 +126,30 @@ it("hydrates immediately from authenticated initialSession without mount fetch w
   });
   await waitFor(() => expect(api.getLoginSession).toHaveBeenCalledTimes(1));
 });
+
+it("allows toggling theme and password visibility on the login screen", async () => {
+  vi.mocked(api.getLoginSession).mockResolvedValue({ configured: true, authenticated: false });
+  localStorage.removeItem("open-xdownload-theme");
+  document.body.removeAttribute("theme-mode");
+
+  const user = userEvent.setup();
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  renderWithProviders(
+    <QueryClientProvider client={client}>
+      <AuthGate><div>app</div></AuthGate>
+    </QueryClientProvider>,
+  );
+
+  const passwordInput = (await screen.findByLabelText("密码")) as HTMLInputElement;
+  expect(passwordInput.type).toBe("password");
+  await user.click(screen.getByRole("button", { name: "显示" }));
+  expect(passwordInput.type).toBe("text");
+
+  const themeToggle = screen.getByRole("button", { name: /切换外观/ });
+  await user.click(themeToggle); // system -> light
+  await user.click(themeToggle); // light -> dark
+  expect(document.body.getAttribute("theme-mode")).toBe("dark");
+
+  localStorage.removeItem("open-xdownload-theme");
+  document.body.removeAttribute("theme-mode");
+});

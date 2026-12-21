@@ -22,12 +22,76 @@
 /* 69px = 顶栏 .header-inner 的 68px + 1px 底边，两条分隔线才在同一高度。 */
 .sidebar-brand {
   min-height: 69px;
-  margin-bottom: 16px;
+  margin-bottom: 14px;
   padding: 12px 4px;
-  border-bottom: 1px solid var(--line);
+  border-bottom: 1px solid color-mix(in srgb, var(--line) 80%, transparent);
+}
+
+.sidebar-brand-icon {
+  display: inline-flex;
+  flex-shrink: 0;
+  align-items: center;
+  justify-content: center;
+  padding: 3px;
+  border-radius: 10px;
+  border: 1px solid color-mix(in srgb, var(--semi-color-primary) 18%, var(--line));
+  background: color-mix(in srgb, var(--semi-color-primary) 8%, var(--surface));
+  box-shadow: 0 1px 2px color-mix(in srgb, var(--semi-color-black) 6%, transparent);
+}
+
+.app-sidebar .semi-navigation-sub-title {
+  border-radius: 8px;
+  color: var(--fg-muted);
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  transition: background-color 150ms ease, color 150ms ease;
+}
+
+.app-sidebar .semi-navigation-item-normal {
+  position: relative;
+  border-radius: 8px;
+  margin-bottom: 2px;
+  transition: background-color 150ms ease, color 150ms ease;
+}
+
+.app-sidebar .semi-navigation-item-normal:hover {
+  background: color-mix(in srgb, var(--surface-hover) 85%, transparent);
+}
+
+.app-sidebar .semi-navigation-item-selected,
+.app-sidebar .semi-navigation-item-normal[aria-current="page"] {
+  background: color-mix(in srgb, var(--semi-color-primary) 11%, transparent);
+  color: var(--semi-color-primary);
+  font-weight: 600;
+}
+
+.app-sidebar .semi-navigation-item-selected::before,
+.app-sidebar .semi-navigation-item-normal[aria-current="page"]::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 7px;
+  bottom: 7px;
+  width: 3px;
+  border-radius: var(--semi-border-radius-full);
+  background: var(--semi-color-primary);
+}
+
+.app-sidebar .semi-navigation-item-selected .semi-navigation-item-icon,
+.app-sidebar .semi-navigation-item-normal[aria-current="page"] .semi-navigation-item-icon {
+  color: var(--semi-color-primary);
 }
 
 /* ---------------- 顶栏 ---------------- */
+
+.app-header {
+  padding-top: env(safe-area-inset-top);
+  background: color-mix(in srgb, var(--surface) 88%, transparent);
+  backdrop-filter: blur(12px) saturate(140%);
+  border-bottom-color: color-mix(in srgb, var(--line) 82%, transparent);
+  box-shadow: 0 1px 2px color-mix(in srgb, var(--semi-color-black) 3%, transparent);
+}
 
 .header-inner {
   display: flex;
@@ -51,6 +115,7 @@
 .header-brand span {
   color: var(--fg);
   font-weight: 600;
+  letter-spacing: -0.01em;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -65,8 +130,39 @@
   gap: 8px;
 }
 
+.header-quick-submit .semi-input-wrapper {
+  border-radius: 9px;
+  border: 1px solid color-mix(in srgb, var(--line) 88%, transparent);
+  background: color-mix(in srgb, var(--canvas) 72%, var(--surface));
+  transition: border-color 150ms ease, background-color 150ms ease, box-shadow 150ms ease;
+}
+
+.header-quick-submit .semi-input-wrapper:hover {
+  border-color: color-mix(in srgb, var(--fg-muted) 35%, var(--line));
+  background: color-mix(in srgb, var(--canvas) 45%, var(--surface));
+}
+
+.header-quick-submit .semi-input-wrapper:focus-within {
+  border-color: var(--semi-color-primary);
+  background: var(--surface);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--semi-color-primary) 16%, transparent);
+}
+
+.header-quick-submit[data-detected="tweet_link"] .semi-input-prefix {
+  color: var(--semi-color-warning);
+}
+
+.header-quick-submit[data-detected="list"] .semi-input-prefix {
+  color: var(--semi-color-info);
+}
+
+.header-quick-submit[data-detected="user"] .semi-input-prefix {
+  color: var(--semi-color-primary);
+}
+
 .header-quick-submit > .semi-button {
   flex-shrink: 0;
+  border-radius: 9px;
 }
 
 .header-quick-suffix {
@@ -84,12 +180,85 @@
   margin-left: auto;
 }
 
-/* ---------------- 登录与初始化卡片 ---------------- */
+.header-divider {
+  width: 1px;
+  height: 18px;
+  margin: 0 4px;
+  background: color-mix(in srgb, var(--line) 90%, transparent);
+}
 
-/* 登录卡片外观使用 Semi Card 原生样式，这里只约束宽度。 */
+.header-version-tag {
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.01em;
+}
+
+@keyframes header-realtime-pulse {
+  0%,
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.45;
+    transform: scale(0.85);
+  }
+}
+
+.header-realtime-dot {
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  border-radius: var(--semi-border-radius-full);
+  background: var(--semi-color-warning);
+  animation: header-realtime-pulse 1.8s ease-in-out infinite;
+}
+
+/* ---------------- 登录与初始化页面 ---------------- */
+
+.auth-page {
+  position: relative;
+  overflow: hidden;
+  background-color: var(--canvas);
+  background-image:
+    radial-gradient(
+      640px circle at 18% 14%,
+      color-mix(in srgb, var(--semi-color-primary) 10%, transparent),
+      transparent 65%
+    ),
+    radial-gradient(
+      560px circle at 84% 86%,
+      color-mix(in srgb, var(--semi-color-info) 8%, transparent),
+      transparent 62%
+    ),
+    radial-gradient(
+      color-mix(in srgb, var(--fg) 7%, transparent) 1px,
+      transparent 1px
+    );
+  background-size: auto, auto, 24px 24px;
+}
+
 .auth-card {
   width: 100%;
   max-width: 26rem;
+  border-radius: 16px;
+  border: 1px solid color-mix(in srgb, var(--line) 85%, transparent);
+  background: color-mix(in srgb, var(--surface) 96%, transparent);
+  box-shadow:
+    0 18px 42px -14px color-mix(in srgb, var(--semi-color-black) 14%, transparent),
+    0 4px 12px -2px color-mix(in srgb, var(--semi-color-black) 6%, transparent);
+}
+
+.auth-brand-icon {
+  display: flex;
+  width: 44px;
+  height: 44px;
+  flex-shrink: 0;
+  align-items: center;
+  justify-content: center;
+  border-radius: 12px;
+  border: 1px solid color-mix(in srgb, var(--semi-color-primary) 22%, var(--line));
+  background: color-mix(in srgb, var(--semi-color-primary) 9%, var(--surface));
+  box-shadow: 0 4px 12px -4px color-mix(in srgb, var(--semi-color-primary) 24%, transparent);
 }
 
 /* ---------------- 移动端底部导航 ---------------- */
@@ -102,19 +271,27 @@
   grid-template-columns: repeat(5, minmax(0, 1fr));
   gap: 2px;
   padding: 6px 8px max(6px, env(safe-area-inset-bottom));
-  border-top: 1px solid var(--line);
-  background: var(--surface);
+  border-top: 1px solid color-mix(in srgb, var(--line) 85%, transparent);
+  background: color-mix(in srgb, var(--surface) 92%, transparent);
+  backdrop-filter: blur(12px) saturate(140%);
+  box-shadow: 0 -2px 10px color-mix(in srgb, var(--semi-color-black) 4%, transparent);
 }
 
 .app-mobile-nav .app-mobile-nav-item {
   display: flex;
   min-width: 0;
-  height: 64px;
+  height: 60px;
   flex-direction: column;
   align-items: center;
   justify-content: center;
   gap: 2px;
   padding: 0 2px;
+  border-radius: 10px;
+  transition: color 150ms ease, transform 120ms ease;
+}
+
+.app-mobile-nav .app-mobile-nav-item:active {
+  transform: scale(0.95);
 }
 
 .app-mobile-nav-item .semi-button-content {
@@ -130,23 +307,35 @@
 
 .app-mobile-nav-icon {
   display: flex;
-  width: 40px;
+  width: 46px;
   height: 28px;
   align-items: center;
   justify-content: center;
+  border-radius: var(--semi-border-radius-full);
+  transition: background-color 150ms ease, color 150ms ease;
+}
+
+.app-mobile-nav-item[aria-current="page"] .app-mobile-nav-icon {
+  background: color-mix(in srgb, var(--semi-color-primary) 14%, transparent);
+  color: var(--semi-color-primary);
 }
 
 .app-mobile-nav-label {
   display: flex;
   max-width: 100%;
-  min-height: 24px;
+  min-height: 20px;
   align-items: center;
   justify-content: center;
   text-align: center;
-  font-size: 12px;
-  line-height: 16px;
+  font-size: 11px;
+  line-height: 14px;
   white-space: normal;
   overflow-wrap: anywhere;
+}
+
+.app-mobile-nav-item[aria-current="page"] .app-mobile-nav-label {
+  font-weight: 600;
+  color: var(--semi-color-primary);
 }
 
 @media (min-width: 768px) {
@@ -155,12 +344,53 @@
   }
 }
 
-/* ---------------- 安全区 ---------------- */
+/* ---------------- 新建任务弹窗与策略卡片 ---------------- */
 
-.app-header {
-  padding-top: env(safe-area-inset-top);
+.create-job-tabs .semi-tabs-bar {
+  margin-bottom: 10px;
+  border-bottom-color: color-mix(in srgb, var(--line) 80%, transparent);
 }
+
+.create-job-tabs .semi-tabs-tab {
+  padding-inline: 10px;
+  transition: color 150ms ease;
+}
+
+.create-job-strategy-card {
+  border: 1px solid color-mix(in srgb, var(--line) 88%, transparent);
+  border-radius: var(--semi-border-radius-medium);
+  background: var(--surface);
+  transition: border-color 150ms ease, background-color 150ms ease;
+}
+
+.create-job-strategy-card[data-active="true"] {
+  border-color: color-mix(in srgb, var(--semi-color-primary) 42%, var(--line));
+  background: color-mix(in srgb, var(--semi-color-primary) 5%, var(--surface));
+}
+
+/* ---------------- 安全区 ---------------- */
 
 .page-content {
   padding-bottom: max(1rem, env(safe-area-inset-bottom));
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .app-sidebar .semi-navigation-sub-title,
+  .app-sidebar .semi-navigation-item-normal,
+  .header-quick-submit .semi-input-wrapper,
+  .app-mobile-nav .app-mobile-nav-item,
+  .app-mobile-nav-icon,
+  .create-job-tabs .semi-tabs-tab,
+  .create-job-strategy-card,
+  .page-toolbar {
+    transition: none;
+  }
+
+  .app-mobile-nav .app-mobile-nav-item:active {
+    transform: none;
+  }
+
+  .header-realtime-dot {
+    animation: none;
+  }
 }

@@ -249,3 +249,36 @@ it("horizontally scrolls the overflowing quick-jump nav without calling scrollIn
     scrollIntoViewSpy.mockRestore();
   }
 });
+
+it("shows the unsaved-changes banner with discard and Ctrl+S save support", async () => {
+  const config = baseConfig();
+  const onRefresh = vi.fn();
+  vi.mocked(api.updateConfig).mockReset().mockResolvedValue({ ...config, autoFollowProtected: true });
+  const user = userEvent.setup();
+
+  renderWithProviders(
+    <QueryClientProvider client={new QueryClient()}>
+      <ConfigForm config={config} onRefresh={onRefresh} />
+    </QueryClientProvider>,
+  );
+
+  expect(screen.queryByRole("button", { name: "放弃修改" })).toBeNull();
+
+  const toggle = screen.getByRole("switch", { name: "切换保护账号自动关注" });
+  await user.click(toggle);
+  expect(screen.getByText("有 1 项未保存的修改")).toBeTruthy();
+
+  // Discard resets local edits without calling onRefresh
+  await user.click(screen.getByRole("button", { name: "放弃修改" }));
+  expect(toggle.getAttribute("aria-checked")).toBe("false");
+  expect(onRefresh).not.toHaveBeenCalled();
+  expect(screen.queryByRole("button", { name: "放弃修改" })).toBeNull();
+
+  // Re-edit and save via Ctrl+S shortcut
+  await user.click(toggle);
+  expect(screen.getByRole("button", { name: "立即保存" })).toBeTruthy();
+  await user.keyboard("{Control>}s{/Control}");
+  await waitFor(() =>
+    expect(api.updateConfig).toHaveBeenCalledWith({ autoFollowProtected: true }, expect.anything()),
+  );
+});

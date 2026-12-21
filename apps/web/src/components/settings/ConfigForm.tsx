@@ -6,6 +6,7 @@ import {
   HardDrive,
   Network,
   RefreshCw,
+  RotateCcw,
   Save,
   Users,
 } from "lucide-react";
@@ -77,16 +78,25 @@ const SettingsJumpNav = React.memo(function SettingsJumpNav() {
       .map((item) => document.getElementById(item.id))
       .filter((node): node is HTMLElement => node !== null);
     if (targets.length === 0) return;
+    const visibleRatios = new Map<string, { top: number; ratio: number }>();
     const observer = new IntersectionObserver(
       (entries) => {
-        const visible = entries
-          .filter((entry) => entry.isIntersecting)
-          .sort((a, b) => a.boundingClientRect.top - b.boundingClientRect.top);
-        if (visible[0]?.target.id) {
-          setActiveSectionId(visible[0].target.id);
+        for (const entry of entries) {
+          if (entry.isIntersecting) {
+            visibleRatios.set(entry.target.id, {
+              top: entry.boundingClientRect.top,
+              ratio: entry.intersectionRatio,
+            });
+          } else {
+            visibleRatios.delete(entry.target.id);
+          }
+        }
+        const visible = [...visibleRatios.entries()].sort((a, b) => a[1].top - b[1].top);
+        if (visible[0]?.[0]) {
+          setActiveSectionId(visible[0][0]);
         }
       },
-      { rootMargin: "-90px 0px -60% 0px", threshold: 0 },
+      { rootMargin: "-90px 0px -55% 0px", threshold: [0, 0.25] },
     );
     for (const node of targets) observer.observe(node);
     return () => observer.disconnect();
@@ -118,6 +128,15 @@ const SettingsJumpNav = React.memo(function SettingsJumpNav() {
   );
 });
 
+function useSaveShortcutLabel() {
+  return useMemo(() => {
+    if (typeof navigator !== "undefined" && /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent)) {
+      return "⌘S";
+    }
+    return "Ctrl+S";
+  }, []);
+}
+
 export function ConfigForm({
   config,
   onRefresh,
@@ -129,12 +148,15 @@ export function ConfigForm({
 }) {
   useTranslation();
   const queryClient = useQueryClient();
+  const shortcutLabel = useSaveShortcutLabel();
   const [draftBase, setDraftBase] = useState(() => normalizeConfig(config));
   const [draft, setDraft] = useState(() => draftBase);
-  const draftDirty = useMemo(
-    () => configSyncKey(normalizeConfig(draft)) !== configSyncKey(normalizeConfig(draftBase)),
+  const changedFields = useMemo(
+    () => configDiff(normalizeConfig(draftBase), normalizeConfig(draft)),
     [draft, draftBase],
   );
+  const dirtyCount = Object.keys(changedFields).length;
+  const draftDirty = dirtyCount > 0;
   const latestConfigRef = useRef(config);
   latestConfigRef.current = config;
   // 保存成功后记录当时 props 里的旧快照键，直到真正收到不同的服务端新数据时才解除屏蔽；
@@ -201,6 +223,7 @@ export function ConfigForm({
 
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.isComposing) return;
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "s") {
         if (!draftDirty || mutation.isPending) return;
         event.preventDefault();
@@ -210,6 +233,13 @@ export function ConfigForm({
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
   }, [draftDirty, mutation.isPending]);
+
+  // 放弃本地未保存的草稿变更（不触发网络刷新）
+  function discardDraft() {
+    if (mutation.isPending || !draftDirty) return;
+    draftRevision.current += 1;
+    setDraft(draftBase);
+  }
 
   // 重新加载：丢弃草稿并拉取服务器最新配置。
   // dirty 时由 Popconfirm 二次确认（见下方按钮），避免误点丢掉未保存的修改。
@@ -264,18 +294,51 @@ export function ConfigForm({
               loading={mutation.isPending}
               disabled={!draftDirty || mutation.isPending}
               aria-busy={mutation.isPending}
-              onClick={() => {
-                if (!draftDirty || mutation.isPending) return;
-                mutation.mutate(configDiff(draftBase, draft));
-              }}
+              onClick={() => saveHandlerRef.current()}
             >
               {t("保存")}
             </Button>
           </div>
         </div>
+
+        {draftDirty && (
+          <div className="settings-dirty-banner" role="status" aria-live="polite">
+            <div className="settings-dirty-banner-info">
+              <span className="settings-dirty-dot" aria-hidden="true" />
+              <span className="tabular-nums">
+                {t("有 {{value0}} 项未保存的修改", { value0: dirtyCount })}
+              </span>
+              <kbd className="kbd-hint hidden sm:inline-flex" aria-hidden="true">
+                {shortcutLabel}
+              </kbd>
+            </div>
+            <div className="settings-dirty-banner-actions">
+              <Button
+                size="small"
+                type="tertiary"
+                theme="borderless"
+                icon={<RotateCcw size={13} />}
+                disabled={mutation.isPending}
+                onClick={discardDraft}
+              >
+                {t("放弃修改")}
+              </Button>
+              <Button
+                size="small"
+                theme="solid"
+                icon={<Save size={13} />}
+                loading={mutation.isPending}
+                disabled={mutation.isPending}
+                onClick={() => saveHandlerRef.current()}
+              >
+                {t("立即保存")}
+              </Button>
+            </div>
+          </div>
+        )}
       </div>
 
-      <Card bodyStyle={{ padding: 20 }}>
+      <Card bodyStyle={{ padding: 20 }} className="settings-overview-card">
         <div className="grid gap-5 md:grid-cols-12 md:items-start">
           <div className="min-w-0 md:col-span-5">
             <LanguageSettings />
@@ -290,6 +353,7 @@ export function ConfigForm({
         id="settings-download"
         icon={<Download size={16} className="shrink-0" aria-hidden="true" />}
         title={t("下载与归档")}
+        dirty={draftDirty}
       >
         <DownloadSettingsFields draft={draft} onChange={updateDraft} />
       </SettingsSection>

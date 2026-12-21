@@ -1,12 +1,13 @@
 import React, { useEffect, useMemo, useState } from "react";
 import {
+  ChevronRight,
   Copy,
   Download,
   ExternalLink,
   Film,
   Image as ImageIcon,
   Link,
-  PictureInPicture,
+  Play,
   Star,
   Trash2,
   Users,
@@ -79,8 +80,8 @@ function VideoPoster({
       title={t("预览视频 {{value0}}", { value0: fileName })}
     >
       <div className="absolute inset-0 flex flex-col items-center justify-center gap-1.5 text-media-fg">
-        <Video className="size-8 text-brand-400" />
-        <span className="text-xs">{t("播放视频")}</span>
+        <Video className="size-8 text-brand-400 opacity-85" />
+        <span className="text-xs opacity-80">{t("播放视频")}</span>
       </div>
       {sourceIndex < sources.length && (
         <img
@@ -90,13 +91,13 @@ function VideoPoster({
           decoding="async"
           referrerPolicy={sources[sourceIndex].remote ? "no-referrer" : undefined}
           onError={() => setSourceIndex((current) => current + 1)}
-          className={`relative z-10 h-full w-full ${fit === "cover" ? "object-cover" : "object-contain"} transition-transform duration-200 group-hover:scale-105`}
+          className={`gallery-card-media-img relative z-10 h-full w-full ${fit === "cover" ? "object-cover" : "object-contain"}`}
         />
       )}
-      <div className="absolute inset-0 z-20 flex items-center justify-center bg-black/20 opacity-0 transition-opacity group-hover:opacity-100">
-        <div className="flex size-10 items-center justify-center rounded-full bg-brand-500/90 text-brand-contrast shadow-md">
-          <PictureInPicture className="size-5" />
-        </div>
+      <div className="gallery-video-play-overlay" aria-hidden="true">
+        <span className="gallery-video-play-btn">
+          <Play className="size-4 translate-x-[1px] fill-current" />
+        </span>
       </div>
     </Button>
   );
@@ -124,6 +125,7 @@ export const GalleryCard = React.memo(function GalleryCard({
   useTranslation();
   const fileName = displayFileName(item);
   const ext = fileName.split(".").pop()?.toUpperCase() || "FILE";
+  const isGif = ext === "GIF";
   const previewURL = fileURL(item);
   // 缩略图默认优先图床小图，失败先回退本地缩略图再回退原文件；开启离线缩略图时直接走本地缩略图。
   const imageCandidates = useMemo(() => {
@@ -173,9 +175,10 @@ export const GalleryCard = React.memo(function GalleryCard({
             <div className="relative h-full w-full overflow-hidden">
               {imageFailed ? (
                 <div className="gallery-card-fallback flex h-full flex-col items-center justify-center gap-1.5 text-fg-subtle">
-                  <ImageIcon className="size-8" />
+                  <ImageIcon className="size-7 opacity-70" />
                   <span className="text-xs">{t("预览不可用")}</span>
                   <Button
+                    size="small"
                     theme="borderless"
                     type="primary"
                     className="gallery-card-retry text-xs text-brand-600 hover:underline"
@@ -196,9 +199,9 @@ export const GalleryCard = React.memo(function GalleryCard({
                   aria-label={t("查看图片 {{value0}}", { value0: fileName })}
                   title={t("查看图片 {{value0}}", { value0: fileName })}
                 >
-                  <div className="absolute inset-0 flex flex-col items-center justify-center gap-1 text-fg-subtle">
-                    <ImageIcon className="size-8" />
-                    <span className="text-xs text-fg-subtle">{ext}</span>
+                  <div className="absolute inset-0 flex flex-col items-center justify-center gap-1 text-fg-subtle opacity-60">
+                    <ImageIcon className="size-7" />
+                    <span className="text-[11px] font-medium tracking-wide">{ext}</span>
                   </div>
                   <img
                     src={currentImage?.url}
@@ -210,21 +213,30 @@ export const GalleryCard = React.memo(function GalleryCard({
                       if (safeIndex + 1 < imageCandidates.length) setImageIndex(safeIndex + 1);
                       else setImageFailed(true);
                     }}
-                    className={`relative z-10 h-full w-full ${thumbnailFit === "cover" ? "object-cover" : "object-contain"} transition-transform duration-200 group-hover/img:scale-[1.03]`}
+                    className={`gallery-card-media-img relative z-10 h-full w-full ${thumbnailFit === "cover" ? "object-cover" : "object-contain"}`}
                   />
                 </Button>
               )}
             </div>
           ) : (
             <div className="gallery-card-fallback gallery-card-file flex flex-col items-center gap-1 text-fg-subtle">
-              <Film className="size-8" />
+              <Film className="size-7 opacity-70" />
               <span className="text-xs font-medium">{ext} {t(" 文件")}</span>
             </div>
           )}
 
-          <span className="gallery-card-badge">
-            {ext} · {formatBytes(item.bytes)}
+          <span
+            className={`gallery-card-badge${isVideo ? " gallery-card-badge-video" : isGif ? " gallery-card-badge-gif" : ""}`}
+          >
+            {isVideo && <Film size={11} className="shrink-0 opacity-90" aria-hidden="true" />}
+            <span>{ext} · {formatBytes(item.bytes)}</span>
           </span>
+
+          {item.starred && (
+            <span className="gallery-card-starred-pill" aria-hidden="true">
+              <Star size={11} className="fill-current" />
+            </span>
+          )}
         </div>
       }
     >
@@ -236,10 +248,10 @@ export const GalleryCard = React.memo(function GalleryCard({
           {onRequestDelete && (
             <Button
               size="small"
-              className="shrink-0"
+              className="gallery-card-delete shrink-0"
               theme="borderless"
               type="danger"
-              icon={<Trash2 size={16} />}
+              icon={<Trash2 size={14} />}
               onClick={() => onRequestDelete(item)}
               title={t("删除媒体")}
               aria-label={t("删除媒体")}
@@ -252,10 +264,10 @@ export const GalleryCard = React.memo(function GalleryCard({
           title={[item.userName || (!item.userScreenName ? t("未识别用户") : ""), item.userScreenName ? `@${item.userScreenName}` : ""].filter(Boolean).join(" ") || undefined}
         >
           {(item.userName || !item.userScreenName) && (
-            <span className="min-w-0 truncate">{item.userName || t("未识别用户")}</span>
+            <span className="min-w-0 truncate font-medium text-fg-body">{item.userName || t("未识别用户")}</span>
           )}
           {item.userScreenName && (
-            <span className="min-w-0 truncate">@{item.userScreenName}</span>
+            <span className="min-w-0 truncate text-fg-muted">@{item.userScreenName}</span>
           )}
         </div>
 
@@ -265,9 +277,11 @@ export const GalleryCard = React.memo(function GalleryCard({
           <div className="gallery-card-actions">
             {item.id > 0 && onToggleStar && (
               <Button
+                size="small"
+                className={item.starred ? "gallery-card-star-active" : undefined}
                 theme="borderless"
                 type={item.starred ? "warning" : "tertiary"}
-                icon={<Star size={16} fill={item.starred ? "currentColor" : "none"} />}
+                icon={<Star size={14} fill={item.starred ? "currentColor" : "none"} />}
                 onClick={() => onToggleStar(item)}
                 title={item.starred ? t("取消收藏") : t("收藏媒体")}
                 aria-label={item.starred ? t("取消收藏") : t("收藏媒体")}
@@ -275,40 +289,42 @@ export const GalleryCard = React.memo(function GalleryCard({
               />
             )}
             <a
-              className="gallery-download semi-button semi-button-borderless semi-button-tertiary semi-button-size-default semi-button-with-icon-only"
+              className="gallery-download semi-button semi-button-borderless semi-button-tertiary semi-button-size-small semi-button-with-icon-only"
               href={previewURL}
               download={fileName}
               title={t("下载原文件")}
               aria-label={t("下载原文件")}
             >
-              <Download size={16} />
+              <Download size={14} />
             </a>
             <Button
+              size="small"
               theme="borderless"
               type="tertiary"
-              icon={<Copy size={16} />}
+              icon={<Copy size={14} />}
               onClick={() => void copyToClipboard(item.filePath, t("本地路径"))}
               title={t("复制本地路径")}
               aria-label={t("复制本地路径")}
             />
             <Button
+              size="small"
               theme="borderless"
               type="tertiary"
-              icon={<Link size={16} />}
+              icon={<Link size={14} />}
               onClick={() => void copyToClipboard(item.mediaUrl, t("原始下载直链"))}
               title={t("复制媒体直链")}
               aria-label={t("复制下载直链")}
             />
             {sourceTweetURL(item) && (
               <a
-                className="gallery-source-link semi-button semi-button-borderless semi-button-tertiary semi-button-size-default semi-button-with-icon-only"
+                className="gallery-source-link semi-button semi-button-borderless semi-button-tertiary semi-button-size-small semi-button-with-icon-only"
                 href={sourceTweetURL(item)}
                 target="_blank"
                 rel="noreferrer"
                 title={t("打开来源推文")}
                 aria-label={t("打开来源推文")}
               >
-                <ExternalLink size={16} />
+                <ExternalLink size={14} />
               </a>
             )}
           </div>
@@ -357,21 +373,22 @@ export const UserCard = React.memo(function UserCard({
             decoding="async"
             referrerPolicy={avatarCandidates[avatarIdx].remote ? "no-referrer" : undefined}
             onError={() => setAvatarIdx((i) => i + 1)}
-            className="gallery-user-card-avatar size-12 shrink-0 rounded-full border border-line object-cover"
+            className="gallery-user-card-avatar size-11 shrink-0 rounded-full border border-line object-cover"
           />
         ) : (
-          <span className="gallery-user-card-avatar flex size-12 shrink-0 items-center justify-center rounded-full border border-line bg-surface-muted text-base font-semibold text-fg-muted">
-            {initial || <Users className="size-5" />}
+          <span className="gallery-user-card-avatar gallery-user-card-avatar-fallback flex size-11 shrink-0 items-center justify-center rounded-full border border-line text-sm font-semibold">
+            {initial || <Users className="size-4" />}
           </span>
         )}
         <span className="min-w-0 flex-1">
           <span className="gallery-user-card-name block truncate text-sm font-semibold text-fg" title={summary.displayName || summary.screenName}>{summary.displayName || summary.screenName}</span>
           <span className="block truncate text-xs text-fg-muted" title={`@${summary.screenName}`}>@{summary.screenName}</span>
         </span>
+        <ChevronRight size={15} className="gallery-user-card-chevron shrink-0 text-fg-muted" aria-hidden="true" />
       </Button>
       <div className="gallery-card-meta gallery-user-card-meta mt-3">
-        <span>{t("{{value0}} 个媒体 · {{value1}}", { value0: summary.mediaCount, value1: formatBytes(summary.totalBytes) })}</span>
-        <time>{formatDateTime(summary.latestAt)}</time>
+        <span className="gallery-user-card-stat tabular-nums">{t("{{value0}} 个媒体 · {{value1}}", { value0: summary.mediaCount, value1: formatBytes(summary.totalBytes) })}</span>
+        <time className="tabular-nums">{formatDateTime(summary.latestAt)}</time>
       </div>
     </Card>
   );

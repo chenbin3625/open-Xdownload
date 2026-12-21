@@ -24,7 +24,7 @@
 /* 列表底部：加载下一页骨架、失败重试、到底提示 */
 .tweet-feed-footer {
   border-top: 1px solid var(--line);
-  padding: 12px 16px;
+  padding: 14px 16px;
 }
 
 .tweet-feed-footer:has(.tweet-feed-footer-end) {
@@ -41,6 +41,9 @@
   align-items: center;
   justify-content: center;
   gap: 8px;
+  padding: 6px 10px;
+  border-radius: var(--semi-border-radius-medium);
+  background: var(--semi-color-danger-light-default);
   color: var(--semi-color-danger);
   font-size: 13px;
 }
@@ -50,9 +53,10 @@
   display: flex;
   align-items: center;
   gap: 12px;
-  padding: 8px 0;
+  padding: 8px 4px;
   color: var(--fg-subtle);
   font-size: 12px;
+  letter-spacing: 0.02em;
   text-align: center;
 }
 
@@ -60,7 +64,6 @@
 .tweet-feed-footer-end::after {
   height: 1px;
   flex: 1;
-  background: var(--line);
+  background: linear-gradient(90deg, transparent, var(--line), transparent);
   content: "";
 }
-

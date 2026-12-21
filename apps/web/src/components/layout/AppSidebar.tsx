@@ -70,10 +70,12 @@ export const AppSidebar = React.memo(function AppSidebar({
       <div className="sidebar-content">
         {/* 品牌区 */}
         <div className="sidebar-brand flex items-center gap-2.5">
-          <img src="/icon.svg" alt="" className="size-8 shrink-0" />
+          <div className="sidebar-brand-icon">
+            <img src="/icon.svg" alt="" className="size-7 shrink-0 rounded-[6px]" />
+          </div>
           <div className="min-w-0">
-            <div className="truncate text-sm font-semibold text-fg">open-Xdownload</div>
-            <p className="text-xs text-fg-muted truncate">{t("推文多媒体归档工作台")}</p>
+            <div className="truncate text-sm font-semibold tracking-[-0.01em] text-fg">open-Xdownload</div>
+            <p className="truncate text-xs text-fg-muted">{t("推文多媒体归档工作台")}</p>
           </div>
         </div>
 
@@ -105,21 +107,26 @@ export const AppMobileNavigation = React.memo(function AppMobileNavigation({ act
 
   return (
     <nav className="app-mobile-nav md:hidden" aria-label={t("主导航")}>
-      {navigationItems.map(({ key, label, icon: Icon }) => (
-        <Button
-          key={key}
-          theme="borderless"
-          type={currentKey === key ? "primary" : "tertiary"}
-          className="app-mobile-nav-item"
-          title={t(label)}
-          aria-label={t(label)}
-          aria-current={currentKey === key ? "page" : undefined}
-          onClick={() => onSectionChange(key)}
-        >
-          <span className="app-mobile-nav-icon"><Icon size={20} /></span>
-          <span className="app-mobile-nav-label">{t(label)}</span>
-        </Button>
-      ))}
+      {navigationItems.map(({ key, label, icon: Icon }) => {
+        const active = currentKey === key;
+        return (
+          <Button
+            key={key}
+            theme="borderless"
+            type={active ? "primary" : "tertiary"}
+            className="app-mobile-nav-item"
+            title={t(label)}
+            aria-label={t(label)}
+            aria-current={active ? "page" : undefined}
+            onClick={() => onSectionChange(key)}
+          >
+            <span className="app-mobile-nav-icon">
+              <Icon size={19} strokeWidth={active ? 2.25 : 1.85} />
+            </span>
+            <span className="app-mobile-nav-label">{t(label)}</span>
+          </Button>
+        );
+      })}
     </nav>
   );
 });

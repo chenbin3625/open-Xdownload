@@ -1049,6 +1049,37 @@ describe("TaskCenterPage 回归修复", () => {
     expect(failedTab.checked).toBe(false);
     expect(screen.getByText("推文 123")).not.toBeNull();
   });
+
+  it("KPI 总览卡片展示计数、运行中脉冲点，并支持点击筛选与二次点击取消", async () => {
+    const user = userEvent.setup();
+    const activeJob: Job = { ...mockJobs[0], id: 4, status: "downloading", title: "运行中任务", progress: 0.45 };
+    renderWithClient(
+      <TaskCenterPage
+        jobs={[...mockJobs, activeJob]}
+        failedTweetCount={0}
+        pagination={{ page: 1, pageSize: 20, total: 4, totalPages: 1 }}
+        onPageChange={vi.fn()}
+        onPageSizeChange={vi.fn()}
+        onOpenCreateModal={vi.fn()}
+        onOpenFailedDrawer={vi.fn()}
+      />,
+    );
+
+    const kpiRegion = screen.getByRole("region", { name: "任务调度中心" });
+    expect(kpiRegion.querySelector(".task-kpi-live-dot")).not.toBeNull();
+
+    const failedCard = within(kpiRegion).getByRole("button", { name: /^失败/ });
+    expect(failedCard.getAttribute("aria-pressed")).toBe("false");
+    await user.click(failedCard);
+    expect(failedCard.getAttribute("aria-pressed")).toBe("true");
+    expect(screen.getByText("用户 failed_user")).toBeTruthy();
+    expect(screen.queryByText("推文 123")).toBeNull();
+
+    // 再次点击同一张激活卡片切回全部
+    await user.click(failedCard);
+    expect(failedCard.getAttribute("aria-pressed")).toBe("false");
+    expect(screen.getByText("推文 123")).toBeTruthy();
+  });
 });
 
 describe("TaskCenterPage 目标用户采集记录", () => {

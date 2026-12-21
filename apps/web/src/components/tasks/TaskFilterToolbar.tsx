@@ -128,8 +128,15 @@ export const TaskFilterToolbar = React.memo(function TaskFilterToolbar({
     }
   };
 
+  const commitSearchNow = () => {
+    if (searchInput === lastSyncedSearchRef.current) return;
+    lastSyncedSearchRef.current = searchInput;
+    onSearchCommit(searchInput);
+    if (pageRef.current > 1) onPageChangeRef.current(1);
+  };
+
   return (
-    <div className="page-toolbar">
+    <div className="page-toolbar task-toolbar">
       <div className="toolbar-row">
         <div className="task-toolbar-status">
           <Tooltip title={serverFiltering ? t("计数来自全部任务，分页只影响当前列表") : t("括号内为当前页的任务计数")}>
@@ -143,25 +150,27 @@ export const TaskFilterToolbar = React.memo(function TaskFilterToolbar({
                 options={[
                   {
                     label: isMobile ? (
-                      <span className="flex items-center gap-1.5">
+                      <span className="task-status-option">
                         <span>{t("全部")}</span>
-                        <span className="text-xs text-fg-muted tabular-nums">{globalFilterCounts.all}</span>
+                        <span className="task-status-count">{globalFilterCounts.all}</span>
                       </span>
                     ) : (
-                      t("全部 ({{value0}})", { value0: globalFilterCounts.all })
+                      <span className="task-status-option">
+                        <span>{t("全部 ({{value0}})", { value0: globalFilterCounts.all })}</span>
+                      </span>
                     ),
                     value: "all",
                   },
                   {
                     label: isMobile ? (
-                      <span className="flex items-center gap-1.5">
-                        {globalFilterCounts.active > 0 && <span className="size-1.5 rounded-full bg-brand-500 animate-pulse" />}
+                      <span className="task-status-option">
+                        {globalFilterCounts.active > 0 && <span className="task-status-dot task-status-dot--active" aria-hidden="true" />}
                         <span>{t("下载中")}</span>
-                        <span className="text-xs text-fg-muted tabular-nums">{globalFilterCounts.active}</span>
+                        <span className="task-status-count">{globalFilterCounts.active}</span>
                       </span>
                     ) : (
-                      <span className="flex items-center gap-1.5">
-                        {globalFilterCounts.active > 0 && <span className="size-1.5 rounded-full bg-brand-500 animate-pulse" />}
+                      <span className="task-status-option">
+                        {globalFilterCounts.active > 0 && <span className="task-status-dot task-status-dot--active" aria-hidden="true" />}
                         <span>{t("下载中 (")}{globalFilterCounts.active})</span>
                       </span>
                     ),
@@ -169,25 +178,27 @@ export const TaskFilterToolbar = React.memo(function TaskFilterToolbar({
                   },
                   {
                     label: isMobile ? (
-                      <span className="flex items-center gap-1.5">
+                      <span className="task-status-option">
                         <span>{t("已完成")}</span>
-                        <span className="text-xs text-fg-muted tabular-nums">{globalFilterCounts.completed}</span>
+                        <span className="task-status-count">{globalFilterCounts.completed}</span>
                       </span>
                     ) : (
-                      t("已完成 ({{value0}})", { value0: globalFilterCounts.completed })
+                      <span className="task-status-option">
+                        <span>{t("已完成 ({{value0}})", { value0: globalFilterCounts.completed })}</span>
+                      </span>
                     ),
                     value: "completed",
                   },
                   {
                     label: isMobile ? (
-                      <span className="flex items-center gap-1.5">
-                        {globalFilterCounts.withErrors > 0 && <span className="size-1.5 rounded-full bg-warning" />}
+                      <span className="task-status-option">
+                        {globalFilterCounts.withErrors > 0 && <span className="task-status-dot task-status-dot--warning" aria-hidden="true" />}
                         <span>{t("部分失败")}</span>
-                        <span className="text-xs text-fg-muted tabular-nums">{globalFilterCounts.withErrors}</span>
+                        <span className="task-status-count">{globalFilterCounts.withErrors}</span>
                       </span>
                     ) : (
-                      <span className="flex items-center gap-1.5">
-                        {globalFilterCounts.withErrors > 0 && <span className="size-1.5 rounded-full bg-warning" />}
+                      <span className="task-status-option">
+                        {globalFilterCounts.withErrors > 0 && <span className="task-status-dot task-status-dot--warning" aria-hidden="true" />}
                         <span>{t("部分失败 (")}{globalFilterCounts.withErrors})</span>
                       </span>
                     ),
@@ -195,14 +206,14 @@ export const TaskFilterToolbar = React.memo(function TaskFilterToolbar({
                   },
                   {
                     label: isMobile ? (
-                      <span className="flex items-center gap-1.5">
-                        {globalFilterCounts.failed > 0 && <span className="size-1.5 rounded-full bg-danger" />}
+                      <span className="task-status-option">
+                        {globalFilterCounts.failed > 0 && <span className="task-status-dot task-status-dot--danger" aria-hidden="true" />}
                         <span>{t("失败")}</span>
-                        <span className="text-xs text-fg-muted tabular-nums">{globalFilterCounts.failed}</span>
+                        <span className="task-status-count">{globalFilterCounts.failed}</span>
                       </span>
                     ) : (
-                      <span className="flex items-center gap-1.5">
-                        {globalFilterCounts.failed > 0 && <span className="size-1.5 rounded-full bg-danger" />}
+                      <span className="task-status-option">
+                        {globalFilterCounts.failed > 0 && <span className="task-status-dot task-status-dot--danger" aria-hidden="true" />}
                         <span>{t("失败 (")}{globalFilterCounts.failed})</span>
                       </span>
                     ),
@@ -218,6 +229,7 @@ export const TaskFilterToolbar = React.memo(function TaskFilterToolbar({
           {failedTweetCount > 0 && (
             <Button
               type="danger"
+              theme="light"
               icon={<AlertCircle className="size-4" />}
               aria-label={`${t("待重试推文")} (${failedTweetCount})`}
               title={`${t("待重试推文")} (${failedTweetCount})`}
@@ -249,13 +261,32 @@ export const TaskFilterToolbar = React.memo(function TaskFilterToolbar({
         </div>
       </div>
 
-      <div className="toolbar-filters">
+      <div className="toolbar-filters task-toolbar-filters">
         <Input
           prefix={<Search size={16} />}
           aria-label={t("按标题、用户名、错误信息或 ID 搜索...")}
           placeholder={serverFiltering ? t("按标题、用户名、错误信息或 ID 搜索...") : t("搜索本页任务、用户名或错误...")}
           value={searchInput}
           onChange={handleSearchChange}
+          onEnterPress={(event) => {
+            if (!event.nativeEvent.isComposing) commitSearchNow();
+          }}
+          onKeyDown={(event) => {
+            if (event.key === "Escape" && !event.nativeEvent.isComposing) {
+              if (searchInput) {
+                event.stopPropagation();
+                handleSearchChange("");
+                if (isSearchControlled && lastSyncedSearchRef.current !== "") {
+                  lastSyncedSearchRef.current = "";
+                  onSearchCommit("");
+                  if (pageRef.current > 1) onPageChangeRef.current(1);
+                }
+              } else {
+                event.currentTarget.blur();
+              }
+            }
+          }}
+          enterKeyHint="search"
           showClear
           clearIcon={<ClearIcon />}
           className="toolbar-search"
@@ -275,7 +306,7 @@ export const TaskFilterToolbar = React.memo(function TaskFilterToolbar({
         <Button
           type={pinFailedRetry ? "primary" : "tertiary"}
           theme={pinFailedRetry ? "light" : "borderless"}
-          className="task-pin-toggle"
+          className={pinFailedRetry ? "task-pin-toggle is-pinned" : "task-pin-toggle"}
           icon={<Pin size={15} />}
           aria-pressed={pinFailedRetry}
           onClick={onTogglePinFailedRetry}

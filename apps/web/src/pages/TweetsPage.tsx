@@ -1197,8 +1197,8 @@ export function TweetsPage({ realtimeConnected = true }: { realtimeConnected?: b
         title={preview ? `@${preview.tweet.author?.screenName ?? ""} · ${preview.tweet.id}` : ""}
       >
         {preview && previewRecord && (
-          <div className="space-y-3">
-            <div className="relative flex min-h-[18rem] items-center justify-center bg-black/95 p-2">
+          <div className="tweet-lightbox">
+            <div className="tweet-lightbox-stage">
               <IconButton
                 theme="borderless"
                 type="tertiary"
@@ -1206,12 +1206,12 @@ export function TweetsPage({ realtimeConnected = true }: { realtimeConnected?: b
                 aria-label={t("上一个媒体")}
                 disabled={preview.index <= 0}
                 onClick={() => setPreview((current) => (current && current.index > 0 ? { ...current, index: current.index - 1 } : current))}
-                className="gallery-preview-nav absolute left-2 z-10 text-white disabled:opacity-30"
+                className="gallery-preview-nav tweet-lightbox-nav tweet-lightbox-nav-prev"
               />
               {previewVideo ? (
                 <video
                   key={previewRecord.id}
-                  className="max-h-[75dvh] max-w-full mx-auto"
+                  className="tweet-lightbox-media"
                   src={previewRecord.fileUrl ?? `/api/library/downloads/${previewRecord.id}/file`}
                   poster={`/api/library/downloads/${previewRecord.id}/preview`}
                   controls
@@ -1221,7 +1221,7 @@ export function TweetsPage({ realtimeConnected = true }: { realtimeConnected?: b
               ) : (
                 <img
                   decoding="async"
-                  className="max-h-[75dvh] max-w-full mx-auto object-contain"
+                  className="tweet-lightbox-media"
                   src={previewRecord.fileUrl ?? `/api/library/downloads/${previewRecord.id}/file`}
                   alt={`@${preview.tweet.author?.screenName ?? ""} · ${preview.tweet.id}`}
                 />
@@ -1233,19 +1233,19 @@ export function TweetsPage({ realtimeConnected = true }: { realtimeConnected?: b
                 aria-label={t("下一个媒体")}
                 disabled={preview.index >= preview.tweet.downloads.length - 1}
                 onClick={() => setPreview((current) => (current && current.index < current.tweet.downloads.length - 1 ? { ...current, index: current.index + 1 } : current))}
-                className="gallery-preview-nav absolute right-2 z-10 text-white disabled:opacity-30"
+                className="gallery-preview-nav tweet-lightbox-nav tweet-lightbox-nav-next"
               />
             </div>
             {previewAltText && (
-              <div className="rounded-sm bg-surface-muted px-3 py-2 text-xs text-fg-body">
-                <span className="font-semibold text-fg mr-1.5">ALT</span>
+              <div className="tweet-lightbox-alt">
+                <span className="tweet-lightbox-alt-tag">ALT</span>
                 <span>{previewAltText}</span>
               </div>
             )}
-            <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-fg-muted">
-              <span className="tabular-nums">{preview.index + 1} / {preview.tweet.downloads.length}</span>
+            <div className="tweet-lightbox-footer">
+              <span className="tweet-lightbox-counter">{preview.index + 1} / {preview.tweet.downloads.length}</span>
               {preview.tweet.downloads.length > 1 && <span className="text-fg-subtle">{t("按 ← / → 切换")}</span>}
-              <div className="flex items-center gap-3">
+              <div className="tweet-lightbox-links">
                 <a className="text-brand-600" href={previewRecord.fileUrl ?? `/api/library/downloads/${previewRecord.id}/file`} download>{t("下载原文件")}</a>
                 <a className="text-brand-600" href={`/gallery?q=${encodeURIComponent(previewRecord.filePath.split(/[\\/]/).pop() || "")}`}>{t("定位媒体库")}</a>
               </div>

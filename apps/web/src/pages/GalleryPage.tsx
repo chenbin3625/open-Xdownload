@@ -813,12 +813,19 @@ export function GalleryPage({ filter: controlledFilter, onFilterChange }: Galler
     [view, i18n.language],
   );
 
+  const clearAllFilters = useCallback(() => {
+    lastSyncedInputsRef.current = { search: "", minBytes: "", maxBytes: "" };
+    setSearchInput("");
+    setMinBytesInput("");
+    setMaxBytesInput("");
+    updateFilter({ kind: "all", user: "all", search: "", from: "", to: "", minBytes: "", maxBytes: "", ...(filter.starred ? { starred: "" } : {}), page: 1 });
+  }, [filter.starred, updateFilter]);
+
   return (
     <div className="workspace-page gallery-page">
       <div className="page-toolbar gallery-toolbar gallery-top-toolbar">
         <div className="toolbar-row gallery-heading">
-        <div className="page-actions gallery-heading-actions">
-          <div role="radiogroup" aria-label={t("浏览方式")}>
+          <div className="gallery-heading-primary" role="radiogroup" aria-label={t("浏览方式")}>
             <RadioGroup
               name="gallery-scope"
               type="button"
@@ -833,55 +840,56 @@ export function GalleryPage({ filter: controlledFilter, onFilterChange }: Galler
               ]}
             />
           </div>
-          {viewMode === "media" && <>
-            <div role="radiogroup" aria-label={t("媒体视图")}>
-              <RadioGroup name="gallery-view" type="button" buttonSize="middle" className="gallery-view-switch" value={view} onChange={event => setView(event.target.value as typeof view)} options={[{ value: "grid", label: <span title={t("网格视图")} aria-label={t("网格视图")}><LayoutGrid size={16} /></span> }, { value: "masonry", label: <span title={t("瀑布流视图")} aria-label={t("瀑布流视图")}><Columns3 size={16} /></span> }, { value: "timeline", label: <span title={t("时间线视图")} aria-label={t("时间线视图")}><Rows3 size={16} /></span> }, { value: "list", label: <span title={t("列表视图")} aria-label={t("列表视图")}><List size={16} /></span> }]} />
+          {viewMode === "media" && (
+            <div className="page-actions gallery-heading-actions">
+              <div role="radiogroup" aria-label={t("媒体视图")}>
+                <RadioGroup name="gallery-view" type="button" buttonSize="middle" className="gallery-view-switch" value={view} onChange={event => setView(event.target.value as typeof view)} options={[{ value: "grid", label: <span title={t("网格视图")} aria-label={t("网格视图")}><LayoutGrid size={16} /></span> }, { value: "masonry", label: <span title={t("瀑布流视图")} aria-label={t("瀑布流视图")}><Columns3 size={16} /></span> }, { value: "timeline", label: <span title={t("时间线视图")} aria-label={t("时间线视图")}><Rows3 size={16} /></span> }, { value: "list", label: <span title={t("列表视图")} aria-label={t("列表视图")}><List size={16} /></span> }]} />
+              </div>
+              <div className="gallery-cover-size-control" title={t("封面大小")}>
+                <ImageIcon size={14} className="gallery-cover-size-icon shrink-0 text-fg-muted" aria-hidden="true" />
+                <Slider
+                  className="gallery-cover-size-slider"
+                  min={GALLERY_COVER_SIZE_MIN}
+                  max={GALLERY_COVER_SIZE_MAX}
+                  step={GALLERY_COVER_SIZE_STEP}
+                  value={coverSize}
+                  tipFormatter={(value) => `${value}px`}
+                  getAriaValueText={(value) => `${value}px`}
+                  aria-label={t("封面大小")}
+                  onChange={(value) => {
+                    if (typeof value === "number" && Number.isFinite(value)) {
+                      setCoverSize(clampCoverSize(value));
+                    }
+                  }}
+                  onAfterChange={(value) => {
+                    if (typeof value === "number" && Number.isFinite(value)) {
+                      persistCoverSize(value);
+                    }
+                  }}
+                />
+                {coverSize !== GALLERY_COVER_SIZE_DEFAULT ? (
+                  <Tooltip title={t("恢复默认封面大小")}>
+                    <button
+                      type="button"
+                      className="gallery-cover-size-value gallery-cover-size-reset tabular-nums"
+                      onClick={() => {
+                        setCoverSize(GALLERY_COVER_SIZE_DEFAULT);
+                        persistCoverSize(GALLERY_COVER_SIZE_DEFAULT);
+                      }}
+                      aria-label={t("恢复默认封面大小")}
+                    >
+                      {coverSize}px
+                    </button>
+                  </Tooltip>
+                ) : (
+                  <span className="gallery-cover-size-value tabular-nums">{coverSize}px</span>
+                )}
+              </div>
+              {(view === "grid" || view === "masonry") && <><label id="gallery-fit-label" className="sr-only">{t("缩略图显示方式")}</label><Select className="gallery-fit-select" value={thumbnailFit} aria-labelledby="gallery-fit-label" onChange={value => setThumbnailFit(value as "contain" | "cover")} optionList={[{ value: "contain", label: t("完整显示") }, { value: "cover", label: t("填充裁剪") }]} /></>}
             </div>
-            <div className="gallery-cover-size-control" title={t("封面大小")}>
-              <ImageIcon size={14} className="gallery-cover-size-icon shrink-0 text-fg-muted" aria-hidden="true" />
-              <Slider
-                className="gallery-cover-size-slider"
-                min={GALLERY_COVER_SIZE_MIN}
-                max={GALLERY_COVER_SIZE_MAX}
-                step={GALLERY_COVER_SIZE_STEP}
-                value={coverSize}
-                tipFormatter={(value) => `${value}px`}
-                getAriaValueText={(value) => `${value}px`}
-                aria-label={t("封面大小")}
-                onChange={(value) => {
-                  if (typeof value === "number" && Number.isFinite(value)) {
-                    setCoverSize(clampCoverSize(value));
-                  }
-                }}
-                onAfterChange={(value) => {
-                  if (typeof value === "number" && Number.isFinite(value)) {
-                    persistCoverSize(value);
-                  }
-                }}
-              />
-              {coverSize !== GALLERY_COVER_SIZE_DEFAULT ? (
-                <Tooltip title={t("恢复默认封面大小")}>
-                  <button
-                    type="button"
-                    className="gallery-cover-size-value gallery-cover-size-reset tabular-nums"
-                    onClick={() => {
-                      setCoverSize(GALLERY_COVER_SIZE_DEFAULT);
-                      persistCoverSize(GALLERY_COVER_SIZE_DEFAULT);
-                    }}
-                    aria-label={t("恢复默认封面大小")}
-                  >
-                    {coverSize}px
-                  </button>
-                </Tooltip>
-              ) : (
-                <span className="gallery-cover-size-value tabular-nums">{coverSize}px</span>
-              )}
-            </div>
-            {(view === "grid" || view === "masonry") && <><label id="gallery-fit-label" className="sr-only">{t("缩略图显示方式")}</label><Select className="gallery-fit-select" value={thumbnailFit} aria-labelledby="gallery-fit-label" onChange={value => setThumbnailFit(value as "contain" | "cover")} optionList={[{ value: "contain", label: t("完整显示") }, { value: "cover", label: t("填充裁剪") }]} /></>}
-          </>}
+          )}
         </div>
-        </div>
-        {viewMode === "media" && <>
+        {viewMode === "media" && <div className="gallery-toolbar-media-controls">
         <div className="toolbar-status" role="radiogroup" aria-label={t("类型")}>
           <RadioGroup
             name="gallery-kind"
@@ -984,16 +992,10 @@ export function GalleryPage({ filter: controlledFilter, onFilterChange }: Galler
           </div>
         </div>
         </SimplePopover>
-        {hasActiveFilter && <Tooltip title={t("清除筛选")}><Button theme="borderless" type="tertiary" icon={<X size={16} />} aria-label={t("清除筛选")} onClick={() => {
-          lastSyncedInputsRef.current = { search: "", minBytes: "", maxBytes: "" };
-          setSearchInput("");
-          setMinBytesInput("");
-          setMaxBytesInput("");
-          updateFilter({ kind: "all", user: "all", search: "", from: "", to: "", minBytes: "", maxBytes: "", ...(filter.starred ? { starred: "" } : {}), page: 1 });
-        }} /></Tooltip>}
+        {hasActiveFilter && <Tooltip title={t("清除筛选")}><Button theme="borderless" type="tertiary" icon={<X size={16} />} aria-label={t("清除筛选")} onClick={clearAllFilters} /></Tooltip>}
         </div>
         </div>
-        </>}
+        </div>}
         {viewMode === "users" && (
           <div className="gallery-users-toolbar">
             <div className="toolbar-filters">
@@ -1077,11 +1079,21 @@ export function GalleryPage({ filter: controlledFilter, onFilterChange }: Galler
       <div className={`gallery-result-bar${selectedEntries.length > 0 ? " gallery-result-bar-active" : ""}`}>
         <Checkbox checked={Boolean(visibleEntries.length) && selectedEntries.length === visibleEntries.length} indeterminate={selectedEntries.length > 0 && selectedEntries.length < visibleEntries.length} disabled={selectionDisabled || !visibleEntries.length} onChange={event => setSelected(event.target.checked ? new Set(visibleEntries.map(({ item }) => entryKey(item))) : new Set())}>{t("选择本页")}</Checkbox>
         <span className="gallery-result-count text-xs text-fg-muted" aria-live="polite">{rangeError ? `${t("筛选结果")} —` : showingInitialPage ? t("加载中...") : libraryQuery.isPlaceholderData && libraryQuery.isFetching ? t("正在应用筛选...") : `${t("筛选结果")} ${totalEntries} ${t("项")}`}</span>
-        {selectedEntries.length > 0 && <div className="gallery-batch-actions"><span className="gallery-selected-label text-xs">{t("已选")} <span className="gallery-selected-count">{selectedEntries.length}</span></span><Button size="small" type="tertiary" icon={<Copy size={14} />} disabled={selectionDisabled} onClick={() => void copyToClipboard(selectedEntries.map(({ item }) => item.filePath).join("\n"), t("所选文件路径"))}>{t("复制路径")}</Button><Button size="small" type="tertiary" icon={<Download size={14} />} disabled={selectionDisabled} onClick={downloadSelected}>{t("批量下载")}</Button><Button size="small" type="tertiary" icon={<Archive size={14} />} disabled={selectionDisabled || zipExportMutation.isPending} loading={zipExportMutation.isPending} onClick={() => zipExportMutation.mutate()}>{t("打包 ZIP")}</Button><Button size="small" type="tertiary" icon={<ExternalLink size={14} />} disabled={selectionDisabled} onClick={exportSelected}>{t("导出清单")}</Button>
-          <Button size="small" type="danger" icon={<Trash2 size={14} />} disabled={selectionDisabled} onClick={() => {
-            setDeleteLocalFiles(false);
-            setDeleteTarget({ items: selectedEntries.map(({ item }) => item) });
-          }}>{t("批量删除")}</Button><IconButton size="small" theme="borderless" type="tertiary" icon={<X size={14} />} aria-label={t("取消选择")} onClick={() => setSelected(new Set())} /></div>}
+        {selectedEntries.length > 0 && (
+          <div className="gallery-batch-actions">
+            <span className="gallery-selected-label text-xs">{t("已选")} <span className="gallery-selected-count">{selectedEntries.length}</span></span>
+            <Button size="small" type="tertiary" icon={<Copy size={14} />} disabled={selectionDisabled} onClick={() => void copyToClipboard(selectedEntries.map(({ item }) => item.filePath).join("\n"), t("所选文件路径"))}>{t("复制路径")}</Button>
+            <Button size="small" type="tertiary" icon={<Download size={14} />} disabled={selectionDisabled} onClick={downloadSelected}>{t("批量下载")}</Button>
+            <Button size="small" type="tertiary" icon={<Archive size={14} />} disabled={selectionDisabled || zipExportMutation.isPending} loading={zipExportMutation.isPending} onClick={() => zipExportMutation.mutate()}>{t("打包 ZIP")}</Button>
+            <Button size="small" type="tertiary" icon={<ExternalLink size={14} />} disabled={selectionDisabled} onClick={exportSelected}>{t("导出清单")}</Button>
+            <span className="gallery-batch-divider" aria-hidden="true" />
+            <Button size="small" type="danger" icon={<Trash2 size={14} />} disabled={selectionDisabled} onClick={() => {
+              setDeleteLocalFiles(false);
+              setDeleteTarget({ items: selectedEntries.map(({ item }) => item) });
+            }}>{t("批量删除")}</Button>
+            <IconButton size="small" theme="borderless" type="tertiary" icon={<X size={14} />} aria-label={t("取消选择")} onClick={() => setSelected(new Set())} />
+          </div>
+        )}
       </div>
       {rangeError && <Alert type="warning" message={rangeError} />}
       {libraryQuery.isError && libraryQuery.data && <Alert type="error" message={getErrorMessage(libraryQuery.error)} />}
@@ -1166,11 +1178,18 @@ export function GalleryPage({ filter: controlledFilter, onFilterChange }: Galler
           style={mediaStreamStyle}
         >
           {Array.from({ length: 12 }, (_, index) => (
-            <Card key={index} className="gallery-card gallery-skeleton-card">
-              <div className="space-y-2">
-              <Skeleton className="aspect-[4/3] w-full rounded" />
-              <Skeleton className="h-3 w-4/5" />
-              <Skeleton className="h-2.5 w-1/2" />
+            <Card
+              key={index}
+              className="gallery-card gallery-skeleton-card"
+              cover={<Skeleton className="aspect-[4/3] w-full rounded-none" />}
+            >
+              <div className="space-y-2.5">
+                <Skeleton className="h-3.5 w-4/5 rounded" />
+                <Skeleton className="h-2.5 w-1/2 rounded" />
+                <div className="flex items-center justify-between pt-1">
+                  <Skeleton className="h-2.5 w-1/3 rounded" />
+                  <Skeleton className="h-2.5 w-1/4 rounded" />
+                </div>
               </div>
             </Card>
           ))}
@@ -1202,6 +1221,11 @@ export function GalleryPage({ filter: controlledFilter, onFilterChange }: Galler
                   : t("暂无归档文件记录。完成下载任务后，媒体文件将自动在此呈现。")
               }
             />
+            {hasActiveFilter && (
+              <Button theme="light" type="primary" size="small" className="mt-2" onClick={clearAllFilters}>
+                {t("清除筛选")}
+              </Button>
+            )}
           </div>
       ) : (
         <div
@@ -1263,6 +1287,7 @@ export function GalleryPage({ filter: controlledFilter, onFilterChange }: Galler
 
       {/* 沉浸式多媒体灯箱预览弹窗 */}
       <MediaModal
+        className="gallery-preview-modal"
         open={previewEntry !== undefined && !deleteTarget}
         onClose={() => {
           setPendingPreviewEdge(null);
@@ -1281,8 +1306,8 @@ export function GalleryPage({ filter: controlledFilter, onFilterChange }: Galler
           const previewURL = fileURL(item);
 
           return (
-            <div className="flex flex-col">
-              <div className={`gallery-preview-frame relative flex items-center justify-center bg-black/95 p-2${!isVideo && previewZoomed ? " gallery-preview-frame-zoomed" : " overflow-hidden"}`}>
+            <div className="gallery-preview-shell flex flex-col">
+              <div className={`gallery-preview-frame relative flex items-center justify-center p-2${!isVideo && previewZoomed ? " gallery-preview-frame-zoomed" : " overflow-hidden"}`}>
                 {isVideo ? (
                   <video
                     key={entryKey(item)}
@@ -1310,7 +1335,7 @@ export function GalleryPage({ filter: controlledFilter, onFilterChange }: Galler
                   aria-label={t("上一个媒体文件")}
                   disabled={(filter.page === 1 && previewIndex === 0) || Boolean(pendingPreviewEdge) || libraryQuery.isPlaceholderData}
                   onClick={() => stepPreview(-1)}
-                  className="gallery-preview-nav absolute left-3 top-1/2 -translate-y-1/2 flex size-10 items-center justify-center rounded-full bg-black/60 text-white hover:bg-black/90 transition-colors cursor-pointer"
+                  className="gallery-preview-nav gallery-preview-nav-prev absolute left-3 top-1/2 -translate-y-1/2"
                 />
                 <IconButton
                   theme="borderless"
@@ -1319,10 +1344,16 @@ export function GalleryPage({ filter: controlledFilter, onFilterChange }: Galler
                   aria-label={t("下一个媒体文件")}
                   disabled={(filter.page === totalPages && previewIndex === visibleEntries.length - 1) || Boolean(pendingPreviewEdge) || libraryQuery.isPlaceholderData}
                   onClick={() => stepPreview(1)}
-                  className="gallery-preview-nav absolute right-3 top-1/2 -translate-y-1/2 flex size-10 items-center justify-center rounded-full bg-black/60 text-white hover:bg-black/90 transition-colors cursor-pointer"
+                  className="gallery-preview-nav gallery-preview-nav-next absolute right-3 top-1/2 -translate-y-1/2"
                 />
               </div>
-              <div className="gallery-preview-details"><span className="tabular-nums">{showingInitialPage || pendingPreviewEdge || libraryQuery.isPlaceholderData ? t("加载中...") : `${((libraryQuery.data?.pagination.page ?? filter.page) - 1) * pageSize + previewIndex + 1} / ${totalEntries}`}</span><span className="text-fg-subtle">{isVideo ? t("按 ← / → 切换") : t("按 ← / → 切换，点击图片缩放")}</span>{item.jobId > 0 && <a href={`/tasks?q=${item.jobId}`}>{t("来源任务")} #{item.jobId}</a>}{item.tweetId && <a href={`/tweets?id=${encodeURIComponent(item.tweetId)}`}>{t("archive.title")} <ExternalLink size={12} /></a>}<code title={item.filePath}>{item.filePath}</code></div>
+              <div className="gallery-preview-details">
+                <span className="gallery-preview-counter tabular-nums">{showingInitialPage || pendingPreviewEdge || libraryQuery.isPlaceholderData ? t("加载中...") : `${((libraryQuery.data?.pagination.page ?? filter.page) - 1) * pageSize + previewIndex + 1} / ${totalEntries}`}</span>
+                <span className="gallery-preview-hint text-fg-subtle">{isVideo ? t("按 ← / → 切换") : t("按 ← / → 切换，点击图片缩放")}</span>
+                {item.jobId > 0 && <a href={`/tasks?q=${item.jobId}`}>{t("来源任务")} #{item.jobId}</a>}
+                {item.tweetId && <a href={`/tweets?id=${encodeURIComponent(item.tweetId)}`}>{t("archive.title")} <ExternalLink size={12} /></a>}
+                <code title={item.filePath}>{item.filePath}</code>
+              </div>
 
               {/* 弹窗底部操作与详情栏 */}
               <div className="gallery-preview-bar flex flex-wrap items-center justify-between gap-3 border-t border-line bg-surface px-4 py-3 text-xs">
@@ -1335,19 +1366,17 @@ export function GalleryPage({ filter: controlledFilter, onFilterChange }: Galler
                   </div>
                 </div>
 
-                <div className="flex items-center gap-2">
+                <div className="gallery-preview-actions flex items-center gap-1.5">
                   {item.id > 0 && (
-                    <>
-                      <Tooltip title={item.starred ? t("取消收藏") : t("收藏媒体")}>
-                        <Button
-                          theme="borderless"
-                          type={item.starred ? "warning" : "tertiary"}
-                          icon={<Star size={16} fill={item.starred ? "currentColor" : "none"} />}
-                          aria-label={item.starred ? t("取消收藏") : t("收藏媒体")}
-                          onClick={() => handleToggleDownloadStar(item)}
-                        />
-                      </Tooltip>
-                    </>
+                    <Tooltip title={item.starred ? t("取消收藏") : t("收藏媒体")}>
+                      <Button
+                        theme="borderless"
+                        type={item.starred ? "warning" : "tertiary"}
+                        icon={<Star size={16} fill={item.starred ? "currentColor" : "none"} />}
+                        aria-label={item.starred ? t("取消收藏") : t("收藏媒体")}
+                        onClick={() => handleToggleDownloadStar(item)}
+                      />
+                    </Tooltip>
                   )}
                   <Tooltip title={t("下载原文件")}>
                     <a
@@ -1390,6 +1419,7 @@ export function GalleryPage({ filter: controlledFilter, onFilterChange }: Galler
                       </a>
                     </Tooltip>
                   )}
+                  <span className="gallery-batch-divider" aria-hidden="true" />
                   <Tooltip title={t("删除媒体")}>
                     <Button
                       theme="borderless"

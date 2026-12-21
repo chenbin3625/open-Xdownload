@@ -193,21 +193,23 @@ export function ArticleCard({ article, compact }: { article: TweetArticle; compa
   const bodyText = article.plainText || article.previewText || "";
   if (!article.title && !bodyText) return null;
   return (
-    <div className="mt-2 rounded-card border border-line bg-surface-muted/40 p-3 space-y-1.5 text-xs">
-      <div className="flex items-center gap-1.5 text-brand-600 font-semibold">
-        <BookOpen size={14} aria-hidden="true" />
+    <div className="tweet-article-card">
+      <div className="tweet-article-badge">
+        <BookOpen size={13} aria-hidden="true" />
         <span>{t("X 长文章")}</span>
       </div>
-      {article.title && <div className="text-sm font-semibold text-fg">{article.title}</div>}
+      {article.title && <div className="tweet-article-title">{article.title}</div>}
       {bodyText && (
         <>
-          <p className={`whitespace-pre-wrap break-words text-fg-body ${compact && !expanded ? "line-clamp-4" : ""}`}>
+          <p className={`tweet-article-body${compact && !expanded ? " tweet-article-body-clamped" : ""}`}>
             {bodyText}
           </p>
           {compact && bodyText.length > 220 && (
             <Button
+              className="tweet-expand"
               size="small"
               theme="borderless"
+              icon={expanded ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
               onClick={() => setExpanded((v) => !v)}
             >
               {expanded ? t("收起文章") : t("展开全文")}
@@ -222,25 +224,29 @@ export function ArticleCard({ article, compact }: { article: TweetArticle; compa
 export function PollCard({ poll }: { poll: TweetPoll }) {
   if (!poll.choices?.length) return null;
   const total = poll.totalVotes || poll.choices.reduce((sum, item) => sum + (item.votes || 0), 0);
+  const maxVotes = poll.choices.reduce((max, item) => Math.max(max, item.votes || 0), 0);
   return (
-    <div className="mt-2 rounded-card border border-line bg-surface-muted/40 p-3 space-y-2 text-xs">
-      {poll.choices.map((choice, idx) => {
-        const pct = total > 0 ? Math.round((choice.votes / total) * 100) : 0;
-        return (
-          <div key={idx} className="space-y-0.5">
-            <div className="flex items-center justify-between gap-2">
-              <span className="font-medium text-fg">{choice.label}</span>
-              <span className="shrink-0 text-fg-muted tabular-nums">
-                {pct}% ({choice.votes.toLocaleString()})
-              </span>
+    <div className="tweet-poll-card">
+      <div className="tweet-poll-choices">
+        {poll.choices.map((choice, idx) => {
+          const pct = total > 0 ? Math.round((choice.votes / total) * 100) : 0;
+          const isLeading = maxVotes > 0 && choice.votes === maxVotes;
+          return (
+            <div key={idx} className={`tweet-poll-choice${isLeading ? " tweet-poll-choice-leading" : ""}`}>
+              <div className="tweet-poll-choice-row">
+                <span className="tweet-poll-label">{choice.label}</span>
+                <span className="tweet-poll-pct">
+                  {pct}% ({choice.votes.toLocaleString()})
+                </span>
+              </div>
+              <div className="tweet-poll-track">
+                <div className="tweet-poll-bar" style={{ width: `${pct}%` }} />
+              </div>
             </div>
-            <div className="h-1.5 w-full overflow-hidden rounded-full bg-surface-muted">
-              <div className="h-full rounded-full bg-brand-500" style={{ width: `${pct}%` }} />
-            </div>
-          </div>
-        );
-      })}
-      <div className="flex flex-wrap items-center gap-2 text-fg-subtle tabular-nums">
+          );
+        })}
+      </div>
+      <div className="tweet-poll-footer">
         <span>{t("共 {{value0}} 票", { value0: total.toLocaleString() })}</span>
         {poll.votingStatus === "true" && <span>· {t("已结束")}</span>}
       </div>
@@ -656,7 +662,7 @@ export const TweetCard = React.memo(function TweetCard({
           <div className="tweet-engagement-bar">
             {hasThread ? (
               <Button
-                className="tweet-action tweet-metric-action"
+                className="tweet-action tweet-metric-action tweet-action-reply"
                 size="small"
                 theme="borderless"
                 type="tertiary"
@@ -693,7 +699,7 @@ export const TweetCard = React.memo(function TweetCard({
             ) : null}
             {onToggleStar && (
               <Button
-                className={`tweet-action tweet-metric-action${tweet.starred ? " tweet-action-starred" : ""}`}
+                className={`tweet-action tweet-metric-action tweet-action-star${tweet.starred ? " tweet-action-starred" : ""}`}
                 size="small"
                 theme="borderless"
                 type={tweet.starred ? "warning" : "tertiary"}
@@ -715,14 +721,14 @@ export const TweetCard = React.memo(function TweetCard({
           </div>
 
           <div className="tweet-toolbar-actions">
-            {retryable && <Button className="tweet-retry" size="small" theme="borderless" type="tertiary" icon={<RefreshCw size={13} />} loading={retryPending} disabled={retryPending} aria-busy={retryPending} onClick={() => onRetry(tweet.id)}>{t("archive.retryMedia")}</Button>}
+            {retryable && <Button className="tweet-retry" size="small" theme="light" type="warning" icon={<RefreshCw size={13} />} loading={retryPending} disabled={retryPending} aria-busy={retryPending} onClick={() => onRetry(tweet.id)}>{t("archive.retryMedia")}</Button>}
             <div className="tweet-utility-actions">
-              <Button className="tweet-action" size="small" theme="borderless" type="tertiary" icon={<FileText size={15} />} title={t("查看归档详情")} aria-label={t("查看归档详情")} onClick={() => onOpenDetail(tweet.id)} />
-              <Button className="tweet-action" size="small" theme="borderless" type="tertiary" icon={copiedText ? <Check size={15} className="text-success" /> : <Copy size={15} />} title={t("复制正文")} aria-label={t("复制正文")} onClick={handleCopyText} />
-              <Button className="tweet-action tweet-original" size="small" theme="borderless" type="tertiary" icon={<ExternalLink size={15} />} title={t("archive.original")} aria-label={t("archive.original")} disabled={!safeOriginalUrl} onClick={() => { if (safeOriginalUrl) window.open(safeOriginalUrl, "_blank", "noopener,noreferrer"); }} />
+              <Button className="tweet-action tweet-utility-btn" size="small" theme="borderless" type="tertiary" icon={<FileText size={15} />} title={t("查看归档详情")} aria-label={t("查看归档详情")} onClick={() => onOpenDetail(tweet.id)} />
+              <Button className="tweet-action tweet-utility-btn" size="small" theme="borderless" type="tertiary" icon={copiedText ? <Check size={15} className="text-success" /> : <Copy size={15} />} title={t("复制正文")} aria-label={t("复制正文")} onClick={handleCopyText} />
+              <Button className="tweet-action tweet-utility-btn tweet-original" size="small" theme="borderless" type="tertiary" icon={<ExternalLink size={15} />} title={t("archive.original")} aria-label={t("archive.original")} disabled={!safeOriginalUrl} onClick={() => { if (safeOriginalUrl) window.open(safeOriginalUrl, "_blank", "noopener,noreferrer"); }} />
               {onRequestDelete && (
                 <Button
-                  className="tweet-action"
+                  className="tweet-action tweet-action-delete"
                   size="small"
                   theme="borderless"
                   type="danger"

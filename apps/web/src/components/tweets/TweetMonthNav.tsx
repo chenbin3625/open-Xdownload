@@ -63,7 +63,8 @@ export const TweetMonthNav = memo(function TweetMonthNav({ months, activeMonth, 
                   aria-current={yearActive ? "true" : undefined}
                   onClick={() => onJump(group.months[0].month)}
                 >
-                  {group.year}
+                  <span className="tweet-month-nav-year-label">{group.year}</span>
+                  <span className="tweet-month-nav-year-count" aria-hidden="true">{group.count}</span>
                 </Button>
                 {expanded && (
                   <ol className="tweet-month-nav-months">
@@ -82,7 +83,7 @@ export const TweetMonthNav = memo(function TweetMonthNav({ months, activeMonth, 
                             aria-current={active ? "true" : undefined}
                             onClick={() => onJump(item.month)}
                           >
-                            <span>{label}</span>
+                            <span className="tweet-month-nav-label">{label}</span>
                             <span className="tweet-month-nav-count" aria-hidden="true">{item.count}</span>
                           </Button>
                         </li>

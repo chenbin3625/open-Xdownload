@@ -9,6 +9,48 @@ body {
   line-height: 20px;
   letter-spacing: 0;
   margin: 0;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  text-rendering: optimizeLegibility;
+}
+
+/* 轻量滚动条美化，保持浅深色模式柔和一致 */
+.app-main,
+.semi-modal-body,
+.semi-sidesheet-body,
+.create-job-validation-list {
+  scrollbar-width: thin;
+  scrollbar-color: color-mix(in srgb, var(--fg-muted) 28%, transparent) transparent;
+}
+
+.app-main::-webkit-scrollbar,
+.semi-modal-body::-webkit-scrollbar,
+.semi-sidesheet-body::-webkit-scrollbar,
+.create-job-validation-list::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+
+.app-main::-webkit-scrollbar-track,
+.semi-modal-body::-webkit-scrollbar-track,
+.semi-sidesheet-body::-webkit-scrollbar-track,
+.create-job-validation-list::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.app-main::-webkit-scrollbar-thumb,
+.semi-modal-body::-webkit-scrollbar-thumb,
+.semi-sidesheet-body::-webkit-scrollbar-thumb,
+.create-job-validation-list::-webkit-scrollbar-thumb {
+  border-radius: var(--semi-border-radius-full);
+  background: color-mix(in srgb, var(--fg-muted) 26%, transparent);
+}
+
+.app-main::-webkit-scrollbar-thumb:hover,
+.semi-modal-body::-webkit-scrollbar-thumb:hover,
+.semi-sidesheet-body::-webkit-scrollbar-thumb:hover,
+.create-job-validation-list::-webkit-scrollbar-thumb:hover {
+  background: color-mix(in srgb, var(--fg-muted) 44%, transparent);
 }
 
 @layer base {
@@ -24,7 +66,9 @@ body {
   .tweet-detail-file,
   .tweet-media-item button,
   .gallery-preview-nav,
-  .settings-jump-btn
+  .settings-jump-btn,
+  .app-mobile-nav-item,
+  .create-job-filter-toggle
 ):focus-visible {
   outline: 2px solid var(--semi-color-focus-border, var(--semi-color-primary));
   outline-offset: 2px;
@@ -39,9 +83,10 @@ body {
   min-width: 20px;
   height: 20px;
   padding: 0 5px;
-  border: 1px solid var(--line);
-  border-radius: var(--semi-border-radius-small);
-  background: var(--canvas);
+  border: 1px solid color-mix(in srgb, var(--line) 90%, var(--fg-muted) 10%);
+  border-radius: 5px;
+  background: color-mix(in srgb, var(--surface) 75%, var(--canvas));
+  box-shadow: inset 0 -1px 0 color-mix(in srgb, var(--line) 90%, transparent);
   color: var(--fg-muted);
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   font-size: 11px;
@@ -110,11 +155,14 @@ body {
   flex-direction: column;
   align-items: stretch;
   gap: 12px;
-  padding: 12px 14px;
-  border: 1px solid var(--line);
-  border-radius: var(--semi-border-radius-medium);
+  padding: 13px 16px;
+  border: 1px solid color-mix(in srgb, var(--line) 85%, transparent);
+  border-radius: calc(var(--semi-border-radius-medium) + 2px);
   background: var(--surface);
-  box-shadow: 0 1px 2px rgba(28, 31, 35, 0.03);
+  box-shadow:
+    0 1px 2px color-mix(in srgb, var(--semi-color-black) 4%, transparent),
+    0 2px 8px -4px color-mix(in srgb, var(--semi-color-black) 5%, transparent);
+  transition: border-color 150ms ease, box-shadow 150ms ease;
 }
 
 .toolbar-row {

@@ -137,10 +137,15 @@ export function LargeFollowingDialog({
     >
       <div className="space-y-4 text-sm">
         <Alert type="warning" message={t("首次归档耗时会很久")} description={t("以下目标关注的账号较多，首次归档要逐个读取每个用户的时间线，期间也会占用账号配额。建议分批执行或缩短时间范围。")} />
-        <ul className="space-y-1.5" aria-label={t("关注数较多的目标")}>
+        <ul
+          className="divide-y divide-line overflow-hidden rounded-card border border-line bg-surface-muted/35"
+          aria-label={t("关注数较多的目标")}
+        >
           {targets.map(target => (
-            <li key={target.input} className="flex items-center justify-between gap-3 text-xs">
-              <span className="min-w-0 truncate font-mono text-fg" title={`@${target.screenName || target.input}`}>@{target.screenName || target.input}</span>
+            <li key={target.input} className="flex items-center justify-between gap-3 px-3 py-2 text-xs">
+              <span className="min-w-0 truncate font-mono font-medium text-fg" title={`@${target.screenName || target.input}`}>
+                @{target.screenName || target.input}
+              </span>
               <span className="shrink-0 tabular-nums text-fg-muted">
                 {t("关注 {{value0}} 人", { value0: target.followingCount })}
                 {splitEnabled && (scheduleMode
@@ -151,27 +156,27 @@ export function LargeFollowingDialog({
           ))}
         </ul>
 
-        <div className="space-y-2 rounded-card border border-line p-3">
+        <div className="create-job-strategy-card space-y-2.5 p-3.5" data-active={splitEnabled || undefined}>
           <Checkbox checked={splitEnabled} onChange={setSplitEnabled} label={t("分批执行")} />
           {splitEnabled && (
             <div className="space-y-2 pl-6">
               {scheduleMode ? (
                 <div className="flex items-center gap-2 text-xs">
-                  <span>{t("每轮最多")}</span>
+                  <span className="text-fg-body">{t("每轮最多")}</span>
                   <div className="w-32">
                     <NumberInput aria-label={t("每轮最多处理的关注用户数")} min={1} max={MAX_BATCH_SIZE} value={perRun} onChange={setPerRun} addonAfter={t("人")} />
                   </div>
                 </div>
               ) : (
                 <div className="flex items-center gap-2 text-xs">
-                  <span>{t("分")}</span>
+                  <span className="text-fg-body">{t("分")}</span>
                   <div className="w-28">
                     <NumberInput aria-label={t("分批天数")} min={1} max={60} value={days} onChange={setDays} addonAfter={t("天")} />
                   </div>
-                  <span>{t("完成")}</span>
+                  <span className="text-fg-body">{t("完成")}</span>
                 </div>
               )}
-              <p className="text-xs text-fg-muted">
+              <p className="text-xs leading-relaxed text-fg-muted">
                 {scheduleMode
                   ? t("每轮只处理最久未归档的一部分用户。首轮完成后按同样节奏轮转做增量更新，可随时在定时计划里调整。")
                   : t("将改为创建每日执行的定时计划并立即运行第一轮，每天只处理最久未归档的一部分用户，其他任务不会被长时间占用。首轮完成后按同样节奏轮转做增量更新，可随时在定时计划里调整。")}
@@ -180,11 +185,11 @@ export function LargeFollowingDialog({
           )}
         </div>
 
-        <div className="space-y-2 rounded-card border border-line p-3">
+        <div className="create-job-strategy-card space-y-2.5 p-3.5" data-active={rangeEnabled || undefined}>
           <Checkbox checked={rangeEnabled} onChange={setRangeEnabled} label={t("只归档最近一段时间")} />
           {rangeEnabled && (
             <div className="space-y-2 pl-6">
-              <div className="w-40">
+              <div className="w-44">
                 <Select
                   ariaLabel={t("归档时间范围")}
                   value={rangeDays}
@@ -197,7 +202,7 @@ export function LargeFollowingDialog({
                   }))}
                 />
               </div>
-              <p className="text-xs text-fg-muted">
+              <p className="text-xs leading-relaxed text-fg-muted">
                 {t("每个用户的时间线翻到 {{value0}} 之前就停止，更早的内容不会下载。", { value0: sinceDateDaysAgo(Number(rangeDays)) })}
                 {" "}
                 {t("按关注 {{value0}} 人估算，建议只归档最近 {{value1}} 天。", { value0: maxCount, value1: suggestedRange })}

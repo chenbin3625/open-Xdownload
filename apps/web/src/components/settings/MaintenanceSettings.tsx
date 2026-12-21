@@ -1,8 +1,10 @@
 import React, { useEffect, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
+  Archive,
   Database,
   FileJson,
+  HardDrive,
   HardDriveDownload,
   RefreshCw,
   Upload,
@@ -26,7 +28,9 @@ import {
 } from "../../lib/api";
 import { tweetAuthorsQueryKey, tweetsFeedQueryRoot, tweetsQueryKey } from "../../lib/archive";
 import { t, useTranslation } from "../../lib/i18n";
+import { cn } from "../../lib/cn";
 import { getErrorMessage, notifyError } from "../common/CommonUI";
+import { Tag } from "../semi/data";
 import { Alert, ListSkeleton } from "../semi/feedback";
 import { toast } from "../semi/toast";
 import { SettingsSection, SettingsStat, downloadUrl } from "./SettingsSection";
@@ -115,6 +119,13 @@ export const MaintenanceSettings = React.memo(function MaintenanceSettings() {
     stats && stats.diskAvailable && stats.diskTotalBytes > 0
       ? Math.min(100, Math.round(((stats.diskTotalBytes - stats.diskFreeBytes) / stats.diskTotalBytes) * 100))
       : 0;
+  const diskStroke =
+    diskUsedPct >= 90
+      ? "var(--semi-color-danger)"
+      : diskUsedPct >= 75
+        ? "var(--semi-color-warning)"
+        : "var(--semi-color-primary)";
+  const topUserMaxBytes = stats?.topUsers?.[0]?.totalBytes ?? 0;
 
   return (
     <SettingsSection
@@ -172,6 +183,7 @@ export const MaintenanceSettings = React.memo(function MaintenanceSettings() {
               label={t("重复文件组")}
               value={stats.duplicateGroups}
               sub={`${t("可省")} ${formatBytes(stats.duplicateBytes)}`}
+              tone={stats.duplicateGroups > 0 ? "warning" : "default"}
               action={
                 <Button
                   type="tertiary"
@@ -186,27 +198,40 @@ export const MaintenanceSettings = React.memo(function MaintenanceSettings() {
           </div>
 
           {stats.diskAvailable && stats.diskTotalBytes > 0 && (
-            <Card bodyStyle={{ padding: 16 }}>
+            <Card bodyStyle={{ padding: 16 }} className="settings-subcard">
               <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
-                <span className="min-w-0 break-all text-sm font-semibold leading-5 text-fg">{t("下载盘空间")} ({stats.downloadDir})</span>
-                <span className="shrink-0 text-xs text-fg-muted tabular-nums">
-                  {t("可用")} {formatBytes(stats.diskFreeBytes)} / {formatBytes(stats.diskTotalBytes)} ({diskUsedPct}%)
+                <span className="flex min-w-0 items-center gap-2 break-all text-sm font-semibold leading-5 text-fg">
+                  <HardDrive size={15} className="shrink-0 text-fg-muted" aria-hidden="true" />
+                  <span>{t("下载盘空间")} ({stats.downloadDir})</span>
                 </span>
+                <div className="flex shrink-0 items-center gap-2">
+                  <span className="font-mono text-xs text-fg-muted tabular-nums">
+                    {t("可用")} {formatBytes(stats.diskFreeBytes)} / {formatBytes(stats.diskTotalBytes)}
+                  </span>
+                  <Tag
+                    size="sm"
+                    tone={diskUsedPct >= 90 ? "danger" : diskUsedPct >= 75 ? "warning" : "brand"}
+                    className="tabular-nums"
+                  >
+                    {diskUsedPct}%
+                  </Tag>
+                </div>
               </div>
-              <Progress percent={diskUsedPct} showInfo={false} />
+              <Progress percent={diskUsedPct} showInfo={false} stroke={diskStroke} />
             </Card>
           )}
 
           {stats.byKind && (
-            <Card bodyStyle={{ padding: 16 }}>
-              <div className="grid grid-cols-2 gap-4 sm:grid-cols-4">
+            <Card bodyStyle={{ padding: 16 }} className="settings-subcard">
+              <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
                 {(["images", "videos", "gifs", "other"] as const).map((key) => {
                   const item = stats.byKind[key] ?? { count: 0, bytes: 0 };
                   const label = key === "images" ? t("图片") : key === "videos" ? t("视频") : key === "gifs" ? "GIF" : t("其他");
+                  const pct = stats.totalBytes > 0 ? Math.min(100, Math.round((item.bytes / stats.totalBytes) * 100)) : 0;
                   return (
-                    <div key={key} className="flex min-w-0 flex-col gap-1">
+                    <div key={key} className="flex min-w-0 flex-col gap-1.5 rounded-sm border border-line bg-surface p-3">
                       <div className="flex items-center justify-between gap-2">
-                        <span className="text-xs leading-4 text-fg-muted">{label}</span>
+                        <span className="text-xs font-medium leading-4 text-fg-muted">{label}</span>
                         <Button
                           type="tertiary"
                           size="small"
@@ -217,6 +242,9 @@ export const MaintenanceSettings = React.memo(function MaintenanceSettings() {
                         </Button>
                       </div>
                       <span className="font-mono text-sm font-semibold text-fg tabular-nums">{item.count} · {formatBytes(item.bytes)}</span>
+                      <div className="settings-usage-track !max-w-none" aria-hidden="true">
+                        <div className="settings-usage-fill" style={{ width: `${pct}%` }} />
+                      </div>
                     </div>
                   );
                 })}
@@ -226,32 +254,52 @@ export const MaintenanceSettings = React.memo(function MaintenanceSettings() {
 
           {stats.topUsers && stats.topUsers.length > 0 && (
             <Card
+              className="settings-subcard"
               bodyStyle={{ padding: "4px 16px" }}
               header={<span className="text-sm font-semibold leading-5 text-fg">{t("空间占用 Top 账号")}</span>}
             >
               <List
+                className="settings-list"
                 split
                 dataSource={stats.topUsers.slice(0, 5)}
-                renderItem={(u) => (
-                  <List.Item key={u.userId || u.screenName}>
-                    <div className="flex w-full items-center justify-between gap-3 text-sm">
-                      <span className="truncate text-fg" title={`@${u.screenName}${u.displayName ? ` (${u.displayName})` : ""}`}>@{u.screenName} {u.displayName ? `(${u.displayName})` : ""}</span>
-                      <span className="flex shrink-0 items-center gap-2">
-                        <span className="font-mono text-xs text-fg-muted tabular-nums">
-                          {u.mediaCount} · {formatBytes(u.totalBytes)}
+                renderItem={(u, index) => {
+                  const sharePct = topUserMaxBytes > 0 ? Math.max(4, Math.round((u.totalBytes / topUserMaxBytes) * 100)) : 0;
+                  return (
+                    <List.Item key={u.userId || u.screenName}>
+                      <div className="flex w-full flex-wrap items-center justify-between gap-3 text-sm">
+                        <div className="flex min-w-0 flex-1 items-center gap-2.5">
+                          <span className={cn(
+                            "inline-flex size-5 shrink-0 items-center justify-center rounded-full font-mono text-[11px] font-semibold tabular-nums",
+                            index === 0 ? "bg-brand-50 text-brand-600" : "bg-surface-muted text-fg-muted",
+                          )}>
+                            {index + 1}
+                          </span>
+                          <div className="min-w-0 flex-1">
+                            <div className="truncate font-medium text-fg" title={`@${u.screenName}${u.displayName ? ` (${u.displayName})` : ""}`}>
+                              @{u.screenName} {u.displayName ? `(${u.displayName})` : ""}
+                            </div>
+                            <div className="mt-1 settings-usage-track !max-w-48" aria-hidden="true">
+                              <div className="settings-usage-fill" style={{ width: `${sharePct}%` }} />
+                            </div>
+                          </div>
+                        </div>
+                        <span className="flex shrink-0 items-center gap-2">
+                          <span className="font-mono text-xs text-fg-muted tabular-nums">
+                            {u.mediaCount} · {formatBytes(u.totalBytes)}
+                          </span>
+                          <Button
+                            type="tertiary"
+                            size="small"
+                            aria-label={`${t("清理")} @${u.screenName}`}
+                            onClick={() => applyCleanupPreset({ mode: "media", users: [u.screenName] })}
+                          >
+                            {t("清理")}
+                          </Button>
                         </span>
-                        <Button
-                          type="tertiary"
-                          size="small"
-                          aria-label={`${t("清理")} @${u.screenName}`}
-                          onClick={() => applyCleanupPreset({ mode: "media", users: [u.screenName] })}
-                        >
-                          {t("清理")}
-                        </Button>
-                      </span>
-                    </div>
-                  </List.Item>
-                )}
+                      </div>
+                    </List.Item>
+                  );
+                }}
               />
             </Card>
           )}
@@ -261,7 +309,21 @@ export const MaintenanceSettings = React.memo(function MaintenanceSettings() {
       <StorageCleanupPanel enabled={statsEnabled} preset={cleanupPreset} onCleaned={handleCleaned} />
 
       {/* 备份与配置迁移 */}
-      <Card bodyStyle={{ padding: 16 }}>
+      <Card
+        className="settings-action-callout"
+        bodyStyle={{ padding: 16 }}
+        header={
+          <div className="min-w-0">
+            <h3 className="m-0 flex items-center gap-2 text-sm font-semibold leading-5 text-fg">
+              <Archive size={15} className="shrink-0 text-brand-500" aria-hidden="true" />
+              <span>{t("备份与配置迁移")}</span>
+            </h3>
+            <p className="m-0 mt-1 text-xs leading-4 text-fg-muted">
+              {t("导出数据库备份或配置与定时计划，也可从导出的 JSON 配置包恢复。")}
+            </p>
+          </div>
+        }
+      >
         <div className="flex flex-wrap items-center gap-2.5">
           <Button
             type="tertiary"

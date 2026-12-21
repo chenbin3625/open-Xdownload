@@ -2,7 +2,8 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import Button from "@douyinfe/semi-ui/lib/es/button";
 import Card from "@douyinfe/semi-ui/lib/es/card";
-import { Play, RefreshCw, ScanSearch } from "lucide-react";
+import { Play, RefreshCw, ScanSearch, Trash2 } from "lucide-react";
+import { cn } from "../../lib/cn";
 import {
   cleanupOptionsQueryRoot,
   executeStorageCleanup,
@@ -546,22 +547,22 @@ export function StorageCleanupPanel({ enabled = true, preset = null, onCleaned }
           />
         </Field>
       </div>
-      <div className="flex flex-col gap-3 rounded-md border border-line p-3">
-        <div className="flex items-center gap-2">
+      <div className="flex flex-col gap-3 rounded-card border border-line bg-surface-muted/35 p-3.5">
+        <div className="flex items-center justify-between gap-3">
+          <span className="text-sm font-medium text-fg">{t("排除已星标内容")}</span>
           <Switch
             ariaLabel={t("排除已星标内容")}
             checked={media.excludeStarred}
             onChange={(excludeStarred) => updateMedia({ excludeStarred })}
           />
-          <span className="text-sm text-fg">{t("排除已星标内容")}</span>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex items-center justify-between gap-3 border-t border-line pt-3">
+          <span className="text-sm font-medium text-fg">{t("同时删除关联推文归档")}</span>
           <Switch
             ariaLabel={t("同时删除关联推文归档")}
             checked={media.deleteTweets}
             onChange={(deleteTweets) => updateMedia({ deleteTweets })}
           />
-          <span className="text-sm text-fg">{t("同时删除关联推文归档")}</span>
         </div>
         {media.deleteTweets && (
           <Alert
@@ -666,21 +667,24 @@ export function StorageCleanupPanel({ enabled = true, preset = null, onCleaned }
     ] as const;
     return (
       <div className="grid gap-3 md:grid-cols-3">
-        {cards.map((item) => (
-          <div key={item.key} className="rounded-md border border-line p-3">
-            <Checkbox
-              checked={cacheTargets.includes(item.key)}
-              onChange={(checked) => setCacheTargets((prev) => toggleValue(prev, item.key, checked))}
-              label={
-                <span className="flex flex-col gap-1">
-                  <span className="text-sm font-medium text-fg">{item.title}</span>
-                  <span className="text-xs text-fg-muted">{item.description}</span>
-                  <span className="font-mono text-xs text-fg-muted tabular-nums">{item.stat}</span>
-                </span>
-              }
-            />
-          </div>
-        ))}
+        {cards.map((item) => {
+          const selected = cacheTargets.includes(item.key);
+          return (
+            <div key={item.key} className={cn("settings-check-card", selected && "is-selected")}>
+              <Checkbox
+                checked={selected}
+                onChange={(checked) => setCacheTargets((prev) => toggleValue(prev, item.key, checked))}
+                label={
+                  <span className="flex flex-col gap-1">
+                    <span className="text-sm font-semibold text-fg">{item.title}</span>
+                    <span className="text-xs leading-4 text-fg-muted">{item.description}</span>
+                    <span className="font-mono text-xs text-fg-muted tabular-nums">{item.stat}</span>
+                  </span>
+                }
+              />
+            </div>
+          );
+        })}
       </div>
     );
   };
@@ -734,22 +738,22 @@ export function StorageCleanupPanel({ enabled = true, preset = null, onCleaned }
     return (
       <div className="flex flex-col gap-3">
         <div className={`grid gap-3 sm:grid-cols-2 ${showDeletedTweetCount ? "lg:grid-cols-4" : "lg:grid-cols-3"}`}>
-          <div className="rounded-md border border-line p-3">
-            <div className="text-xs text-fg-muted">{t("预计释放空间")}</div>
-            <div className="mt-1 font-mono text-lg font-semibold text-fg tabular-nums">{formatBytes(preview.reclaimableBytes)}</div>
+          <div className="settings-danger-callout p-3">
+            <div className="text-xs font-medium text-fg-muted">{t("预计释放空间")}</div>
+            <div className="mt-1 font-mono text-lg font-semibold text-danger tabular-nums">{formatBytes(preview.reclaimableBytes)}</div>
           </div>
-          <div className="rounded-md border border-line p-3">
-            <div className="text-xs text-fg-muted">{t("命中文件数")}</div>
+          <div className="rounded-card border border-line bg-surface p-3">
+            <div className="text-xs font-medium text-fg-muted">{t("命中文件数")}</div>
             <div className="mt-1 font-mono text-lg font-semibold text-fg tabular-nums">{preview.fileCount}</div>
           </div>
-          <div className="rounded-md border border-line p-3">
-            <div className="text-xs text-fg-muted">{t("影响记录数")}</div>
+          <div className="rounded-card border border-line bg-surface p-3">
+            <div className="text-xs font-medium text-fg-muted">{t("影响记录数")}</div>
             <div className="mt-1 font-mono text-lg font-semibold text-fg tabular-nums">{preview.recordCount}</div>
           </div>
           {showDeletedTweetCount && (
-            <div className="rounded-md border border-line p-3">
-              <div className="text-xs text-fg-muted">{t("同时删除推文数")}</div>
-              <div className="mt-1 font-mono text-lg font-semibold text-fg tabular-nums">{preview.deletedTweetCount}</div>
+            <div className="rounded-card border border-line bg-surface p-3">
+              <div className="text-xs font-medium text-fg-muted">{t("同时删除推文数")}</div>
+              <div className="mt-1 font-mono text-lg font-semibold text-warning tabular-nums">{preview.deletedTweetCount}</div>
             </div>
           )}
         </div>
@@ -809,17 +813,21 @@ export function StorageCleanupPanel({ enabled = true, preset = null, onCleaned }
   return (
     <div ref={rootRef} id="storage-cleanup-panel" tabIndex={-1} className="min-w-0">
       <Card
+        className="settings-subcard"
         header={
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
-              <h3 className="m-0 text-sm font-semibold leading-5 text-fg">{t("存储空间清理")}</h3>
+              <h3 className="m-0 flex items-center gap-2 text-sm font-semibold leading-5 text-fg">
+                <Trash2 size={15} className="shrink-0 text-danger" aria-hidden="true" />
+                <span>{t("存储空间清理")}</span>
+              </h3>
               <p className="m-0 mt-1 text-xs text-fg-muted">
                 {t("支持按条件清理媒体、合并重复文件、清理孤儿文件以及缓存与数据库压缩。")}
               </p>
             </div>
             {options && (
               <div className="flex flex-wrap items-center gap-2 text-xs text-fg-muted">
-                <Tag size="sm">
+                <Tag size="sm" tone={(options.duplicateGroups ?? 0) > 0 ? "warning" : "neutral"} className="tabular-nums">
                   {t("重复文件组")}: {options.duplicateGroups ?? 0} · {formatBytes(options.duplicateBytes ?? 0)}
                 </Tag>
               </div>
@@ -851,18 +859,22 @@ export function StorageCleanupPanel({ enabled = true, preset = null, onCleaned }
             ]}
           />
           {numericValidationError && <Alert type="error" message={numericValidationError} />}
-          <div className="flex flex-wrap items-center gap-2">
-            <Button
-              type="tertiary"
-              icon={<ScanSearch size={16} />}
-              loading={previewMutation.isPending}
-              disabled={Boolean(numericValidationError) || previewMutation.isPending}
-              onClick={startPreview}
-            >
-              {t("扫描预览")}
-            </Button>
+          <div className="settings-cleanup-toolbar">
+            <div className="flex flex-wrap items-center gap-2">
+              <Button
+                type="tertiary"
+                icon={<ScanSearch size={16} />}
+                loading={previewMutation.isPending}
+                disabled={Boolean(numericValidationError) || previewMutation.isPending}
+                onClick={startPreview}
+              >
+                {t("扫描预览")}
+              </Button>
+              {previewStale && <span className="text-xs font-medium text-warning">{t("条件已变更，需重新扫描预览")}</span>}
+            </div>
             <Button
               type="danger"
+              theme={hasActionableItems && !previewStale ? "solid" : "light"}
               icon={<Play size={16} />}
               disabled={Boolean(numericValidationError) || !hasActionableItems || previewStale || executeMutation.isPending}
               onClick={() => {
@@ -872,7 +884,6 @@ export function StorageCleanupPanel({ enabled = true, preset = null, onCleaned }
             >
               {t("执行清理")}
             </Button>
-            {previewStale && <span className="text-xs text-warning">{t("条件已变更，需重新扫描预览")}</span>}
           </div>
           {renderPreview()}
           {result && (

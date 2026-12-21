@@ -18,6 +18,7 @@ import { formatDateTime, getErrorMessage, notifyError } from "../common/CommonUI
 import { Checkbox, Field, Input, PasswordInput, Select, Switch } from "../semi/controls";
 import { Tag } from "../semi/data";
 import { Alert, Empty } from "../semi/feedback";
+import { cn } from "../../lib/cn";
 import { SettingsSection } from "./SettingsSection";
 import { Modal, Popconfirm } from "../semi/overlays";
 import { toast } from "../semi/toast";
@@ -212,6 +213,13 @@ export const WebhookSettings = React.memo(function WebhookSettings() {
       id="settings-webhooks"
       icon={<BellRing size={16} className="shrink-0" aria-hidden="true" />}
       title={t("Webhook 与推送通知")}
+      titleExtra={
+        webhooks.length > 0 ? (
+          <Tag size="sm" tone="neutral" className="tabular-nums">
+            {webhooks.filter((w) => w.enabled).length} / {webhooks.length}
+          </Tag>
+        ) : undefined
+      }
       description={t("支持任务完成/失败、定时计划执行及 X 账号失效/限流告警推送至 Telegram、Discord、Bark、飞书、企微、钉钉或自定义 Webhook。")}
       actions={
         <Button type="tertiary" icon={<Plus size={16} />} onClick={openCreate}>
@@ -230,6 +238,7 @@ export const WebhookSettings = React.memo(function WebhookSettings() {
         <Empty className="py-4" description={query.isLoading ? t("加载中") : t("尚未配置推送通知通道")} />
       ) : (
         <List
+          className="settings-list"
           bordered
           split
           dataSource={webhooks}
@@ -242,10 +251,10 @@ export const WebhookSettings = React.memo(function WebhookSettings() {
               <List.Item
                 key={wh.id}
                 main={
-                  <div className="min-w-0 flex-1 space-y-1.5">
-                    <div className="flex flex-wrap items-center gap-2">
+                  <div className={cn("min-w-0 flex-1 space-y-1.5", !wh.enabled && "settings-list-item-muted")}>
+                    <div className="flex flex-wrap items-center gap-1.5">
                       <span className="text-sm font-semibold text-fg">{wh.name}</span>
-                      <Tag size="sm">{wh.kind}</Tag>
+                      <Tag size="sm" tone="info">{wh.kind}</Tag>
                       {wh.lastStatus === "ok" && <Tag tone="success" size="sm">{t("最近推送成功")}</Tag>}
                       {wh.lastStatus === "error" && <Tag tone="danger" size="sm">{t("最近推送失败")}</Tag>}
                     </div>
@@ -257,9 +266,13 @@ export const WebhookSettings = React.memo(function WebhookSettings() {
                           <Tag key={ev} size="sm">{matched ? t(matched.labelKey) : ev}</Tag>
                         );
                       })}
-                      {wh.lastSentAt && <span>· {formatDateTime(wh.lastSentAt)}</span>}
+                      {wh.lastSentAt && <span className="tabular-nums">· {formatDateTime(wh.lastSentAt)}</span>}
                     </div>
-                    {wh.lastError && <div className="break-all text-xs text-danger">{wh.lastError}</div>}
+                    {wh.lastError && (
+                      <div className="settings-danger-callout break-all px-2.5 py-1.5 text-xs text-danger">
+                        {wh.lastError}
+                      </div>
+                    )}
                   </div>
                 }
                 extra={
@@ -380,14 +393,18 @@ export const WebhookSettings = React.memo(function WebhookSettings() {
           <div>
             <div className="mb-2 text-sm font-semibold text-fg">{t("订阅事件")}</div>
             <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-              {WEBHOOK_EVENTS.map((ev) => (
-                <Checkbox
-                  key={ev.value}
-                  checked={draft.events.includes(ev.value)}
-                  onChange={(checked) => toggleEvent(ev.value, checked)}
-                  label={t(ev.labelKey)}
-                />
-              ))}
+              {WEBHOOK_EVENTS.map((ev) => {
+                const selected = draft.events.includes(ev.value);
+                return (
+                  <div key={ev.value} className={cn("settings-check-card !py-2 !px-3", selected && "is-selected")}>
+                    <Checkbox
+                      checked={selected}
+                      onChange={(checked) => toggleEvent(ev.value, checked)}
+                      label={t(ev.labelKey)}
+                    />
+                  </div>
+                );
+              })}
             </div>
           </div>
           <div className="flex items-center justify-between gap-3">

@@ -3,7 +3,7 @@ import Button from "@douyinfe/semi-ui/lib/es/button";
 import Card from "@douyinfe/semi-ui/lib/es/card";
 import List from "@douyinfe/semi-ui/lib/es/list";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Copy, Eye, FolderOpen, HardDrive, Pencil, Plus, RefreshCw, Save, Server, Trash2 } from "lucide-react";
+import { Copy, Eye, Film, FolderOpen, HardDrive, Image, Pencil, Plus, RefreshCw, Save, Server, SlidersHorizontal, Trash2 } from "lucide-react";
 import { api, type AssetKind, type TweetData } from "../../lib/api";
 import { getStorage, getTweets, migrateStorage, saveStorage, storageQueryKey, type AssetRule, type StorageDocument, type StorageTarget } from "../../lib/archive";
 import { t, useTranslation } from "../../lib/i18n";
@@ -169,15 +169,19 @@ export const StorageManagement = React.memo(function StorageManagement() {
     id="settings-storage"
     icon={<HardDrive size={16} className="shrink-0" aria-hidden="true" />}
     title={t("存储设置")}
+    dirty={dirty}
     actions={<>
       {dirty && <Tag tone="warning">{t("storage.unsaved")}</Tag>}
       <Button theme="solid" icon={<Save size={16} />} disabled={!dirty || save.isPending} loading={save.isPending} onClick={() => { if (!dirty || save.isPending) return; save.mutate(draft); }}>{t("保存存储设置")}</Button>
     </>}
   >
     <div className="grid gap-4 lg:grid-cols-12 lg:items-stretch">
-      <Card className="h-full min-w-0 lg:col-span-5" header={
+      <Card className="settings-subcard h-full min-w-0 lg:col-span-5" header={
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <h3 className="m-0 text-sm font-semibold leading-5 text-fg">{t("storage.location")}</h3>
+          <h3 className="m-0 flex items-center gap-1.5 text-sm font-semibold leading-5 text-fg">
+            <FolderOpen size={14} className="shrink-0 text-fg-muted" aria-hidden="true" />
+            <span>{t("storage.location")}</span>
+          </h3>
           <Button type="tertiary" size="small" icon={<Server size={14} />} onClick={() => { setEditingTarget(null); setTargetsModalOpen(true); }}>
             {t("管理存储目标")} ({draft.targets.length})
           </Button>
@@ -188,8 +192,11 @@ export const StorageManagement = React.memo(function StorageManagement() {
           <Field label={t("保存目录")}><div className="flex min-w-0 gap-2"><Input aria-label={t("保存目录")} value={target?.type === "s3" ? `s3://${target.bucket ?? ""}` : target?.root ?? ""} disabled={target?.type === "s3"} onChange={event => changeRoot(event.target.value)} />{target?.type !== "s3" && <Tooltip content={t("选择目录")}><Button type="tertiary" icon={<FolderOpen size={16} />} aria-label={t("选择目录")} onClick={openDirectoryPicker} /></Tooltip>}</div></Field>
         </div>
       </Card>
-      <Card className="h-full min-w-0 lg:col-span-7" header={
-        <h3 className="m-0 text-sm font-semibold leading-5 text-fg">{t("storage.default")}</h3>
+      <Card className="settings-subcard h-full min-w-0 lg:col-span-7" header={
+        <h3 className="m-0 flex items-center gap-1.5 text-sm font-semibold leading-5 text-fg">
+          <SlidersHorizontal size={14} className="shrink-0 text-fg-muted" aria-hidden="true" />
+          <span>{t("storage.default")}</span>
+        </h3>
       }>
         <div className="flex flex-col gap-3">
           <div className="grid gap-4 md:grid-cols-2">{ruleFields("default", draft.default)}</div>
@@ -202,12 +209,15 @@ export const StorageManagement = React.memo(function StorageManagement() {
       <h3 className="m-0 text-sm font-semibold leading-5 text-fg">{t("按媒体类型单独设置")}</h3>
       <div className="grid gap-4 lg:grid-cols-2">
         {kinds.map(kind => <div role="group" aria-label={t(`storage.kind.${kind}`)} key={kind} className="min-w-0">
-          <Card bodyStyle={{ padding: 16 }} className="h-full min-w-0">
+          <Card bodyStyle={{ padding: 16 }} className="settings-subcard h-full min-w-0">
             <div className="flex flex-wrap items-center justify-between gap-3">
-              <span className="text-sm font-semibold text-fg">{t(`storage.kind.${kind}`)}</span>
+              <span className="flex items-center gap-2 text-sm font-semibold text-fg">
+                {kind === "video" ? <Film size={15} className="shrink-0 text-brand-500" aria-hidden="true" /> : <Image size={15} className="shrink-0 text-brand-500" aria-hidden="true" />}
+                <span>{t(`storage.kind.${kind}`)}</span>
+              </span>
               <div className="flex items-center gap-2">
+                <Tag size="sm" tone={draft.rules[kind] ? "brand" : "neutral"}>{t(draft.rules[kind] ? "单独设置" : "使用默认")}</Tag>
                 <Switch checked={Boolean(draft.rules[kind])} ariaLabel={`${t(`storage.kind.${kind}`)} ${t("单独设置")}`} onChange={custom => { const rules = { ...draft.rules }; if (custom) rules[kind] = { ...draft.default }; else delete rules[kind]; update({ ...draft, rules }); }} />
-                <span className="text-xs text-fg-muted">{t(draft.rules[kind] ? "单独设置" : "使用默认")}</span>
               </div>
             </div>
             {draft.rules[kind] ? (
@@ -215,7 +225,7 @@ export const StorageManagement = React.memo(function StorageManagement() {
                 {ruleFields(kind, { ...draft.rules[kind]!, separateFolder: draft.rules[kind]?.separateFolder ?? draft.default.separateFolder })}
               </div>
             ) : (
-              <div className="mt-3 flex flex-wrap items-center gap-x-2 gap-y-1 rounded-sm border border-line bg-surface-muted/50 px-3 py-2 text-xs leading-5 text-fg-muted">
+              <div className="mt-3 flex flex-wrap items-center gap-x-2 gap-y-1 rounded-sm border border-line bg-surface px-3 py-2 text-xs leading-5 text-fg-muted">
                 <span className="break-all font-medium text-fg-body">{target?.name || target?.id} · {target?.type === "s3" ? `s3://${target?.bucket ?? ""}` : target?.root}</span>
                 <span aria-hidden="true">·</span>
                 <span>{baseDirectoryOptions.find(option => option.value === draft.default.directoryTemplate)?.label || t("保留现有分类方式")}</span>
@@ -229,7 +239,7 @@ export const StorageManagement = React.memo(function StorageManagement() {
       </div>
     </div>
 
-    <Card bodyStyle={{ padding: 16 }}>
+    <Card bodyStyle={{ padding: 16 }} className="settings-action-callout">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="min-w-0">
           <h3 className="m-0 text-sm font-semibold leading-5 text-fg">{t("历史文件整理")}</h3>
@@ -293,6 +303,7 @@ export const StorageManagement = React.memo(function StorageManagement() {
         </div>
 
         <List
+          className="settings-list"
           bordered
           split
           dataSource={draft.targets}

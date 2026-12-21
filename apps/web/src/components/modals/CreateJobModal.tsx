@@ -1,6 +1,8 @@
 import { t, useTranslation } from "../../lib/i18n";
 import {
   Bookmark,
+  ChevronDown,
+  ChevronUp,
   Clock,
   Filter,
   Heart,
@@ -287,17 +289,34 @@ function BatchTabContent({ tab, summary, value, onValueChange, onRemoveLine }: {
   }, [showAllLines, summary.lines]);
   return (
     <div className="space-y-3 pt-1">
-      <div className="flex items-center justify-between gap-2 text-xs text-fg-muted">
-        <span>{tab.hint}</span>
-        <span className="shrink-0 whitespace-nowrap font-semibold text-brand-600 tabular-nums">
-          {t("待校验目标")} {summary.items.length} {t(" 个")}</span>
+      <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-fg-muted">
+        <span className="min-w-0 flex-1 leading-relaxed">{tab.hint}</span>
+        <span className="inline-flex shrink-0 items-center rounded-pill border border-brand-500/20 bg-brand-50 px-2.5 py-0.5 font-semibold whitespace-nowrap text-brand-600 tabular-nums">
+          {t("待校验目标")} {summary.items.length} {t(" 个")}
+        </span>
       </div>
       {(summary.recognized > 0 || summary.pendingValidation > 0 || hasProblems) && (
-        <div className="flex flex-wrap gap-x-3 gap-y-1 text-xs text-fg-subtle tabular-nums" aria-live="polite">
-          {summary.recognized > 0 && <span>{t("格式有效")} {summary.recognized}</span>}
-          {summary.pendingValidation > 0 && <span>{t("待后端校验")} {summary.pendingValidation}</span>}
-          {summary.duplicates > 0 && <span className="text-warning-strong">{t("重复目标")} {summary.duplicates}</span>}
-          {summary.invalid > 0 && <span className="text-danger">{t("无效格式")} {summary.invalid}</span>}
+        <div className="flex flex-wrap items-center gap-1.5 text-xs tabular-nums" aria-live="polite">
+          {summary.recognized > 0 && (
+            <span className="rounded-control bg-success-soft/70 px-2 py-0.5 font-medium text-success-strong">
+              {t("格式有效")} {summary.recognized}
+            </span>
+          )}
+          {summary.pendingValidation > 0 && (
+            <span className="rounded-control bg-warning-soft/70 px-2 py-0.5 font-medium text-warning-strong">
+              {t("待后端校验")} {summary.pendingValidation}
+            </span>
+          )}
+          {summary.duplicates > 0 && (
+            <span className="rounded-control bg-warning-soft/80 px-2 py-0.5 font-medium text-warning-strong">
+              {t("重复目标")} {summary.duplicates}
+            </span>
+          )}
+          {summary.invalid > 0 && (
+            <span className="rounded-control bg-danger-soft/80 px-2 py-0.5 font-medium text-danger-strong">
+              {t("无效格式")} {summary.invalid}
+            </span>
+          )}
         </div>
       )}
       <Textarea
@@ -309,11 +328,17 @@ function BatchTabContent({ tab, summary, value, onValueChange, onRemoveLine }: {
         className="font-mono text-xs"
       />
       {summary.lines.length > 0 && (
-        <div className="space-y-1.5" aria-label={t("逐行校验结果")}>
+        <div
+          className="create-job-validation-list max-h-44 space-y-1 overflow-y-auto rounded-control border border-line bg-surface-muted/35 p-2"
+          aria-label={t("逐行校验结果")}
+        >
           {visibleLines.map((line, index) => (
-            <div key={`${tab.kind}-${line.lineNumber}-${line.tokenIndex ?? index}`} className="flex min-w-0 items-center gap-2 text-xs">
+            <div
+              key={`${tab.kind}-${line.lineNumber}-${line.tokenIndex ?? index}`}
+              className="flex min-w-0 items-center gap-2 rounded-sm px-1.5 py-1 text-xs hover:bg-surface-hover/60"
+            >
               <span className="w-12 shrink-0 text-fg-subtle tabular-nums">{t("第 {{value0}} 行", { value0: line.lineNumber })}</span>
-              <span className="min-w-0 flex-1 truncate font-mono text-fg-muted" title={line.raw}>{line.normalized || line.raw}</span>
+              <span className="min-w-0 flex-1 truncate font-mono text-fg-body" title={line.raw}>{line.normalized || line.raw}</span>
               {line.status === "valid" && <Tag tone="success" size="sm">{t("格式有效")}</Tag>}
               {line.status === "pending" && <Tag tone="warning" size="sm">{t("待后端校验")}</Tag>}
               {line.status === "invalid" && <Tag tone="danger" size="sm">{t("无效格式，已忽略")}</Tag>}
@@ -321,14 +346,16 @@ function BatchTabContent({ tab, summary, value, onValueChange, onRemoveLine }: {
             </div>
           ))}
           {(hiddenCount > 0 || (showAllLines && summary.lines.length > BATCH_PREVIEW_LIMIT)) && (
-            <Button
-              size="small"
-              theme="borderless"
-              type="tertiary"
-              onClick={() => setShowAllLines((current) => !current)}
-            >
-              {showAllLines ? t("收起") : `${t("展开全部")} (+${hiddenCount})`}
-            </Button>
+            <div className="pt-1">
+              <Button
+                size="small"
+                theme="borderless"
+                type="tertiary"
+                onClick={() => setShowAllLines((current) => !current)}
+              >
+                {showAllLines ? t("收起") : `${t("展开全部")} (+${hiddenCount})`}
+              </Button>
+            </div>
           )}
         </div>
       )}
@@ -356,13 +383,21 @@ function TweetLinkTabContent({
   parsedTweet: TweetData | null;
 }) {
   useTranslation();
+  const validSingleTweet = !batchMode && Boolean(value.trim()) && statusLinkPattern.test(normalizeTweetURL(value));
   return (
     <div className="space-y-3 pt-1">
-      <div className="flex items-center justify-between gap-2 text-xs text-fg-muted">
-        <span>{batchMode ? t("每行粘贴一条 X 推文链接或推文 ID，批量创建下载任务") : t("粘贴单条推文链接，可先解析预览或直接下载")}</span>
-        <Button size="small" type="tertiary" onClick={onToggleBatchMode}>
-          {batchMode ? t("切换单条解析") : t("批量多条链接")}
-        </Button>
+      <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-fg-muted">
+        <span className="min-w-0 flex-1 leading-relaxed">
+          {batchMode ? t("每行粘贴一条 X 推文链接或推文 ID，批量创建下载任务") : t("粘贴单条推文链接，可先解析预览或直接下载")}
+        </span>
+        <div className="flex shrink-0 items-center gap-2">
+          {validSingleTweet && !parsedTweet && (
+            <Tag tone="success" size="sm">{t("有效推文链接")}</Tag>
+          )}
+          <Button size="small" type="tertiary" onClick={onToggleBatchMode}>
+            {batchMode ? t("切换单条解析") : t("批量多条链接")}
+          </Button>
+        </div>
       </div>
       {batchMode ? (
         <div className="space-y-2">
@@ -411,18 +446,19 @@ function TweetLinkTabContent({
       )}
 
       {!batchMode && parsedTweet && (
-        <div className="rounded-card border border-line bg-surface-muted/60 p-3.5 space-y-2 text-xs">
+        <div className="space-y-2 rounded-card border border-line border-l-2 border-l-brand-500 bg-surface-muted/50 p-3.5 text-xs">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <span className="min-w-0 break-all font-semibold text-fg">
-              @{parsedTweet.author.screenName} ({parsedTweet.author.name})
+              @{parsedTweet.author.screenName} <span className="font-normal text-fg-muted">({parsedTweet.author.name})</span>
             </span>
-            <span className="font-semibold text-success tabular-nums">
-              {parsedTweet.media.length} {t(" 个可用媒体")}</span>
+            <Tag tone="success" size="sm" className="tabular-nums">
+              {parsedTweet.media.length} {t(" 个可用媒体")}
+            </Tag>
           </div>
-          <p className="line-clamp-2 text-fg-body">
+          <p className="line-clamp-2 leading-relaxed text-fg-body">
             {parsedTweet.text || t("无正文")}
           </p>
-          <div className="flex flex-wrap items-center gap-2 text-xs text-fg-subtle">
+          <div className="flex flex-wrap items-center gap-2 font-mono text-[11px] text-fg-subtle">
             <span>{t("推文 ID: ")}{parsedTweet.id}</span>
             <span>·</span>
             <span>{t("发布于: ")}{parsedTweet.createdAt || t("未知")}</span>
@@ -439,7 +475,8 @@ export const CreateJobModal = React.memo(function CreateJobModal({
   initialInput = "",
   initialKind = "user",
 }: CreateJobModalProps) {
-  useTranslation();
+  const { i18n } = useTranslation();
+  const language = i18n.resolvedLanguage;
   const queryClient = useQueryClient();
   const customIntervalId = useId();
   const batchSizeId = useId();
@@ -465,6 +502,7 @@ export const CreateJobModal = React.memo(function CreateJobModal({
   const [searchProduct, setSearchProduct] = useState<"latest" | "top" | "media">("latest");
 
   const [archiveFilter, setArchiveFilter] = useState<ArchiveFilter | null>(null);
+  const [filterExpanded, setFilterExpanded] = useState(true);
 
   const [parsedTweet, setParsedTweet] = useState<TweetData | null>(null);
   const parseSequence = useRef(0);
@@ -609,6 +647,29 @@ export const CreateJobModal = React.memo(function CreateJobModal({
     activeTab === "following" ? archiveFilter : { ...archiveFilter, skipFollowingOverlap: undefined },
   ), [activeTab, archiveFilter]);
   const activeFilterCount = countArchiveFilterRules(activeFilterRule);
+  const activeFilterSummary = useMemo(() => {
+    if (!activeFilterRule) return [];
+    const pills: string[] = [];
+    if (activeFilterRule.mediaTypes?.length) {
+      const labelMap: Record<string, string> = {
+        photo: t("图片"),
+        video: t("视频"),
+        animated_gif: "GIF",
+      };
+      pills.push(activeFilterRule.mediaTypes.map(type => labelMap[type] ?? type).join(" / "));
+    }
+    if (activeFilterRule.excludeRetweets) pills.push(t("跳过转推"));
+    if (activeFilterRule.excludeReplies) pills.push(t("跳过回复"));
+    if (activeFilterRule.skipFollowingOverlap) pills.push(t("关注归档中跳过已有单用户归档"));
+    if (activeFilterRule.minBytes) pills.push(`≥ ${(activeFilterRule.minBytes / 1048576).toFixed(1)} MiB`);
+    if (activeFilterRule.minWidth || activeFilterRule.minHeight) {
+      pills.push(`≥ ${activeFilterRule.minWidth ?? 0}×${activeFilterRule.minHeight ?? 0}px`);
+    }
+    if (activeFilterRule.sinceDate || activeFilterRule.untilDate) {
+      pills.push(`${activeFilterRule.sinceDate ?? "…"} ~ ${activeFilterRule.untilDate ?? "…"}`);
+    }
+    return pills;
+  }, [activeFilterRule, language]);
 
   const removeBatchLine = useCallback((kind: BatchKind, lineNumber: number, tokenIndex?: number) => {
     invalidatePendingWork();
@@ -789,8 +850,6 @@ export const CreateJobModal = React.memo(function CreateJobModal({
   }, [parseMutation, tweetUrl]);
 
   // 关闭时只保留标签，内容组件不构建也不挂载；Semi Tabs 自身只挂载当前 tab 的内容。
-  const { i18n } = useTranslation();
-  const language = i18n.resolvedLanguage;
   const tabItems: TabItem[] = useMemo(() => [
     ...getBatchTabs().map((tab) => ({
       key: tab.kind,
@@ -1067,28 +1126,35 @@ export const CreateJobModal = React.memo(function CreateJobModal({
       className="create-job-modal"
       title={
         <div className="flex items-center gap-3">
-          <div className="flex size-8 shrink-0 items-center justify-center rounded-control bg-brand-50 text-brand-600">
-            <Plus className="size-4" />
+          <div className="flex size-9 shrink-0 items-center justify-center rounded-control border border-brand-500/20 bg-brand-50 text-brand-600">
+            {scheduleMode ? <Clock className="size-4" /> : <Plus className="size-4" />}
           </div>
           <div className="min-w-0">
             {/* 标题字号交给 Semi 的模态标题（18/24），与其它弹窗同一层级。 */}
-            <div>{scheduleMode ? t("新建归档计划") : t("新建下载任务")}</div>
-            <div className="hidden text-xs text-fg-muted sm:block">
+            <div className="tracking-[-0.01em]">{scheduleMode ? t("新建归档计划") : t("新建下载任务")}</div>
+            <div className="hidden text-xs font-normal text-fg-muted sm:block">
               {t("目标与归档设置")}</div>
           </div>
         </div>
       }
       footer={
         <div className="flex w-full flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-          <span className="text-xs text-fg-subtle">
-            {activeTab === "tweet_link" && !tweetBatchMode
-              ? t("解析后点击立即下载入库")
-              : activeTab === "thread"
-              ? t("将抓取并归档整条长串对话")
-              : scheduleMode
-              ? t("将保存为包含 {{value0}} 个目标的定时计划", { value0: targetCount })
-              : t("将同时创建 {{value0}} 个后台下载任务", { value0: targetCount })}
-          </span>
+          <div className="flex flex-wrap items-center gap-2 text-xs text-fg-subtle">
+            <span>
+              {activeTab === "tweet_link" && !tweetBatchMode
+                ? t("解析后点击立即下载入库")
+                : activeTab === "thread"
+                ? t("将抓取并归档整条长串对话")
+                : scheduleMode
+                ? t("将保存为包含 {{value0}} 个目标的定时计划", { value0: targetCount })
+                : t("将同时创建 {{value0}} 个后台下载任务", { value0: targetCount })}
+            </span>
+            <span className="hidden items-center gap-1 opacity-75 sm:inline-flex" aria-hidden="true">
+              <kbd className="kbd-hint">Ctrl</kbd>
+              <span>+</span>
+              <kbd className="kbd-hint">↵</kbd>
+            </span>
+          </div>
           <div className="flex items-center justify-end gap-2">
             <Button type="tertiary" onClick={handleClose}>
               {t("取消")}</Button>
@@ -1110,56 +1176,69 @@ export const CreateJobModal = React.memo(function CreateJobModal({
       }
     >
       <div className="space-y-4 py-1" onKeyDown={handleModalKeyDown}>
-        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-          {!nonSchedulableTabs.has(activeTab) && (
-            <Field label={t("执行方式")}>
-              <RadioGroup
-                aria-label={t("执行方式")}
-                type="button"
-                value={isSchedule ? "schedule" : "once"}
-                onChange={event => { invalidatePendingWork(); setIsSchedule(event.target.value === "schedule"); }}
-                options={[{ value: "once", label: t("立即执行") }, { value: "schedule", label: t("定时计划") }]}
+        <div className="space-y-3 rounded-card border border-line bg-surface-muted/45 p-3">
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            {!nonSchedulableTabs.has(activeTab) && (
+              <Field label={t("执行方式")}>
+                <RadioGroup
+                  aria-label={t("执行方式")}
+                  type="button"
+                  value={isSchedule ? "schedule" : "once"}
+                  onChange={event => { invalidatePendingWork(); setIsSchedule(event.target.value === "schedule"); }}
+                  options={[{ value: "once", label: t("立即执行") }, { value: "schedule", label: t("定时计划") }]}
+                />
+              </Field>
+            )}
+            <Field label={t("archive.mode")}>
+              <Select
+                value={archiveMode}
+                onChange={value => { invalidatePendingWork(); setArchiveMode(value as ArchiveMode); }}
+                ariaLabel={t("archive.mode")}
+                options={[
+                  { value: "both", label: t("archive.both") },
+                  { value: "tweets", label: t("archive.textOnly") },
+                  { value: "media", label: t("archive.mediaOnly") },
+                ]}
               />
             </Field>
-          )}
-          <Field label={t("archive.mode")}>
-            <Select
-              value={archiveMode}
-              onChange={value => { invalidatePendingWork(); setArchiveMode(value as ArchiveMode); }}
-              ariaLabel={t("archive.mode")}
-              options={[
-                { value: "both", label: t("archive.both") },
-                { value: "tweets", label: t("archive.textOnly") },
-                { value: "media", label: t("archive.mediaOnly") },
-              ]}
-            />
-          </Field>
-        </div>
-        {!nonSchedulableTabs.has(activeTab) && archiveMode !== "media" && (
-          <div>
-            <Checkbox checked={backfill} onChange={checked => { invalidatePendingWork(); setBackfill(checked); }} label={t("archive.backfill")} />
           </div>
-        )}
-        <Tabs
-          value={activeTab}
-          onChange={(key) => {
-            invalidatePendingWork();
-            setActiveTab(key);
-            setParsedTweet(null);
-          }}
-          items={tabItems}
-        />
+          {!nonSchedulableTabs.has(activeTab) && archiveMode !== "media" && (
+            <div className="border-t border-line/70 pt-2.5">
+              <Checkbox checked={backfill} onChange={checked => { invalidatePendingWork(); setBackfill(checked); }} label={t("archive.backfill")} />
+            </div>
+          )}
+        </div>
+        <div className="create-job-tabs">
+          <Tabs
+            value={activeTab}
+            onChange={(key) => {
+              invalidatePendingWork();
+              setActiveTab(key);
+              setParsedTweet(null);
+            }}
+            items={tabItems}
+          />
+        </div>
 
-        {/* 归档过滤规则（默认展开） */}
+        {/* 归档过滤规则（默认展开，可折叠并展示摘要） */}
         <Card
-          bodyStyle={{ padding: 12 }}
+          bodyStyle={{ padding: filterExpanded ? 12 : 0 }}
           header={
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex min-w-0 items-center gap-2 text-sm font-semibold leading-5 text-fg">
+              <button
+                type="button"
+                className="create-job-filter-toggle flex min-w-0 flex-1 items-center gap-2 text-left text-sm font-semibold leading-5 text-fg"
+                aria-expanded={filterExpanded}
+                aria-label={`${t("归档过滤规则")} (${filterExpanded ? t("收起") : t("展开详情")})`}
+                onClick={() => setFilterExpanded((expanded) => !expanded)}
+              >
                 <Filter className="size-4 shrink-0 text-fg-muted" aria-hidden="true" />
                 <span>{t("归档过滤规则")}</span>
                 {activeFilterCount > 0 && <Tag tone="brand" size="sm">{activeFilterCount}</Tag>}
-              </div>
+                <span className="ml-auto inline-flex text-fg-muted" aria-hidden="true">
+                  {filterExpanded ? <ChevronUp className="size-4" /> : <ChevronDown className="size-4" />}
+                </span>
+              </button>
               {activeFilterCount > 0 && (
                 <Button size="small" type="tertiary" icon={<RotateCcw size={14} />} onClick={() => { invalidatePendingWork(); setArchiveFilter(null); }}>
                   {t("重置过滤")}
@@ -1168,7 +1247,15 @@ export const CreateJobModal = React.memo(function CreateJobModal({
             </div>
           }
         >
-          <ArchiveFilterFields value={activeFilterRule} onChange={(next) => { invalidatePendingWork(); setArchiveFilter(next); }} showFollowingOverlap={activeTab === "following"} />
+          {filterExpanded ? (
+            <ArchiveFilterFields value={activeFilterRule} onChange={(next) => { invalidatePendingWork(); setArchiveFilter(next); }} showFollowingOverlap={activeTab === "following"} />
+          ) : activeFilterSummary.length > 0 ? (
+            <div className="flex flex-wrap gap-1.5 px-3 py-2.5">
+              {activeFilterSummary.map((summary) => (
+                <Tag key={summary} tone="brand" size="sm">{summary}</Tag>
+              ))}
+            </div>
+          ) : null}
         </Card>
 
         {/* 存为定时归档计划选项 (单条推文与长串除外) */}

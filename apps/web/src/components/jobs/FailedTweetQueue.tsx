@@ -108,13 +108,17 @@ export function FailedTweetQueue({ total }: { total: number }) {
 
   return (
     <div className="failed-tweet-queue flex w-full flex-col gap-3">
-      <div className="failed-tweet-toolbar flex w-full flex-wrap items-center justify-between gap-2">
-        <span className="failed-tweet-summary">
-          {pagination.total > 0 ? t("共 {{value0}} 条失败记录", { value0: pagination.total }) : t("暂无失败记录")}
-        </span>
+      <div className="failed-tweet-toolbar">
+        <div className="failed-tweet-toolbar-info">
+          <span className="failed-tweet-toolbar-dot" data-empty={pagination.total === 0 ? "true" : undefined} aria-hidden="true" />
+          <span className="failed-tweet-summary">
+            {pagination.total > 0 ? t("共 {{value0}} 条失败记录", { value0: pagination.total }) : t("暂无失败记录")}
+          </span>
+        </div>
         <div className="flex items-center gap-2">
           <Button
-            type="tertiary"
+            type={pagination.total > 0 ? "primary" : "tertiary"}
+            theme={pagination.total > 0 ? "light" : "borderless"}
             icon={<RotateCcw className="size-4" />}
             loading={retryAll.isPending}
             disabled={pagination.total === 0 || retryAll.isPending}
@@ -145,17 +149,17 @@ export function FailedTweetQueue({ total }: { total: number }) {
       ) : failedTweetsQuery.isLoading && pageItems.length === 0 ? (
         <ListSkeleton rows={pageSize} />
       ) : pageItems.length === 0 ? (
-        <Empty description={t("暂无失败推文")} className="py-8" />
+        <Empty description={t("暂无失败推文")} className="failed-tweet-empty py-8" />
       ) : (
         <LoadingSurface loading={failedTweetsQuery.isFetching}>
           <div className="failed-tweet-list">
             {pageItems.map((item) => (
               <div key={item.id} className="failed-tweet-row">
                 <div className="flex min-w-0 flex-1 items-start gap-3">
-                  <div className="failed-tweet-icon">
+                  <div className="failed-tweet-icon" aria-hidden="true">
                     <AlertCircle className="size-4" />
                   </div>
-                  <div className="min-w-0 flex-1 space-y-1">
+                  <div className="min-w-0 flex-1 space-y-1.5">
                     <div className="flex flex-wrap items-center gap-2">
                       <span className="text-sm font-semibold text-fg truncate" title={item.jobTitle || item.tweetId}>
                         {item.jobTitle || item.tweetId}
@@ -164,22 +168,24 @@ export function FailedTweetQueue({ total }: { total: number }) {
                         {item.userScreenName ? `@${item.userScreenName}` : item.userId || t("未知用户")}
                       </Tag>
                     </div>
-                    <Typography.Text
-                      type="danger"
-                      title={item.error}
-                      className="block max-w-full truncate text-xs"
-                    >
-                      {item.error || t("未知错误")}
-                    </Typography.Text>
+                    <div className="failed-tweet-error">
+                      <Typography.Text
+                        type="danger"
+                        title={item.error}
+                        className="block max-w-full truncate text-xs"
+                      >
+                        {item.error || t("未知错误")}
+                      </Typography.Text>
+                    </div>
                     <div className="failed-tweet-meta">
-                      <span className="tabular-nums">{t("推文 ")}{item.tweetId}</span>
-                      <span>{formatDateTime(item.updatedAt || item.createdAt)}</span>
-                      {item.entityName && <span>{item.entityName}</span>}
+                      <span className="failed-tweet-id tabular-nums">{t("推文 ")}{item.tweetId}</span>
+                      <span className="tabular-nums">{formatDateTime(item.updatedAt || item.createdAt)}</span>
+                      {item.entityName && <span className="truncate">{item.entityName}</span>}
                     </div>
                   </div>
                 </div>
 
-                <div className="flex shrink-0 items-center gap-1.5">
+                <div className="failed-tweet-actions">
                   <CopyButton value={item.tweetId} label={t("复制推文 ID")} />
                   <Popconfirm
                     title={t("删除失败记录")}

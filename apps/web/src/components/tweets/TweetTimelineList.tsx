@@ -149,10 +149,10 @@ export const TweetAuthorNav = React.memo(function TweetAuthorNav({
         <Button
           type={!activeAuthorFilter ? "primary" : "tertiary"}
           theme={!activeAuthorFilter ? "light" : "borderless"}
-          className="tweet-author-nav-item"
+          className={`tweet-author-nav-item${!activeAuthorFilter ? " tweet-author-nav-item-active" : ""}`}
           onClick={onSelectAll}
         >
-          {t("全部用户")}
+          <span className="truncate">{t("全部用户")}</span>
         </Button>
         <div
           className={`tweet-author-nav-list${authorNavSearchPending ? " opacity-60 transition-opacity" : ""}`}
@@ -165,7 +165,7 @@ export const TweetAuthorNav = React.memo(function TweetAuthorNav({
                 key={option.value}
                 type={selected ? "primary" : "tertiary"}
                 theme={selected ? "light" : "borderless"}
-                className="tweet-author-nav-item"
+                className={`tweet-author-nav-item${selected ? " tweet-author-nav-item-active" : ""}`}
                 onClick={() => onSelectAuthor(option.value)}
                 title={option.label}
               >
@@ -194,7 +194,7 @@ export const TweetAuthorNav = React.memo(function TweetAuthorNav({
           )}
         </div>
         {!normalizedAuthorNavSearch && hasNextPage && (
-          <Button loading={isFetchingNextPage} onClick={onLoadMore}>
+          <Button className="tweet-author-nav-more" size="small" theme="light" type="tertiary" loading={isFetchingNextPage} onClick={onLoadMore}>
             {t("更多用户")}
           </Button>
         )}
@@ -997,20 +997,22 @@ export const TweetDetailDrawer = React.memo(function TweetDetailDrawer({
             );
           })}
 
-          <div className="text-xs text-fg-muted">
-            {formatDateTime(detail.createdAt)} · {t("推文 ID")}: {detail.id}
+          <div className="tweet-detail-meta-bar">
+            <time dateTime={detail.createdAt}>{formatDateTime(detail.createdAt)}</time>
+            <span aria-hidden="true">·</span>
+            <span>{t("推文 ID")}: {detail.id}</span>
           </div>
 
           {detailShown.metrics && <TweetStatsBar metrics={detailShown.metrics} />}
 
-          <div className="tweet-archive-meta">
-            {t("归档于")} {formatDateTime(detail.archivedAt)}
+          <div className="tweet-detail-archive-box">
+            <span>{t("归档于")} {formatDateTime(detail.archivedAt)}</span>
             <span>{t("来源任务")}: {detail.jobIds.map((id) => `#${id}`).join(", ") || "—"}</span>
           </div>
 
           {detail.downloads.length > 0 && (
-            <div className="space-y-2">
-              <div className="text-xs font-semibold text-fg-muted">{t("本地归档文件")} ({detail.downloads.length})</div>
+            <div className="tweet-detail-files-section">
+              <div className="tweet-detail-section-title">{t("本地归档文件")} ({detail.downloads.length})</div>
               <div className="tweet-detail-files">
                 {detail.downloads.map((record) => (
                   <Button
@@ -1023,9 +1025,9 @@ export const TweetDetailDrawer = React.memo(function TweetDetailDrawer({
                       if (idx >= 0) onOpenPreview(detail, idx);
                     }}
                   >
-                    <FileText size={16} />
-                    <span>{record.filePath.split(/[\\/]/).pop()}</span>
-                    <ExternalLink size={14} />
+                    <FileText size={15} />
+                    <span className="tweet-detail-file-name">{record.filePath.split(/[\\/]/).pop()}</span>
+                    <ExternalLink size={13} />
                   </Button>
                 ))}
               </div>
@@ -1123,17 +1125,17 @@ export const TweetThreadDrawer = React.memo(function TweetThreadDrawer({
                   <TweetAvatar name={itemShown.author?.name} screenName={itemShown.author?.screenName} avatarUrl={itemShown.author?.avatarUrl} />
                   {hasBottom && <span className="tweet-thread-line tweet-thread-line-bottom" aria-hidden="true" />}
                 </div>
-                <div className="tweet-main space-y-2 pb-4">
-                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-fg-muted">
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <span className="font-semibold text-fg">{itemShown.author?.name || itemShown.author?.screenName}</span>
-                      <span>@{itemShown.author?.screenName}</span>
-                      <span>·</span>
-                      <time>{formatDateTime(itemShown.createdAt)}</time>
+                <div className="tweet-main tweet-thread-body">
+                  <div className="tweet-thread-header">
+                    <div className="tweet-thread-author">
+                      <span className="tweet-thread-name">{itemShown.author?.name || itemShown.author?.screenName}</span>
+                      <span className="tweet-thread-handle">@{itemShown.author?.screenName}</span>
+                      <span aria-hidden="true">·</span>
+                      <time dateTime={itemShown.createdAt}>{formatDateTime(itemShown.createdAt)}</time>
                     </div>
-                    <div className="flex items-center gap-1.5">
+                    <div className="tweet-thread-meta">
                       {isFocal && <Tag tone="brand" size="sm">{t("当前推文")}</Tag>}
-                      <span className="tabular-nums text-fg-subtle">#{idx + 1}</span>
+                      <span className="tweet-thread-index">#{idx + 1}</span>
                     </div>
                   </div>
                   <TweetText text={itemShown.text} compact={false} />

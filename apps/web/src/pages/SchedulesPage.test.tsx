@@ -262,3 +262,69 @@ it("does not coerce cleared interval to 0 and trims target inputs before submiss
     ],
   }));
 });
+
+it("filters by recent failures via KPI summary strip and shows welcoming empty CTA", async () => {
+  const user = userEvent.setup();
+  const onCreate = vi.fn();
+  const emptyView = renderWithProviders(
+    <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
+      <SchedulesPage schedules={[]} onOpenCreateModal={onCreate} />
+    </QueryClientProvider>,
+  );
+  expect(screen.getByText("暂无定时归档计划")).toBeTruthy();
+  const createBtns = screen.getAllByRole("button", { name: "新建归档计划" });
+  await user.click(createBtns[createBtns.length - 1]);
+  expect(onCreate).toHaveBeenCalledTimes(1);
+  emptyView.unmount();
+
+  const failing: api.ArchiveSchedule = {
+    ...schedule,
+    id: 2,
+    name: "Failing schedule",
+    enabled: true,
+    lastRunStatus: "failed",
+    lastRunMessage: "HTTP 429 rate limited",
+  };
+  renderSchedules([schedule, failing]);
+  expect(screen.getByText("HTTP 429 rate limited")).toBeTruthy();
+
+  const failedKpi = screen.getByRole("button", { name: /上轮失败\s*1/ });
+  await user.click(failedKpi);
+  expect(failedKpi.getAttribute("aria-pressed")).toBe("true");
+  expect(screen.getByRole("button", { name: "Failing schedule" })).toBeTruthy();
+  expect(screen.queryByRole("button", { name: "Mixed archive" })).toBeNull();
+
+  // Clicking the active KPI card again resets back to all schedules.
+  await user.click(failedKpi);
+  expect(screen.getByRole("button", { name: "Mixed archive" })).toBeTruthy();
+});
+
+it("applies quick cadence presets in ScheduleEditModal and renders desktop table when wide", async () => {
+  const user = userEvent.setup();
+  vi.mocked(api.updateArchiveSchedule).mockResolvedValue(schedule);
+  const originalMatchMedia = window.matchMedia;
+  window.matchMedia = ((media: string) => ({
+    media,
+    matches: true,
+    onchange: null,
+    addListener() {},
+    removeListener() {},
+    addEventListener() {},
+    removeEventListener() {},
+    dispatchEvent: () => true,
+  })) as typeof window.matchMedia;
+  try {
+    renderSchedules([{ ...schedule, enabled: true }]);
+    expect(screen.getByText("计划 / 目标")).toBeTruthy();
+    expect(document.querySelector(".schedules-table table")).toBeTruthy();
+    await user.click(screen.getByRole("button", { name: "编辑计划 Mixed archive" }));
+    await user.click(screen.getByRole("button", { name: "每 1 天" }));
+    expect((screen.getByRole("spinbutton", { name: "调度频率 (分钟)" }) as HTMLInputElement).value).toBe("1440");
+    await user.click(screen.getByRole("button", { name: "保存计划" }));
+    await waitFor(() => expect(api.updateArchiveSchedule).toHaveBeenCalledWith(1, expect.objectContaining({
+      intervalMinutes: 1440,
+    })));
+  } finally {
+    window.matchMedia = originalMatchMedia;
+  }
+});

@@ -1,9 +1,14 @@
 import React from "react";
-import { Search } from "lucide-react";
+import { ChevronRight, Search, Users } from "lucide-react";
 import Button from "@douyinfe/semi-ui/lib/es/button";
 import Input from "@douyinfe/semi-ui/lib/es/input";
 import { t, useTranslation } from "../../lib/i18n";
 import { ClearIcon } from "../semi/clearIcon";
+
+function userInitial(label: string, screenName: string) {
+  const source = (label || screenName).replace(/^@/, "").trim();
+  return source ? source.charAt(0).toUpperCase() : "@";
+}
 
 export interface GalleryUserNavOption {
   value: string;
@@ -43,6 +48,7 @@ export const GalleryUserNav = React.memo(function GalleryUserNav({
 }: GalleryUserNavProps) {
   useTranslation();
   const visibleOptions = normalizedSearch ? options : options.slice(0, userLimit);
+  const isAllActive = activeUser === "all";
 
   return (
     <aside className="gallery-user-nav" aria-label={t("媒体库用户导航")}>
@@ -67,12 +73,18 @@ export const GalleryUserNav = React.memo(function GalleryUserNav({
         aria-busy={searchPending}
       >
         <Button
-          type={activeUser === "all" ? "primary" : "tertiary"}
-          theme={activeUser === "all" ? "light" : "borderless"}
-          className={`gallery-user-nav-item gallery-user-nav-all${activeUser === "all" ? " gallery-user-nav-item-active" : ""}`}
+          type={isAllActive ? "primary" : "tertiary"}
+          theme={isAllActive ? "light" : "borderless"}
+          className={`gallery-user-nav-item gallery-user-nav-all${isAllActive ? " gallery-user-nav-item-active" : ""}`}
+          aria-current={isAllActive ? "true" : undefined}
           onClick={() => onSelectUser("all")}
         >
-          {t("全部用户")}
+          <span className="gallery-user-nav-item-inner">
+            <span className="gallery-user-nav-avatar gallery-user-nav-avatar-all" aria-hidden="true">
+              <Users size={12} />
+            </span>
+            <span className="truncate">{t("全部用户")}</span>
+          </span>
         </Button>
         <div className="gallery-user-nav-list">
           {visibleOptions.map((option) => {
@@ -85,10 +97,16 @@ export const GalleryUserNav = React.memo(function GalleryUserNav({
                 type={active ? "primary" : "tertiary"}
                 theme={active ? "light" : "borderless"}
                 className={`gallery-user-nav-item${active ? " gallery-user-nav-item-active" : ""}`}
+                aria-current={active ? "true" : undefined}
                 onClick={() => onSelectUser(screenName)}
                 title={option.label}
               >
-                <span className="truncate">{label || `@${screenName}`}</span>
+                <span className="gallery-user-nav-item-inner">
+                  <span className="gallery-user-nav-avatar" aria-hidden="true">
+                    {userInitial(label, screenName)}
+                  </span>
+                  <span className="truncate">{label || `@${screenName}`}</span>
+                </span>
               </Button>
             );
           })}
@@ -100,18 +118,24 @@ export const GalleryUserNav = React.memo(function GalleryUserNav({
           )}
         </div>
       </div>
-      {!normalizedSearch && hasMoreUsers && (
-        <Button type="tertiary" theme="borderless" className="gallery-user-nav-more" onClick={onLoadMore}>
-          {t("更多用户")}
+      <div className="gallery-user-nav-footer">
+        {!normalizedSearch && hasMoreUsers && (
+          <Button type="tertiary" theme="borderless" size="small" className="gallery-user-nav-more" onClick={onLoadMore}>
+            {t("更多用户")}
+          </Button>
+        )}
+        <Button
+          type="tertiary"
+          theme="light"
+          size="small"
+          icon={<ChevronRight size={14} />}
+          iconPosition="right"
+          className="gallery-user-nav-more gallery-user-nav-accounts"
+          onClick={onViewAccounts}
+        >
+          {t("查看账号卡片")}
         </Button>
-      )}
-      <Button
-        type="tertiary"
-        className="gallery-user-nav-more gallery-user-nav-accounts"
-        onClick={onViewAccounts}
-      >
-        {t("查看账号卡片")}
-      </Button>
+      </div>
     </aside>
   );
 });

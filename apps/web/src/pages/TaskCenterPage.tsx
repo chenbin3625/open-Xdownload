@@ -1,15 +1,19 @@
 import { t, useTranslation } from "../lib/i18n";
 import {
+  Activity,
   AlertCircle,
   AlertTriangle,
   Check,
   CheckCircle2,
+  CheckSquare,
   Clock,
   Copy,
   FolderCheck,
   HelpCircle,
+  Layers,
   RefreshCw,
   RotateCcw,
+  SlidersHorizontal,
   Trash2,
   X,
   XCircle,
@@ -36,9 +40,9 @@ import {
   type PendingMedia,
 } from "../lib/api";
 import {
+  CopyButton,
   PaginatedList,
   clampPercent,
-  copyToClipboard,
   formatDateTime,
   getErrorMessage,
   JobKindIcon,
@@ -88,6 +92,43 @@ function jobKindAvatarColor(kind: Job["kind"]) {
     asset_migration: "green",
   };
   return map[kind] ?? "blue";
+}
+
+function jobKindTagTone(kind: Job["kind"]): Tone {
+  switch (kind) {
+    case "user":
+      return "brand";
+    case "following":
+    case "search":
+    case "list":
+      return "info";
+    case "tweet_link":
+    case "thread":
+      return "warning";
+    case "failed_retry":
+    case "likes":
+      return "danger";
+    case "asset_migration":
+      return "success";
+    default:
+      return "default";
+  }
+}
+
+function getJobAccentTone(status: Job["status"]): "active" | "completed" | "warning" | "failed" | "neutral" {
+  if (status === "downloading" || status === "resolving" || status === "pending") return "active";
+  if (status === "completed") return "completed";
+  if (status === "completed_with_errors") return "warning";
+  if (status === "failed") return "failed";
+  return "neutral";
+}
+
+function getFileBadgeTone(ext: string): "video" | "gif" | "image" | "other" {
+  const upper = ext.toUpperCase();
+  if (upper === "MP4" || upper === "MOV" || upper === "WEBM" || upper === "MKV" || upper === "VIDEO") return "video";
+  if (upper === "GIF") return "gif";
+  if (upper === "JPG" || upper === "JPEG" || upper === "PNG" || upper === "WEBP" || upper === "AVIF" || upper === "IMG") return "image";
+  return "other";
 }
 
 export interface TaskCenterPageProps {
@@ -702,13 +743,13 @@ export const TaskCenterPage = React.memo(function TaskCenterPage({
     {
       key: "kind",
       title: t("类型"),
-      width: 120,
+      width: 128,
       render: (record) => <JobKindCell job={record} />,
     },
     {
       key: "status",
       title: t("当前状态"),
-      width: 120,
+      width: 148,
       render: (record) => <JobProgress job={record} compact />,
     },
     {
@@ -721,7 +762,7 @@ export const TaskCenterPage = React.memo(function TaskCenterPage({
       key: "action",
       title: t("操作"),
       /* 详情 + 取消/重试 + 删除，四枚控件固定占位以保证各行对齐。 */
-      width: 248,
+      width: 184,
       align: "right",
       render: record => (
         <JobActionCell
@@ -761,6 +802,14 @@ export const TaskCenterPage = React.memo(function TaskCenterPage({
 
   return (
     <div className="workspace-page task-center">
+      {/* KPI 总览卡片 */}
+      <TaskOverviewCards
+        counts={globalFilterCounts}
+        statusFilter={statusFilter}
+        serverFiltering={serverFiltering}
+        onSelectStatus={(next) => changeStatusFilter(next === statusFilter && next !== "all" ? "all" : next)}
+      />
+
       {/* 过滤筛选工具栏 */}
       <TaskFilterToolbar
         statusFilter={statusFilter}
@@ -788,6 +837,10 @@ export const TaskCenterPage = React.memo(function TaskCenterPage({
 
       {hasActiveFilter && (
         <div className="active-filter-tags">
+          <span className="task-filter-anchor">
+            <SlidersHorizontal className="size-3.5" aria-hidden="true" />
+            <span>{t("筛选条件")}</span>
+          </span>
           {statusFilter !== "all" && (
             <Button
               size="small"
@@ -862,52 +915,60 @@ export const TaskCenterPage = React.memo(function TaskCenterPage({
 
       {selectedJobs.length > 0 && (
         <div className="task-bulk-toolbar" role="toolbar" aria-label={t("批量操作")}>
-          <span className="task-bulk-count">{t("已选择 {{value0}} 个任务", { value0: selectedJobs.length })}</span>
-          {cancelableSelectedIds.length > 0 && (
-            <Button
-              type="danger"
-              size="small"
-              icon={<XCircle className="size-4" />}
-              loading={bulkCancel.isPending}
-              disabled={tableLoading || bulkCancel.isPending || bulkRetry.isPending || bulkDelete.isPending}
-              onClick={() => handleBulkCancel(cancelableSelectedIds)}
-            >
-              {t("批量取消")}
-            </Button>
-          )}
-          {retryableSelectedIds.length > 0 && (
-            <Button
-              size="small"
-              type="tertiary"
-              icon={<RotateCcw className="size-4" />}
-              loading={bulkRetry.isPending}
-              disabled={tableLoading || bulkCancel.isPending || bulkRetry.isPending || bulkDelete.isPending}
-              onClick={() => handleBulkRetry(retryableSelectedIds)}
-            >
-              {t("批量重试")}
-            </Button>
-          )}
-          {deletableSelectedIds.length > 0 && (
-            <Popconfirm
-              title={t("批量删除")}
-              description={t("确认删除选中的 {{value0}} 个已结束任务？", { value0: deletableSelectedIds.length })}
-              okText={t("删除")}
-              cancelText={t("取消")}
-              disabled={tableLoading || bulkCancel.isPending || bulkRetry.isPending || bulkDelete.isPending}
-              onConfirm={() => handleBulkDelete(deletableSelectedIds)}
-            >
+          <span className="task-bulk-count">
+            <CheckSquare className="size-4 shrink-0" aria-hidden="true" />
+            <span>{t("已选择 {{value0}} 个任务", { value0: selectedJobs.length })}</span>
+          </span>
+          <div className="task-bulk-actions">
+            {cancelableSelectedIds.length > 0 && (
+              <Button
+                type="danger"
+                theme="light"
+                size="small"
+                icon={<XCircle className="size-4" />}
+                loading={bulkCancel.isPending}
+                disabled={tableLoading || bulkCancel.isPending || bulkRetry.isPending || bulkDelete.isPending}
+                onClick={() => handleBulkCancel(cancelableSelectedIds)}
+              >
+                {t("批量取消")}
+              </Button>
+            )}
+            {retryableSelectedIds.length > 0 && (
               <Button
                 size="small"
-                type="danger"
-                icon={<Trash2 className="size-4" />}
-                loading={bulkDelete.isPending}
+                type="primary"
+                theme="light"
+                icon={<RotateCcw className="size-4" />}
+                loading={bulkRetry.isPending}
                 disabled={tableLoading || bulkCancel.isPending || bulkRetry.isPending || bulkDelete.isPending}
+                onClick={() => handleBulkRetry(retryableSelectedIds)}
               >
-                {t("批量删除")}
+                {t("批量重试")}
               </Button>
-            </Popconfirm>
-          )}
-          <Button size="small" type="tertiary" icon={<X className="size-4" />} disabled={tableLoading} onClick={() => setSelectedJobIds(new Set())}>{t("清除选择")}</Button>
+            )}
+            {deletableSelectedIds.length > 0 && (
+              <Popconfirm
+                title={t("批量删除")}
+                description={t("确认删除选中的 {{value0}} 个已结束任务？", { value0: deletableSelectedIds.length })}
+                okText={t("删除")}
+                cancelText={t("取消")}
+                disabled={tableLoading || bulkCancel.isPending || bulkRetry.isPending || bulkDelete.isPending}
+                onConfirm={() => handleBulkDelete(deletableSelectedIds)}
+              >
+                <Button
+                  size="small"
+                  type="danger"
+                  theme="light"
+                  icon={<Trash2 className="size-4" />}
+                  loading={bulkDelete.isPending}
+                  disabled={tableLoading || bulkCancel.isPending || bulkRetry.isPending || bulkDelete.isPending}
+                >
+                  {t("批量删除")}
+                </Button>
+              </Popconfirm>
+            )}
+            <Button size="small" theme="borderless" type="tertiary" icon={<X className="size-4" />} disabled={tableLoading} onClick={() => setSelectedJobIds(new Set())}>{t("清除选择")}</Button>
+          </div>
         </div>
       )}
 
@@ -969,10 +1030,37 @@ export const TaskCenterPage = React.memo(function TaskCenterPage({
             footer={paginationFooter}
           />
       )}
-      <Drawer open={Boolean(detailJob)} onClose={closeJobDetails} width="min(100vw, 860px)" title={detailJob?.title || t("任务详情")} className="task-detail-drawer">
+      <Drawer
+        open={Boolean(detailJob)}
+        onClose={closeJobDetails}
+        width="min(100vw, 860px)"
+        title={
+          detailJob ? (
+            <div className="task-detail-drawer-title">
+              <Avatar color={jobKindAvatarColor(detailJob.kind)} size="small" className="shrink-0">
+                <JobKindIcon kind={detailJob.kind} className="size-4" />
+              </Avatar>
+              <span className="min-w-0 truncate">{detailJob.title || kindLabel(detailJob.kind)}</span>
+              <Tag tone={jobKindTagTone(detailJob.kind)} size="sm" className="shrink-0">
+                {kindLabel(detailJob.kind)}
+              </Tag>
+            </div>
+          ) : (
+            t("任务详情")
+          )
+        }
+        className="task-detail-drawer"
+      >
         {detailJob && <>
-          <div className="task-detail-summary">
+          <div className={cn("task-detail-summary", `task-detail-summary--${getJobAccentTone(detailJob.status)}`)}>
             <JobProgress job={detailJob} />
+            {detailJob.input && (
+              <div className="task-detail-input-row">
+                <span className="task-detail-input-label">{t("目标")}</span>
+                <code className="task-detail-input-value" title={detailJob.input}>{detailJob.input}</code>
+                <CopyButton value={detailJob.input} label={t("复制链接")} />
+              </div>
+            )}
           </div>
           {retryCreatedJobId && <Alert type="success" message={t("重试任务已创建")} action={<a href={`/tasks?q=${retryCreatedJobId}`} className="text-brand-600">{t("查看新任务")}</a>} />}
           <ExpandedJobDetails
@@ -985,6 +1073,73 @@ export const TaskCenterPage = React.memo(function TaskCenterPage({
         </>}
       </Drawer>
     </div>
+  );
+});
+
+const TaskOverviewCards = React.memo(function TaskOverviewCards({
+  counts,
+  statusFilter,
+  serverFiltering,
+  onSelectStatus,
+}: {
+  counts: { all: number; active: number; completed: number; failed: number; withErrors: number };
+  statusFilter: StatusFilterType;
+  serverFiltering: boolean;
+  onSelectStatus: (status: StatusFilterType) => void;
+}) {
+  useTranslation();
+  const items: Array<{
+    key: StatusFilterType;
+    label: string;
+    value: number;
+    tone: "neutral" | "brand" | "success" | "warning" | "danger";
+    icon: React.ReactNode;
+    live?: boolean;
+  }> = [
+    { key: "all", label: t("全部"), value: counts.all, tone: "neutral", icon: <Layers className="size-4" /> },
+    { key: "active", label: t("下载中"), value: counts.active, tone: "brand", icon: <Activity className="size-4" />, live: counts.active > 0 },
+    { key: "completed", label: t("已完成"), value: counts.completed, tone: "success", icon: <CheckCircle2 className="size-4" /> },
+    { key: "with_errors", label: t("部分失败"), value: counts.withErrors, tone: "warning", icon: <AlertTriangle className="size-4" /> },
+    { key: "failed", label: t("失败"), value: counts.failed, tone: "danger", icon: <XCircle className="size-4" /> },
+  ];
+
+  return (
+    <section className="task-kpi-grid" aria-label={t("任务调度中心")}>
+      {items.map((item) => {
+        const isActive = statusFilter === item.key;
+        const share = counts.all > 0 && item.key !== "all" ? Math.round((item.value / counts.all) * 100) : null;
+        return (
+          <button
+            key={item.key}
+            type="button"
+            className={cn(
+              "task-kpi-card",
+              `task-kpi-card--${item.tone}`,
+              isActive && "is-active",
+              item.value === 0 && !isActive && "is-zero",
+            )}
+            aria-pressed={isActive}
+            onClick={() => onSelectStatus(item.key)}
+          >
+            <span className="task-kpi-head">
+              <span className="task-kpi-label">
+                {item.live && <span className="task-kpi-live-dot" aria-hidden="true" />}
+                <span>{item.label}</span>
+              </span>
+              <span className="task-kpi-icon" aria-hidden="true">{item.icon}</span>
+            </span>
+            <span className="task-kpi-body">
+              <span className="task-kpi-value">{item.value}</span>
+              {item.key === "all" ? (
+                <span className="task-kpi-hint">{serverFiltering ? t("全量筛选") : t("本页筛选")}</span>
+              ) : share !== null ? (
+                <span className="task-kpi-share">{share}%</span>
+              ) : null}
+            </span>
+          </button>
+        );
+      })}
+    </section>
   );
 });
 
@@ -1106,18 +1261,19 @@ const JobTitleCell = React.memo(function JobTitleCell({ job, pinned = false, onO
   useTranslation();
   return (
     <div className="task-title-cell">
-      <Avatar color={jobKindAvatarColor(job.kind)}>
+      <Avatar color={jobKindAvatarColor(job.kind)} className="task-kind-avatar">
         <JobKindIcon kind={job.kind} className="size-4" />
       </Avatar>
       <div className="min-w-0 flex-1">
-        <div className="flex items-center gap-1.5">
-          {pinned && <Tag tone="warning" size="sm">{t("已置顶")}</Tag>}
+        <div className="task-title-row">
+          {pinned && <Tag tone="warning" size="sm" className="shrink-0">{t("已置顶")}</Tag>}
           <Button theme="borderless" type="tertiary" className="task-title-link" onClick={() => onOpenDetails(job.id)} title={job.title || kindLabel(job.kind)}>
             {job.title || kindLabel(job.kind)}
           </Button>
         </div>
         <div className="task-title-meta" title={job.input}>
-          {t("目标: ")}{job.input} · #JOB-{job.id}
+          <span className="task-title-input">{t("目标: ")}{job.input}</span>
+          <span className="task-id-chip">#JOB-{job.id}</span>
         </div>
       </div>
     </div>
@@ -1127,7 +1283,7 @@ const JobTitleCell = React.memo(function JobTitleCell({ job, pinned = false, onO
 const JobKindCell = React.memo(function JobKindCell({ job }: { job: Job }) {
   useTranslation();
   return (
-    <Tag tone="default" icon={<JobKindIcon kind={job.kind} />}>
+    <Tag tone={jobKindTagTone(job.kind)} className="task-kind-tag" icon={<JobKindIcon kind={job.kind} />}>
       {kindLabel(job.kind)}
     </Tag>
   );
@@ -1135,7 +1291,7 @@ const JobKindCell = React.memo(function JobKindCell({ job }: { job: Job }) {
 
 const JobUpdatedCell = React.memo(function JobUpdatedCell({ updatedAt }: { updatedAt: string }) {
   return (
-    <span className="text-xs text-fg-subtle tabular-nums">
+    <span className="task-updated-time tabular-nums">
       {formatDateTime(updatedAt)}
     </span>
   );
@@ -1147,6 +1303,7 @@ const JobProgress = React.memo(function JobProgress({ job, compact = false }: { 
   const meta = getJobStatusPresentation(job.status);
   const { displayMsg, tooltip, hasError } = getJobProgressDisplay(job);
   const active = job.status === "resolving" || job.status === "downloading";
+  const accent = getJobAccentTone(job.status);
   const countOnly = job.kind === "user" && active;
   const showBar = job.kind === "following" ? active : job.kind !== "user" && job.status === "downloading";
   const archive = job.kind === "following" || job.kind === "user";
@@ -1157,6 +1314,11 @@ const JobProgress = React.memo(function JobProgress({ job, compact = false }: { 
       <div className="flex items-center justify-between gap-4 font-medium">
         <span>{meta.label}</span>{!countOnly && <span className="tabular-nums">{percent}%</span>}
       </div>
+      {!countOnly && (
+        <div className="task-tooltip-track" aria-hidden="true">
+          <div className={cn("task-tooltip-fill", `task-tooltip-fill--${accent}`)} style={{ width: `${percent}%` }} />
+        </div>
+      )}
       <div className={cn("mt-2", hasError && "font-medium")}>{displayMsg}</div>
       {tooltip !== displayMsg && <div className="mt-2 whitespace-pre-wrap">{tooltip}</div>}
     </div>
@@ -1164,12 +1326,24 @@ const JobProgress = React.memo(function JobProgress({ job, compact = false }: { 
   if (compact) {
     return (
       <Tooltip content={tooltipContent}>
-        <span className="task-progress-tag-trigger" tabIndex={0} aria-label={ariaLabel}>{tag}</span>
+        <span className="task-progress-tag-trigger" tabIndex={0} aria-label={ariaLabel}>
+          <span className="task-progress-compact-row">
+            {tag}
+            {active && !countOnly && (
+              <span className="task-progress-compact-pct" aria-hidden="true">{percent}%</span>
+            )}
+          </span>
+          {showBar && (
+            <span className="task-progress-mini-track" aria-hidden="true">
+              <span className="task-progress-mini-fill" style={{ width: `${percent}%` }} />
+            </span>
+          )}
+        </span>
       </Tooltip>
     );
   }
   const content = (
-    <div className="task-progress" aria-label={ariaLabel}>
+    <div className={cn("task-progress", `task-progress--${accent}`)} aria-label={ariaLabel}>
       <div className="task-progress-head">
         {hasError ? (
           <Tooltip content={tooltipContent}>
@@ -1215,8 +1389,9 @@ const MobileJobCard = React.memo(function MobileJobCard({
   onOpenDetails: (id: number) => void;
 }) {
   useTranslation();
+  const accent = getJobAccentTone(job.status);
   return (
-    <li className="mobile-job-card min-w-0 overflow-hidden rounded-card border border-line bg-surface">
+    <li className={cn("mobile-job-card min-w-0 overflow-hidden rounded-card border border-line bg-surface", `mobile-job-card--${accent}`, selected && "is-selected")}>
       <div className="space-y-3 p-3">
         <div className="mobile-job-heading">
           <Checkbox
@@ -1228,15 +1403,23 @@ const MobileJobCard = React.memo(function MobileJobCard({
           <div className="min-w-0 flex-1">
             <div className="flex flex-wrap items-center gap-1.5">
               {pinned && <Tag tone="warning" size="sm">{t("已置顶")}</Tag>}
-              <h2 className="break-words text-sm font-semibold text-fg">{job.title || kindLabel(job.kind)}</h2>
+              <h2 className="break-words text-sm font-semibold text-fg">
+                <button
+                  type="button"
+                  className="mobile-job-title-btn"
+                  onClick={() => onOpenDetails(job.id)}
+                >
+                  {job.title || kindLabel(job.kind)}
+                </button>
+              </h2>
             </div>
             <p className="mt-1 break-all text-xs text-fg-muted">{job.input}</p>
           </div>
           <JobProgress job={job} />
         </div>
         <div className="mobile-job-meta">
-          <Tag icon={<JobKindIcon kind={job.kind} />}>{kindLabel(job.kind)}</Tag>
-          <span className="tabular-nums">#JOB-{job.id}</span>
+          <Tag tone={jobKindTagTone(job.kind)} size="sm" icon={<JobKindIcon kind={job.kind} />}>{kindLabel(job.kind)}</Tag>
+          <span className="task-id-chip">#JOB-{job.id}</span>
           <time className="ml-auto text-xs tabular-nums" dateTime={job.updatedAt}>{formatDateTime(job.updatedAt)}</time>
         </div>
         <div className="mobile-job-actions">
@@ -1469,7 +1652,7 @@ function ExpandedJobDetails({
         return (
           <div className="task-detail-item flex items-center justify-between gap-3 text-xs">
             <div className="flex min-w-0 flex-1 items-start gap-2.5">
-              <span className="task-file-badge">
+              <span className={cn("task-file-badge", `task-file-badge--${getFileBadgeTone(ext)}`)}>
                 {ext}
               </span>
               <div className="min-w-0 flex-1 space-y-0.5">
@@ -1483,7 +1666,7 @@ function ExpandedJobDetails({
                 </div>
                 <div className="flex flex-wrap items-center gap-1.5 font-mono text-xs text-fg-muted">
                   {item.screenName && <span className="text-fg-subtle">@{item.screenName}</span>}
-                  {item.tweetId && <span className="text-fg-subtle/70">#{item.tweetId}</span>}
+                  {item.tweetId && <span className="text-fg-subtle/70 tabular-nums">#{item.tweetId}</span>}
                   <span
                     className="max-w-full truncate sm:max-w-md md:max-w-lg lg:max-w-xl text-fg-subtle/70"
                     title={item.mediaUrl}
@@ -1494,15 +1677,7 @@ function ExpandedJobDetails({
               </div>
             </div>
             <div className="flex shrink-0 items-center gap-1">
-              <Tooltip title={t("复制媒体地址")}>
-                <Button
-                  theme="borderless"
-                  type="tertiary"
-                  icon={<Copy className="size-4" />}
-                  onClick={() => void copyToClipboard(item.mediaUrl, t("媒体地址"))}
-                  aria-label={t("复制媒体地址")}
-                />
-              </Tooltip>
+              <CopyButton value={item.mediaUrl} label={t("复制媒体地址")} />
             </div>
           </div>
         );
@@ -1525,7 +1700,7 @@ function ExpandedJobDetails({
         return (
           <div className="task-detail-item flex items-center justify-between gap-3 text-xs">
             <div className="flex min-w-0 flex-1 items-start gap-2.5">
-              <span className="task-file-badge">
+              <span className={cn("task-file-badge", `task-file-badge--${getFileBadgeTone(ext)}`)}>
                 {ext}
               </span>
               <div className="min-w-0 flex-1 space-y-0.5">
@@ -1534,7 +1709,7 @@ function ExpandedJobDetails({
                     {fileName}
                   </span>
                   {item.bytes > 0 && (
-                    <span className="shrink-0 text-xs text-fg-subtle tabular-nums">
+                    <span className="task-file-size shrink-0 tabular-nums">
                       {formatBytes(item.bytes)}
                     </span>
                   )}
@@ -1558,15 +1733,7 @@ function ExpandedJobDetails({
               </div>
             </div>
             <div className="flex shrink-0 items-center gap-1">
-              <Tooltip title={t("复制文件完整本地路径")}>
-                <Button
-                  theme="borderless"
-                  type="tertiary"
-                  icon={<Copy className="size-4" />}
-                  onClick={() => void copyToClipboard(item.filePath, t("本地路径"))}
-                  aria-label={t("复制本地路径")}
-                />
-              </Tooltip>
+              <CopyButton value={item.filePath} label={t("复制本地路径")} />
             </div>
           </div>
         );
@@ -1609,15 +1776,7 @@ function ExpandedJobDetails({
             </div>
           </div>
           <div className="flex shrink-0 items-center gap-1">
-            <Tooltip title={t("复制媒体地址")}>
-              <Button
-                theme="borderless"
-                type="tertiary"
-                icon={<Copy className="size-4" />}
-                onClick={() => void copyToClipboard(item.mediaUrl, t("媒体地址"))}
-                aria-label={t("复制媒体地址")}
-              />
-            </Tooltip>
+            <CopyButton value={item.mediaUrl} label={t("复制媒体地址")} />
           </div>
         </div>
       )}
@@ -1637,10 +1796,15 @@ function ExpandedJobDetails({
       action={<Button type="tertiary" onClick={() => void filesQuery.refetch()}>{t("重试")}</Button>}
     />
   ) : pending.length === 0 && downloads.length === 0 ? (
-    hasJobError ? <Empty description={t("任务未生成已下载文件记录")} />
+    hasJobError ? <Empty className="task-detail-empty" description={t("任务未生成已下载文件记录")} />
       : filesActive
-        ? <div className="task-detail-executing">{t("任务正在执行中，等待媒体拉取入库...")}</div>
-        : <Empty description={t("暂无已归档的文件记录")} />
+        ? (
+          <div className="task-detail-executing">
+            <Spinner className="size-4 mx-auto" />
+            <p className="task-detail-loading-text">{t("任务正在执行中，等待媒体拉取入库...")}</p>
+          </div>
+        )
+        : <Empty className="task-detail-empty" description={t("暂无已归档的文件记录")} />
   ) : (
     <div className="task-detail-files space-y-4">
       {pending.length > 0 && (
@@ -1677,10 +1841,11 @@ function ExpandedJobDetails({
     <div className="task-details">
       <div className="task-details-heading">
         <dl className="task-details-meta">
-          <div><dt>{t("任务 ID")}</dt><dd className="tabular-nums">#{job.id}</dd></div>
-          <div><dt>{t("创建时间")}</dt><dd className="tabular-nums">{formatDateTime(job.createdAt)}</dd></div>
+          <div className="task-detail-meta-item"><dt>{t("任务 ID")}</dt><dd className="tabular-nums font-mono">#{job.id}</dd></div>
+          <div className="task-detail-meta-item"><dt>{t("创建时间")}</dt><dd className="tabular-nums">{formatDateTime(job.createdAt)}</dd></div>
+          <div className="task-detail-meta-item"><dt>{t("更新时间")}</dt><dd className="tabular-nums">{formatDateTime(job.updatedAt)}</dd></div>
           {hasAccountTarget && (
-            <div>
+            <div className="task-detail-meta-item">
               <dt>{t("目标账户状态")}</dt>
               <dd>
                 {job.targetStatus === "suspended" ? <Tag tone="danger">{t("已封禁")}</Tag>
@@ -1689,18 +1854,18 @@ function ExpandedJobDetails({
               </dd>
             </div>
           )}
-          <div><dt>{t("入库文件")}</dt><dd>
-                <div className="flex flex-wrap items-center gap-2">
-                  <Tag tone="success">
+          <div className="task-detail-meta-item task-detail-meta-item--wide"><dt>{t("入库文件")}</dt><dd>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <Tag tone="success" className="tabular-nums">
                     {filesQuery.data?.truncated ? t("已加载 ") : t("成功 ")}{downloads.length}
                   </Tag>
                   {pending.length > 0 && (
-                    <Tag tone="brand">
+                    <Tag tone="brand" className="tabular-nums">
                       {filesActive ? t("下载中 ") : t("待下载 ")}{pending.length}
                     </Tag>
                   )}
                   {failed.length > 0 && (
-                    <Tag tone="danger">
+                    <Tag tone="danger" className="tabular-nums">
                       {t("失败 ")}{failed.length}
                     </Tag>
                   )}
@@ -1715,7 +1880,8 @@ function ExpandedJobDetails({
         <Typography.Text link={{ href: `/tweets?jobId=${job.id}` }}>{t("archive.title")}</Typography.Text>
         {retryableStatuses.includes(job.status) && (
           <Button
-            type="tertiary"
+            type="primary"
+            theme="light"
             icon={<RotateCcw className="size-4" />}
             onClick={onRetry}
             loading={retryingJobId === job.id}

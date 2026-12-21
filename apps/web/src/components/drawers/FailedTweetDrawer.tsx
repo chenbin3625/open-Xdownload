@@ -24,8 +24,10 @@ export const FailedTweetDrawer = React.memo(function FailedTweetDrawer({
       width="44rem"
       className="failed-tweet-drawer"
       title={
-        <div className="flex items-center gap-2">
-          <AlertCircle className="size-4 text-danger shrink-0" />
+        <div className="failed-drawer-title">
+          <span className="failed-drawer-icon" aria-hidden="true">
+            <AlertCircle className="size-4" />
+          </span>
           <span className="font-semibold text-fg">{t("失败推文队列")}</span>
           <Tag tone="danger" size="sm" className="tabular-nums">
             {total}

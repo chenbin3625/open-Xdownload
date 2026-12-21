@@ -150,11 +150,11 @@ export function ArchivedMediaTable({ author = "", search: initialSearch = "", tw
       title: t("推文"),
       render: item => {
         const href = "/tweets?id=" + encodeURIComponent(item.tweetId);
-        return <a className="text-brand-600 hover:underline" href={href} onClick={handleSPALinkClick(href)}>{item.tweetId}</a>;
+        return <a className="font-mono text-xs text-brand-600 tabular-nums hover:underline" href={href} onClick={handleSPALinkClick(href)}>{item.tweetId}</a>;
       },
     },
-    { key: "author", title: t("作者"), render: item => <>@{item.screenName || "—"}</> },
-    { key: "type", title: t("类型"), render: item => <>{item.type}</> },
+    { key: "author", title: t("作者"), render: item => <span className="text-xs font-medium text-fg-body">@{item.screenName || "—"}</span> },
+    { key: "type", title: t("类型"), render: item => <span className="gallery-archive-type-pill">{item.type}</span> },
     {
       key: "status",
       title: t("状态"),
@@ -163,21 +163,28 @@ export function ArchivedMediaTable({ author = "", search: initialSearch = "", tw
     {
       key: "source",
       title: t("媒体地址"),
-      render: item => <span className="block max-w-xs truncate text-xs text-fg-muted" title={item.sourceUrl}>{item.sourceUrl || "—"}</span>,
+      render: item => <span className="block max-w-xs truncate font-mono text-xs text-fg-muted" title={item.sourceUrl}>{item.sourceUrl || "—"}</span>,
     },
   ];
+  const summaryText = t("媒体 {{value0}} · 已下载 {{value1}} · 未下载 {{value2}}", {
+    value0: query.data?.counts.total ?? 0,
+    value1: query.data?.counts.downloaded ?? 0,
+    value2: query.data?.counts.missing ?? 0,
+  });
   return (
-    <section className="space-y-3" aria-label={t("媒体完整性")}>
+    <section className="gallery-archive-section space-y-3" aria-label={t("媒体完整性")}>
       {!hideToolbar ? (
         <div className="page-toolbar gallery-toolbar">
           <div className="toolbar-filters">
             <Input prefix={<Search size={16} />} value={search} placeholder={t("搜索推文 ID、作者或媒体地址")} onChange={value => updateSearch(String(value))} />
             <Select value={status} onChange={value => setFilterStatus(String(value) as "" | "missing" | "downloaded")} optionList={[{ value: "", label: t("全部媒体") }, { value: "missing", label: t("未下载") }, { value: "downloaded", label: t("已下载") }]} />
           </div>
-          <span className="text-xs text-fg-muted tabular-nums">{t("媒体 {{value0}} · 已下载 {{value1}} · 未下载 {{value2}}", { value0: query.data?.counts.total ?? 0, value1: query.data?.counts.downloaded ?? 0, value2: query.data?.counts.missing ?? 0 })}</span>
+          <span className="gallery-archive-summary text-xs text-fg-muted tabular-nums">{summaryText}</span>
         </div>
       ) : (
-        <span className="text-xs text-fg-muted tabular-nums">{t("媒体 {{value0}} · 已下载 {{value1}} · 未下载 {{value2}}", { value0: query.data?.counts.total ?? 0, value1: query.data?.counts.downloaded ?? 0, value2: query.data?.counts.missing ?? 0 })}</span>
+        <div className="gallery-archive-summary-row">
+          <span className="gallery-archive-summary text-xs text-fg-muted tabular-nums">{summaryText}</span>
+        </div>
       )}
       <div className={`gallery-result-bar${selectionMode ? " gallery-result-bar-active" : ""}`}>
         <Checkbox
@@ -229,10 +236,10 @@ export function ArchivedMediaTable({ author = "", search: initialSearch = "", tw
         data={items}
         rowKey={keyOf}
         loading={query.isLoading}
-        className="rounded-card border border-line bg-surface"
+        className="gallery-archive-table rounded-card border border-line bg-surface"
         emptyText={query.isLoading ? t("加载中...") : t("没有匹配的媒体")}
       />
-      {(query.data?.pagination.totalPages ?? 1) > 1 && <Pagination page={page} pageSize={query.data?.pagination.pageSize ?? 50} total={query.data?.pagination.total ?? 0} onPageChange={nextPage => { setPage(nextPage); clearSelection(); }} />}
+      {(query.data?.pagination.totalPages ?? 1) > 1 && <div className="gallery-pagination"><Pagination page={page} pageSize={query.data?.pagination.pageSize ?? 50} total={query.data?.pagination.total ?? 0} onPageChange={nextPage => { setPage(nextPage); clearSelection(); }} /></div>}
     </section>
   );
 }

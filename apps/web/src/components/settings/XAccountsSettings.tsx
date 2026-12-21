@@ -139,7 +139,7 @@ const LockCountdown = React.memo(function LockCountdown({ locks }: { locks: XAcc
           <Tag tone="warning" size="sm">
             {queueLabel(lock.queue)}
           </Tag>
-          <span className="text-xs text-fg-muted">
+          <span className="text-xs tabular-nums text-fg-muted">
             {t("剩余 {{value0}}", { value0: formatRemaining(lock.until, now) })}
           </span>
         </span>
@@ -148,10 +148,18 @@ const LockCountdown = React.memo(function LockCountdown({ locks }: { locks: XAcc
   );
 });
 
-const LockedAccountsCount = React.memo(function LockedAccountsCount({ accounts }: { accounts: XAccountView[] }) {
+const LockedAccountsStat = React.memo(function LockedAccountsStat({ accounts }: { accounts: XAccountView[] }) {
+  useTranslation();
   const hasAnyLock = accounts.some((account) => activeLocks(account.locks, Date.now()).length > 0);
   const now = useNow(hasAnyLock);
-  return <>{accounts.filter((account) => activeLocks(account.locks, now).length > 0).length}</>;
+  const lockedCount = accounts.filter((account) => activeLocks(account.locks, now).length > 0).length;
+  return (
+    <SettingsStat
+      label={t("受限账号")}
+      value={lockedCount}
+      tone={lockedCount > 0 ? "warning" : "default"}
+    />
+  );
 });
 
 const AccountUnlockButton = React.memo(function AccountUnlockButton({
@@ -879,14 +887,17 @@ export const XAccountsSettings = React.memo(function XAccountsSettings() {
   }, [checkAllPending, deletingIds, remove.mutate]);
   const accountRowKey = useCallback((account: XAccountView) => account.id, []);
   const renderExpandedAccount = useCallback((account: XAccountView) => (
-    <div className="flex flex-col gap-2">
-      <h3 className="m-0 text-sm font-semibold text-fg">{t("今日请求明细")}</h3>
+    <div className="flex flex-col gap-2 py-0.5">
+      <h3 className="m-0 text-xs font-semibold tracking-wide text-fg-muted">{t("今日请求明细")}</h3>
       {account.requestsByQueue.length > 0 ? (
-        <ul className="m-0 flex list-none flex-col gap-1 p-0">
+        <ul className="m-0 grid list-none gap-1.5 p-0 sm:grid-cols-2 lg:grid-cols-3">
           {account.requestsByQueue.map((item) => (
-            <li key={item.queue} className="flex flex-wrap items-center gap-x-3 gap-y-0.5">
-              <span className="font-mono text-xs">{queueLabel(item.queue)}</span>
-              <span className="text-xs tabular-nums">{t("{{value0}} 次尝试 · {{value1}} 次成功 · {{value2}} 次 429", {
+            <li
+              key={item.queue}
+              className="flex flex-wrap items-center justify-between gap-2 rounded-sm border border-line bg-surface px-2.5 py-1.5"
+            >
+              <span className="font-mono text-xs font-medium text-fg">{queueLabel(item.queue)}</span>
+              <span className="font-mono text-xs tabular-nums text-fg-muted">{t("{{value0}} 次尝试 · {{value1}} 次成功 · {{value2}} 次 429", {
                 value0: item.attempts, value1: item.requests, value2: item.http429,
               })}</span>
             </li>
@@ -910,7 +921,7 @@ export const XAccountsSettings = React.memo(function XAccountsSettings() {
           ) : (
             <code className="truncate font-mono text-xs text-fg" title={account.authToken}>{account.authToken}</code>
           )}
-          <span className="text-xs text-fg-subtle">#{account.id}</span>
+          <span className="font-mono text-xs tabular-nums text-fg-subtle">#{account.id}</span>
         </div>
       ),
     },
@@ -1000,12 +1011,12 @@ export const XAccountsSettings = React.memo(function XAccountsSettings() {
           <div className="tabular-nums">
             <span className="text-sm font-semibold text-fg">{account.requestsToday}</span>
             {dailyLimits && (
-              <div className="mt-0.5 space-y-0.5 whitespace-nowrap text-xs text-fg-muted">
-                <p className={cn("m-0", userTweetsLimit && account.userTweetsAttemptsToday >= userTweetsLimit && "text-warning")}
+              <div className="mt-0.5 space-y-0.5 whitespace-nowrap font-mono text-[11px] text-fg-muted">
+                <p className={cn("m-0", userTweetsLimit && account.userTweetsAttemptsToday >= userTweetsLimit && "font-semibold text-warning")}
                   title={userTweetsLimit && account.userTweetsAttemptsToday >= userTweetsLimit ? t("每日预算已用尽") : undefined}>
                   UserTweets {account.userTweetsAttemptsToday}{userTweetsLimit ? ` / ${userTweetsLimit}` : ""}
                 </p>
-                <p className={cn("m-0", http429Limit && account.http429Today >= http429Limit && "text-warning")}
+                <p className={cn("m-0", http429Limit && account.http429Today >= http429Limit && "font-semibold text-warning")}
                   title={http429Limit && account.http429Today >= http429Limit ? t("每日预算已用尽") : undefined}>
                   HTTP 429 {account.http429Today}{http429Limit ? ` / ${http429Limit}` : ""}
                 </p>
@@ -1021,7 +1032,7 @@ export const XAccountsSettings = React.memo(function XAccountsSettings() {
       width: 130,
       render: (account) =>
         account.lastUsed ? (
-          <span className="text-xs">{formatDateTime(account.lastUsed)}</span>
+          <span className="text-xs tabular-nums text-fg-muted">{formatDateTime(account.lastUsed)}</span>
         ) : (
           <span className="text-xs text-fg-subtle">{t("从未使用")}</span>
         ),
@@ -1192,9 +1203,17 @@ export const XAccountsSettings = React.memo(function XAccountsSettings() {
     >
       <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
         <SettingsStat label={t("全部账号")} value={accounts.length} />
-        <SettingsStat label={t("已启用")} value={accounts.filter(account => account.active).length} />
-        <SettingsStat label={t("受限账号")} value={<LockedAccountsCount accounts={accounts} />} />
-        <SettingsStat label={t("异常账号")} value={accounts.filter(account => account.errorMsg).length} />
+        <SettingsStat
+          label={t("已启用")}
+          value={accounts.filter(account => account.active).length}
+          tone={accounts.some(account => account.active) ? "success" : "default"}
+        />
+        <LockedAccountsStat accounts={accounts} />
+        <SettingsStat
+          label={t("异常账号")}
+          value={accounts.filter(account => account.errorMsg).length}
+          tone={accounts.some(account => account.errorMsg) ? "danger" : "default"}
+        />
       </div>
 
       {query.isError ? (

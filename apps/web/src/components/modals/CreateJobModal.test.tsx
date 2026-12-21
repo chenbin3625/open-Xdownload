@@ -379,4 +379,23 @@ describe("CreateJobModal", () => {
     }));
   });
 
+  it("collapses archive filter card and surfaces active filter summary pills", async () => {
+    const user = userEvent.setup();
+    renderModal();
+
+    const toggle = screen.getByRole("button", { name: /归档过滤规则/ });
+    expect(toggle.getAttribute("aria-expanded")).toBe("true");
+
+    await user.click(screen.getByRole("checkbox", { name: "跳过转推" }));
+    await user.click(toggle);
+
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    expect(screen.queryByRole("checkbox", { name: "跳过转推" })).toBeNull();
+    expect(screen.getByText("跳过转推")).toBeTruthy();
+
+    await user.click(toggle);
+    expect(toggle.getAttribute("aria-expanded")).toBe("true");
+    expect((screen.getByRole("checkbox", { name: "跳过转推" }) as HTMLInputElement).checked).toBe(true);
+  });
+
 });

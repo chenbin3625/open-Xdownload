@@ -21,6 +21,7 @@ import { Checkbox, Field, Input, NumberInput, Switch } from "../semi/controls";
 import { Tag } from "../semi/data";
 import { Modal, Popconfirm, Tooltip } from "../semi/overlays";
 import { toast } from "../semi/toast";
+import { cn } from "../../lib/cn";
 import { SettingsSection } from "./SettingsSection";
 
 const GB = 1024 ** 3;
@@ -215,6 +216,13 @@ export const ProxySettings = React.memo(function ProxySettings() {
       id="settings-proxies"
       icon={<Network size={16} className="shrink-0" aria-hidden="true" />}
       title={t("代理管理")}
+      titleExtra={
+        proxies.length > 0 ? (
+          <Tag size="sm" tone="neutral" className="tabular-nums">
+            {proxies.filter((p) => p.enabled).length} / {proxies.length}
+          </Tag>
+        ) : undefined
+      }
       description={t("管理用于 X API 获取与媒体下载的代理，可设置全局默认代理与每月流量上限。")}
       actions={
         <Button type="tertiary" icon={<Plus size={16} />} onClick={openCreate}>
@@ -240,6 +248,7 @@ export const ProxySettings = React.memo(function ProxySettings() {
         <Empty className="py-4" description={query.isLoading ? t("加载中") : t("尚未配置代理")} />
       ) : (
         <List
+          className="settings-list"
           bordered
           split
           dataSource={proxies}
@@ -247,12 +256,16 @@ export const ProxySettings = React.memo(function ProxySettings() {
             const displayName = proxyDisplayName(proxy);
             const limitLabel =
               proxy.trafficLimitBytes > 0 ? formatBytes(proxy.trafficLimitBytes) : t("不限");
+            const usagePct =
+              proxy.trafficLimitBytes > 0
+                ? Math.min(100, Math.round((proxy.usedBytes / proxy.trafficLimitBytes) * 100))
+                : null;
             return (
               <List.Item
                 key={proxy.id}
                 main={
-                  <div className="min-w-0 flex-1 space-y-1">
-                    <div className="flex flex-wrap items-center gap-2">
+                  <div className={cn("min-w-0 flex-1 space-y-1.5", !proxy.enabled && "settings-list-item-muted")}>
+                    <div className="flex flex-wrap items-center gap-1.5">
                       <span className="text-sm font-semibold text-fg">{displayName}</span>
                       {proxy.api && <Tag tone="brand" size="sm">{t("API 获取")}</Tag>}
                       {proxy.media && <Tag tone="info" size="sm">{t("媒体下载")}</Tag>}
@@ -277,6 +290,24 @@ export const ProxySettings = React.memo(function ProxySettings() {
                       <span>· {t("每月 {{value0}} 日重置", { value0: proxy.resetDay })}</span>
                       <span>· {t("绑定账号 {{value0}} 个", { value0: proxy.accountCount })}</span>
                     </div>
+                    {usagePct !== null && (
+                      <div className="flex items-center gap-2 pt-0.5">
+                        <div className="settings-usage-track" aria-hidden="true">
+                          <div
+                            className={cn(
+                              "settings-usage-fill",
+                              proxy.overLimit || usagePct >= 100
+                                ? "is-danger"
+                                : usagePct >= 80
+                                  ? "is-warning"
+                                  : undefined,
+                            )}
+                            style={{ width: `${usagePct}%` }}
+                          />
+                        </div>
+                        <span className="font-mono text-[11px] tabular-nums text-fg-muted">{usagePct}%</span>
+                      </div>
+                    )}
                   </div>
                 }
                 extra={

@@ -202,12 +202,13 @@ export function LocalDirectoryPicker({
         </div>
       </div>
 
-      <Card bodyStyle={{ padding: 16 }}>
-        <div className="flex w-full min-w-0 flex-col gap-2">
-          <div className="flex min-w-0 items-center gap-2">
+      <Card bodyStyle={{ padding: 14 }} className="settings-subcard">
+        <div className="flex w-full min-w-0 flex-col gap-2.5">
+          <div className="flex min-w-0 items-center gap-2 rounded-sm border border-line bg-surface px-2 py-1.5">
             <Button
+              size="small"
               type="tertiary"
-              icon={<ArrowUp className="size-4" />}
+              icon={<ArrowUp className="size-3.5" />}
               disabled={!listing.data?.parent || listing.isLoading || listing.isError}
               onClick={() => listing.data?.parent && setRootPath(listing.data.parent)}
             >
@@ -215,15 +216,16 @@ export function LocalDirectoryPicker({
             <Typography.Text
               type="tertiary"
               title={resolvedPath}
-              className="min-w-0 flex-1 truncate px-2 font-mono text-xs"
+              className="min-w-0 flex-1 truncate px-1.5 font-mono text-xs"
             >
               {resolvedPath}
             </Typography.Text>
             <Tooltip content={t("刷新目录")}>
               <Button
+                size="small"
                 theme="borderless"
                 type="tertiary"
-                icon={<RefreshCw className={`size-4 ${listing.isFetching ? "animate-spin" : ""}`} />}
+                icon={<RefreshCw className={`size-3.5 ${listing.isFetching ? "animate-spin" : ""}`} />}
                 disabled={listing.isFetching}
                 aria-busy={listing.isFetching}
                 onClick={refreshDirectory}
@@ -248,7 +250,7 @@ export function LocalDirectoryPicker({
             />
           )}
 
-          <div className="relative min-h-24 p-1">
+          <div className="relative max-h-72 min-h-24 overflow-y-auto p-1">
             {listing.isLoading ? (
               <div className="flex h-24 items-center justify-center">
                 <Spinner className="size-5" />
