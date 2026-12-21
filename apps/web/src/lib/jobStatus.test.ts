@@ -4,26 +4,11 @@ import {
   dashboardStatsWithJobStatusChange,
   isJobTerminal,
   jobStatusBucket,
-  progressStatus,
   retryableStatuses,
 } from "./jobStatus";
-import type { Dashboard, Job } from "./api";
+import type { DashboardStats } from "./api";
 
-const baseStats: Dashboard["stats"] = { total: 10, active: 3, completed: 4, failed: 2, withErrors: 0 };
-
-function job(status: Job["status"]): Job {
-  return {
-    id: 1,
-    kind: "tweet_link",
-    status,
-    input: "https://x.com/u/status/1",
-    title: "t",
-    progress: 0.5,
-    message: "",
-    createdAt: "2024-01-01T00:00:00Z",
-    updatedAt: "2024-01-01T00:00:00Z",
-  };
-}
+const baseStats: DashboardStats = { total: 10, active: 3, completed: 4, failed: 2, withErrors: 0 };
 
 describe("jobStatus buckets", () => {
   it("classifies each status into the right bucket", () => {
@@ -68,20 +53,8 @@ describe("dashboardStatsWithJobStatusChange", () => {
   });
 
   it("never goes below zero", () => {
-    const empty: Dashboard["stats"] = { total: 1, active: 0, completed: 0, failed: 0, withErrors: 0 };
+    const empty: DashboardStats = { total: 1, active: 0, completed: 0, failed: 0, withErrors: 0 };
     const next = dashboardStatsWithJobStatusChange(empty, "pending", "completed");
     expect(next.active).toBe(0);
-  });
-});
-
-describe("progressStatus", () => {
-  it("maps statuses to progress states", () => {
-    expect(progressStatus(job("failed"))).toBe("exception");
-    expect(progressStatus(job("completed_with_errors"))).toBe("exception");
-    expect(progressStatus(job("completed"))).toBe("success");
-    expect(progressStatus(job("downloading"))).toBe("active");
-    expect(progressStatus(job("resolving"))).toBe("active");
-    expect(progressStatus(job("pending"))).toBe("normal");
-    expect(progressStatus(job("canceled"))).toBe("normal");
   });
 });

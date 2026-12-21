@@ -10,7 +10,7 @@ import {
   Users,
 } from "lucide-react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   configQueryRoot,
   updateConfig,
@@ -20,7 +20,7 @@ import { notifyError } from "../common/CommonUI";
 import Button from "@douyinfe/semi-ui/lib/es/button";
 import Card from "@douyinfe/semi-ui/lib/es/card";
 import { IconButton } from "../semi/button";
-import { Popconfirm, Tooltip } from "../semi/overlays";
+import { Popconfirm } from "../semi/overlays";
 import { Tag } from "../semi/data";
 import { toast } from "../semi/toast";
 import { SettingsSection } from "./SettingsSection";
@@ -42,122 +42,8 @@ const JUMP_SECTIONS = [
   { id: "settings-maintenance", icon: <Database size={14} />, labelKey: "统计与维护" },
 ] as const;
 
-export function ConfigForm({
-  config,
-  onRefresh,
-  refreshPending = false,
-}: {
-  config: AppConfig;
-  onRefresh?: () => void;
-  refreshPending?: boolean;
-}) {
-  useTranslation();
-  const queryClient = useQueryClient();
-  const [draftBase, setDraftBase] = useState(() => normalizeConfig(config));
-  const [draft, setDraft] = useState(() => draftBase);
-  const draftDirty = useMemo(
-    () => configSyncKey(normalizeConfig(draft)) !== configSyncKey(normalizeConfig(draftBase)),
-    [draft, draftBase],
-  );
-  const latestConfigRef = useRef(config);
-  latestConfigRef.current = config;
-  // 保存成功后记录当时 props 里的旧快照键，直到真正收到不同的服务端新数据时才解除屏蔽；
-  // 避免 refetch 缓慢或失败时盲目回滚表单到保存前的旧 props。
-  const ignoredPreSaveKeyRef = useRef<string | null>(null);
-  const draftRevision = useRef(0);
-
-  useEffect(() => {
-    const normalized = normalizeConfig(config);
-    const configKey = configSyncKey(normalized);
-    if (ignoredPreSaveKeyRef.current !== null) {
-      if (configKey === ignoredPreSaveKeyRef.current) {
-        return;
-      }
-      ignoredPreSaveKeyRef.current = null;
-    }
-    if (!draftDirty) {
-      setDraftBase(normalized);
-      setDraft(normalized);
-    }
-  }, [config, draftDirty]);
-
-  useEffect(() => {
-    if (!draftDirty) return;
-    const protectDraft = (event: BeforeUnloadEvent) => { event.preventDefault(); event.returnValue = ""; };
-    const protectNavigation = (event: Event) => event.preventDefault();
-    window.addEventListener("beforeunload", protectDraft);
-    window.addEventListener("settings:before-navigate", protectNavigation);
-    return () => { window.removeEventListener("beforeunload", protectDraft); window.removeEventListener("settings:before-navigate", protectNavigation); };
-  }, [draftDirty]);
-
-  function updateDraft(action: React.SetStateAction<AppConfig>) {
-    draftRevision.current += 1;
-    setDraft(action);
-  }
-
-  const mutation = useMutation({
-    mutationFn: updateConfig,
-    onMutate: () => ({ revision: draftRevision.current, draft }),
-    onSuccess: (updated, _submitted, submitted) => {
-      const normalized = normalizeConfig(updated);
-      const currentPropKey = configSyncKey(normalizeConfig(latestConfigRef.current));
-      const savedKey = configSyncKey(normalized);
-      setDraftBase(normalized);
-      if (submitted?.revision === draftRevision.current) {
-        ignoredPreSaveKeyRef.current = savedKey !== currentPropKey ? currentPropKey : null;
-        setDraft(normalized);
-      } else if (submitted) {
-        ignoredPreSaveKeyRef.current = savedKey !== currentPropKey ? currentPropKey : null;
-        setDraft(current => ({ ...normalized, ...configDiff(submitted.draft, current) }));
-      }
-      void queryClient.invalidateQueries({ queryKey: configQueryRoot });
-      onRefresh?.();
-      toast.success({ message: t("配置已保存") });
-    },
-    onError: notifyError(t("保存失败")),
-  });
-
-  const saveHandlerRef = useRef<() => void>(() => {});
-  saveHandlerRef.current = () => {
-    if (!draftDirty || mutation.isPending) return;
-    mutation.mutate(configDiff(draftBase, draft));
-  };
-
-  useEffect(() => {
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "s") {
-        if (!draftDirty || mutation.isPending) return;
-        event.preventDefault();
-        saveHandlerRef.current();
-      }
-    };
-    window.addEventListener("keydown", handleKeyDown);
-    return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [draftDirty, mutation.isPending]);
-
-  // 重新加载：丢弃草稿并拉取服务器最新配置。
-  // dirty 时由 Popconfirm 二次确认（见下方按钮），避免误点丢掉未保存的修改。
-  function reloadConfig() {
-    draftRevision.current += 1;
-    ignoredPreSaveKeyRef.current = null;
-    const normalized = normalizeConfig(config);
-    setDraftBase(normalized);
-    setDraft(normalized);
-    onRefresh?.();
-  }
-
-  const reloadButton = (
-    <IconButton
-      type="tertiary"
-      icon={<RefreshCw className={`size-4 ${refreshPending ? "animate-spin" : ""}`} />}
-      tooltip={t("重新加载配置")}
-      loading={refreshPending}
-      disabled={refreshPending}
-      aria-busy={refreshPending}
-      aria-label={t("重新加载配置")}
-    />
-  );
-
+const SettingsJumpNav = React.memo(function SettingsJumpNav() {
+  const { t } = useTranslation();
   const [activeSectionId, setActiveSectionId] = useState<string>(JUMP_SECTIONS[0].id);
   const jumpNavRef = useRef<HTMLElement | null>(null);
 
@@ -207,31 +93,155 @@ export function ConfigForm({
   }, []);
 
   return (
+    <nav ref={jumpNavRef} className="settings-jump-nav" aria-label={t("快速跳转")}>
+      {JUMP_SECTIONS.map((item) => {
+        const isActive = activeSectionId === item.id;
+        return (
+          <Button
+            key={item.id}
+            className="settings-jump-btn"
+            type={isActive ? "primary" : "tertiary"}
+            theme={isActive ? "light" : "borderless"}
+            size="small"
+            icon={item.icon}
+            aria-current={isActive ? "location" : undefined}
+            onClick={() => {
+              setActiveSectionId(item.id);
+              document.getElementById(item.id)?.scrollIntoView({ behavior: "smooth", block: "start" });
+            }}
+          >
+            {t(item.labelKey)}
+          </Button>
+        );
+      })}
+    </nav>
+  );
+});
+
+export function ConfigForm({
+  config,
+  onRefresh,
+  refreshPending = false,
+}: {
+  config: AppConfig;
+  onRefresh?: () => void;
+  refreshPending?: boolean;
+}) {
+  useTranslation();
+  const queryClient = useQueryClient();
+  const [draftBase, setDraftBase] = useState(() => normalizeConfig(config));
+  const [draft, setDraft] = useState(() => draftBase);
+  const draftDirty = useMemo(
+    () => configSyncKey(normalizeConfig(draft)) !== configSyncKey(normalizeConfig(draftBase)),
+    [draft, draftBase],
+  );
+  const latestConfigRef = useRef(config);
+  latestConfigRef.current = config;
+  // 保存成功后记录当时 props 里的旧快照键，直到真正收到不同的服务端新数据时才解除屏蔽；
+  // 避免 refetch 缓慢或失败时盲目回滚表单到保存前的旧 props。
+  const ignoredPreSaveKeyRef = useRef<string | null>(null);
+  const draftRevision = useRef(0);
+
+  useEffect(() => {
+    const normalized = normalizeConfig(config);
+    const configKey = configSyncKey(normalized);
+    if (ignoredPreSaveKeyRef.current !== null) {
+      if (configKey === ignoredPreSaveKeyRef.current) {
+        return;
+      }
+      ignoredPreSaveKeyRef.current = null;
+    }
+    if (!draftDirty) {
+      setDraftBase(normalized);
+      setDraft(normalized);
+    }
+  }, [config, draftDirty]);
+
+  useEffect(() => {
+    if (!draftDirty) return;
+    const protectDraft = (event: BeforeUnloadEvent) => { event.preventDefault(); event.returnValue = ""; };
+    const protectNavigation = (event: Event) => event.preventDefault();
+    window.addEventListener("beforeunload", protectDraft);
+    window.addEventListener("settings:before-navigate", protectNavigation);
+    return () => { window.removeEventListener("beforeunload", protectDraft); window.removeEventListener("settings:before-navigate", protectNavigation); };
+  }, [draftDirty]);
+
+  const updateDraft = useCallback((action: React.SetStateAction<AppConfig>) => {
+    draftRevision.current += 1;
+    setDraft(action);
+  }, []);
+
+  const mutation = useMutation({
+    mutationFn: updateConfig,
+    onMutate: () => ({ revision: draftRevision.current, draft }),
+    onSuccess: (updated, _submitted, submitted) => {
+      const normalized = normalizeConfig(updated);
+      const currentPropKey = configSyncKey(normalizeConfig(latestConfigRef.current));
+      const savedKey = configSyncKey(normalized);
+      setDraftBase(normalized);
+      if (submitted?.revision === draftRevision.current) {
+        ignoredPreSaveKeyRef.current = savedKey !== currentPropKey ? currentPropKey : null;
+        setDraft(normalized);
+      } else if (submitted) {
+        ignoredPreSaveKeyRef.current = savedKey !== currentPropKey ? currentPropKey : null;
+        setDraft(current => ({ ...normalized, ...configDiff(submitted.draft, current) }));
+      }
+      void queryClient.invalidateQueries({ queryKey: configQueryRoot });
+      onRefresh?.();
+      toast.success({ message: t("配置已保存") });
+    },
+    onError: notifyError(t("保存失败")),
+  });
+
+  const saveHandlerRef = useRef<() => void>(() => {});
+  saveHandlerRef.current = () => {
+    if (!draftDirty || mutation.isPending) return;
+    mutation.mutate(configDiff(draftBase, draft));
+  };
+
+  useEffect(() => {
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "s") {
+        if (!draftDirty || mutation.isPending) return;
+        event.preventDefault();
+        saveHandlerRef.current();
+      }
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [draftDirty, mutation.isPending]);
+
+  // 重新加载：丢弃草稿并拉取服务器最新配置。
+  // dirty 时由 Popconfirm 二次确认（见下方按钮），避免误点丢掉未保存的修改。
+  function reloadConfig() {
+    if (refreshPending || mutation.isPending) return;
+    draftRevision.current += 1;
+    ignoredPreSaveKeyRef.current = null;
+    const normalized = normalizeConfig(config);
+    setDraftBase(normalized);
+    setDraft(normalized);
+    onRefresh?.();
+  }
+
+  const reloadDisabled = refreshPending || mutation.isPending;
+  const reloadButton = (
+    <IconButton
+      type="tertiary"
+      icon={<RefreshCw className={`size-4 ${refreshPending ? "animate-spin" : ""}`} />}
+      tooltip={t("重新加载配置")}
+      loading={refreshPending}
+      disabled={reloadDisabled}
+      aria-busy={refreshPending}
+      aria-label={t("重新加载配置")}
+      onClick={draftDirty ? undefined : reloadConfig}
+    />
+  );
+
+  return (
     <div className="workspace-page settings-form">
       <div className={`settings-sticky-header${draftDirty ? " is-dirty" : ""}`}>
         <div className="settings-toolbar">
-          <nav ref={jumpNavRef} className="settings-jump-nav" aria-label={t("快速跳转")}>
-            {JUMP_SECTIONS.map((item) => {
-              const isActive = activeSectionId === item.id;
-              return (
-                <Button
-                  key={item.id}
-                  className="settings-jump-btn"
-                  type={isActive ? "primary" : "tertiary"}
-                  theme={isActive ? "light" : "borderless"}
-                  size="small"
-                  icon={item.icon}
-                  aria-current={isActive ? "location" : undefined}
-                  onClick={() => {
-                    setActiveSectionId(item.id);
-                    document.getElementById(item.id)?.scrollIntoView({ behavior: "smooth", block: "start" });
-                  }}
-                >
-                  {t(item.labelKey)}
-                </Button>
-              );
-            })}
-          </nav>
+          <SettingsJumpNav />
           <div className="page-actions">
             {draftDirty && <Tag tone="warning" className="shrink-0">{t("未保存")}</Tag>}
             {draftDirty ? (
@@ -240,30 +250,24 @@ export function ConfigForm({
                 description={t("将重新加载服务器上的最新配置，当前编辑内容会丢失。")}
                 okText={t("重新加载")}
                 cancelText={t("取消")}
+                disabled={reloadDisabled}
                 onConfirm={reloadConfig}
               >
                 {reloadButton}
               </Popconfirm>
             ) : (
-              <Tooltip content={t("重新加载配置")}>
-                <Button
-                  type="tertiary"
-                  icon={<RefreshCw className={`size-4 ${refreshPending ? "animate-spin" : ""}`} />}
-                  loading={refreshPending}
-                  disabled={refreshPending}
-                  aria-busy={refreshPending}
-                  onClick={reloadConfig}
-                  aria-label={t("重新加载配置")}
-                />
-              </Tooltip>
+              reloadButton
             )}
             <Button
               theme="solid"
               icon={<Save className="size-4" />}
               loading={mutation.isPending}
-              disabled={mutation.isPending}
+              disabled={!draftDirty || mutation.isPending}
               aria-busy={mutation.isPending}
-              onClick={() => mutation.mutate(configDiff(draftBase, draft))}
+              onClick={() => {
+                if (!draftDirty || mutation.isPending) return;
+                mutation.mutate(configDiff(draftBase, draft));
+              }}
             >
               {t("保存")}
             </Button>
@@ -303,7 +307,7 @@ export function ConfigForm({
   );
 }
 
-export function normalizeConfig(config: AppConfig): AppConfig {
+function normalizeConfig(config: AppConfig): AppConfig {
   // envOverridden 是 GET 响应里的服务端元数据，不属于可保存的配置字段：
   // 丢掉它，避免草稿被整包 PUT 时又回传给后端。
   const { envOverridden: _envOverridden, ...rest } = config as AppConfig & {
@@ -321,7 +325,7 @@ export function normalizeConfig(config: AppConfig): AppConfig {
   };
 }
 
-export function configSyncKey(config: AppConfig) {
+function configSyncKey(config: AppConfig) {
   return JSON.stringify(config);
 }
 

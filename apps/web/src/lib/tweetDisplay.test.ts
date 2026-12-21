@@ -43,6 +43,18 @@ describe("tokenizeTweetText", () => {
       { type: "url", value: "HTTP://t.co/abc", href: "HTTP://t.co/abc" },
     ]);
   });
+
+  it("keeps balanced parens in URLs and ignores bare schemes", () => {
+    const wiki = tokenizeTweetText("(see https://en.wikipedia.org/wiki/Foo_(bar)) and https://.");
+    expect(wiki.filter(token => token.type === "url")).toEqual([
+      {
+        type: "url",
+        value: "https://en.wikipedia.org/wiki/Foo_(bar)",
+        href: "https://en.wikipedia.org/wiki/Foo_(bar)",
+      },
+    ]);
+    expect(wiki.map(token => token.value).join("")).toBe("(see https://en.wikipedia.org/wiki/Foo_(bar)) and https://.");
+  });
 });
 
 describe("formatTweetTime", () => {

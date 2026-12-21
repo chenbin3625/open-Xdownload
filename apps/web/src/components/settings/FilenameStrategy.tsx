@@ -1,7 +1,7 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import Button from "@douyinfe/semi-ui/lib/es/button";
 import { ArrowDown, ArrowUp, X } from "lucide-react";
-import { t, useTranslation } from "../../lib/i18n";
+import { useTranslation } from "../../lib/i18n";
 import { Select } from "../semi/controls";
 import { Tooltip } from "../semi/overlays";
 
@@ -13,29 +13,39 @@ const presetValues = new Set([
   "{media_id}.{ext}",
 ]);
 
+const COMPOSABLE_PATTERN =
+  /^\{(?:date|display_name|text|tweet_id|media_id|username|index)\}(?:_\{(?:date|display_name|text|tweet_id|media_id|username|index)\})*\.\{ext\}$/;
+
 export function FilenameStrategy({ value, onChange, disabled, labelPrefix }: {
   value: string;
   onChange: (value: string) => void;
   disabled: boolean;
   labelPrefix: string;
 }) {
-  useTranslation();
-  const presets = [
-    { value: "{tweet_id}_{media_id}_{index}.{ext}", label: t("推文编号 + 媒体编号") },
-    { value: "{username}_{tweet_id}_{index}.{ext}", label: t("用户名 + 推文编号") },
-    { value: "{text}_{tweet_id}_{index}.{ext}", label: t("推文正文 + 推文编号") },
-    { value: "[{date}]{text}-{index}.{ext}", label: t("[日期]推文正文-序号") },
-    { value: "{media_id}.{ext}", label: t("媒体编号") },
-  ];
-  const fields = [
-    { value: "{date}", label: t("推文日期") },
-    { value: "{text}", label: t("正文") },
-    { value: "{tweet_id}", label: t("推文编号") },
-    { value: "{media_id}", label: t("媒体编号") },
-    { value: "{username}", label: t("用户名") },
-    { value: "{index}", label: t("媒体序号") },
-  ];
-  const composable = /^\{(?:date|text|tweet_id|media_id|username|index)\}(?:_\{(?:date|text|tweet_id|media_id|username|index)\})*\.\{ext\}$/.test(value);
+  const { t } = useTranslation();
+  const presets = useMemo(
+    () => [
+      { value: "{tweet_id}_{media_id}_{index}.{ext}", label: t("推文编号 + 媒体编号") },
+      { value: "{username}_{tweet_id}_{index}.{ext}", label: t("用户名 + 推文编号") },
+      { value: "{text}_{tweet_id}_{index}.{ext}", label: t("推文正文 + 推文编号") },
+      { value: "[{date}]{text}-{index}.{ext}", label: t("[日期]推文正文-序号") },
+      { value: "{media_id}.{ext}", label: t("媒体编号") },
+    ],
+    [t],
+  );
+  const fields = useMemo(
+    () => [
+      { value: "{date}", label: t("推文日期") },
+      { value: "{display_name}", label: t("用户昵称") },
+      { value: "{text}", label: t("正文") },
+      { value: "{tweet_id}", label: t("推文编号") },
+      { value: "{media_id}", label: t("媒体编号") },
+      { value: "{username}", label: t("用户名") },
+      { value: "{index}", label: t("媒体序号") },
+    ],
+    [t],
+  );
+  const composable = COMPOSABLE_PATTERN.test(value);
   const [editing, setEditing] = useState(false);
   const internalValueRef = useRef<string | null>(null);
   useEffect(() => {
@@ -50,8 +60,17 @@ export function FilenameStrategy({ value, onChange, disabled, labelPrefix }: {
   }, [value]);
   const custom = composable && (editing || !presets.some(item => item.value === value));
   const parts: string[] = composable ? value.slice(0, -".{ext}".length).match(/\{[^}]+\}/g) ?? [] : [];
-  const options = [...presets, { value: "custom", label: t("自定义组合") }];
-  if (!composable && !presets.some(item => item.value === value)) options.push({ value, label: t("保留现有命名方式") });
+  const options = useMemo(() => {
+    const next = [...presets, { value: "custom", label: t("自定义组合") }];
+    if (!composable && !presets.some(item => item.value === value)) {
+      next.push({ value, label: t("保留现有命名方式") });
+    }
+    return next;
+  }, [composable, presets, value, t]);
+  const availableFields = useMemo(
+    () => fields.filter(field => !parts.includes(field.value)),
+    [fields, value],
+  );
   const aria = (label: string) => [labelPrefix, label].filter(Boolean).join(" ");
   function changeParts(next: string[]) {
     const nextValue = `${next.join("_")}.{ext}`;
@@ -84,7 +103,7 @@ export function FilenameStrategy({ value, onChange, disabled, labelPrefix }: {
           <Tooltip content={t("移除")}><Button size="small" type="tertiary" theme="borderless" icon={<X size={14} />} aria-label={aria(`${label} ${t("移除")}`)} disabled={disabled || parts.length === 1} onClick={() => changeParts(parts.filter((_, position) => position !== index))} /></Tooltip>
         </div>;
       })}
-      {fields.some(field => !parts.includes(field.value)) && <Select className="w-full" motion={false} disabled={disabled} ariaLabel={aria(t("添加命名字段"))} placeholder={t("添加命名字段")} value="" options={fields.filter(field => !parts.includes(field.value))} onChange={part => changeParts([...parts, part])} />}
+      {availableFields.length > 0 && <Select className="w-full" motion={false} disabled={disabled} ariaLabel={aria(t("添加命名字段"))} placeholder={t("添加命名字段")} value="" options={availableFields} onChange={part => changeParts([...parts, part])} />}
     </div>}
   </div>;
 }

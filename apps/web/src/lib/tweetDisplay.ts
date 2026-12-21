@@ -6,9 +6,29 @@ export type TweetTextToken =
   | { type: "text"; value: string }
   | { type: "url" | "mention" | "hashtag"; value: string; href: string };
 
+function trimTrailingUrl(raw: string): string {
+  let value = raw;
+  while (value.length > 0) {
+    const last = value[value.length - 1];
+    if (/[.,;:!?\]}'"」』】、。，；：！？…]/u.test(last)) {
+      value = value.slice(0, -1);
+      continue;
+    }
+    if (last === ")") {
+      const opens = (value.match(/\(/g) ?? []).length;
+      const closes = (value.match(/\)/g) ?? []).length;
+      if (closes > opens) {
+        value = value.slice(0, -1);
+        continue;
+      }
+    }
+    break;
+  }
+  return value;
+}
+
 // 一次扫描出所有可能实体；边界与尾随标点在下面逐条校验。
 const entityPattern = /(https?:\/\/[^\s<>"'`]+|@\w{1,15}|#[\p{L}\p{M}\p{N}_]+)/giu;
-const trailingPunctuation = /[.,;:!?)\]}'"」』】、。，；：！？…]+$/u;
 
 function entityHref(value: string) {
   if (/^https?:\/\//i.test(value)) return value;
@@ -31,7 +51,8 @@ export function tokenizeTweetText(text: string): TweetTextToken[] {
     const after = text[start + raw.length] ?? "";
     let value = raw;
     if (/^https?:\/\//i.test(raw)) {
-      value = raw.replace(trailingPunctuation, "");
+      value = trimTrailingUrl(raw);
+      if (/^https?:\/\/$/i.test(value)) continue;
     } else if (raw.startsWith("@")) {
       if (/[\w@]/u.test(before) || /\w/u.test(after)) continue;
     } else {
@@ -47,11 +68,18 @@ export function tokenizeTweetText(text: string): TweetTextToken[] {
   return tokens;
 }
 
-/** 搜索命中时逐片段高亮，保证与链接实体互不破坏。 */
-export function highlightToken(value: string, highlight: string) {
+export function compileHighlightRegex(highlight: string): RegExp | null {
   const needle = highlight.trim();
-  if (!needle) return [value];
-  return value.split(new RegExp(`(${needle.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")})`, "ig"));
+  if (!needle) return null;
+  return new RegExp(`(${needle.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")})`, "ig");
+}
+
+/** 搜索命中时逐片段高亮，保证与链接实体互不破坏。 */
+export function highlightToken(value: string, highlight: string | RegExp | null) {
+  if (!highlight) return [value];
+  const regex = typeof highlight === "string" ? compileHighlightRegex(highlight) : highlight;
+  if (!regex) return [value];
+  return value.split(regex);
 }
 
 const relativeFormatters = new Map<string, Intl.DateTimeFormat>();
@@ -114,6 +142,19 @@ function mediaKeys(media: Media | null | undefined) {
   return keys;
 }
 
+/** 预先把推文的原始媒体按媒体身份建立 Map，避免每格渲染反复解析 URL。 */
+export function buildMediaIndex(mediaList: Media[] | null | undefined): Map<string, Media> {
+  const index = new Map<string, Media>();
+  if (!Array.isArray(mediaList)) return index;
+  for (const media of mediaList) {
+    if (!media) continue;
+    for (const key of mediaKeys(media)) {
+      if (!index.has(key)) index.set(key, media);
+    }
+  }
+  return index;
+}
+
 /**
  * 引用推文的媒体也被下载到外层推文名下（开启“归档嵌套媒体”时），
  * 这里按媒体身份把它们分回引用卡片，其余留在主媒体区。
@@ -122,15 +163,21 @@ export function splitRelatedDownloads(downloads: DownloadRecord[], related: Twee
   const used = new Set<number>();
   const byRelated = new Map<string, DownloadRecord[]>();
   const safeDownloads = Array.isArray(downloads) ? downloads : [];
+  const keyedDownloads = safeDownloads.map((record) => ({ record, key: mediaKey(record.mediaUrl) }));
   for (const item of Array.isArray(related) ? related : []) {
     const itemMedia = Array.isArray(item?.media) ? item.media : [];
     const keys = new Set(itemMedia.flatMap(media => [...mediaKeys(media)]));
     if (!keys.size) continue;
-    const records = safeDownloads.filter(record => !used.has(record.id) && keys.has(mediaKey(record.mediaUrl)));
-    records.forEach(record => used.add(record.id));
+    const records: DownloadRecord[] = [];
+    for (const entry of keyedDownloads) {
+      if (!used.has(entry.record.id) && keys.has(entry.key)) {
+        used.add(entry.record.id);
+        records.push(entry.record);
+      }
+    }
     if (records.length) byRelated.set(item.id, records);
   }
-  return { main: safeDownloads.filter(record => !used.has(record.id)), byRelated };
+  return { main: keyedDownloads.filter(entry => !used.has(entry.record.id)).map(entry => entry.record), byRelated };
 }
 
 /** 找到下载记录对应的原始媒体，用来区分视频/动图与普通图片。 */

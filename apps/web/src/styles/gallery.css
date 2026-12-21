@@ -169,12 +169,7 @@ body {
 /* ---------------- 工具栏 ---------------- */
 
 .gallery-toolbar.page-toolbar {
-  gap: 12px;
-  padding: 12px 14px;
-  border: 1px solid var(--line);
   border-radius: var(--gallery-card-radius);
-  background: var(--surface);
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.03);
 }
 
 .gallery-toolbar .toolbar-status {
@@ -240,7 +235,6 @@ body {
   border-color: var(--semi-color-primary-light-active, var(--semi-color-primary));
   background: var(--semi-color-primary-light-default);
   box-shadow: 0 6px 18px -12px rgba(0, 0, 0, 0.35);
-  backdrop-filter: blur(8px);
 }
 
 .gallery-result-count {
@@ -586,7 +580,7 @@ body {
   box-shadow: none;
   content-visibility: auto;
   contain-intrinsic-block-size: auto 280px;
-  transition: transform 0.2s var(--gallery-ease), border-color 0.2s ease, box-shadow 0.2s ease;
+  transition: transform 0.2s var(--gallery-ease), border-color 0.2s ease;
 }
 
 .gallery-card.gallery-card:hover {
@@ -672,7 +666,7 @@ body .gallery-card-cover .gallery-video-poster.semi-button .semi-button-content 
   overflow: hidden;
   border: 1px solid rgba(255, 255, 255, 0.14);
   border-radius: 999px;
-  background: rgba(16, 17, 20, 0.72);
+  background: rgba(16, 17, 20, 0.84);
   color: #fff;
   font-size: 11px;
   font-variant-numeric: tabular-nums;
@@ -680,7 +674,6 @@ body .gallery-card-cover .gallery-video-poster.semi-button .semi-button-content 
   text-overflow: ellipsis;
   white-space: nowrap;
   pointer-events: none;
-  backdrop-filter: blur(6px);
 }
 
 .gallery-card-body {
@@ -770,10 +763,6 @@ body .gallery-card-cover .gallery-video-poster.semi-button .semi-button-content 
   outline: 2px solid var(--semi-color-focus-border, var(--semi-color-primary));
   outline-offset: -2px;
   border-radius: var(--semi-border-radius-small);
-}
-
-.gallery-user-card-avatar {
-  transition: box-shadow 0.2s ease;
 }
 
 .gallery-user-card:hover .gallery-user-card-avatar {
@@ -1138,7 +1127,6 @@ body .gallery-card-cover .gallery-video-poster.semi-button .semi-button-content 
     flex: none;
   }
 
-  .gallery-toolbar .toolbar-user-select,
   .gallery-toolbar .toolbar-select {
     width: 100%;
     min-width: 0;
@@ -1159,9 +1147,6 @@ body .gallery-card-cover .gallery-video-poster.semi-button .semi-button-content 
     margin-left: auto;
   }
 
-}
-
-@media (max-width: 639.98px) {
   .gallery-grid {
     gap: 10px;
   }

@@ -1,10 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { t } from "./i18n";
-import { tablePageSizeOptions } from "./pagination";
+
+const tablePageSizeOptions = [10, 20, 50, 100];
 
 export type SectionKey =
   | "overview"
-  | "workbench"
   | "tasks"
   | "schedules"
   | "gallery"
@@ -67,7 +67,6 @@ const jobKindValues = ["all", "tweet_link", "media_url", "user", "list", "follow
 
 export const sectionRoutes: Record<SectionKey, string> = {
   overview: "/overview",
-  workbench: "/workbench",
   tasks: "/tasks",
   schedules: "/schedules",
   gallery: "/gallery",
@@ -144,7 +143,7 @@ export function parseSearchKeyword(value: string | null) {
 }
 
 export function isTaskCenterSection(section: SectionKey) {
-  return section === "overview" || section === "workbench" || section === "tasks";
+  return section === "overview" || section === "tasks";
 }
 
 export function buildRoutePath(state: RouteQueryState) {

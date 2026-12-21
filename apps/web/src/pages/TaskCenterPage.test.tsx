@@ -866,7 +866,7 @@ describe("TaskCenterPage 回归修复", () => {
       });
       expect(onSearchKeywordChange).not.toHaveBeenCalled();
       expect(onPageChange).not.toHaveBeenCalled();
-      expect((screen.getByPlaceholderText("搜索本页任务、用户名或错误...") as HTMLInputElement).value).toBe("");
+      expect((screen.getByPlaceholderText("按标题、用户名、错误信息或 ID 搜索...") as HTMLInputElement).value).toBe("");
     } finally {
       vi.useRealTimers();
     }
@@ -1098,9 +1098,11 @@ describe("TaskCenterPage 目标用户采集记录", () => {
     await user.click(dialog.getByRole("button", { name: "只看这些用户" }));
     await waitFor(() => expect(api.getJobArchiveRuns).toHaveBeenLastCalledWith(30, expect.objectContaining({ show: "zero", page: 1 })));
 
-    // 归档历史默认展开，无需点击折叠按钮
-    const histories = await dialog.findAllByRole("list", { name: "归档历史" });
-    const history = histories[1];
+    // 归档历史默认折叠，点击展开后再请求该用户历史
+    expect(api.getJobArchiveUserHistory).not.toHaveBeenCalled();
+    const historyButtons = await dialog.findAllByRole("button", { name: "归档历史" });
+    await user.click(historyButtons[1]);
+    const history = await dialog.findByRole("list", { name: "归档历史" });
     expect(within(history).getByText("媒体 120")).toBeTruthy();
     expect(within(history).getByText("#10")).toBeTruthy();
     expect(api.getJobArchiveUserHistory).toHaveBeenCalledWith(30, "1", expect.anything());

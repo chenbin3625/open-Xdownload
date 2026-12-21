@@ -1,4 +1,4 @@
-import { useState } from "react";
+import React, { useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { BellRing, Pencil, Plus, Send, Trash2 } from "lucide-react";
 import Button from "@douyinfe/semi-ui/lib/es/button";
@@ -13,11 +13,11 @@ import {
   type Webhook,
   type WebhookPayload,
 } from "../../lib/api";
-import { t, useTranslation } from "../../lib/i18n";
-import { formatDateTime, notifyError } from "../common/CommonUI";
+import { useTranslation } from "../../lib/i18n";
+import { formatDateTime, getErrorMessage, notifyError } from "../common/CommonUI";
 import { Checkbox, Field, Input, PasswordInput, Select, Switch } from "../semi/controls";
 import { Tag } from "../semi/data";
-import { Empty } from "../semi/feedback";
+import { Alert, Empty } from "../semi/feedback";
 import { SettingsSection } from "./SettingsSection";
 import { Modal, Popconfirm } from "../semi/overlays";
 import { toast } from "../semi/toast";
@@ -69,8 +69,25 @@ const emptyDraft = (): WebhookPayload => ({
   enabled: true,
 });
 
-export function WebhookSettings() {
-  useTranslation();
+function addPendingId(setter: React.Dispatch<React.SetStateAction<Set<number>>>, id: number) {
+  setter((prev) => {
+    const next = new Set(prev);
+    next.add(id);
+    return next;
+  });
+}
+
+function removePendingId(setter: React.Dispatch<React.SetStateAction<Set<number>>>, id: number) {
+  setter((prev) => {
+    if (!prev.has(id)) return prev;
+    const next = new Set(prev);
+    next.delete(id);
+    return next;
+  });
+}
+
+export const WebhookSettings = React.memo(function WebhookSettings() {
+  const { t } = useTranslation();
   const queryClient = useQueryClient();
   const query = useQuery({
     queryKey: webhooksQueryRoot,
@@ -81,14 +98,21 @@ export function WebhookSettings() {
   const [modalOpen, setModalOpen] = useState(false);
   const [editingId, setEditingId] = useState<number | null>(null);
   const [draft, setDraft] = useState<WebhookPayload>(emptyDraft);
+  const [togglingIds, setTogglingIds] = useState<Set<number>>(() => new Set());
+  const [testingIds, setTestingIds] = useState<Set<number>>(() => new Set());
+  const [deletingIds, setDeletingIds] = useState<Set<number>>(() => new Set());
 
   const webhooks = Array.isArray(query.data) ? query.data : [];
+  const kindOptions = useMemo(
+    () => WEBHOOK_KINDS.map((k) => ({ value: k.value, label: t(k.labelKey) })),
+    [t],
+  );
 
   const saveMutation = useMutation({
-    mutationFn: () =>
-      editingId !== null
-        ? updateWebhook(editingId, draft)
-        : createWebhook(draft),
+    mutationFn: ({ editingId: targetId, payload }: { editingId: number | null; payload: WebhookPayload }) =>
+      targetId !== null
+        ? updateWebhook(targetId, payload)
+        : createWebhook(payload),
     onSuccess: () => {
       setModalOpen(false);
       setEditingId(null);
@@ -109,6 +133,8 @@ export function WebhookSettings() {
         events: wh.events,
         enabled: !wh.enabled,
       }),
+    onMutate: (wh) => addPendingId(setTogglingIds, wh.id),
+    onSettled: (_data, _error, wh) => removePendingId(setTogglingIds, wh.id),
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: webhooksQueryRoot });
     },
@@ -117,6 +143,8 @@ export function WebhookSettings() {
 
   const deleteMutation = useMutation({
     mutationFn: deleteWebhook,
+    onMutate: (id) => addPendingId(setDeletingIds, id),
+    onSettled: (_data, _error, id) => removePendingId(setDeletingIds, id),
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: webhooksQueryRoot });
       toast.success({ message: t("通知通道已删除") });
@@ -126,6 +154,8 @@ export function WebhookSettings() {
 
   const testMutation = useMutation({
     mutationFn: testWebhook,
+    onMutate: (id) => addPendingId(setTestingIds, id),
+    onSettled: (_data, _error, id) => removePendingId(setTestingIds, id),
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: webhooksQueryRoot });
       toast.success({ message: t("测试通知已发送") });
@@ -152,6 +182,22 @@ export function WebhookSettings() {
     setModalOpen(true);
   }
 
+  function closeModal() {
+    if (saveMutation.isPending) return;
+    setModalOpen(false);
+  }
+
+  function submitSave() {
+    if (saveMutation.isPending) return;
+    const name = draft.name.trim();
+    const url = draft.url.trim();
+    if (!name || !url || draft.events.length === 0) return;
+    saveMutation.mutate({
+      editingId,
+      payload: { ...draft, name, url },
+    });
+  }
+
   function toggleEvent(ev: string, checked: boolean) {
     setDraft((current) => ({
       ...current,
@@ -173,96 +219,125 @@ export function WebhookSettings() {
         </Button>
       }
     >
-      {webhooks.length === 0 ? (
-        <Empty className="py-4" description={t("尚未配置推送通知通道")} />
+      {query.isError ? (
+        <Alert
+          type="error"
+          message={t("加载通知通道失败")}
+          description={getErrorMessage(query.error)}
+          action={<Button type="tertiary" onClick={() => void query.refetch()}>{t("重试")}</Button>}
+        />
+      ) : webhooks.length === 0 ? (
+        <Empty className="py-4" description={query.isLoading ? t("加载中") : t("尚未配置推送通知通道")} />
       ) : (
         <List
           bordered
           split
           dataSource={webhooks}
-          renderItem={(wh) => (
-            <List.Item
-              key={wh.id}
-              main={
-                <div className="min-w-0 flex-1 space-y-1.5">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <span className="text-sm font-semibold text-fg">{wh.name}</span>
-                    <Tag size="sm">{wh.kind}</Tag>
-                    {wh.lastStatus === "ok" && <Tag tone="success" size="sm">{t("最近推送成功")}</Tag>}
-                    {wh.lastStatus === "error" && <Tag tone="danger" size="sm">{t("最近推送失败")}</Tag>}
+          renderItem={(wh) => {
+            const isToggling = togglingIds.has(wh.id);
+            const isTesting = testingIds.has(wh.id);
+            const isDeleting = deletingIds.has(wh.id);
+            const rowBusy = isToggling || isTesting || isDeleting;
+            return (
+              <List.Item
+                key={wh.id}
+                main={
+                  <div className="min-w-0 flex-1 space-y-1.5">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="text-sm font-semibold text-fg">{wh.name}</span>
+                      <Tag size="sm">{wh.kind}</Tag>
+                      {wh.lastStatus === "ok" && <Tag tone="success" size="sm">{t("最近推送成功")}</Tag>}
+                      {wh.lastStatus === "error" && <Tag tone="danger" size="sm">{t("最近推送失败")}</Tag>}
+                    </div>
+                    <div className="truncate font-mono text-xs text-fg-muted" title={wh.url}>{wh.url}</div>
+                    <div className="flex flex-wrap items-center gap-1.5 text-xs text-fg-subtle">
+                      {wh.events.map((ev) => {
+                        const matched = WEBHOOK_EVENTS.find((item) => item.value === ev);
+                        return (
+                          <Tag key={ev} size="sm">{matched ? t(matched.labelKey) : ev}</Tag>
+                        );
+                      })}
+                      {wh.lastSentAt && <span>· {formatDateTime(wh.lastSentAt)}</span>}
+                    </div>
+                    {wh.lastError && <div className="break-all text-xs text-danger">{wh.lastError}</div>}
                   </div>
-                  <div className="truncate font-mono text-xs text-fg-muted" title={wh.url}>{wh.url}</div>
-                  <div className="flex flex-wrap items-center gap-1.5 text-xs text-fg-subtle">
-                    {wh.events.map((ev) => {
-                      const matched = WEBHOOK_EVENTS.find((item) => item.value === ev);
-                      return (
-                        <Tag key={ev} size="sm">{matched ? t(matched.labelKey) : ev}</Tag>
-                      );
-                    })}
-                    {wh.lastSentAt && <span>· {formatDateTime(wh.lastSentAt)}</span>}
-                  </div>
-                  {wh.lastError && <div className="break-all text-xs text-danger">{wh.lastError}</div>}
-                </div>
-              }
-              extra={
-                <div className="flex shrink-0 flex-wrap items-center gap-2">
-                  <Switch
-                    checked={wh.enabled}
-                    ariaLabel={`${t("启用通道")} ${wh.name}`}
-                    onChange={() => toggleMutation.mutate(wh)}
-                  />
-                  <Button
-                    size="small"
-                    type="tertiary"
-                    icon={<Send size={14} />}
-                    loading={testMutation.isPending && testMutation.variables === wh.id}
-                    onClick={() => testMutation.mutate(wh.id)}
-                  >
-                    {t("测试推送")}
-                  </Button>
-                  <Button
-                    size="small"
-                    type="tertiary"
-                    icon={<Pencil size={14} />}
-                    aria-label={`${t("编辑通道")} ${wh.name}`}
-                    onClick={() => openEdit(wh)}
-                  >
-                    {t("编辑")}
-                  </Button>
-                  <Popconfirm
-                    title={t("删除通知通道")}
-                    description={t("确定删除通知通道 “{{value0}}”？", { value0: wh.name })}
-                    danger
-                    onConfirm={() => deleteMutation.mutate(wh.id)}
-                  >
+                }
+                extra={
+                  <div className="flex shrink-0 flex-wrap items-center gap-2">
+                    <Switch
+                      checked={wh.enabled}
+                      loading={isToggling}
+                      disabled={isToggling || isDeleting}
+                      ariaLabel={`${t("启用通道")} ${wh.name}`}
+                      onChange={() => {
+                        if (isToggling || isDeleting) return;
+                        toggleMutation.mutate(wh);
+                      }}
+                    />
                     <Button
                       size="small"
-                      type="danger"
-                      icon={<Trash2 size={14} />}
-                      aria-label={`${t("删除通道")} ${wh.name}`}
+                      type="tertiary"
+                      icon={<Send size={14} />}
+                      loading={isTesting}
+                      disabled={isTesting || isDeleting}
+                      onClick={() => {
+                        if (isTesting || isDeleting) return;
+                        testMutation.mutate(wh.id);
+                      }}
                     >
-                      {t("删除")}
+                      {t("测试推送")}
                     </Button>
-                  </Popconfirm>
-                </div>
-              }
-            />
-          )}
+                    <Button
+                      size="small"
+                      type="tertiary"
+                      icon={<Pencil size={14} />}
+                      aria-label={`${t("编辑通道")} ${wh.name}`}
+                      disabled={isDeleting}
+                      onClick={() => openEdit(wh)}
+                    >
+                      {t("编辑")}
+                    </Button>
+                    <Popconfirm
+                      title={t("删除通知通道")}
+                      description={t("确定删除通知通道 “{{value0}}”？", { value0: wh.name })}
+                      danger
+                      disabled={rowBusy}
+                      onConfirm={() => {
+                        if (isDeleting) return;
+                        deleteMutation.mutate(wh.id);
+                      }}
+                    >
+                      <Button
+                        size="small"
+                        type="danger"
+                        icon={<Trash2 size={14} />}
+                        aria-label={`${t("删除通道")} ${wh.name}`}
+                        loading={isDeleting}
+                        disabled={rowBusy}
+                      >
+                        {t("删除")}
+                      </Button>
+                    </Popconfirm>
+                  </div>
+                }
+              />
+            );
+          }}
         />
       )}
 
       <Modal
         open={modalOpen}
-        onClose={() => setModalOpen(false)}
+        onClose={closeModal}
         title={editingId !== null ? t("编辑通知通道") : t("添加通知通道")}
         footer={
           <div className="flex justify-end gap-2">
-            <Button type="tertiary" onClick={() => setModalOpen(false)}>{t("取消")}</Button>
+            <Button type="tertiary" disabled={saveMutation.isPending} onClick={closeModal}>{t("取消")}</Button>
             <Button
               theme="solid"
               disabled={!draft.name.trim() || !draft.url.trim() || draft.events.length === 0 || saveMutation.isPending}
               loading={saveMutation.isPending}
-              onClick={() => saveMutation.mutate()}
+              onClick={submitSave}
             >
               {t("保存通道")}
             </Button>
@@ -283,7 +358,7 @@ export function WebhookSettings() {
                 ariaLabel={t("推送类型")}
                 value={draft.kind}
                 onChange={(kind) => setDraft((c) => ({ ...c, kind }))}
-                options={WEBHOOK_KINDS.map((k) => ({ value: k.value, label: t(k.labelKey) }))}
+                options={kindOptions}
               />
             </Field>
           </div>
@@ -317,10 +392,14 @@ export function WebhookSettings() {
           </div>
           <div className="flex items-center justify-between gap-3">
             <span className="text-sm text-fg-body">{t("启用此通知通道")}</span>
-            <Switch checked={draft.enabled} onChange={(enabled) => setDraft((c) => ({ ...c, enabled }))} />
+            <Switch
+              checked={draft.enabled}
+              ariaLabel={t("启用此通知通道")}
+              onChange={(enabled) => setDraft((c) => ({ ...c, enabled }))}
+            />
           </div>
         </div>
       </Modal>
     </SettingsSection>
   );
-}
+});

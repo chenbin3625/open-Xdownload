@@ -7,6 +7,7 @@ import Input from "@douyinfe/semi-ui/lib/es/input";
 import Popover from "@douyinfe/semi-ui/lib/es/popover";
 import Tag from "@douyinfe/semi-ui/lib/es/tag";
 import Tooltip from "@douyinfe/semi-ui/lib/es/tooltip";
+import { isKeyboardOwnedTarget } from "../../lib/keyboard";
 import { detectQuickInputTab } from "../../lib/quickInput";
 import { readThemePreference, setThemePreference, subscribeTheme, type ThemePreference } from "../../lib/theme";
 import { IconButton } from "../semi/button";
@@ -23,13 +24,6 @@ export interface AppHeaderProps {
   /** SSE 断开时置真：顶部显示"实时更新已断开"，点击可手动重连。 */
   realtimeDisconnected?: boolean;
   onReconnectRealtime?: () => void;
-}
-
-function isEditableElement(target: EventTarget | null) {
-  if (!(target instanceof HTMLElement)) return false;
-  if (target.isContentEditable) return true;
-  const tag = target.tagName;
-  return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
 }
 
 export const AppHeader = React.memo(function AppHeader({
@@ -65,7 +59,7 @@ export const AppHeader = React.memo(function AppHeader({
       // 有弹窗或抽屉打开时不抢夺全局快捷键
       if (document.querySelector('[role="dialog"], [role="alertdialog"]')) return;
       const isCmdK = (event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k";
-      const isSlash = event.key === "/" && !event.metaKey && !event.ctrlKey && !event.altKey && !isEditableElement(event.target);
+      const isSlash = event.key === "/" && !event.metaKey && !event.ctrlKey && !event.altKey && !isKeyboardOwnedTarget(event.target);
       if (isCmdK || isSlash) {
         event.preventDefault();
         quickInputRef.current?.focus();

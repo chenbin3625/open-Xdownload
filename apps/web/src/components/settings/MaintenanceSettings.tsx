@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   Database,
@@ -26,12 +26,13 @@ import {
 } from "../../lib/api";
 import { tweetAuthorsQueryKey, tweetsFeedQueryRoot, tweetsQueryKey } from "../../lib/archive";
 import { t, useTranslation } from "../../lib/i18n";
-import { notifyError } from "../common/CommonUI";
+import { getErrorMessage, notifyError } from "../common/CommonUI";
+import { Alert, ListSkeleton } from "../semi/feedback";
 import { toast } from "../semi/toast";
 import { SettingsSection, SettingsStat, downloadUrl } from "./SettingsSection";
 import { StorageCleanupPanel, type CleanupPreset } from "./StorageCleanupPanel";
 
-export function MaintenanceSettings() {
+export const MaintenanceSettings = React.memo(function MaintenanceSettings() {
   useTranslation();
   const queryClient = useQueryClient();
   const sectionRef = useRef<HTMLElement>(null);
@@ -95,10 +96,15 @@ export function MaintenanceSettings() {
   });
 
   const handleImportFile = async (file: File) => {
+    if (importMutation.isPending) return;
     try {
       const text = await file.text();
-      const parsed = JSON.parse(text);
-      importMutation.mutate(parsed);
+      const parsed: unknown = JSON.parse(text);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        toast.error({ message: t("导入失败"), description: t("JSON 文件格式无效") });
+        return;
+      }
+      importMutation.mutate(parsed as Record<string, unknown>);
     } catch {
       toast.error({ message: t("导入失败"), description: t("JSON 文件格式无效") });
     }
@@ -122,15 +128,40 @@ export function MaintenanceSettings() {
           size="small"
           icon={<RefreshCw size={14} />}
           loading={statsQuery.isFetching}
+          disabled={statsQuery.isFetching}
           onClick={() => {
+            if (statsQuery.isFetching) return;
             if (!statsEnabled) setStatsEnabled(true);
-            void statsQuery.refetch();
+            else void statsQuery.refetch();
           }}
         >
           {t("刷新统计")}
         </Button>
       }
     >
+      {statsQuery.isError && (
+        <Alert
+          type="error"
+          message={t("加载统计失败")}
+          description={getErrorMessage(statsQuery.error)}
+          action={
+            <Button
+              type="tertiary"
+              size="small"
+              disabled={statsQuery.isFetching}
+              onClick={() => {
+                if (statsQuery.isFetching) return;
+                void statsQuery.refetch();
+              }}
+            >
+              {t("重试")}
+            </Button>
+          }
+        />
+      )}
+
+      {!stats && statsQuery.isLoading && <ListSkeleton rows={3} avatar={false} />}
+
       {stats && (
         <div className="flex flex-col gap-4">
           <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
@@ -250,7 +281,9 @@ export function MaintenanceSettings() {
             action=""
             accept=".json,application/json"
             showUploadList={false}
+            disabled={importMutation.isPending}
             beforeUpload={({ file }) => {
+              if (importMutation.isPending) return { shouldUpload: false, autoRemove: true };
               if (file.fileInstance) void handleImportFile(file.fileInstance);
               return { shouldUpload: false, autoRemove: true };
             }}
@@ -259,6 +292,7 @@ export function MaintenanceSettings() {
               type="tertiary"
               icon={<Upload size={16} />}
               loading={importMutation.isPending}
+              disabled={importMutation.isPending}
             >
               {t("导入配置包 (.json)")}
             </Button>
@@ -267,4 +301,4 @@ export function MaintenanceSettings() {
       </Card>
     </SettingsSection>
   );
-}
+});

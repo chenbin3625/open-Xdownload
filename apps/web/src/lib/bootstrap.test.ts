@@ -9,7 +9,7 @@ import {
   type DashboardMeta,
   type JobsPage,
 } from "./api";
-import { hydrateAppQueries, parseAppBootstrap } from "./bootstrap";
+import { hydrateAppQueries, isDashboardMeta, parseAppBootstrap } from "./bootstrap";
 
 const jobs: JobsPage = { items: [], page: 1, pageSize: 20 };
 const meta: DashboardMeta = {
@@ -40,10 +40,18 @@ describe("parseAppBootstrap", () => {
     expect(parsed).toEqual({ jobs: undefined, meta: undefined, schedules: undefined, config });
   });
 
-  it("rejects invalid json", () => {
+  it("accepts schedules-only bootstrap and rejects invalid json", () => {
     expect(parseAppBootstrap("{")).toBeNull();
     expect(parseAppBootstrap("")).toBeNull();
-    expect(parseAppBootstrap(JSON.stringify({ schedules: [] }))).toBeNull();
+    expect(parseAppBootstrap(JSON.stringify({ schedules: [] }))).toEqual({
+      jobs: undefined,
+      meta: undefined,
+      schedules: [],
+      config: undefined,
+    });
+    expect(isDashboardMeta({ stats: { total: 1, active: 0, completed: 0, failed: 0, withErrors: 0 }, failedTweetCount: 0 })).toBe(true);
+    expect(isDashboardMeta({ stats: { total: 1, active: 0, completed: 0, failed: 0 }, failedTweetCount: 0 })).toBe(false);
+    expect(isDashboardMeta({ stats: { total: 1, active: Number.NaN, completed: 0, failed: 0, withErrors: 0 }, failedTweetCount: 0 })).toBe(false);
   });
 
   it("reads server-hydrated login session alongside or without other fields", () => {

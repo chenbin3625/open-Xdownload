@@ -174,10 +174,10 @@ describe("useDashboardEvents buffered job.updated ordering", () => {
     };
     queryClient.setQueryData(jobsKey, {
       items: [job2, job1], page: 1, pageSize: 10, total: 2,
-      counts: { all: 2, active: 2, completed: 0, failed: 0 },
+      counts: { all: 2, active: 2, completed: 0, failed: 0, withErrors: 0 },
     });
     queryClient.setQueryData(dashboardMetaQueryRoot, {
-      stats: { total: 2, active: 2, completed: 0, failed: 0 },
+      stats: { total: 2, active: 2, completed: 0, failed: 0, withErrors: 0 },
       failedTweetCount: 0,
     });
 
@@ -191,7 +191,7 @@ describe("useDashboardEvents buffered job.updated ordering", () => {
         data: JSON.stringify({
           type: "job.updated",
           payload: { ...job1, progress: 0.6, updatedAt: "2026-01-01T00:00:05Z" },
-          meta: { stats: { total: 2, active: 2, completed: 0, failed: 0 }, failedTweetCount: 0 },
+          meta: { stats: { total: 2, active: 2, completed: 0, failed: 0, withErrors: 0 }, failedTweetCount: 0 },
         }),
       });
     });
@@ -202,7 +202,7 @@ describe("useDashboardEvents buffered job.updated ordering", () => {
         data: JSON.stringify({
           type: "job.deleted",
           jobId: 1,
-          meta: { stats: { total: 1, active: 1, completed: 0, failed: 0 }, failedTweetCount: 0 },
+          meta: { stats: { total: 1, active: 1, completed: 0, failed: 0, withErrors: 0 }, failedTweetCount: 0 },
         }),
       });
     });
@@ -222,7 +222,7 @@ describe("useDashboardEvents buffered job.updated ordering", () => {
         data: JSON.stringify({
           type: "job.updated",
           payload: { ...job2, progress: 0.8, updatedAt: "2026-01-01T00:00:10Z" },
-          meta: { stats: { total: 1, active: 1, completed: 0, failed: 0 }, failedTweetCount: 0 },
+          meta: { stats: { total: 1, active: 1, completed: 0, failed: 0, withErrors: 0 }, failedTweetCount: 0 },
         }),
       });
       source.onmessage?.({
@@ -232,7 +232,7 @@ describe("useDashboardEvents buffered job.updated ordering", () => {
             id: 3, kind: "tweet_link", status: "pending", input: "u3", title: "Job 3",
             progress: 0, message: "", createdAt: "2026-01-01T00:00:11Z", updatedAt: "2026-01-01T00:00:11Z",
           },
-          meta: { stats: { total: 2, active: 2, completed: 0, failed: 0 }, failedTweetCount: 0 },
+          meta: { stats: { total: 2, active: 2, completed: 0, failed: 0, withErrors: 0 }, failedTweetCount: 0 },
         }),
       });
     });

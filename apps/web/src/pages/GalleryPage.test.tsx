@@ -1157,3 +1157,32 @@ it("debounces archive search requests in the media integrity view", async () => 
     { timeout: 2_000 },
   );
 });
+
+it("aborts in-flight media zip export on unmount", async () => {
+  let exportSignal: AbortSignal | undefined;
+  const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = new URL(String(input), "http://localhost");
+    if (url.pathname === "/api/export/media-zip") {
+      exportSignal = init?.signal ?? undefined;
+      return new Promise<Response>((_resolve, reject) => {
+        exportSignal?.addEventListener("abort", () => {
+          reject(new DOMException("The operation was aborted.", "AbortError"));
+        });
+      });
+    }
+    return pagedResponse(records);
+  });
+  vi.stubGlobal("fetch", fetchMock);
+  const view = renderGallery();
+
+  await screen.findByText("shared.jpg");
+  const user = userEvent.setup();
+  await user.click(screen.getByRole("checkbox", { name: "选择本页" }));
+  await user.click(screen.getByRole("button", { name: "打包 ZIP" }));
+
+  await waitFor(() => expect(exportSignal).toBeDefined());
+  expect(exportSignal?.aborted).toBe(false);
+
+  view.unmount();
+  expect(exportSignal?.aborted).toBe(true);
+});

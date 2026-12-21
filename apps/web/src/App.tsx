@@ -12,6 +12,8 @@ import {
   getDashboardMeta,
   getJobsPage,
   jobsQueryRoot,
+  type DashboardStats,
+  type Job,
   type JobKind,
   type JobsPage,
   type LoginSession,
@@ -31,17 +33,26 @@ import { AppMobileNavigation, AppSidebar } from "./components/layout/AppSidebar"
 import { AppHeader } from "./components/layout/AppHeader";
 import { GlobalLoadingBar } from "./components/common/GlobalLoadingBar";
 
-import { TaskCenterPage } from "./pages/TaskCenterPage";
+import { AuthGate } from "./components/auth/AuthGate";
 
-// 任务中心是首屏，保持静态；其余页面按路由懒加载，减小首屏 bundle。
+const EMPTY_JOBS: Job[] = [];
+const EMPTY_STATS: DashboardStats = {
+  total: 0,
+  active: 0,
+  completed: 0,
+  failed: 0,
+  withErrors: 0,
+};
+
+// 页面与重型弹窗按路由/交互懒加载，减小首屏入口 bundle。
 const loadSettingsPage = () => import("./pages/SettingsPage");
+const TaskCenterPage = React.lazy(() => import("./pages/TaskCenterPage").then(module => ({ default: React.memo(module.TaskCenterPage) })));
 const SchedulesPage = React.lazy(() => import("./pages/SchedulesPage").then(module => ({ default: React.memo(module.SchedulesPage) })));
 const GalleryPage = React.lazy(() => import("./pages/GalleryPage").then(module => ({ default: React.memo(module.GalleryPage) })));
 const SettingsPage = React.lazy(() => loadSettingsPage().then(module => ({ default: React.memo(module.SettingsPage) })));
 const TweetsPage = React.lazy(() => import("./pages/TweetsPage").then(module => ({ default: React.memo(module.TweetsPage) })));
 const CreateJobModal = React.lazy(() => import("./components/modals/CreateJobModal").then(module => ({ default: module.CreateJobModal })));
 const FailedTweetDrawer = React.lazy(() => import("./components/drawers/FailedTweetDrawer").then(module => ({ default: module.FailedTweetDrawer })));
-import { AuthGate } from "./components/auth/AuthGate";
 
 export class AppErrorBoundary extends React.Component<
   { children: React.ReactNode; fullScreen?: boolean },
@@ -278,8 +289,9 @@ function Workbench() {
     setMobileMenuOpen(false);
   }, [handleSectionChange]);
 
-  const jobsData = jobs.data?.items ?? [];
-  const filteredTotal = jobs.data?.total ?? (jobStatus === "all" && jobKind === "all" && !jobSearch ? meta.data?.stats.total ?? 0 : 0);
+  const jobsData = jobs.data?.items ?? EMPTY_JOBS;
+  const currentStats = meta.data?.stats ?? EMPTY_STATS;
+  const filteredTotal = jobs.data?.total ?? (jobStatus === "all" && jobKind === "all" && !jobSearch ? currentStats.total : 0);
   const currentPagination = useMemo(() => {
     const pageSize = jobs.data?.pageSize ?? jobPageSize;
     return {
@@ -290,13 +302,6 @@ function Workbench() {
     };
   }, [filteredTotal, jobPage, jobPageSize, jobs.data?.page, jobs.data?.pageSize]);
 
-  const currentStats = meta.data?.stats ?? {
-    total: 0,
-    active: 0,
-    completed: 0,
-    failed: 0,
-    withErrors: 0,
-  };
   const failedTweetCount = meta.data?.failedTweetCount ?? 0;
 
   return (
@@ -383,25 +388,26 @@ function Workbench() {
 
               {/* 视图分发：默认首页即为任务调度中心 */}
               {isTaskCenterActive && !(jobs.isLoading && !jobs.data) && (
-                <TaskCenterPage
-                  jobs={jobsData}
-                  stats={currentStats}
-                  failedTweetCount={failedTweetCount}
-                  pagination={currentPagination}
-                  tableLoading={jobs.isPlaceholderData}
-                  onPageChange={handleJobPageChange}
-                  onPageSizeChange={handleJobPageSizeChange}
-                  statusFilter={jobStatus}
-                  onStatusFilterChange={handleJobStatusChange}
-                  kindFilter={jobKind}
-                  onKindFilterChange={handleJobKindChange}
-                  searchKeyword={jobSearch}
-                  onSearchKeywordChange={handleJobSearchChange}
-                  onClearFilters={clearJobFilters}
-                  filterCounts={jobs.data?.counts}
-                  onOpenCreateModal={openDefaultCreateModal}
-                  onOpenFailedDrawer={openFailedDrawer}
-                />
+                <React.Suspense fallback={<ListSkeleton rows={6} avatar={false} />}>
+                  <TaskCenterPage
+                    jobs={jobsData}
+                    failedTweetCount={failedTweetCount}
+                    pagination={currentPagination}
+                    tableLoading={jobs.isPlaceholderData}
+                    onPageChange={handleJobPageChange}
+                    onPageSizeChange={handleJobPageSizeChange}
+                    statusFilter={jobStatus}
+                    onStatusFilterChange={handleJobStatusChange}
+                    kindFilter={jobKind}
+                    onKindFilterChange={handleJobKindChange}
+                    searchKeyword={jobSearch}
+                    onSearchKeywordChange={handleJobSearchChange}
+                    onClearFilters={clearJobFilters}
+                    filterCounts={jobs.data?.counts}
+                    onOpenCreateModal={openDefaultCreateModal}
+                    onOpenFailedDrawer={openFailedDrawer}
+                  />
+                </React.Suspense>
               )}
 
               {activeSection === "schedules" && (

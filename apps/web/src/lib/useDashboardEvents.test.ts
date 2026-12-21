@@ -639,7 +639,7 @@ describe("deleted jobs never resurrect on page 1", () => {
       expect(activeRefetches()).toHaveLength(0);
 
       await vi.advanceTimersByTimeAsync(DELETE_REFRESH_DEBOUNCE_MS);
-      expect(activeRefetches()).toHaveLength(5);
+      expect(activeRefetches()).toHaveLength(6);
     } finally {
       vi.useRealTimers();
     }

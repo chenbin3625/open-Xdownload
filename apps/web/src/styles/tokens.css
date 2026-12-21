@@ -47,7 +47,6 @@ body {
   --fg-body: var(--semi-color-text-1);
   --fg-muted: var(--semi-color-text-2);
   --fg-subtle: var(--semi-color-text-2);
-  --accent-active: var(--semi-color-primary-active);
   --z-sticky: 10;
   --z-mobile-nav: 20;
   --z-loading: 1200;

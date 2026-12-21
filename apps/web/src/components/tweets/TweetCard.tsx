@@ -18,15 +18,27 @@ import {
   Star,
   Trash2,
 } from "lucide-react";
-import type { DownloadRecord, TweetArticle, TweetData, TweetMetrics, TweetPoll } from "../../lib/api";
+import type { DownloadRecord, Media, TweetArticle, TweetData, TweetMetrics, TweetPoll } from "../../lib/api";
 import type { ArchivedTweet } from "../../lib/archive";
+import { copyToClipboard, formatDateTime } from "../../lib/format";
 import { t, useTranslation } from "../../lib/i18n";
-import { copyToClipboard, formatDateTime } from "../common/CommonUI";
+import { handleSPALinkClick } from "../../lib/navigation";
 import Button from "@douyinfe/semi-ui/lib/es/button";
 import Checkbox from "@douyinfe/semi-ui/lib/es/checkbox";
 import Popover from "@douyinfe/semi-ui/lib/es/popover";
 import { Avatar, Tag } from "../semi/data";
-import { formatTweetTime, highlightToken, mediaOfRecord, resolveTweetDisplay, smallTwimgUrl, splitRelatedDownloads, tokenizeTweetText } from "../../lib/tweetDisplay";
+import {
+  buildMediaIndex,
+  compileHighlightRegex,
+  formatTweetTime,
+  highlightToken,
+  mediaKey,
+  mediaOfRecord,
+  resolveTweetDisplay,
+  smallTwimgUrl,
+  splitRelatedDownloads,
+  tokenizeTweetText,
+} from "../../lib/tweetDisplay";
 
 const avatarColors = ["blue", "cyan", "green", "indigo", "orange", "pink", "purple", "teal", "violet", "amber"] as const;
 function avatarColor(seed: string) {
@@ -67,8 +79,9 @@ export function TweetAvatar({
     }
     return list;
   }, [screenName, avatarUrl]);
-  const [srcIndex, setSrcIndex] = useState(0);
-  useEffect(() => { setSrcIndex(0); }, [screenName, avatarUrl]);
+  const sourceKey = `${screenName ?? ""}\0${avatarUrl ?? ""}`;
+  const [srcState, setSrcState] = useState<{ key: string; index: number }>({ key: sourceKey, index: 0 });
+  const srcIndex = srcState.key === sourceKey ? srcState.index : 0;
 
   if (srcIndex < candidates.length) {
     const current = candidates[srcIndex];
@@ -80,7 +93,7 @@ export function TweetAvatar({
         loading="lazy"
         decoding="async"
         referrerPolicy={current.remote ? "no-referrer" : undefined}
-        onError={() => setSrcIndex((idx) => idx + 1)}
+        onError={() => setSrcState((prev) => ({ key: sourceKey, index: (prev.key === sourceKey ? prev.index : 0) + 1 }))}
         className={`${sizeClass} shrink-0 rounded-full border border-line object-cover`}
       />
     );
@@ -88,12 +101,13 @@ export function TweetAvatar({
   return <Avatar size={size} color={avatarColor(screenName || name || "x")}>{initial}</Avatar>;
 }
 
-function Highlighted({ value, highlight }: { value: string; highlight: string }) {
+function Highlighted({ value, highlight }: { value: string; highlight: string | RegExp | null }) {
   const parts = highlightToken(value, highlight);
   return <>{parts.map((part, index) => (index % 2 === 1 && part ? <mark key={index}>{part}</mark> : part))}</>;
 }
 
-const SHORT_TWEET_TEXT_THRESHOLD = 180;
+const SHORT_TWEET_TEXT_THRESHOLD = 60;
+const SHORT_QUOTE_TEXT_THRESHOLD = 40;
 const tweetTextResizeCallbacks = new WeakMap<Element, () => void>();
 let sharedTweetTextResizeObserver: ResizeObserver | null = null;
 
@@ -110,14 +124,26 @@ function getSharedTweetTextResizeObserver(): ResizeObserver | null {
 }
 
 /** 正文：@、#、链接按 X 的方式成为实体，其余文本原样保留。 */
-export function TweetText({ text, compact, highlight = "" }: { text: string; compact: boolean; highlight?: string }) {
-  useTranslation();
+export function TweetText({
+  text,
+  compact,
+  highlight = "",
+  highlightRegex,
+  isQuote = false,
+}: {
+  text: string;
+  compact: boolean;
+  highlight?: string;
+  highlightRegex?: RegExp | null;
+  isQuote?: boolean;
+}) {
   const body = useRef<HTMLParagraphElement>(null);
   const id = useId();
   const [expanded, setExpanded] = useState(false);
   const [clipped, setClipped] = useState(false);
   useEffect(() => { setExpanded(false); }, [text, compact]);
-  const mayClip = compact && !expanded && (text.length >= SHORT_TWEET_TEXT_THRESHOLD || text.includes("\n"));
+  const threshold = isQuote ? SHORT_QUOTE_TEXT_THRESHOLD : SHORT_TWEET_TEXT_THRESHOLD;
+  const mayClip = compact && !expanded && (text.length >= threshold || text.includes("\n"));
   useEffect(() => {
     const node = body.current;
     if (!node || !mayClip) {
@@ -148,18 +174,21 @@ export function TweetText({ text, compact, highlight = "" }: { text: string; com
     };
   }, [text, mayClip]);
   const tokens = useMemo(() => tokenizeTweetText(text), [text]);
+  const resolvedHighlight = useMemo(
+    () => (highlightRegex !== undefined ? highlightRegex : compileHighlightRegex(highlight)),
+    [highlight, highlightRegex],
+  );
   return <div className="tweet-text">
     <p id={id} ref={body} className={`tweet-body${compact && !expanded ? " tweet-body-clamped" : ""}`}>
       {tokens.map((token, index) => token.type === "text"
-        ? <React.Fragment key={index}><Highlighted value={token.value} highlight={highlight} /></React.Fragment>
-        : <a key={index} className={`tweet-entity tweet-entity-${token.type}`} href={token.href} target="_blank" rel="noreferrer"><Highlighted value={token.value} highlight={highlight} /></a>)}
+        ? <React.Fragment key={index}><Highlighted value={token.value} highlight={resolvedHighlight} /></React.Fragment>
+        : <a key={index} className={`tweet-entity tweet-entity-${token.type}`} href={token.href} target="_blank" rel="noreferrer"><Highlighted value={token.value} highlight={resolvedHighlight} /></a>)}
     </p>
     {compact && (clipped || expanded) && <Button className="tweet-expand" size="small" theme="borderless" icon={expanded ? <ChevronUp size={14} /> : <ChevronDown size={14} />} aria-expanded={expanded} aria-controls={id} onClick={() => setExpanded(!expanded)}>{t(expanded ? "archive.collapseText" : "archive.expandText")}</Button>}
   </div>;
 }
 
 export function ArticleCard({ article, compact }: { article: TweetArticle; compact: boolean }) {
-  useTranslation();
   const [expanded, setExpanded] = useState(false);
   const bodyText = article.plainText || article.previewText || "";
   if (!article.title && !bodyText) return null;
@@ -191,7 +220,6 @@ export function ArticleCard({ article, compact }: { article: TweetArticle; compa
 }
 
 export function PollCard({ poll }: { poll: TweetPoll }) {
-  useTranslation();
   if (!poll.choices?.length) return null;
   const total = poll.totalVotes || poll.choices.reduce((sum, item) => sum + (item.votes || 0), 0);
   return (
@@ -227,7 +255,6 @@ export function formatMetricCount(n: number): string {
 }
 
 export function TweetStatsBar({ metrics }: { metrics: TweetMetrics }) {
-  useTranslation();
   const items: { value: number; label: string }[] = [];
   if (metrics.replies) items.push({ value: metrics.replies, label: t("回复") });
   if (metrics.retweets) items.push({ value: metrics.retweets, label: t("转发") });
@@ -271,8 +298,9 @@ function sanitizeMediaSrc(raw: string | null | undefined): MediaSourceCandidate 
   return undefined;
 }
 
-function MediaTile({ tweet, owner, record, overflow = 0, offlineThumbnails = false, naturalRatio, onOpen, onMore }: {
+function MediaTile({ tweet, mediaIndex, owner, record, overflow = 0, offlineThumbnails = false, naturalRatio, onOpen, onMore }: {
   tweet: TweetData;
+  mediaIndex?: Map<string, Media>;
   owner: { screenName: string; id: string };
   record: DownloadRecord;
   overflow?: number;
@@ -282,7 +310,7 @@ function MediaTile({ tweet, owner, record, overflow = 0, offlineThumbnails = fal
   /** 提供时，“+N”叠层成为独立按钮，点击打开详情而不是当前这张媒体。 */
   onMore?: () => void;
 }) {
-  const mediaMeta = mediaOfRecord(tweet, record);
+  const mediaMeta = mediaIndex ? mediaIndex.get(mediaKey(record.mediaUrl)) : mediaOfRecord(tweet, record);
   const type = mediaMeta?.type ?? (videoFile.test(record.filePath) ? "video" : "photo");
   const altText = mediaMeta?.altText?.trim() || "";
   const video = type === "video" || type === "animated_gif" || videoFile.test(record.filePath);
@@ -297,19 +325,22 @@ function MediaTile({ tweet, owner, record, overflow = 0, offlineThumbnails = fal
     const isLibraryFile = record.id > 0 && fallbackFile.url === `/api/library/downloads/${record.id}/file`;
     if (offlineThumbnails && record.id > 0) {
       push({ url: `/api/library/downloads/${record.id}/thumbnail`, remote: false });
+      push(sanitizeMediaSrc(record.assetUrls?.thumbnail));
       push(fallbackFile);
     } else {
       // 网格/卡片里优先用 X 图床的小图变体，失败先回退本地缩略图再回退原文件。
       push(sanitizeMediaSrc(smallTwimgUrl(record.previewUrl)));
+      push(sanitizeMediaSrc(record.assetUrls?.thumbnail));
       if (isLibraryFile) {
         push({ url: `/api/library/downloads/${record.id}/thumbnail`, remote: false });
       }
       push(fallbackFile);
     }
     return list;
-  }, [offlineThumbnails, record.fileUrl, record.id, record.previewUrl]);
-  const [imageIndex, setImageIndex] = useState(0);
-  useEffect(() => { setImageIndex(0); }, [offlineThumbnails, record.fileUrl, record.id, record.previewUrl]);
+  }, [offlineThumbnails, record.assetUrls?.thumbnail, record.fileUrl, record.id, record.previewUrl]);
+  const imageKey = `${offlineThumbnails}\0${record.id}\0${record.assetUrls?.thumbnail ?? ""}\0${record.fileUrl ?? ""}\0${record.previewUrl ?? ""}`;
+  const [imageState, setImageState] = useState<{ key: string; index: number }>({ key: imageKey, index: 0 });
+  const imageIndex = imageState.key === imageKey ? imageState.index : 0;
   const currentImage = imageIndex < imageCandidates.length ? imageCandidates[imageIndex] : imageCandidates[imageCandidates.length - 1];
   const posterCandidates = useMemo(() => {
     const list: MediaSourceCandidate[] = [];
@@ -327,8 +358,9 @@ function MediaTile({ tweet, owner, record, overflow = 0, offlineThumbnails = fal
     }
     return list;
   }, [offlineThumbnails, record.assetUrls?.thumbnail, record.id, record.previewUrl]);
-  const [posterIndex, setPosterIndex] = useState(0);
-  useEffect(() => { setPosterIndex(0); }, [offlineThumbnails, record.id, record.assetUrls?.thumbnail, record.previewUrl]);
+  const posterKey = `${offlineThumbnails}\0${record.id}\0${record.assetUrls?.thumbnail ?? ""}\0${record.previewUrl ?? ""}`;
+  const [posterState, setPosterState] = useState<{ key: string; index: number }>({ key: posterKey, index: 0 });
+  const posterIndex = posterState.key === posterKey ? posterState.index : 0;
   const currentPoster = posterIndex < posterCandidates.length ? posterCandidates[posterIndex] : undefined;
   const label = `${video ? t("播放视频") : t("archive.openImage")} · @${owner.screenName} · ${owner.id} · ${record.id}`;
   const tileStyle = naturalRatio ? ({ aspectRatio: String(naturalRatio) } as React.CSSProperties) : undefined;
@@ -341,7 +373,7 @@ function MediaTile({ tweet, owner, record, overflow = 0, offlineThumbnails = fal
             loading="lazy"
             decoding="async"
             referrerPolicy={currentPoster.remote ? "no-referrer" : undefined}
-            onError={() => setPosterIndex(current => current + 1)}
+            onError={() => setPosterState(current => ({ key: posterKey, index: (current.key === posterKey ? current.index : 0) + 1 }))}
             alt={altText || `${owner.screenName} · ${owner.id}`}
           />
         ) : (
@@ -353,7 +385,10 @@ function MediaTile({ tweet, owner, record, overflow = 0, offlineThumbnails = fal
           loading="lazy"
           decoding="async"
           referrerPolicy={currentImage.remote ? "no-referrer" : undefined}
-          onError={() => setImageIndex(current => current + 1 < imageCandidates.length ? current + 1 : current)}
+          onError={() => setImageState(current => {
+            const next = (current.key === imageKey ? current.index : 0) + 1;
+            return { key: imageKey, index: next < imageCandidates.length ? next : current.index };
+          })}
           alt={altText || `${owner.screenName} · ${owner.id}`}
         />
       )}
@@ -389,8 +424,9 @@ function MediaTile({ tweet, owner, record, overflow = 0, offlineThumbnails = fal
   </div>;
 }
 
-export function MediaGrid({ tweet, owner, records, compact, offlineThumbnails, onOpen, onMore }: {
+export function MediaGrid({ tweet, mediaIndex, owner, records, compact, offlineThumbnails, onOpen, onMore }: {
   tweet: TweetData;
+  mediaIndex?: Map<string, Media>;
   owner: { screenName: string; id: string };
   records: DownloadRecord[];
   compact: boolean;
@@ -400,47 +436,55 @@ export function MediaGrid({ tweet, owner, records, compact, offlineThumbnails, o
 }) {
   // 两种视图都按 X 时间线最多铺 4 格，多出的数量叠在最后一格上；
   // 紧凑视图的“+N”是独立按钮（打开详情），宽松视图/详情里仍是点开当前媒体。
+  const localMediaIndex = useMemo(
+    () => mediaIndex ?? buildMediaIndex(tweet.media),
+    [mediaIndex, tweet.media],
+  );
   const shown = records.slice(0, 4);
   const hidden = records.length - shown.length;
   const count = shown.length;
   const firstRecord = records[0];
   const singleRatio = useMemo(() => {
     if (count !== 1 || !firstRecord) return undefined;
-    const meta = mediaOfRecord(tweet, firstRecord);
+    const meta = localMediaIndex.get(mediaKey(firstRecord.mediaUrl));
     if (meta?.width && meta?.height && meta.width > 0 && meta.height > 0) {
       return Math.min(1.85, Math.max(0.75, meta.width / meta.height));
     }
     return undefined;
-  }, [count, firstRecord, tweet]);
+  }, [count, firstRecord, localMediaIndex]);
   // 单图原始比例交给 CSS 变量，紧凑视图据此把宽度收窄到 280px 高度以内。
   const gridStyle = singleRatio ? ({ "--tweet-media-ratio": String(singleRatio) } as React.CSSProperties) : undefined;
   return <div className={`tweet-media tweet-media-count-${count}${count > 1 ? " tweet-media-multiple" : ""}`} style={gridStyle}>
-    {shown.map((record, index) => <MediaTile key={record.id} tweet={tweet} owner={owner} record={record} overflow={index === shown.length - 1 ? hidden : 0} offlineThumbnails={offlineThumbnails} naturalRatio={singleRatio} onOpen={onOpen} onMore={compact ? onMore : undefined} />)}
+    {shown.map((record, index) => <MediaTile key={record.id} tweet={tweet} mediaIndex={localMediaIndex} owner={owner} record={record} overflow={index === shown.length - 1 ? hidden : 0} offlineThumbnails={offlineThumbnails} naturalRatio={singleRatio} onOpen={onOpen} onMore={compact ? onMore : undefined} />)}
   </div>;
 }
 
-export function QuoteCard({ quote, quoteDownloads, compact, highlight, offlineThumbnails, onOpen }: {
+export function QuoteCard({ quote, quoteDownloads, compact, highlight, highlightRegex, offlineThumbnails, onOpen }: {
   quote: TweetData;
   quoteDownloads: DownloadRecord[];
   compact: boolean;
   highlight: string;
+  highlightRegex?: RegExp | null;
   offlineThumbnails?: boolean;
   onOpen: (record: DownloadRecord) => void;
 }) {
+  const quoteMediaIndex = useMemo(() => buildMediaIndex(quote.media), [quote.media]);
+  const owner = useMemo(() => ({ screenName: quote.author.screenName, id: quote.id }), [quote.author.screenName, quote.id]);
   const shown = quoteDownloads.slice(0, compact ? 2 : 3);
   const hidden = quoteDownloads.length - shown.length;
+  const quoteHref = `/tweets?id=${encodeURIComponent(quote.id)}`;
   return <div className="tweet-quote">
     <div className="tweet-quote-header">
       <TweetAvatar name={quote.author.name} screenName={quote.author.screenName} avatarUrl={quote.author.avatarUrl} size="small" />
-      <a className="tweet-quote-author" href={`/tweets?id=${encodeURIComponent(quote.id)}`}>
+      <a className="tweet-quote-author" href={quoteHref} onClick={handleSPALinkClick(quoteHref)}>
         <strong>{quote.author.name || quote.author.screenName}</strong>
         <span>@{quote.author.screenName}</span>
       </a>
       <time dateTime={quote.createdAt} title={formatDateTime(quote.createdAt)}>{formatTweetTime(quote.createdAt)}</time>
     </div>
-    <TweetText text={quote.text} compact={compact} highlight={highlight} />
+    <TweetText text={quote.text} compact={compact} highlight={highlight} highlightRegex={highlightRegex} isQuote />
     {shown.length > 0 && <div className={`tweet-quote-media tweet-media-count-${Math.min(shown.length, 3)}`} data-count={shown.length}>
-      {shown.map((record, index) => <MediaTile key={record.id} tweet={quote} owner={quote.author} record={record} overflow={index === shown.length - 1 ? hidden : 0} offlineThumbnails={offlineThumbnails} onOpen={onOpen} />)}
+      {shown.map((record, index) => <MediaTile key={record.id} tweet={quote} mediaIndex={quoteMediaIndex} owner={owner} record={record} overflow={index === shown.length - 1 ? hidden : 0} offlineThumbnails={offlineThumbnails} onOpen={onOpen} />)}
     </div>}
   </div>;
 }
@@ -499,6 +543,8 @@ export const TweetCard = React.memo(function TweetCard({
   }, []);
   const display = useMemo(() => resolveTweetDisplay(tweet), [tweet]);
   const shown = display.tweet;
+  const shownMediaIndex = useMemo(() => buildMediaIndex(shown.media), [shown.media]);
+  const highlightRegex = useMemo(() => compileHighlightRegex(highlight), [highlight]);
   const { main, byRelated } = useMemo(
     () => splitRelatedDownloads(tweet.downloads, display.quotes),
     [tweet.downloads, display.quotes],
@@ -539,8 +585,17 @@ export const TweetCard = React.memo(function TweetCard({
     connectBottom ? "tweet-entry-connect-bottom" : "",
   ].filter(Boolean).join(" ");
 
+  const repostHref = `/tweets?id=${encodeURIComponent(tweet.retweetedTweetId ?? "")}`;
+  const replyHref = display.replyTo
+    ? `/tweets?id=${encodeURIComponent(display.replyTo.id)}`
+    : display.replyToId
+      ? `/tweets?id=${encodeURIComponent(display.replyToId)}`
+      : "";
+  const missingRepostHref = display.missingRepostId ? `/tweets?id=${encodeURIComponent(display.missingRepostId)}` : "";
+  const missingQuoteHref = display.missingQuoteId ? `/tweets?id=${encodeURIComponent(display.missingQuoteId)}` : "";
+
   return <article className={entryClass} data-tweet-id={tweet.id} onClick={handleCardClick}>
-    {display.repostedBy && <a className="tweet-context" href={`/tweets?id=${encodeURIComponent(tweet.retweetedTweetId ?? "")}`}>
+    {display.repostedBy && <a className="tweet-context" href={repostHref} onClick={handleSPALinkClick(repostHref)}>
       <Repeat2 size={14} aria-hidden="true" />
       <span>{t("archive.repostedFrom", { author: display.repostedBy.screenName })}</span>
     </a>}
@@ -580,20 +635,20 @@ export const TweetCard = React.memo(function TweetCard({
             </span>
           )}
         </header>
-        {display.replyTo ? <a className="tweet-reply-context" href={`/tweets?id=${encodeURIComponent(display.replyTo.id)}`}><CornerUpLeft size={14} aria-hidden="true" /><span>{t("archive.replyingTo", { author: display.replyTo.author.screenName })}</span></a>
-          : display.replyToId ? <a className="tweet-reply-context" href={`/tweets?id=${encodeURIComponent(display.replyToId)}`}><CornerUpLeft size={14} aria-hidden="true" /><span>{t("archive.replyingToUnknown")}</span></a> : null}
+        {display.replyTo ? <a className="tweet-reply-context" href={replyHref} onClick={handleSPALinkClick(replyHref)}><CornerUpLeft size={14} aria-hidden="true" /><span>{t("archive.replyingTo", { author: display.replyTo.author.screenName })}</span></a>
+          : display.replyToId ? <a className="tweet-reply-context" href={replyHref} onClick={handleSPALinkClick(replyHref)}><CornerUpLeft size={14} aria-hidden="true" /><span>{t("archive.replyingToUnknown")}</span></a> : null}
         <div className={`tweet-content${main.length ? " tweet-has-media" : ""}`}>
           <div className="tweet-copy">
-            {display.missingRepostId && <a className="tweet-note" href={`/tweets?id=${encodeURIComponent(display.missingRepostId)}`}>{t("archive.retweetUnavailable", { id: display.missingRepostId })}</a>}
-            <TweetText text={shown.text} compact={compact} highlight={highlight} />
+            {display.missingRepostId && <a className="tweet-note" href={missingRepostHref} onClick={handleSPALinkClick(missingRepostHref)}>{t("archive.retweetUnavailable", { id: display.missingRepostId })}</a>}
+            <TweetText text={shown.text} compact={compact} highlight={highlight} highlightRegex={highlightRegex} />
             {shown.article && <ArticleCard article={shown.article} compact={compact} />}
             {shown.poll && <PollCard poll={shown.poll} />}
-            {display.quotes.map(quote => <QuoteCard key={quote.id} quote={quote} quoteDownloads={byRelated.get(quote.id) ?? []} compact={compact} highlight={highlight} offlineThumbnails={offlineThumbnails} onOpen={record => onOpenMedia(tweet.id, record)} />)}
-            {display.missingQuoteId && <a className="tweet-note" href={`/tweets?id=${encodeURIComponent(display.missingQuoteId)}`}>{t("archive.quoteUnavailable", { id: display.missingQuoteId })}</a>}
+            {display.quotes.map(quote => <QuoteCard key={quote.id} quote={quote} quoteDownloads={byRelated.get(quote.id) ?? []} compact={compact} highlight={highlight} highlightRegex={highlightRegex} offlineThumbnails={offlineThumbnails} onOpen={record => onOpenMedia(tweet.id, record)} />)}
+            {display.missingQuoteId && <a className="tweet-note" href={missingQuoteHref} onClick={handleSPALinkClick(missingQuoteHref)}>{t("archive.quoteUnavailable", { id: display.missingQuoteId })}</a>}
             {shown.media.length > 0 && main.length === 0 && tweet.mediaStatus !== "not_requested" && <Tag tone="warning">{t("archive.mediaMissing")}</Tag>}
             {tweet.mediaError && <p className="tweet-media-error">{tweet.mediaError}</p>}
           </div>
-          {main.length > 0 && <MediaGrid tweet={shown} owner={owner} records={main} compact={compact} offlineThumbnails={offlineThumbnails} onOpen={record => onOpenMedia(tweet.id, record)} onMore={() => onMoreMedia(tweet.id)} />}
+          {main.length > 0 && <MediaGrid tweet={shown} mediaIndex={shownMediaIndex} owner={owner} records={main} compact={compact} offlineThumbnails={offlineThumbnails} onOpen={record => onOpenMedia(tweet.id, record)} onMore={() => onMoreMedia(tweet.id)} />}
         </div>
 
         {/* X 风格底部互动与操作栏 */}

@@ -14,13 +14,14 @@ import {
   UserPlus,
 } from "lucide-react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
-import React, { useEffect, useId, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import {
   createArchiveSchedule,
   createJob,
   createJobsBatch,
   parseTweetLink,
   previewFollowing,
+  runArchiveSchedule,
   type ArchiveFilter,
   type ArchiveScheduleRequest,
   type JobKind,
@@ -28,9 +29,9 @@ import {
   type TweetData,
   type ArchiveMode,
 } from "../../lib/api";
+import { formatIntervalMinutes, notifyError } from "../../lib/format";
 import { LargeFollowingDialog, MAX_FOLLOWING_PREVIEWS, LARGE_FOLLOWING_THRESHOLD, type LargeFollowingPlan, type LargeFollowingTarget } from "./LargeFollowingDialog";
 import { detectQuickInputTab } from "../../lib/quickInput";
-import { formatIntervalMinutes, notifyError } from "../common/CommonUI";
 import { ArchiveFilterFields, cleanArchiveFilter, countArchiveFilterRules } from "../common/ArchiveFilterFields";
 import { invalidateWorkbenchQueries } from "../../lib/useDashboardEvents";
 import Button from "@douyinfe/semi-ui/lib/es/button";
@@ -40,8 +41,6 @@ import { Checkbox, Tabs, type TabItem, Field, Input, NumberInput, Select, Textar
 import { Modal } from "../semi/overlays";
 import { Tag } from "../semi/data";
 import { toast } from "../semi/toast";
-
-export { detectQuickInputTab };
 
 export interface CreateJobModalProps {
   open: boolean;
@@ -170,25 +169,6 @@ function looksLikeStructuredTarget(token: string): boolean {
   );
 }
 
-export function splitBatchTargets(raw: string): string[] {
-  const results: string[] = [];
-  for (const rawLine of raw.split(/\r?\n/)) {
-    const trimmedLine = rawLine.trim();
-    if (!trimmedLine) continue;
-    for (const chunk of trimmedLine.split(batchExplicitSeparator)) {
-      const part = chunk.trim();
-      if (!part) continue;
-      const wsTokens = part.split(/\s+/).filter(Boolean);
-      if (wsTokens.length > 1 && wsTokens.every(looksLikeStructuredTarget)) {
-        results.push(...wsTokens);
-      } else {
-        results.push(part);
-      }
-    }
-  }
-  return results;
-}
-
 function splitBatchLineTokens(rawLine: string): string[] {
   const trimmedLine = rawLine.trim();
   if (!trimmedLine) return [];
@@ -202,6 +182,14 @@ function splitBatchLineTokens(rawLine: string): string[] {
     } else {
       results.push(part);
     }
+  }
+  return results;
+}
+
+export function splitBatchTargets(raw: string): string[] {
+  const results: string[] = [];
+  for (const rawLine of raw.split(/\r?\n/)) {
+    results.push(...splitBatchLineTokens(rawLine));
   }
   return results;
 }
@@ -268,6 +256,8 @@ export function parseBatchInput(raw: string, kind: JobKind): BatchInputSummary {
 
 type BatchTabMeta = ReturnType<typeof getBatchTabs>[number];
 
+const BATCH_PREVIEW_LIMIT = 50;
+
 function BatchTabContent({ tab, summary, value, onValueChange, onRemoveLine }: {
   tab: BatchTabMeta;
   summary: ReturnType<typeof parseBatchInput>;
@@ -276,7 +266,25 @@ function BatchTabContent({ tab, summary, value, onValueChange, onRemoveLine }: {
   onRemoveLine: (kind: BatchKind, lineNumber: number, tokenIndex?: number) => void;
 }) {
   useTranslation();
+  const [showAllLines, setShowAllLines] = useState(false);
   const hasProblems = summary.duplicates > 0 || summary.invalid > 0;
+  const { visibleLines, hiddenCount } = useMemo(() => {
+    if (showAllLines || summary.lines.length <= BATCH_PREVIEW_LIMIT) {
+      return { visibleLines: summary.lines, hiddenCount: 0 };
+    }
+    const problems: BatchInputLine[] = [];
+    const normals: BatchInputLine[] = [];
+    for (const line of summary.lines) {
+      if (line.status === "invalid" || line.status === "duplicate") problems.push(line);
+      else normals.push(line);
+    }
+    const keptNormals = normals.slice(0, BATCH_PREVIEW_LIMIT);
+    const keptSet = new Set<BatchInputLine>([...problems, ...keptNormals]);
+    return {
+      visibleLines: summary.lines.filter((line) => keptSet.has(line)),
+      hiddenCount: normals.length - keptNormals.length,
+    };
+  }, [showAllLines, summary.lines]);
   return (
     <div className="space-y-3 pt-1">
       <div className="flex items-center justify-between gap-2 text-xs text-fg-muted">
@@ -302,7 +310,7 @@ function BatchTabContent({ tab, summary, value, onValueChange, onRemoveLine }: {
       />
       {summary.lines.length > 0 && (
         <div className="space-y-1.5" aria-label={t("逐行校验结果")}>
-          {summary.lines.map((line, index) => (
+          {visibleLines.map((line, index) => (
             <div key={`${tab.kind}-${line.lineNumber}-${line.tokenIndex ?? index}`} className="flex min-w-0 items-center gap-2 text-xs">
               <span className="w-12 shrink-0 text-fg-subtle tabular-nums">{t("第 {{value0}} 行", { value0: line.lineNumber })}</span>
               <span className="min-w-0 flex-1 truncate font-mono text-fg-muted" title={line.raw}>{line.normalized || line.raw}</span>
@@ -312,6 +320,16 @@ function BatchTabContent({ tab, summary, value, onValueChange, onRemoveLine }: {
               {line.status === "duplicate" && <><Tag tone="danger" size="sm">{t("与第 {{value0}} 行重复，已忽略", { value0: line.duplicateOf })}</Tag><Button type="tertiary" size="small" onClick={() => onRemoveLine(tab.kind, line.lineNumber, line.tokenIndex)}>{t("移除重复行")}</Button></>}
             </div>
           ))}
+          {(hiddenCount > 0 || (showAllLines && summary.lines.length > BATCH_PREVIEW_LIMIT)) && (
+            <Button
+              size="small"
+              theme="borderless"
+              type="tertiary"
+              onClick={() => setShowAllLines((current) => !current)}
+            >
+              {showAllLines ? t("收起") : `${t("展开全部")} (+${hiddenCount})`}
+            </Button>
+          )}
         </div>
       )}
     </div>
@@ -454,6 +472,7 @@ export const CreateJobModal = React.memo(function CreateJobModal({
   const previewRequestRef = useRef(0);
   const previewAbortRef = useRef<AbortController | null>(null);
   const createdScheduleId = useRef<number | null>(null);
+  const createdSchedulePlanKey = useRef<string | null>(null);
 
   const [isSchedule, setIsSchedule] = useState(false);
   const [scheduleName, setScheduleName] = useState("");
@@ -464,9 +483,24 @@ export const CreateJobModal = React.memo(function CreateJobModal({
   const [timezone, setTimezone] = useState(() => browserTimeZone());
   const openRef = useRef(open);
   openRef.current = open;
+  const hasDraftRef = useRef(false);
+  hasDraftRef.current =
+    Object.values(batchInputs).some(value => value?.trim()) ||
+    Boolean(tweetUrl.trim() || threadUrl.trim() || bookmarkFolderId.trim() || likesTarget.trim() || searchQuery.trim());
+
+  const invalidatePendingWork = useCallback(() => {
+    createSequence.current += 1;
+    previewRequestRef.current += 1;
+    previewAbortRef.current?.abort();
+    previewAbortRef.current = null;
+    setLargeFollowingPending(false);
+    createdScheduleId.current = null;
+    createdSchedulePlanKey.current = null;
+  }, []);
 
   const resetDraftAndOptions = () => {
     createdScheduleId.current = null;
+    createdSchedulePlanKey.current = null;
     setLargeFollowingDialogOpen(false);
     setLargeFollowingTargets([]);
     setTweetUrl("");
@@ -502,6 +536,7 @@ export const CreateJobModal = React.memo(function CreateJobModal({
     setParsedTweet(null);
     if (!open) {
       createdScheduleId.current = null;
+      createdSchedulePlanKey.current = null;
       setLargeFollowingDialogOpen(false);
       setLargeFollowingTargets([]);
       return;
@@ -515,7 +550,7 @@ export const CreateJobModal = React.memo(function CreateJobModal({
       } else {
         setBatchInputs({ [quickTab]: initialInput });
       }
-    } else if (!Object.values(batchInputs).some(value => value?.trim()) && !tweetUrl.trim()) {
+    } else if (!hasDraftRef.current) {
       setActiveTab(tabKeys.includes(initialKind) ? initialKind : "user");
     }
     if (initialKind === "schedule") {
@@ -575,7 +610,8 @@ export const CreateJobModal = React.memo(function CreateJobModal({
   ), [activeTab, archiveFilter]);
   const activeFilterCount = countArchiveFilterRules(activeFilterRule);
 
-  function removeBatchLine(kind: BatchKind, lineNumber: number, tokenIndex?: number) {
+  const removeBatchLine = useCallback((kind: BatchKind, lineNumber: number, tokenIndex?: number) => {
+    invalidatePendingWork();
     setBatchInputs(current => {
       const lines = (current[kind] ?? "").split(/\r?\n/);
       if (lineNumber < 1 || lineNumber > lines.length) return current;
@@ -588,7 +624,7 @@ export const CreateJobModal = React.memo(function CreateJobModal({
       }
       return { ...current, [kind]: lines.join("\n") };
     });
-  }
+  }, [invalidatePendingWork]);
 
   const parseMutation = useMutation({
     mutationFn: ({ url }: { url: string; sequence: number }) => parseTweetLink(url),
@@ -610,7 +646,7 @@ export const CreateJobModal = React.memo(function CreateJobModal({
       sequence: createSequence.current,
       scheduleMode: scheduleMode || Boolean(plan?.days),
       intervalMinutes: plan?.days ? 1440 : intervalMinutes ?? 0,
-      cronLabel: scheduleTriggerType === "cron" ? cronExpr.trim() : "",
+      cronLabel: !plan?.days && scheduleTriggerType === "cron" ? cronExpr.trim() : "",
     }),
     mutationFn: async (plan?: LargeFollowingPlan) => {
       const effectiveScheduleMode = scheduleMode || Boolean(plan?.days);
@@ -652,12 +688,14 @@ export const CreateJobModal = React.memo(function CreateJobModal({
       }
 
       if (effectiveScheduleMode) {
-        if (scheduleTriggerType === "cron") {
-          if (!cronExpr.trim()) {
-            throw new Error(t("请输入 Cron 表达式"));
+        if (!plan?.days) {
+          if (scheduleTriggerType === "cron") {
+            if (!cronExpr.trim()) {
+              throw new Error(t("请输入 Cron 表达式"));
+            }
+          } else if (intervalMinutes === null || !Number.isInteger(intervalMinutes) || intervalMinutes < 5 || intervalMinutes > 43200) {
+            throw new Error(t("调度频率 (分钟)"));
           }
-        } else if (intervalMinutes === null || !Number.isInteger(intervalMinutes) || intervalMinutes < 5 || intervalMinutes > 43200) {
-          throw new Error(t("调度频率 (分钟)"));
         }
         const payload: ArchiveScheduleRequest = {
           name:
@@ -680,13 +718,14 @@ export const CreateJobModal = React.memo(function CreateJobModal({
         };
         const createdId = plan?.days ? createdScheduleId.current : null;
         if (createdId !== null) {
-          await import("../../lib/api").then(({ runArchiveSchedule }) => runArchiveSchedule(createdId));
+          await runArchiveSchedule(createdId);
           return [];
         }
         const schedule = await createArchiveSchedule(payload);
         createdScheduleId.current = schedule.id;
+        createdSchedulePlanKey.current = plan ? JSON.stringify(plan) : null;
         if (plan?.days) {
-          await import("../../lib/api").then(({ runArchiveSchedule }) => runArchiveSchedule(schedule.id));
+          await runArchiveSchedule(schedule.id);
         }
         return [];
       }
@@ -732,12 +771,7 @@ export const CreateJobModal = React.memo(function CreateJobModal({
 
   const handleClose = () => {
     parseSequence.current += 1;
-    createSequence.current += 1;
-    previewRequestRef.current += 1;
-    previewAbortRef.current?.abort();
-    previewAbortRef.current = null;
-    setLargeFollowingPending(false);
-    createdScheduleId.current = null;
+    invalidatePendingWork();
     setLargeFollowingDialogOpen(false);
     setLargeFollowingTargets([]);
     setParsedTweet(null);
@@ -745,17 +779,19 @@ export const CreateJobModal = React.memo(function CreateJobModal({
     onClose();
   };
 
-  const handleParseTweet = () => {
+  const handleParseTweet = useCallback(() => {
     if (parseMutation.isPending) return;
     const trimmed = normalizeTweetURL(tweetUrl);
     if (!trimmed) return;
     setParsedTweet(null);
     parseSequence.current += 1;
     parseMutation.mutate({ url: trimmed, sequence: parseSequence.current });
-  };
+  }, [parseMutation, tweetUrl]);
 
   // 关闭时只保留标签，内容组件不构建也不挂载；Semi Tabs 自身只挂载当前 tab 的内容。
-  const tabItems: TabItem[] = [
+  const { i18n } = useTranslation();
+  const language = i18n.resolvedLanguage;
+  const tabItems: TabItem[] = useMemo(() => [
     ...getBatchTabs().map((tab) => ({
       key: tab.kind,
       label: (
@@ -769,7 +805,7 @@ export const CreateJobModal = React.memo(function CreateJobModal({
           tab={tab}
           summary={currentBatchSummary}
           value={batchInputs[tab.kind] ?? ""}
-          onValueChange={value => setBatchInputs(current => ({ ...current, [tab.kind]: value }))}
+          onValueChange={value => { invalidatePendingWork(); setBatchInputs(current => ({ ...current, [tab.kind]: value })); }}
           onRemoveLine={removeBatchLine}
         />
       ) : null,
@@ -788,10 +824,11 @@ export const CreateJobModal = React.memo(function CreateJobModal({
           batchMode={tweetBatchMode}
           batchSummary={currentBatchSummary}
           onToggleBatchMode={() => {
+            invalidatePendingWork();
             setParsedTweet(null);
             setTweetBatchMode((mode) => !mode);
           }}
-          onChange={value => { parseSequence.current += 1; setTweetUrl(value); setParsedTweet(null); }}
+          onChange={value => { parseSequence.current += 1; invalidatePendingWork(); setTweetUrl(value); setParsedTweet(null); }}
           onParse={handleParseTweet}
           parsePending={parseMutation.isPending}
           parsedTweet={parsedTweet}
@@ -812,12 +849,12 @@ export const CreateJobModal = React.memo(function CreateJobModal({
           <Input
             aria-label={t("长串推文链接")}
             value={threadUrl}
-            onChange={(e) => setThreadUrl(e.target.value)}
+            onChange={(e) => { invalidatePendingWork(); setThreadUrl(e.target.value); }}
             placeholder="https://x.com/username/status/1234567890"
           />
           <Checkbox
             checked={threadIncludeReplies}
-            onChange={setThreadIncludeReplies}
+            onChange={(checked) => { invalidatePendingWork(); setThreadIncludeReplies(checked); }}
             label={t("同时抓取他人回复（默认仅抓取作者自连长串）")}
           />
         </div>
@@ -838,7 +875,7 @@ export const CreateJobModal = React.memo(function CreateJobModal({
             <Input
               aria-label={t("书签文件夹 ID (可选)")}
               value={bookmarkFolderId}
-              onChange={(e) => setBookmarkFolderId(e.target.value)}
+              onChange={(e) => { invalidatePendingWork(); setBookmarkFolderId(e.target.value); }}
               placeholder={t("留空归档全部书签，或填写文件夹数字 ID")}
             />
           </Field>
@@ -860,7 +897,7 @@ export const CreateJobModal = React.memo(function CreateJobModal({
             <Input
               aria-label={t("目标账号 (可选)")}
               value={likesTarget}
-              onChange={(e) => setLikesTarget(e.target.value)}
+              onChange={(e) => { invalidatePendingWork(); setLikesTarget(e.target.value); }}
               placeholder={t("留空归档当前账号，或填写 @username / 用户 ID")}
             />
           </Field>
@@ -883,7 +920,7 @@ export const CreateJobModal = React.memo(function CreateJobModal({
               <Input
                 aria-label={t("搜索关键词 / 高级语法")}
                 value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
+                onChange={(e) => { invalidatePendingWork(); setSearchQuery(e.target.value); }}
                 placeholder="#artwork filter:images min_faves:50"
               />
             </Field>
@@ -891,7 +928,7 @@ export const CreateJobModal = React.memo(function CreateJobModal({
               <Select
                 ariaLabel={t("搜索排序")}
                 value={searchProduct}
-                onChange={(v) => setSearchProduct(v as "latest" | "top" | "media")}
+                onChange={(v) => { invalidatePendingWork(); setSearchProduct(v as "latest" | "top" | "media"); }}
                 options={[
                   { value: "latest", label: t("最新 (Latest)") },
                   { value: "top", label: t("热门 (Top)") },
@@ -903,7 +940,25 @@ export const CreateJobModal = React.memo(function CreateJobModal({
         </div>
       ) : null,
     },
-  ];
+  ], [
+    batchInputs,
+    bookmarkFolderId,
+    currentBatchSummary,
+    handleParseTweet,
+    invalidatePendingWork,
+    language,
+    likesTarget,
+    open,
+    parseMutation.isPending,
+    parsedTweet,
+    removeBatchLine,
+    searchProduct,
+    searchQuery,
+    threadIncludeReplies,
+    threadUrl,
+    tweetBatchMode,
+    tweetUrl,
+  ]);
 
   const canSubmit =
     activeTab === "tweet_link"
@@ -923,6 +978,7 @@ export const CreateJobModal = React.memo(function CreateJobModal({
   const submitDisabled =
     !canSubmit ||
     createJobsMutation.isPending ||
+    largeFollowingPending ||
     (scheduleMode &&
       (!scheduleValid ||
         (archiveMode !== "media" && limitTargets && (!Number.isInteger(batchSize) || batchSize < 1 || batchSize > 1000))));
@@ -951,13 +1007,21 @@ export const CreateJobModal = React.memo(function CreateJobModal({
     setLargeFollowingPending(true);
     try {
       const targets = resolvedTabItems.slice(0, MAX_FOLLOWING_PREVIEWS);
-      const previews = await Promise.all(targets.map(async item => {
-        try {
-          return await previewFollowing(item.input, controller.signal);
-        } catch {
-          return null;
-        }
-      }));
+      const previews: Array<Awaited<ReturnType<typeof previewFollowing>> | null> = new Array(targets.length).fill(null);
+      let nextIndex = 0;
+      const workerCount = Math.min(4, targets.length);
+      await Promise.all(
+        Array.from({ length: workerCount }, async () => {
+          while (nextIndex < targets.length && !controller.signal.aborted) {
+            const currentIndex = nextIndex++;
+            try {
+              previews[currentIndex] = await previewFollowing(targets[currentIndex].input, controller.signal);
+            } catch {
+              previews[currentIndex] = null;
+            }
+          }
+        }),
+      );
       // 预检期间取消、关闭或重新打开弹窗后，不再继续创建或弹出分批对话框。
       if (sequence !== createSequence.current || !openRef.current || controller.signal.aborted) return;
       const largeTargets = previews
@@ -976,11 +1040,18 @@ export const CreateJobModal = React.memo(function CreateJobModal({
   };
 
   const directCreate = () => {
+    createdScheduleId.current = null;
+    createdSchedulePlanKey.current = null;
     setLargeFollowingDialogOpen(false);
     createJobsMutation.mutate();
   };
 
   const confirmLargeFollowing = (plan: LargeFollowingPlan) => {
+    const planKey = JSON.stringify(plan);
+    if (createdSchedulePlanKey.current !== planKey) {
+      createdScheduleId.current = null;
+      createdSchedulePlanKey.current = planKey;
+    }
     createJobsMutation.mutate(plan);
   };
 
@@ -1024,8 +1095,8 @@ export const CreateJobModal = React.memo(function CreateJobModal({
             <Button
               theme="solid"
               disabled={submitDisabled}
-              loading={createJobsMutation.isPending}
-              aria-busy={createJobsMutation.isPending}
+              loading={createJobsMutation.isPending || largeFollowingPending}
+              aria-busy={createJobsMutation.isPending || largeFollowingPending}
               onClick={() => void requestCreate()}
             >
               {scheduleMode
@@ -1046,7 +1117,7 @@ export const CreateJobModal = React.memo(function CreateJobModal({
                 aria-label={t("执行方式")}
                 type="button"
                 value={isSchedule ? "schedule" : "once"}
-                onChange={event => setIsSchedule(event.target.value === "schedule")}
+                onChange={event => { invalidatePendingWork(); setIsSchedule(event.target.value === "schedule"); }}
                 options={[{ value: "once", label: t("立即执行") }, { value: "schedule", label: t("定时计划") }]}
               />
             </Field>
@@ -1054,7 +1125,7 @@ export const CreateJobModal = React.memo(function CreateJobModal({
           <Field label={t("archive.mode")}>
             <Select
               value={archiveMode}
-              onChange={value => setArchiveMode(value as ArchiveMode)}
+              onChange={value => { invalidatePendingWork(); setArchiveMode(value as ArchiveMode); }}
               ariaLabel={t("archive.mode")}
               options={[
                 { value: "both", label: t("archive.both") },
@@ -1066,12 +1137,13 @@ export const CreateJobModal = React.memo(function CreateJobModal({
         </div>
         {!nonSchedulableTabs.has(activeTab) && archiveMode !== "media" && (
           <div>
-            <Checkbox checked={backfill} onChange={setBackfill} label={t("archive.backfill")} />
+            <Checkbox checked={backfill} onChange={checked => { invalidatePendingWork(); setBackfill(checked); }} label={t("archive.backfill")} />
           </div>
         )}
         <Tabs
           value={activeTab}
           onChange={(key) => {
+            invalidatePendingWork();
             setActiveTab(key);
             setParsedTweet(null);
           }}
@@ -1089,14 +1161,14 @@ export const CreateJobModal = React.memo(function CreateJobModal({
                 {activeFilterCount > 0 && <Tag tone="brand" size="sm">{activeFilterCount}</Tag>}
               </div>
               {activeFilterCount > 0 && (
-                <Button size="small" type="tertiary" icon={<RotateCcw size={14} />} onClick={() => setArchiveFilter(null)}>
+                <Button size="small" type="tertiary" icon={<RotateCcw size={14} />} onClick={() => { invalidatePendingWork(); setArchiveFilter(null); }}>
                   {t("重置过滤")}
                 </Button>
               )}
             </div>
           }
         >
-          <ArchiveFilterFields value={activeFilterRule} onChange={setArchiveFilter} showFollowingOverlap={activeTab === "following"} />
+          <ArchiveFilterFields value={activeFilterRule} onChange={(next) => { invalidatePendingWork(); setArchiveFilter(next); }} showFollowingOverlap={activeTab === "following"} />
         </Card>
 
         {/* 存为定时归档计划选项 (单条推文与长串除外) */}
@@ -1196,7 +1268,11 @@ export const CreateJobModal = React.memo(function CreateJobModal({
         scheduleMode={scheduleMode}
         existingSinceDate={activeFilterRule?.sinceDate}
         pending={createJobsMutation.isPending || largeFollowingPending}
-        onCancel={() => setLargeFollowingDialogOpen(false)}
+        onCancel={() => {
+          createdScheduleId.current = null;
+          createdSchedulePlanKey.current = null;
+          setLargeFollowingDialogOpen(false);
+        }}
         onDirect={directCreate}
         onConfirm={confirmLargeFollowing}
       />

@@ -1,7 +1,7 @@
 import { t, useTranslation } from "../../lib/i18n";
 import { ArrowUp, Folder, FolderPlus, RefreshCw } from "lucide-react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   createLocalDirectory,
   listLocalDirectories,
@@ -18,7 +18,7 @@ import { Tooltip } from "../semi/overlays";
 import { toast } from "../semi/toast";
 import { Tree, type TreeNode } from "../semi/Tree";
 
-export type DirectoryTreeNode = TreeNode & {
+type DirectoryTreeNode = TreeNode & {
   path: string;
   children?: DirectoryTreeNode[];
 };
@@ -119,7 +119,7 @@ export function LocalDirectoryPicker({
     return () => controller.abort();
   }, [rootPath]);
 
-  async function loadDirectoryNode(node: TreeNode) {
+  const loadDirectoryNode = useCallback(async (node: TreeNode) => {
     const dirNode = node as DirectoryTreeNode;
     if (dirNode.children || dirNode.isLeaf) {
       return;
@@ -143,6 +143,13 @@ export function LocalDirectoryPicker({
       }
       throw error;
     }
+  }, []);
+
+  function refreshDirectory() {
+    if (listing.isFetching) return;
+    nodeLoadControllerRef.current?.abort();
+    nodeLoadControllerRef.current = new AbortController();
+    void listing.refetch();
   }
 
   function openSelectedPath() {
@@ -217,7 +224,9 @@ export function LocalDirectoryPicker({
                 theme="borderless"
                 type="tertiary"
                 icon={<RefreshCw className={`size-4 ${listing.isFetching ? "animate-spin" : ""}`} />}
-                onClick={() => listing.refetch()}
+                disabled={listing.isFetching}
+                aria-busy={listing.isFetching}
+                onClick={refreshDirectory}
                 aria-label={t("刷新目录")}
               />
             </Tooltip>
@@ -263,7 +272,7 @@ export function LocalDirectoryPicker({
   );
 }
 
-export function listingToDirectoryTreeRoot(listing: LocalDirectoryListing): DirectoryTreeNode {
+function listingToDirectoryTreeRoot(listing: LocalDirectoryListing): DirectoryTreeNode {
   return {
     key: listing.path,
     path: listing.path,
@@ -273,7 +282,7 @@ export function listingToDirectoryTreeRoot(listing: LocalDirectoryListing): Dire
   };
 }
 
-export function directoryEntryToTreeNode(
+function directoryEntryToTreeNode(
   entry: LocalDirectoryListing["entries"][number],
 ): DirectoryTreeNode {
   return {
@@ -284,7 +293,7 @@ export function directoryEntryToTreeNode(
   };
 }
 
-export function updateDirectoryTreeChildren(
+function updateDirectoryTreeChildren(
   nodes: DirectoryTreeNode[],
   targetKey: string,
   children: DirectoryTreeNode[],

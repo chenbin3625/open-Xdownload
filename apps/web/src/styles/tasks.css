@@ -27,15 +27,6 @@
 
 /* ---------------- 筛选工具栏 ---------------- */
 
-.task-center .page-toolbar {
-  gap: 12px;
-  padding: 12px 14px;
-  border: 1px solid var(--line);
-  border-radius: var(--semi-border-radius-medium);
-  background: var(--surface);
-  box-shadow: 0 1px 2px rgba(28, 31, 35, 0.03);
-}
-
 .task-center .toolbar-summary {
   display: inline-flex;
   align-items: center;
@@ -173,7 +164,7 @@
 }
 
 .task-progress-tag-trigger:focus-visible {
-  outline: 2px solid var(--semi-color-primary, var(--brand-500));
+  outline: 2px solid var(--semi-color-primary, var(--color-brand-500));
   outline-offset: 2px;
 }
 
@@ -211,7 +202,7 @@
   border-radius: var(--semi-border-radius-medium);
   background: var(--surface);
   box-shadow: 0 1px 2px rgba(28, 31, 35, 0.04);
-  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+  transition: border-color 0.15s ease;
 }
 
 .mobile-job-card:hover {

@@ -3,6 +3,7 @@ import { AlertTriangle, History } from "lucide-react";
 import { keepPreviousData, useQuery } from "@tanstack/react-query";
 import { useState } from "react";
 import Button from "@douyinfe/semi-ui/lib/es/button";
+import Select from "@douyinfe/semi-ui/lib/es/select";
 import {
   getJobArchiveRuns,
   getJobArchiveUserHistory,
@@ -12,13 +13,14 @@ import {
   type ArchiveUserRun,
   type Job,
 } from "../../lib/api";
+import { formatDateTime, getErrorMessage } from "../../lib/format";
 import { isJobTerminal } from "../../lib/jobStatus";
+import { handleSPALinkClick } from "../../lib/navigation";
 import { useDebouncedValue } from "../../lib/useDebouncedValue";
-import { AppPagination, LoadingSurface, formatDateTime, getErrorMessage } from "../common/CommonUI";
+import { AppPagination, LoadingSurface } from "../common/CommonUI";
 import { Tag, type Tone } from "../semi/data";
 import { Alert, Empty, ListSkeleton, Spinner } from "../semi/feedback";
 import { Input } from "../semi/field";
-import { Select } from "../semi/controls";
 
 export function jobTracksArchiveRuns(job: Pick<Job, "kind">) {
   return job.kind === "user" || job.kind === "following";
@@ -108,7 +110,15 @@ function ArchiveUserHistory({ jobId, userId }: { jobId: number; userId: string }
           <Tag tone={item.incremental ? "info" : "default"} size="sm">{runModeLabel(item)}</Tag>
           <span className={collected(item) === 0 ? "font-semibold text-danger" : "text-fg"}>{countText(item)}</span>
           <Tag tone={statusMeta[item.status]?.tone ?? "default"} size="sm">{t(statusMeta[item.status]?.label ?? item.status)}</Tag>
-          {item.jobId !== jobId && <a href={`/tasks?q=${item.jobId}`} className="text-brand-600 tabular-nums">#{item.jobId}</a>}
+          {item.jobId !== jobId && (
+            <a
+              href={`/tasks?q=${item.jobId}`}
+              className="text-brand-600 tabular-nums"
+              onClick={handleSPALinkClick(`/tasks?q=${item.jobId}`)}
+            >
+              #{item.jobId}
+            </a>
+          )}
           {item.error && <span className="min-w-0 break-all text-fg-subtle">{item.error}</span>}
         </li>
       ))}
@@ -118,7 +128,7 @@ function ArchiveUserHistory({ jobId, userId }: { jobId: number; userId: string }
 
 function ArchiveRunRow({ run, jobId }: { run: ArchiveUserRun; jobId: number }) {
   useTranslation();
-  const [open, setOpen] = useState(true);
+  const [open, setOpen] = useState(false);
   const meta = statusMeta[run.status];
   const handle = run.screenName ? `@${run.screenName}` : run.userId;
   const zeroThisRun = run.status !== "running" && run.status !== "unchanged" && run.status !== "skipped" && run.status !== "suspended" && collected(run) === 0;
@@ -159,6 +169,10 @@ function ArchiveRunRow({ run, jobId }: { run: ArchiveUserRun; jobId: number }) {
 }
 
 export function ArchiveRunsPanel({ job }: { job: Job }) {
+  return <ArchiveRunsPanelContent key={job.id} job={job} />;
+}
+
+function ArchiveRunsPanelContent({ job }: { job: Job }) {
   useTranslation();
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(20);
@@ -221,15 +235,15 @@ export function ArchiveRunsPanel({ job }: { job: Job }) {
         </div>
         <div className="archive-runs-select">
           <Select
-            size="sm"
-            ariaLabel={t("筛选目标用户")}
+            size="small"
+            aria-label={t("筛选目标用户")}
             value={show}
-            onChange={value => changeShow(value as ArchiveRunShow)}
-            options={[
-              { value: "all", label: t("全部用户") },
-              { value: "zero", label: t("首次采集为 0") },
-              { value: "no_first", label: t("首次未完成") },
-              { value: "failed", label: t("失败或封禁") },
+            onChange={value => changeShow(String(value) as ArchiveRunShow)}
+            optionList={[
+              { value: "all", label: t("全部用户"), showTick: false },
+              { value: "zero", label: t("首次采集为 0"), showTick: false },
+              { value: "no_first", label: t("首次未完成"), showTick: false },
+              { value: "failed", label: t("失败或封禁"), showTick: false },
             ]}
           />
         </div>

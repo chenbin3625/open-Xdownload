@@ -77,11 +77,16 @@ void i18n.use(initReactI18next).init({
   initAsync: false,
 });
 
+let changeLanguageSeq = 0;
 const originalChangeLanguage = i18n.changeLanguage.bind(i18n);
 i18n.changeLanguage = (async (lng?: string, callback?: Parameters<typeof i18n.changeLanguage>[1]) => {
+  const seq = ++changeLanguageSeq;
   const target = normalizeSupportedLanguage(lng);
   if (target) {
     await ensureLocaleLoaded(target);
+  }
+  if (seq !== changeLanguageSeq) {
+    return i18n.t;
   }
   return originalChangeLanguage(lng, callback);
 }) as typeof i18n.changeLanguage;
@@ -93,8 +98,12 @@ i18n.on("languageChanged", updateDocumentLanguage);
 updateDocumentLanguage(i18n.language);
 
 export async function initI18n(): Promise<SupportedLanguage> {
+  const seq = ++changeLanguageSeq;
   const language = resolveLanguage(readLanguagePreference());
   await ensureLocaleLoaded(language);
+  if (seq !== changeLanguageSeq) {
+    return resolveLanguage(readLanguagePreference());
+  }
   await originalChangeLanguage(language);
   updateDocumentLanguage(language);
   return language;

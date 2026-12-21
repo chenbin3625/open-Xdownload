@@ -61,11 +61,19 @@
   transition: transform 0.15s ease;
 }
 
+.tweet-month-nav-year-expanded .tweet-month-nav-year-button::after {
+  transform: rotate(45deg);
+}
+
 .tweet-month-nav-months {
   position: relative;
   margin: 2px 0 6px 12px;
   padding-left: 10px;
   border-left: 1px solid var(--line);
+}
+
+.tweet-month-nav-month {
+  position: relative;
 }
 
 .tweet-month-nav-month::before {

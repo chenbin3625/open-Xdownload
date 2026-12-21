@@ -25,6 +25,7 @@ import {
   updateXAccount,
   updateXAccountDailyLimits,
   xAccountsQueryRoot,
+  type ProxyView,
   type XAccountImportResult,
   type XAccountDailyLimits,
   type XAccountLock,
@@ -80,7 +81,29 @@ function activeLocks(locks: XAccountLock[], now: number) {
   });
 }
 
-/** 只有存在未过期锁时才需要每秒刷新剩余时间。 */
+const nowSubscribers = new Set<(now: number) => void>();
+let nowTimer: number | null = null;
+
+function subscribeNow(listener: (now: number) => void): () => void {
+  nowSubscribers.add(listener);
+  if (nowTimer === null) {
+    nowTimer = window.setInterval(() => {
+      const current = Date.now();
+      for (const subscriber of nowSubscribers) {
+        subscriber(current);
+      }
+    }, 1_000);
+  }
+  return () => {
+    nowSubscribers.delete(listener);
+    if (nowSubscribers.size === 0 && nowTimer !== null) {
+      window.clearInterval(nowTimer);
+      nowTimer = null;
+    }
+  };
+}
+
+/** 只有存在未过期锁时才需要每秒刷新剩余时间，所有实例共享单个定时器。 */
 function useNow(active: boolean) {
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
@@ -88,8 +111,7 @@ function useNow(active: boolean) {
       return;
     }
     setNow(Date.now());
-    const timer = window.setInterval(() => setNow(Date.now()), 1_000);
-    return () => window.clearInterval(timer);
+    return subscribeNow(setNow);
   }, [active]);
   return now;
 }
@@ -158,7 +180,10 @@ const AccountUnlockButton = React.memo(function AccountUnlockButton({
         aria-label={`${t("解锁")} ${label}`}
         loading={loading}
         disabled={disabled}
-        onClick={() => onUnlock(account.id)}
+        onClick={() => {
+          if (loading || disabled) return;
+          onUnlock(account.id);
+        }}
       />
     </Tooltip>
   );
@@ -216,35 +241,439 @@ function DailyLimitFields({ value, inherit, disabled, onChange }: {
         ))}
       </div>
       <p className="text-xs text-fg-muted">
-        {inherit ? t("留空继承全局默认，填 0 表示不限。") : t("按 UTC 午夜重置，填 0 表示不限。429 达到上限后，该账号暂停所有业务 API 请求。")}
+        {inherit ? t("留空继承全局默认，填 0 表示不限。") : t("按 UTC 午夜重置，填 0 表示不限。429 达到上限后，该账号暂停所有业务 API 请求。")}{" "}
+        <span className="font-mono tabular-nums">(0–2147483647)</span>
       </p>
     </>
   );
 }
 
-export function XAccountsSettings() {
-  const { t, i18n } = useTranslation();
-  const queryClient = useQueryClient();
-  const [importOpen, setImportOpen] = useState(false);
+const GlobalDailyLimitsModal = React.memo(function GlobalDailyLimitsModal({
+  original,
+  pending,
+  onClose,
+  onSubmit,
+}: {
+  original: XAccountDailyLimits | null;
+  pending: boolean;
+  onClose: () => void;
+  onSubmit: (patch: Partial<XAccountDailyLimits>) => void;
+}) {
+  const { t } = useTranslation();
+  const [globalLimitsEdit, setGlobalLimitsEdit] = useState<{
+    original: XAccountDailyLimits;
+    draft: DailyLimitDraft;
+  } | null>(null);
+
+  useEffect(() => {
+    if (!original) {
+      setGlobalLimitsEdit(null);
+      return;
+    }
+    setGlobalLimitsEdit({
+      original,
+      draft: { userTweets: String(original.userTweets), http429: String(original.http429) },
+    });
+  }, [original]);
+
+  const canSave = Boolean(
+    globalLimitsEdit &&
+      !pending &&
+      validDailyLimit(globalLimitsEdit.draft.userTweets, false) &&
+      validDailyLimit(globalLimitsEdit.draft.http429, false),
+  );
+
+  function handleSave() {
+    if (!globalLimitsEdit || pending || !canSave) return;
+    const { draft, original: base } = globalLimitsEdit;
+    const patch: Partial<XAccountDailyLimits> = {};
+    if (Number(draft.userTweets) !== base.userTweets) patch.userTweets = Number(draft.userTweets);
+    if (Number(draft.http429) !== base.http429) patch.http429 = Number(draft.http429);
+    if (Object.keys(patch).length > 0) onSubmit(patch);
+    else onClose();
+  }
+
+  return (
+    <Modal
+      open={original !== null}
+      onClose={() => { if (!pending) onClose(); }}
+      title={t("默认每日预算")}
+      footer={
+        <>
+          <Button
+            type="tertiary"
+            disabled={pending}
+            onClick={() => { if (!pending) onClose(); }}
+          >
+            {t("取消")}
+          </Button>
+          <Button
+            theme="solid"
+            loading={pending}
+            disabled={!canSave}
+            onClick={handleSave}
+          >
+            {t("保存")}
+          </Button>
+        </>
+      }
+    >
+      {globalLimitsEdit && (
+        <div className="flex flex-col gap-4">
+          <DailyLimitFields
+            value={globalLimitsEdit.draft}
+            disabled={pending}
+            onChange={(draft) =>
+              setGlobalLimitsEdit((current) => (current ? { ...current, draft } : null))
+            }
+          />
+        </div>
+      )}
+    </Modal>
+  );
+});
+
+const ImportAccountsModal = React.memo(function ImportAccountsModal({
+  open,
+  pending,
+  result,
+  onClose,
+  onSubmit,
+}: {
+  open: boolean;
+  pending: boolean;
+  result: XAccountImportResult | null;
+  onClose: () => void;
+  onSubmit: (text: string) => void;
+}) {
+  const { t } = useTranslation();
   const [importText, setImportText] = useState("");
-  const [importResult, setImportResult] = useState<XAccountImportResult | null>(null);
-  const [editing, setEditing] = useState<XAccountView | null>(null);
+  const importFormats = useMemo(
+    () => [
+      { example: "auth_token=xxx; ct0=yyy", label: t("Cookie 请求头字符串：一行一个账号") },
+      { example: "auth_token ct0 / auth_token,ct0", label: t("两个裸值：auth_token 与 ct0，空格或逗号分隔") },
+      { example: '{"auth_token":"xxx","ct0":"yyy"} 或 [{...}]', label: t("JSON 对象或数组") },
+      { example: '[{"name":"auth_token","value":"xxx"},{"name":"ct0","value":"yyy"}]', label: t("浏览器扩展导出的 [{name,value}] 数组") },
+    ],
+    [t],
+  );
+
+  useEffect(() => {
+    if (!open) {
+      setImportText("");
+    }
+  }, [open]);
+
+  useEffect(() => {
+    // 仅在全部导入成功时清空输入框，部分或全部失败时保留内容方便用户修正重试。
+    if (result && result.issues.length === 0 && result.created.length > 0) {
+      setImportText("");
+    }
+  }, [result]);
+
+  function handleClose() {
+    if (pending) return;
+    setImportText("");
+    onClose();
+  }
+
+  function handleSubmit() {
+    const text = importText.trim();
+    if (!text || pending) return;
+    onSubmit(text);
+  }
+
+  return (
+    <Modal
+      open={open}
+      onClose={handleClose}
+      title={t("导入 X 账号")}
+      footer={
+        <>
+          <Button
+            type="tertiary"
+            disabled={pending}
+            onClick={handleClose}
+          >
+            {t("关闭")}
+          </Button>
+          <Button
+            theme="solid"
+            loading={pending}
+            disabled={!importText.trim() || pending}
+            onClick={handleSubmit}
+          >
+            {t("导入")}
+          </Button>
+        </>
+      }
+    >
+      <div className="flex flex-col gap-4">
+        <p className="text-sm text-fg-body">
+          {t("需要登录 x.com 后从浏览器复制 Cookie。支持以下 4 种格式：")}
+        </p>
+        <ul className="m-0 flex list-none flex-col gap-1 rounded-card border border-line bg-surface-muted p-3 text-xs sm:grid sm:grid-cols-2">
+          {importFormats.map((format) => (
+            <li key={format.label} className="flex min-w-0 flex-col gap-0.5">
+              <span>{format.label}</span>
+              <code className="break-all text-fg-muted">{format.example}</code>
+            </li>
+          ))}
+        </ul>
+        <Field label={t("账号导入内容")}>
+          <Textarea
+            rows={7}
+            value={importText}
+            aria-label={t("账号导入内容")}
+            placeholder={'auth_token=xxx; ct0=yyy\n{"auth_token":"xxx","ct0":"yyy"}'}
+            className="font-mono text-xs"
+            spellCheck={false}
+            autoComplete="off"
+            disabled={pending}
+            onChange={(event) => setImportText(event.target.value)}
+          />
+        </Field>
+        {result && (
+          <div className="flex flex-col gap-2" role="status">
+            <Alert
+              type={result.created.length > 0 ? "success" : "warning"}
+              message={t("已导入 {{value0}} 个账号", { value0: result.created.length })}
+              description={
+                result.created.length > 0
+                  ? result.created.map(accountLabel).join("、")
+                  : undefined
+              }
+            />
+            {result.issues.length > 0 && (
+              <div className="flex flex-col gap-1">
+                <p className="m-0 text-xs font-semibold text-fg-body">
+                  {t("以下 {{value0}} 个条目未导入：", { value0: result.issues.length })}
+                </p>
+                <ul className="m-0 mt-1.5 flex list-none flex-col gap-1 p-0">
+                  {result.issues.map((issue) => (
+                    <li key={`${issue.index}-${issue.reason}`} className="flex flex-wrap gap-1.5 break-all">
+                      <span className="font-semibold">
+                        {t("第 {{value0}} 条", { value0: issue.index + 1 })}
+                      </span>
+                      <span>{issue.reason}</span>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+    </Modal>
+  );
+});
+
+const EditAccountModal = React.memo(function EditAccountModal({
+  account,
+  dailyLimits,
+  apiProxies,
+  proxyById,
+  pending,
+  checkAllPending,
+  onClose,
+  onSubmit,
+}: {
+  account: XAccountView | null;
+  dailyLimits?: XAccountDailyLimits;
+  apiProxies: ProxyView[];
+  proxyById: Map<number, ProxyView>;
+  pending: boolean;
+  checkAllPending: boolean;
+  onClose: () => void;
+  onSubmit: (id: number, patch: XAccountPatch) => void;
+}) {
+  const { t } = useTranslation();
   const [editUserAgent, setEditUserAgent] = useState("");
   const [editProxyId, setEditProxyId] = useState<number | null>(null);
   const [editCookie, setEditCookie] = useState("");
-  const [globalLimitsEdit, setGlobalLimitsEdit] = useState<{ original: XAccountDailyLimits; draft: DailyLimitDraft } | null>(null);
-  const [accountLimitsEdit, setAccountLimitsEdit] = useState<DailyLimitDraft>({ userTweets: "", http429: "" });
+  const [accountLimitsEdit, setAccountLimitsEdit] = useState<DailyLimitDraft>({
+    userTweets: "",
+    http429: "",
+  });
+
+  useEffect(() => {
+    if (!account) {
+      setEditUserAgent("");
+      setEditProxyId(null);
+      setEditCookie("");
+      setAccountLimitsEdit({ userTweets: "", http429: "" });
+      return;
+    }
+    setEditUserAgent(account.userAgent);
+    setEditProxyId(account.proxyId ?? 0);
+    setEditCookie("");
+    setAccountLimitsEdit({
+      userTweets: account.dailyUserTweetsLimit >= 0 ? String(account.dailyUserTweetsLimit) : "",
+      http429: account.daily429Limit >= 0 ? String(account.daily429Limit) : "",
+    });
+  }, [account]);
+
+  const editProxyOptions = useMemo(() => {
+    const options = [
+      { value: "0", label: t("使用全局默认代理") },
+      ...apiProxies.map((proxy) => ({
+        value: String(proxy.id),
+        label: `${proxyDisplayName(proxy)} · ${proxy.url}${proxy.isDefault ? ` (${t("全局默认")})` : ""}${proxy.overLimit ? ` (${t("已超限")})` : ""}`,
+      })),
+    ];
+    const currentId = account?.proxyId ?? 0;
+    if (
+      currentId !== 0 &&
+      !apiProxies.some((proxy) => proxy.id === currentId)
+    ) {
+      const bound = proxyById.get(currentId);
+      const label = bound
+        ? `${proxyDisplayName(bound)} · ${bound.url}`
+        : account?.proxy
+          ? `${t("当前绑定代理")} · ${account.proxy}`
+          : t("当前绑定代理 (#{{value0}})", { value0: currentId });
+      options.push({ value: String(currentId), label });
+    }
+    return options;
+  }, [apiProxies, account, proxyById, t]);
+
+  function handleClose() {
+    if (pending) return;
+    setEditUserAgent("");
+    setEditProxyId(null);
+    setEditCookie("");
+    onClose();
+  }
+
+  function handleSubmit() {
+    if (!account || pending || checkAllPending) return;
+    const patch: XAccountPatch = {};
+    if (editUserAgent.trim() !== account.userAgent) {
+      patch.userAgent = editUserAgent.trim();
+    }
+    const nextProxyId = editProxyId ?? account.proxyId ?? 0;
+    if (nextProxyId !== (account.proxyId ?? 0)) {
+      patch.proxyId = nextProxyId;
+    }
+    if (account.source !== "env" && editCookie.trim()) {
+      patch.cookie = editCookie.trim();
+    }
+    if (dailyLimits) {
+      const nextUserTweetsLimit =
+        accountLimitsEdit.userTweets === "" ? -1 : Number(accountLimitsEdit.userTweets);
+      const next429Limit =
+        accountLimitsEdit.http429 === "" ? -1 : Number(accountLimitsEdit.http429);
+      if (nextUserTweetsLimit !== account.dailyUserTweetsLimit) {
+        patch.dailyUserTweetsLimit = nextUserTweetsLimit;
+      }
+      if (next429Limit !== account.daily429Limit) {
+        patch.daily429Limit = next429Limit;
+      }
+    }
+    if (Object.keys(patch).length === 0) {
+      handleClose();
+      return;
+    }
+    onSubmit(account.id, patch);
+  }
+
+  return (
+    <Modal
+      open={account !== null}
+      onClose={handleClose}
+      title={t("编辑账号")}
+      description={account ? accountLabel(account) : undefined}
+      footer={
+        <>
+          <Button
+            type="tertiary"
+            disabled={pending}
+            onClick={handleClose}
+          >
+            {t("取消")}
+          </Button>
+          <Button
+            theme="solid"
+            loading={pending}
+            disabled={
+              pending ||
+              checkAllPending ||
+              !validDailyLimit(accountLimitsEdit.userTweets, true) ||
+              !validDailyLimit(accountLimitsEdit.http429, true)
+            }
+            onClick={handleSubmit}
+          >
+            {t("保存")}
+          </Button>
+        </>
+      }
+    >
+      <div className="flex flex-col gap-4">
+        <Field label={t("User-Agent（留空使用全局默认）")}>
+          <Input
+            value={editUserAgent}
+            aria-label={t("User-Agent")}
+            disabled={pending}
+            onChange={(event) => setEditUserAgent(event.target.value)}
+          />
+        </Field>
+        <Field label={t("代理")}>
+          <Select
+            ariaLabel={t("代理")}
+            value={String(editProxyId ?? account?.proxyId ?? 0)}
+            options={editProxyOptions}
+            disabled={pending}
+            onChange={(value) => setEditProxyId(Number(value))}
+          />
+          <p className="mt-1 text-xs text-fg-muted">
+            {t("仅列出用途包含 API 获取的代理。")}
+          </p>
+        </Field>
+        {dailyLimits && (
+          <DailyLimitFields
+            value={accountLimitsEdit}
+            inherit={dailyLimits}
+            disabled={pending}
+            onChange={setAccountLimitsEdit}
+          />
+        )}
+        {account?.source === "env" ? (
+          <Alert
+            type="info"
+            message={t("环境变量账号的 Cookie 由环境变量提供，不能在这里替换。")}
+          />
+        ) : (
+          <Field label={t("替换 Cookie（留空则不修改）")}>
+            <Textarea
+              rows={4}
+              value={editCookie}
+              aria-label={t("替换 Cookie")}
+              placeholder={"auth_token=xxx; ct0=yyy"}
+              className="font-mono text-xs"
+              spellCheck={false}
+              autoComplete="off"
+              disabled={pending}
+              onChange={(event) => setEditCookie(event.target.value)}
+            />
+          </Field>
+        )}
+      </div>
+    </Modal>
+  );
+});
+
+export const XAccountsSettings = React.memo(function XAccountsSettings() {
+  const { t, i18n } = useTranslation();
+  const queryClient = useQueryClient();
+  const [importOpen, setImportOpen] = useState(false);
+  const [importResult, setImportResult] = useState<XAccountImportResult | null>(null);
+  const [editing, setEditing] = useState<XAccountView | null>(null);
+  const [globalLimitsOriginal, setGlobalLimitsOriginal] = useState<XAccountDailyLimits | null>(null);
   const [checkingIds, setCheckingIds] = useState<Set<number>>(() => new Set());
   const [updatingIds, setUpdatingIds] = useState<Set<number>>(() => new Set());
   const [togglingIds, setTogglingIds] = useState<Set<number>>(() => new Set());
   const [unlockingIds, setUnlockingIds] = useState<Set<number>>(() => new Set());
   const [deletingIds, setDeletingIds] = useState<Set<number>>(() => new Set());
-  const importFormats = [
-    { example: "auth_token=xxx; ct0=yyy", label: t("Cookie 请求头字符串：一行一个账号") },
-    { example: "auth_token ct0 / auth_token,ct0", label: t("两个裸值：auth_token 与 ct0，空格或逗号分隔") },
-    { example: '{"auth_token":"xxx","ct0":"yyy"} 或 [{...}]', label: t("JSON 对象或数组") },
-    { example: '[{"name":"auth_token","value":"xxx"},{"name":"ct0","value":"yyy"}]', label: t("浏览器扩展导出的 [{name,value}] 数组") },
-  ];
 
   const query = useQuery({
     queryKey: xAccountsQueryRoot,
@@ -269,7 +698,7 @@ export function XAccountsSettings() {
     mutationFn: updateXAccountDailyLimits,
     onSuccess: (limits) => {
       queryClient.setQueryData<typeof query.data>(xAccountsQueryRoot, (current) => current && { ...current, dailyLimits: limits });
-      setGlobalLimitsEdit(null);
+      setGlobalLimitsOriginal(null);
       void refresh();
     },
     onError: notifyError(t("保存每日预算失败")),
@@ -279,10 +708,6 @@ export function XAccountsSettings() {
     mutationFn: importXAccounts,
     onSuccess: (result) => {
       setImportResult(result);
-      // 仅在全部导入成功时清空输入框，部分或全部失败时保留内容方便用户修正重试。
-      if (result.issues.length === 0 && result.created.length > 0) {
-        setImportText("");
-      }
       void refresh();
     },
     onError: notifyError(t("导入账号失败")),
@@ -351,9 +776,6 @@ export function XAccountsSettings() {
       updateXAccount(id, patch),
     onSuccess: () => {
       setEditing(null);
-      setEditUserAgent("");
-      setEditProxyId(null);
-      setEditCookie("");
       toast.success({ message: t("账号已更新") });
       void refresh();
     },
@@ -389,28 +811,25 @@ export function XAccountsSettings() {
     deletingIds.size > 0 ||
     editMutation.isPending;
 
-  function openImport() {
-    setImportText("");
+  const openImport = useCallback(() => {
     setImportResult(null);
     setImportOpen(true);
-  }
+  }, []);
 
-  function closeImport() {
+  const closeImport = useCallback(() => {
     if (importMutation.isPending) {
       return;
     }
     setImportOpen(false);
-    setImportText("");
     setImportResult(null);
-  }
+  }, [importMutation.isPending]);
 
-  function submitImport() {
-    const text = importText.trim();
+  const submitImport = useCallback((text: string) => {
     if (!text || importMutation.isPending) {
       return;
     }
     importMutation.mutate(text);
-  }
+  }, [importMutation.isPending, importMutation.mutate]);
 
   const checkAllPending = checkAll.isPending;
   const editPending = editMutation.isPending;
@@ -421,20 +840,42 @@ export function XAccountsSettings() {
       return;
     }
     setEditing(account);
-    setEditUserAgent(account.userAgent);
-    setEditProxyId(account.proxyId ?? 0);
-    setEditCookie("");
-    setAccountLimitsEdit({
-      userTweets: account.dailyUserTweetsLimit >= 0 ? String(account.dailyUserTweetsLimit) : "",
-      http429: account.daily429Limit >= 0 ? String(account.daily429Limit) : "",
-    });
   }, [checkAllPending]);
 
-  const handleCheckOne = useCallback((id: number) => checkOne.mutate(id), [checkOne.mutate]);
-  const handleUpdateRow = useCallback((id: number, patch: XAccountPatch) => updateRow.mutate({ id, patch }), [updateRow.mutate]);
-  const handleUnlock = useCallback((id: number) => unlock.mutate(id), [unlock.mutate]);
+  const closeEdit = useCallback(() => {
+    if (editMutation.isPending) {
+      return;
+    }
+    setEditing(null);
+  }, [editMutation.isPending]);
+
+  const submitEdit = useCallback((id: number, patch: XAccountPatch) => {
+    if (editMutation.isPending || checkAll.isPending) {
+      return;
+    }
+    editMutation.mutate({ id, patch });
+  }, [editMutation.isPending, editMutation.mutate, checkAll.isPending]);
+
+  const submitGlobalLimits = useCallback((patch: Partial<XAccountDailyLimits>) => {
+    if (updateDailyLimits.isPending) return;
+    updateDailyLimits.mutate(patch);
+  }, [updateDailyLimits.isPending, updateDailyLimits.mutate]);
+
+  const handleCheckOne = useCallback((id: number) => {
+    if (checkingIds.has(id) || checkAllPending) return;
+    checkOne.mutate(id);
+  }, [checkingIds, checkAllPending, checkOne.mutate]);
+  const handleUpdateRow = useCallback((id: number, patch: XAccountPatch) => {
+    if (updatingIds.has(id) || checkAllPending) return;
+    updateRow.mutate({ id, patch });
+  }, [updatingIds, checkAllPending, updateRow.mutate]);
+  const handleUnlock = useCallback((id: number) => {
+    if (unlockingIds.has(id) || checkAllPending) return;
+    unlock.mutate(id);
+  }, [unlockingIds, checkAllPending, unlock.mutate]);
   const handleRemove = useCallback((id: number) => {
-    if (!deletingIds.has(id) && !checkAllPending) remove.mutate(id);
+    if (deletingIds.has(id) || checkAllPending) return;
+    remove.mutate(id);
   }, [checkAllPending, deletingIds, remove.mutate]);
   const accountRowKey = useCallback((account: XAccountView) => account.id, []);
   const renderExpandedAccount = useCallback((account: XAccountView) => (
@@ -456,65 +897,6 @@ export function XAccountsSettings() {
       )}
     </div>
   ), [t]);
-
-  function closeEdit() {
-    if (editMutation.isPending) {
-      return;
-    }
-    setEditing(null);
-    setEditUserAgent("");
-    setEditProxyId(null);
-    setEditCookie("");
-  }
-
-  function submitEdit() {
-    if (!editing || editMutation.isPending || checkAll.isPending) {
-      return;
-    }
-    const patch: XAccountPatch = {};
-    if (editUserAgent.trim() !== editing.userAgent) {
-      patch.userAgent = editUserAgent.trim();
-    }
-    const nextProxyId = editProxyId ?? editing.proxyId ?? 0;
-    if (nextProxyId !== (editing.proxyId ?? 0)) {
-      patch.proxyId = nextProxyId;
-    }
-    if (editing.source !== "env" && editCookie.trim()) {
-      patch.cookie = editCookie.trim();
-    }
-    if (dailyLimits) {
-      const nextUserTweetsLimit = accountLimitsEdit.userTweets === "" ? -1 : Number(accountLimitsEdit.userTweets);
-      const next429Limit = accountLimitsEdit.http429 === "" ? -1 : Number(accountLimitsEdit.http429);
-      if (nextUserTweetsLimit !== editing.dailyUserTweetsLimit) patch.dailyUserTweetsLimit = nextUserTweetsLimit;
-      if (next429Limit !== editing.daily429Limit) patch.daily429Limit = next429Limit;
-    }
-    if (Object.keys(patch).length === 0) {
-      closeEdit();
-      return;
-    }
-    editMutation.mutate({ id: editing.id, patch });
-  }
-
-  const editProxyOptions = useMemo(() => {
-    const options = [
-      { value: "0", label: t("使用全局默认代理") },
-      ...apiProxies.map((proxy) => ({
-        value: String(proxy.id),
-        label: `${proxyDisplayName(proxy)} · ${proxy.url}${proxy.isDefault ? ` (${t("全局默认")})` : ""}${proxy.overLimit ? ` (${t("已超限")})` : ""}`,
-      })),
-    ];
-    const currentId = editing?.proxyId ?? 0;
-    if (currentId !== 0 && !apiProxies.some((proxy) => proxy.id === currentId)) {
-      const bound = proxyById.get(currentId);
-      const label = bound
-        ? `${proxyDisplayName(bound)} · ${bound.url}`
-        : editing?.proxy
-          ? `${t("当前绑定代理")} · ${editing.proxy}`
-          : t("当前绑定代理 (#{{value0}})", { value0: currentId });
-      options.push({ value: String(currentId), label });
-    }
-    return options;
-  }, [apiProxies, editing, proxyById, t]);
 
   const columns = useMemo<TableColumn<XAccountView>[]>(() => [
     {
@@ -619,11 +1001,11 @@ export function XAccountsSettings() {
             <span className="text-sm font-semibold text-fg">{account.requestsToday}</span>
             {dailyLimits && (
               <div className="mt-0.5 space-y-0.5 whitespace-nowrap text-xs text-fg-muted">
-                <p className={cn("m-0", userTweetsLimit && account.userTweetsAttemptsToday >= userTweetsLimit && "text-amber-700 dark:text-amber-300")}
+                <p className={cn("m-0", userTweetsLimit && account.userTweetsAttemptsToday >= userTweetsLimit && "text-warning")}
                   title={userTweetsLimit && account.userTweetsAttemptsToday >= userTweetsLimit ? t("每日预算已用尽") : undefined}>
                   UserTweets {account.userTweetsAttemptsToday}{userTweetsLimit ? ` / ${userTweetsLimit}` : ""}
                 </p>
-                <p className={cn("m-0", http429Limit && account.http429Today >= http429Limit && "text-amber-700 dark:text-amber-300")}
+                <p className={cn("m-0", http429Limit && account.http429Today >= http429Limit && "text-warning")}
                   title={http429Limit && account.http429Today >= http429Limit ? t("每日预算已用尽") : undefined}>
                   HTTP 429 {account.http429Today}{http429Limit ? ` / ${http429Limit}` : ""}
                 </p>
@@ -705,7 +1087,7 @@ export function XAccountsSettings() {
               account={account}
               label={label}
               loading={rowUnlocking}
-              disabled={rowUnlocking || rowDeleting || checkAllPending}
+              disabled={rowUnlocking || rowUpdating || rowChecking || rowDeleting || checkAllPending}
               onUnlock={handleUnlock}
             />
             {isEnv ? (
@@ -783,10 +1165,7 @@ export function XAccountsSettings() {
       actions={
         <div className="flex flex-wrap items-center gap-2">
           {dailyLimits && (
-            <Button type="tertiary" icon={<Gauge size={16} />} onClick={() => setGlobalLimitsEdit({
-              original: dailyLimits,
-              draft: { userTweets: String(dailyLimits.userTweets), http429: String(dailyLimits.http429) },
-            })}>
+            <Button type="tertiary" icon={<Gauge size={16} />} onClick={() => setGlobalLimitsOriginal(dailyLimits)}>
               {t("默认每日预算")}
             </Button>
           )}
@@ -849,203 +1228,31 @@ export function XAccountsSettings() {
         />
       )}
 
-      <Modal
-        open={globalLimitsEdit !== null}
-        onClose={() => { if (!updateDailyLimits.isPending) setGlobalLimitsEdit(null); }}
-        title={t("默认每日预算")}
-        footer={
-          <>
-            <Button
-              type="tertiary"
-              disabled={updateDailyLimits.isPending}
-              onClick={() => setGlobalLimitsEdit(null)}
-            >
-              {t("取消")}
-            </Button>
-            <Button
-              theme="solid"
-              loading={updateDailyLimits.isPending}
-              disabled={!globalLimitsEdit || !validDailyLimit(globalLimitsEdit.draft.userTweets, false) || !validDailyLimit(globalLimitsEdit.draft.http429, false)}
-              onClick={() => {
-                if (!globalLimitsEdit) return;
-                const { draft, original } = globalLimitsEdit;
-                const patch: Partial<XAccountDailyLimits> = {};
-                if (Number(draft.userTweets) !== original.userTweets) patch.userTweets = Number(draft.userTweets);
-                if (Number(draft.http429) !== original.http429) patch.http429 = Number(draft.http429);
-                if (Object.keys(patch).length > 0) updateDailyLimits.mutate(patch);
-                else setGlobalLimitsEdit(null);
-              }}
-            >
-              {t("保存")}
-            </Button>
-          </>
-        }
-      >
-        {globalLimitsEdit && (
-          <div className="flex flex-col gap-4">
-            <DailyLimitFields
-              value={globalLimitsEdit.draft}
-              disabled={updateDailyLimits.isPending}
-              onChange={(draft) => setGlobalLimitsEdit({ ...globalLimitsEdit, draft })}
-            />
-          </div>
-        )}
-      </Modal>
+      <GlobalDailyLimitsModal
+        original={globalLimitsOriginal}
+        pending={updateDailyLimits.isPending}
+        onClose={() => setGlobalLimitsOriginal(null)}
+        onSubmit={submitGlobalLimits}
+      />
 
-      <Modal
+      <ImportAccountsModal
         open={importOpen}
+        pending={importMutation.isPending}
+        result={importResult}
         onClose={closeImport}
-        title={t("导入 X 账号")}
-        footer={
-          <>
-            <Button
-              type="tertiary"
-              disabled={importMutation.isPending}
-              onClick={closeImport}
-            >
-              {t("关闭")}
-            </Button>
-            <Button
-              theme="solid"
-              loading={importMutation.isPending}
-              disabled={!importText.trim() || importMutation.isPending}
-              onClick={submitImport}
-            >
-              {t("导入")}
-            </Button>
-          </>
-        }
-      >
-        <div className="flex flex-col gap-4">
-          <p className="text-sm text-fg-body">
-            {t("需要登录 x.com 后从浏览器复制 Cookie。支持以下 4 种格式：")}
-          </p>
-          <ul className="m-0 flex list-none flex-col gap-1 rounded-card border border-line bg-surface-muted p-3 text-xs sm:grid sm:grid-cols-2">
-            {importFormats.map((format) => (
-              <li key={format.label} className="flex min-w-0 flex-col gap-0.5">
-                <span>{format.label}</span>
-                <code className="break-all text-fg-muted">{format.example}</code>
-              </li>
-            ))}
-          </ul>
-          <Field label={t("账号导入内容")}>
-            <Textarea
-              rows={7}
-              value={importText}
-              aria-label={t("账号导入内容")}
-              placeholder={'auth_token=xxx; ct0=yyy\n{"auth_token":"xxx","ct0":"yyy"}'}
-              className="font-mono text-xs"
-              spellCheck={false}
-              autoComplete="off"
-              disabled={importMutation.isPending}
-              onChange={(event) => setImportText(event.target.value)}
-            />
-          </Field>
-          {importResult && (
-            <div className="flex flex-col gap-2" role="status">
-              <Alert
-                type={importResult.created.length > 0 ? "success" : "warning"}
-                message={t("已导入 {{value0}} 个账号", { value0: importResult.created.length })}
-                description={
-                  importResult.created.length > 0
-                    ? importResult.created.map(accountLabel).join("、")
-                    : undefined
-                }
-              />
-              {importResult.issues.length > 0 && (
-                <div className="flex flex-col gap-1">
-                  <p className="m-0 text-xs font-semibold text-fg-body">
-                    {t("以下 {{value0}} 个条目未导入：", { value0: importResult.issues.length })}
-                  </p>
-                  <ul className="m-0 mt-1.5 flex list-none flex-col gap-1 p-0">
-                    {importResult.issues.map((issue) => (
-                      <li key={`${issue.index}-${issue.reason}`} className="flex flex-wrap gap-1.5 break-all">
-                        <span className="font-semibold">
-                          {t("第 {{value0}} 条", { value0: issue.index + 1 })}
-                        </span>
-                        <span>{issue.reason}</span>
-                      </li>
-                    ))}
-                  </ul>
-                </div>
-              )}
-            </div>
-          )}
-        </div>
-      </Modal>
+        onSubmit={submitImport}
+      />
 
-      <Modal
-        open={editing !== null}
+      <EditAccountModal
+        account={editing}
+        dailyLimits={dailyLimits}
+        apiProxies={apiProxies}
+        proxyById={proxyById}
+        pending={editMutation.isPending}
+        checkAllPending={checkAll.isPending}
         onClose={closeEdit}
-        title={t("编辑账号")}
-        description={editing ? accountLabel(editing) : undefined}
-        footer={
-          <>
-            <Button
-              type="tertiary"
-              disabled={editMutation.isPending}
-              onClick={closeEdit}
-            >
-              {t("取消")}
-            </Button>
-            <Button
-              theme="solid"
-              loading={editMutation.isPending}
-              disabled={editMutation.isPending || checkAll.isPending ||
-                !validDailyLimit(accountLimitsEdit.userTweets, true) || !validDailyLimit(accountLimitsEdit.http429, true)}
-              onClick={submitEdit}
-            >
-              {t("保存")}
-            </Button>
-          </>
-        }
-      >
-        <div className="flex flex-col gap-4">
-          <Field label={t("User-Agent（留空使用全局默认）")}>
-            <Input
-              value={editUserAgent}
-              aria-label={t("User-Agent")}
-              disabled={editMutation.isPending}
-              onChange={(event) => setEditUserAgent(event.target.value)}
-            />
-          </Field>
-          <Field label={t("代理")}>
-            <Select
-              ariaLabel={t("代理")}
-              value={String(editProxyId ?? editing?.proxyId ?? 0)}
-              options={editProxyOptions}
-              disabled={editMutation.isPending}
-              onChange={(value) => setEditProxyId(Number(value))}
-            />
-            <p className="mt-1 text-xs text-fg-muted">
-              {t("仅列出用途包含 API 获取的代理。")}
-            </p>
-          </Field>
-          {dailyLimits && (
-            <DailyLimitFields value={accountLimitsEdit} inherit={dailyLimits} disabled={editMutation.isPending} onChange={setAccountLimitsEdit} />
-          )}
-          {editing?.source === "env" ? (
-            <Alert
-              type="info"
-              message={t("环境变量账号的 Cookie 由环境变量提供，不能在这里替换。")}
-            />
-          ) : (
-            <Field label={t("替换 Cookie（留空则不修改）")}>
-              <Textarea
-                rows={4}
-                value={editCookie}
-                aria-label={t("替换 Cookie")}
-                placeholder={"auth_token=xxx; ct0=yyy"}
-                className="font-mono text-xs"
-                spellCheck={false}
-                autoComplete="off"
-                disabled={editMutation.isPending}
-                onChange={(event) => setEditCookie(event.target.value)}
-              />
-            </Field>
-          )}
-        </div>
-      </Modal>
+        onSubmit={submitEdit}
+      />
     </SettingsSection>
   );
-}
+});

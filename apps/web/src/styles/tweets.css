@@ -6,7 +6,6 @@ body {
   /* 推文页面内部的层次与交互变量，统一跟随 Semi 主题。
      依赖 body 上的 --surface/--line/--semi-* token，必须定义在同级 body 上。 */
   --tweet-panel-shadow: 0 1px 2px rgba(0, 0, 0, 0.04), 0 4px 16px rgba(0, 0, 0, 0.03);
-  --tweet-panel-border-hover: color-mix(in srgb, var(--semi-color-primary) 35%, var(--line));
   --tweet-focus-ring: 2px solid var(--semi-color-focus-border, var(--semi-color-primary));
   --tweet-row-tint: color-mix(in srgb, var(--semi-color-primary) 7%, var(--surface));
   --tweet-row-hover: color-mix(in srgb, var(--semi-color-primary) 4%, var(--surface));
@@ -591,8 +590,7 @@ body {
 }
 
 .tweet-avatar-btn:focus-visible,
-.tweet-name-btn:focus-visible,
-.tweet-tag-btn:focus-visible {
+.tweet-name-btn:focus-visible {
   outline: var(--tweet-focus-ring);
   outline-offset: 2px;
   border-radius: var(--semi-border-radius-small);
@@ -766,13 +764,6 @@ body {
   overflow-wrap: anywhere;
 }
 
-.tweet-tag-list {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-  margin-top: 2px;
-}
-
 /* 主媒体：1 张自适应比例，2 张并排，3 张左大右小，4 张九宫格。 */
 .tweet-media {
   position: relative;
@@ -853,12 +844,11 @@ body {
   width: 100%;
   height: 100%;
   object-fit: cover;
-  transition: transform 0.25s ease, filter 0.25s ease;
+  transition: transform 0.25s ease;
 }
 
 .tweet-media-item > button:first-child:hover img {
   transform: scale(1.03);
-  filter: brightness(0.97);
 }
 
 .tweet-play-icon {
@@ -872,9 +862,8 @@ body {
   justify-content: center;
   border: 1px solid rgba(255, 255, 255, 0.35);
   border-radius: 999px;
-  background: rgba(0, 0, 0, 0.5);
+  background: rgba(0, 0, 0, 0.68);
   box-shadow: 0 4px 16px rgba(0, 0, 0, 0.25);
-  backdrop-filter: blur(4px);
   color: var(--semi-color-white);
   transform: translate(-50%, -50%);
   transition: transform 0.15s ease, background-color 0.15s ease;
@@ -907,8 +896,7 @@ body {
   left: 8px;
   padding: 1px 6px;
   border-radius: var(--semi-border-radius-small);
-  background: rgba(0, 0, 0, 0.6);
-  backdrop-filter: blur(4px);
+  background: rgba(0, 0, 0, 0.78);
   color: var(--semi-color-white);
   font-size: 11px;
   font-weight: 600;
@@ -924,8 +912,7 @@ body {
   justify-content: center;
   padding: 0;
   border: 0;
-  background: rgba(0, 0, 0, 0.45);
-  backdrop-filter: blur(1px);
+  background: rgba(0, 0, 0, 0.6);
   color: var(--semi-color-white);
   font-size: 20px;
   font-weight: 600;
@@ -1464,12 +1451,6 @@ button.tweet-media-count:focus-visible {
     display: none;
   }
 
-  /* 推文归档 */
-  .tweet-archive-compact .tweet-has-media {
-    grid-template-columns: minmax(0, 1fr) 168px;
-    gap: 12px;
-  }
-
   .tweet-entry {
     padding-inline: 14px;
   }
@@ -1497,12 +1478,6 @@ button.tweet-media-count:focus-visible {
     max-width: calc(100vw - 24px);
     max-height: 70dvh;
     overflow: auto;
-  }
-
-  /* 推文归档紧凑视图：单列时媒体移到正文下方。 */
-  .tweet-archive-compact .tweet-has-media {
-    grid-template-columns: minmax(0, 1fr);
-    gap: 10px;
   }
 
   .tweet-archive-compact .tweet-has-media > .tweet-media,
@@ -1542,15 +1517,6 @@ button.tweet-media-count:focus-visible {
 
   .tweet-toolbar-actions {
     gap: 2px;
-  }
-
-}
-
-@media (prefers-reduced-motion: reduce) {
-
-  .tweet-avatar-btn:hover,
-  .tweet-tag-btn:hover {
-    transform: none;
   }
 
 }

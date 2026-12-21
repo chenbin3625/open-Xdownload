@@ -4,12 +4,12 @@ import { Tag } from "../semi/data";
 import React, { useContext, useId, useState } from "react";
 import { changeAccountPassword, logoutAccount } from "../../lib/api";
 import { invalidateSession } from "../../lib/session";
-import { AccountContext, markIntentionalSessionInvalidation } from "../auth/AuthGate";
+import { AccountContext } from "../auth/AuthGate";
 import Button from "@douyinfe/semi-ui/lib/es/button";
 import { Field, Input } from "../semi/controls";
 import { Modal } from "../semi/overlays";
 
-export function AccountSecurity() {
+export const AccountSecurity = React.memo(function AccountSecurity() {
   useTranslation();
   const username = useContext(AccountContext);
   const formId = useId();
@@ -42,8 +42,7 @@ export function AccountSecurity() {
     setPending(true);
     try {
       await changeAccountPassword(currentPassword, newPassword);
-      markIntentionalSessionInvalidation();
-      invalidateSession();
+      invalidateSession({ intentional: true });
     } catch (error) {
       setError(error instanceof Error ? error.message : t("修改密码失败"));
     } finally { setPending(false); }
@@ -64,8 +63,7 @@ export function AccountSecurity() {
             setLogoutError("");
             try {
               await logoutAccount();
-              markIntentionalSessionInvalidation();
-              invalidateSession();
+              invalidateSession({ intentional: true });
             }
             catch (error) { setLogoutError(error instanceof Error ? error.message : t("退出登录失败")); }
             finally { setLogoutPending(false); }
@@ -93,4 +91,4 @@ export function AccountSecurity() {
       </Modal>
     </section>
   );
-}
+});

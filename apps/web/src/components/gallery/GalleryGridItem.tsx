@@ -1,0 +1,451 @@
+import React, { useEffect, useMemo, useState } from "react";
+import {
+  Copy,
+  Download,
+  ExternalLink,
+  Film,
+  Image as ImageIcon,
+  Link,
+  PictureInPicture,
+  Star,
+  Trash2,
+  Users,
+  Video,
+} from "lucide-react";
+import Button from "@douyinfe/semi-ui/lib/es/button";
+import Card from "@douyinfe/semi-ui/lib/es/card";
+import Checkbox from "@douyinfe/semi-ui/lib/es/checkbox";
+import { formatBytes, type DownloadRecord, type LibraryUserSummary } from "../../lib/api";
+import { t, useTranslation } from "../../lib/i18n";
+import { smallTwimgUrl } from "../../lib/tweetDisplay";
+import { copyToClipboard, formatDateTime } from "../common/CommonUI";
+
+const VIDEO_EXTENSIONS = [".mp4", ".mov", ".m4v", ".webm", ".ogv"];
+
+function hasExtension(url: string, extensions: string[]) {
+  const path = url.toLowerCase().split(/[?#]/)[0];
+  return extensions.some((ext) => path.endsWith(ext));
+}
+
+export function displayFileName(item: DownloadRecord) {
+  return item.filePath.split(/[\\/]/).pop() || item.filePath;
+}
+
+export function fileURL(item: DownloadRecord) {
+  return item.fileUrl || `/api/library/downloads/${item.id}/file`;
+}
+
+export function entryKey(item: DownloadRecord) {
+  return item.id > 0 ? String(item.id) : item.filePath;
+}
+
+export function sourceTweetURL(item: DownloadRecord) {
+  return item.tweetId ? `https://x.com/i/status/${encodeURIComponent(item.tweetId)}` : "";
+}
+
+function VideoPoster({
+  item,
+  offlineThumbnails,
+  fileName,
+  onOpen,
+  fit,
+}: {
+  item: DownloadRecord;
+  offlineThumbnails: boolean;
+  fileName: string;
+  onOpen: () => void;
+  fit: "contain" | "cover";
+}) {
+  useTranslation();
+  const sources = useMemo(() => {
+    const list: { url: string; remote: boolean }[] = [];
+    if (item.id > 0) {
+      list.push({ url: `/api/library/downloads/${item.id}/preview`, remote: false });
+    }
+    if (!offlineThumbnails && item.previewUrl && !hasExtension(item.previewUrl, VIDEO_EXTENSIONS)) {
+      list.push({ url: smallTwimgUrl(item.previewUrl) ?? item.previewUrl, remote: true });
+    }
+    return list;
+  }, [item.previewUrl, item.id, offlineThumbnails]);
+  const [sourceIndex, setSourceIndex] = useState(0);
+
+  return (
+    <Button
+      theme="borderless"
+      type="tertiary"
+      className="gallery-video-poster group relative h-full w-full cursor-pointer border-0 bg-media-bg p-0 overflow-hidden"
+      onClick={onOpen}
+      aria-label={t("预览视频 {{value0}}", { value0: fileName })}
+      title={t("预览视频 {{value0}}", { value0: fileName })}
+    >
+      <div className="absolute inset-0 flex flex-col items-center justify-center gap-1.5 text-media-fg">
+        <Video className="size-8 text-brand-400" />
+        <span className="text-xs">{t("播放视频")}</span>
+      </div>
+      {sourceIndex < sources.length && (
+        <img
+          src={sources[sourceIndex].url}
+          alt={fileName}
+          loading="lazy"
+          decoding="async"
+          referrerPolicy={sources[sourceIndex].remote ? "no-referrer" : undefined}
+          onError={() => setSourceIndex((current) => current + 1)}
+          className={`relative z-10 h-full w-full ${fit === "cover" ? "object-cover" : "object-contain"} transition-transform duration-200 group-hover:scale-105`}
+        />
+      )}
+      <div className="absolute inset-0 z-20 flex items-center justify-center bg-black/20 opacity-0 transition-opacity group-hover:opacity-100">
+        <div className="flex size-10 items-center justify-center rounded-full bg-brand-500/90 text-brand-contrast shadow-md">
+          <PictureInPicture className="size-5" />
+        </div>
+      </div>
+    </Button>
+  );
+}
+
+export const GalleryCard = React.memo(function GalleryCard({
+  item,
+  isVideo,
+  isPreviewableImage,
+  thumbnailFit,
+  offlineThumbnails = false,
+  onOpen,
+  onToggleStar,
+  onRequestDelete,
+}: {
+  item: DownloadRecord;
+  isVideo: boolean;
+  isPreviewableImage: boolean;
+  thumbnailFit: "contain" | "cover";
+  offlineThumbnails?: boolean;
+  onOpen: (previewId: string) => void;
+  onToggleStar?: (item: DownloadRecord) => void;
+  onRequestDelete?: (item: DownloadRecord) => void;
+}) {
+  useTranslation();
+  const fileName = displayFileName(item);
+  const ext = fileName.split(".").pop()?.toUpperCase() || "FILE";
+  const previewURL = fileURL(item);
+  // 缩略图默认优先图床小图，失败先回退本地缩略图再回退原文件；开启离线缩略图时直接走本地缩略图。
+  const imageCandidates = useMemo(() => {
+    const list: { url: string; remote: boolean }[] = [];
+    const push = (url: string | undefined, remote: boolean) => {
+      if (url && !list.some((entry) => entry.url === url)) {
+        list.push({ url, remote });
+      }
+    };
+    const thumbUrl = item.id > 0 ? `/api/library/downloads/${item.id}/thumbnail` : undefined;
+    const fileFallback = item.id > 0 ? `/api/library/downloads/${item.id}/file` : previewURL;
+    if (offlineThumbnails) {
+      push(thumbUrl, false);
+      push(fileFallback, false);
+    } else {
+      push(smallTwimgUrl(item.previewUrl), true);
+      push(thumbUrl, false);
+      push(fileFallback, false);
+    }
+    return list;
+  }, [offlineThumbnails, item.id, item.previewUrl, previewURL]);
+  const [imageIndex, setImageIndex] = useState(0);
+  const [imageFailed, setImageFailed] = useState(false);
+  useEffect(() => {
+    setImageFailed(false);
+    setImageIndex(0);
+  }, [imageCandidates]);
+  const safeIndex = imageIndex < imageCandidates.length ? imageIndex : 0;
+  const currentImage = imageCandidates[safeIndex];
+
+  return (
+    <Card
+      shadows="hover"
+      className="gallery-card group min-w-0"
+      cover={
+        <div className="gallery-card-cover relative flex items-center justify-center overflow-hidden bg-surface-muted border-b border-line">
+          {isVideo ? (
+            <VideoPoster
+              key={`${item.id}:${item.previewUrl || ""}:${offlineThumbnails}`}
+              item={item}
+              offlineThumbnails={offlineThumbnails}
+              fileName={fileName}
+              fit={thumbnailFit}
+              onOpen={() => onOpen(entryKey(item))}
+            />
+          ) : isPreviewableImage ? (
+            <div className="relative h-full w-full overflow-hidden">
+              {imageFailed ? (
+                <div className="gallery-card-fallback flex h-full flex-col items-center justify-center gap-1.5 text-fg-subtle">
+                  <ImageIcon className="size-8" />
+                  <span className="text-xs">{t("预览不可用")}</span>
+                  <Button
+                    theme="borderless"
+                    type="primary"
+                    className="gallery-card-retry text-xs text-brand-600 hover:underline"
+                    onClick={() => {
+                      setImageFailed(false);
+                      setImageIndex(0);
+                    }}
+                  >
+                    {t("重试预览")}
+                  </Button>
+                </div>
+              ) : (
+                <Button
+                  theme="borderless"
+                  type="tertiary"
+                  className="group/img gallery-card-open relative block h-full w-full cursor-pointer border-0 bg-transparent p-0 overflow-hidden"
+                  onClick={() => onOpen(entryKey(item))}
+                  aria-label={t("查看图片 {{value0}}", { value0: fileName })}
+                  title={t("查看图片 {{value0}}", { value0: fileName })}
+                >
+                  <div className="absolute inset-0 flex flex-col items-center justify-center gap-1 text-fg-subtle">
+                    <ImageIcon className="size-8" />
+                    <span className="text-xs text-fg-subtle">{ext}</span>
+                  </div>
+                  <img
+                    src={currentImage?.url}
+                    alt={fileName}
+                    loading="lazy"
+                    decoding="async"
+                    referrerPolicy={currentImage?.remote ? "no-referrer" : undefined}
+                    onError={() => {
+                      if (safeIndex + 1 < imageCandidates.length) setImageIndex(safeIndex + 1);
+                      else setImageFailed(true);
+                    }}
+                    className={`relative z-10 h-full w-full ${thumbnailFit === "cover" ? "object-cover" : "object-contain"} transition-transform duration-200 group-hover/img:scale-[1.03]`}
+                  />
+                </Button>
+              )}
+            </div>
+          ) : (
+            <div className="gallery-card-fallback gallery-card-file flex flex-col items-center gap-1 text-fg-subtle">
+              <Film className="size-8" />
+              <span className="text-xs font-medium">{ext} {t(" 文件")}</span>
+            </div>
+          )}
+
+          <span className="gallery-card-badge">
+            {ext} · {formatBytes(item.bytes)}
+          </span>
+        </div>
+      }
+    >
+      <div className="gallery-card-body">
+        <div className="gallery-card-heading flex min-w-0 items-center justify-between gap-1">
+          <div className="gallery-card-title min-w-0 truncate text-sm font-semibold text-fg" title={fileName}>
+            {fileName}
+          </div>
+          {onRequestDelete && (
+            <Button
+              size="small"
+              className="shrink-0"
+              theme="borderless"
+              type="danger"
+              icon={<Trash2 size={16} />}
+              onClick={() => onRequestDelete(item)}
+              title={t("删除媒体")}
+              aria-label={t("删除媒体")}
+            />
+          )}
+        </div>
+
+        <div
+          className="gallery-card-user flex items-center gap-1 truncate text-xs text-fg-muted"
+          title={[item.userName || (!item.userScreenName ? t("未识别用户") : ""), item.userScreenName ? `@${item.userScreenName}` : ""].filter(Boolean).join(" ") || undefined}
+        >
+          {(item.userName || !item.userScreenName) && (
+            <span className="min-w-0 truncate">{item.userName || t("未识别用户")}</span>
+          )}
+          {item.userScreenName && (
+            <span className="min-w-0 truncate">@{item.userScreenName}</span>
+          )}
+        </div>
+
+        <div className="gallery-card-meta">
+          {item.tweetId && <a className="text-brand-600" href={`/tweets?id=${encodeURIComponent(item.tweetId)}`}>{t("archive.title")}</a>}
+          <time dateTime={item.createdAt} title={formatDateTime(item.createdAt)}>{formatDateTime(item.createdAt)}</time>
+          <div className="gallery-card-actions">
+            {item.id > 0 && onToggleStar && (
+              <Button
+                theme="borderless"
+                type={item.starred ? "warning" : "tertiary"}
+                icon={<Star size={16} fill={item.starred ? "currentColor" : "none"} />}
+                onClick={() => onToggleStar(item)}
+                title={item.starred ? t("取消收藏") : t("收藏媒体")}
+                aria-label={item.starred ? t("取消收藏") : t("收藏媒体")}
+                aria-pressed={Boolean(item.starred)}
+              />
+            )}
+            <a
+              className="gallery-download semi-button semi-button-borderless semi-button-tertiary semi-button-size-default semi-button-with-icon-only"
+              href={previewURL}
+              download={fileName}
+              title={t("下载原文件")}
+              aria-label={t("下载原文件")}
+            >
+              <Download size={16} />
+            </a>
+            <Button
+              theme="borderless"
+              type="tertiary"
+              icon={<Copy size={16} />}
+              onClick={() => void copyToClipboard(item.filePath, t("本地路径"))}
+              title={t("复制本地路径")}
+              aria-label={t("复制本地路径")}
+            />
+            <Button
+              theme="borderless"
+              type="tertiary"
+              icon={<Link size={16} />}
+              onClick={() => void copyToClipboard(item.mediaUrl, t("原始下载直链"))}
+              title={t("复制媒体直链")}
+              aria-label={t("复制下载直链")}
+            />
+            {sourceTweetURL(item) && (
+              <a
+                className="gallery-source-link semi-button semi-button-borderless semi-button-tertiary semi-button-size-default semi-button-with-icon-only"
+                href={sourceTweetURL(item)}
+                target="_blank"
+                rel="noreferrer"
+                title={t("打开来源推文")}
+                aria-label={t("打开来源推文")}
+              >
+                <ExternalLink size={16} />
+              </a>
+            )}
+          </div>
+        </div>
+      </div>
+    </Card>
+  );
+});
+
+/** 账号卡片：用头像 + X 名字区分不同归档账号，点击进入该账号的媒体列表。 */
+export const UserCard = React.memo(function UserCard({
+  summary,
+  onOpen,
+}: {
+  summary: LibraryUserSummary;
+  onOpen: (screenName: string) => void;
+}) {
+  useTranslation();
+  const initial = (summary.displayName || summary.screenName).trim().charAt(0).toUpperCase();
+  const avatarCandidates = useMemo(() => {
+    const list: { url: string; remote: boolean }[] = [];
+    if (summary.screenName && summary.avatarUrl) {
+      list.push({ url: `/api/avatars/${encodeURIComponent(summary.screenName)}`, remote: false });
+    }
+    if (summary.avatarUrl) {
+      list.push({ url: summary.avatarUrl, remote: true });
+    }
+    return list;
+  }, [summary.screenName, summary.avatarUrl]);
+  const [avatarIdx, setAvatarIdx] = useState(0);
+  useEffect(() => { setAvatarIdx(0); }, [summary.screenName, summary.avatarUrl]);
+  return (
+    <Card shadows="hover" className="gallery-card gallery-user-card min-w-0">
+      <Button
+        theme="borderless"
+        type="tertiary"
+        onClick={() => onOpen(summary.screenName)}
+        className="gallery-user-card-trigger flex w-full cursor-pointer items-center gap-3 border-0 bg-transparent p-0 text-left"
+        aria-label={t("查看 @{{value0}} 的媒体", { value0: summary.screenName })}
+      >
+        {avatarIdx < avatarCandidates.length ? (
+          <img
+            src={avatarCandidates[avatarIdx].url}
+            alt=""
+            loading="lazy"
+            decoding="async"
+            referrerPolicy={avatarCandidates[avatarIdx].remote ? "no-referrer" : undefined}
+            onError={() => setAvatarIdx((i) => i + 1)}
+            className="gallery-user-card-avatar size-12 shrink-0 rounded-full border border-line object-cover"
+          />
+        ) : (
+          <span className="gallery-user-card-avatar flex size-12 shrink-0 items-center justify-center rounded-full border border-line bg-surface-muted text-base font-semibold text-fg-muted">
+            {initial || <Users className="size-5" />}
+          </span>
+        )}
+        <span className="min-w-0 flex-1">
+          <span className="gallery-user-card-name block truncate text-sm font-semibold text-fg" title={summary.displayName || summary.screenName}>{summary.displayName || summary.screenName}</span>
+          <span className="block truncate text-xs text-fg-muted" title={`@${summary.screenName}`}>@{summary.screenName}</span>
+        </span>
+      </Button>
+      <div className="gallery-card-meta gallery-user-card-meta mt-3">
+        <span>{t("{{value0}} 个媒体 · {{value1}}", { value0: summary.mediaCount, value1: formatBytes(summary.totalBytes) })}</span>
+        <time>{formatDateTime(summary.latestAt)}</time>
+      </div>
+    </Card>
+  );
+});
+
+export interface GalleryGridItemProps {
+  item: DownloadRecord;
+  entryKeyValue: string;
+  index: number;
+  isVideo: boolean;
+  isPreviewableImage: boolean;
+  selected: boolean;
+  selectionDisabled: boolean;
+  thumbnailFit: "contain" | "cover";
+  offlineThumbnails: boolean;
+  timelineDateLabel?: string;
+  timelineDateAttr?: string;
+  onShiftCapture: (shiftKey: boolean) => void;
+  onToggleSelect: (key: string, index: number, checked: boolean, shiftKey: boolean) => void;
+  onOpen: (previewId: string) => void;
+  onToggleStar: (item: DownloadRecord) => void;
+  onRequestDelete: (item: DownloadRecord) => void;
+}
+
+export const GalleryGridItem = React.memo(function GalleryGridItem({
+  item,
+  entryKeyValue,
+  index,
+  isVideo,
+  isPreviewableImage,
+  selected,
+  selectionDisabled,
+  thumbnailFit,
+  offlineThumbnails,
+  timelineDateLabel,
+  timelineDateAttr,
+  onShiftCapture,
+  onToggleSelect,
+  onOpen,
+  onToggleStar,
+  onRequestDelete,
+}: GalleryGridItemProps) {
+  useTranslation();
+  return (
+    <div
+      className={`gallery-entry${selected ? " gallery-entry-selected" : ""}`}
+      onClickCapture={(e) => onShiftCapture(e.shiftKey)}
+    >
+      {timelineDateLabel !== undefined && timelineDateAttr !== undefined && (
+        <time className="gallery-timeline-date" dateTime={timelineDateAttr}>
+          {timelineDateLabel}
+        </time>
+      )}
+      <Checkbox
+        className="gallery-entry-checkbox"
+        aria-label={`${t("选择文件")} ${displayFileName(item)}`}
+        checked={selected}
+        disabled={selectionDisabled}
+        onChange={(event) => {
+          const checked = Boolean(event.target.checked);
+          const shiftKey = Boolean((event.nativeEvent as MouseEvent | undefined)?.shiftKey);
+          onToggleSelect(entryKeyValue, index, checked, shiftKey);
+        }}
+      />
+      <GalleryCard
+        item={item}
+        isVideo={isVideo}
+        isPreviewableImage={isPreviewableImage}
+        thumbnailFit={thumbnailFit}
+        offlineThumbnails={offlineThumbnails}
+        onOpen={onOpen}
+        onToggleStar={onToggleStar}
+        onRequestDelete={onRequestDelete}
+      />
+    </div>
+  );
+});

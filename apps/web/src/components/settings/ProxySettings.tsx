@@ -1,4 +1,4 @@
-import { useState } from "react";
+import React, { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Network, Pencil, Plus, Star, Trash2 } from "lucide-react";
 import Button from "@douyinfe/semi-ui/lib/es/button";
@@ -88,7 +88,24 @@ function draftFromProxy(proxy: ProxyView): ProxyDraft {
   };
 }
 
-export function ProxySettings() {
+function addPendingId(setter: React.Dispatch<React.SetStateAction<Set<number>>>, id: number) {
+  setter((prev) => {
+    const next = new Set(prev);
+    next.add(id);
+    return next;
+  });
+}
+
+function removePendingId(setter: React.Dispatch<React.SetStateAction<Set<number>>>, id: number) {
+  setter((prev) => {
+    if (!prev.has(id)) return prev;
+    const next = new Set(prev);
+    next.delete(id);
+    return next;
+  });
+}
+
+export const ProxySettings = React.memo(function ProxySettings() {
   useTranslation();
   const queryClient = useQueryClient();
   const query = useQuery({
@@ -100,6 +117,8 @@ export function ProxySettings() {
   const [modalOpen, setModalOpen] = useState(false);
   const [editing, setEditing] = useState<ProxyView | null>(null);
   const [draft, setDraft] = useState<ProxyDraft>(emptyDraft);
+  const [defaultingIds, setDefaultingIds] = useState<Set<number>>(() => new Set());
+  const [deletingIds, setDeletingIds] = useState<Set<number>>(() => new Set());
 
   const proxies = query.data?.proxies ?? [];
   const envOverridden = query.data?.envOverridden ?? false;
@@ -145,6 +164,8 @@ export function ProxySettings() {
 
   const defaultMutation = useMutation({
     mutationFn: (proxy: ProxyView) => updateProxy(proxy.id, { isDefault: true }),
+    onMutate: (proxy) => addPendingId(setDefaultingIds, proxy.id),
+    onSettled: (_data, _error, proxy) => removePendingId(setDefaultingIds, proxy.id),
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: proxiesQueryRoot });
       void queryClient.invalidateQueries({ queryKey: xAccountsQueryRoot });
@@ -155,6 +176,8 @@ export function ProxySettings() {
 
   const deleteMutation = useMutation({
     mutationFn: (id: number) => deleteProxy(id),
+    onMutate: (id) => addPendingId(setDeletingIds, id),
+    onSettled: (_data, _error, id) => removePendingId(setDeletingIds, id),
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: proxiesQueryRoot });
       void queryClient.invalidateQueries({ queryKey: xAccountsQueryRoot });
@@ -266,8 +289,12 @@ export function ProxySettings() {
                           type="tertiary"
                           icon={<Star size={14} />}
                           aria-label={`${t("设为默认")} ${displayName}`}
-                          loading={defaultMutation.isPending && defaultMutation.variables?.id === proxy.id}
-                          onClick={() => defaultMutation.mutate(proxy)}
+                          loading={defaultingIds.has(proxy.id)}
+                          disabled={defaultingIds.has(proxy.id) || deletingIds.has(proxy.id)}
+                          onClick={() => {
+                            if (defaultingIds.has(proxy.id) || deletingIds.has(proxy.id)) return;
+                            defaultMutation.mutate(proxy);
+                          }}
                         />
                       </Tooltip>
                     )}
@@ -278,6 +305,7 @@ export function ProxySettings() {
                         type="tertiary"
                         icon={<Pencil size={14} />}
                         aria-label={`${t("编辑代理")} ${displayName}`}
+                        disabled={deletingIds.has(proxy.id)}
                         onClick={() => openEdit(proxy)}
                       />
                     </Tooltip>
@@ -287,7 +315,11 @@ export function ProxySettings() {
                       okText={t("删除")}
                       cancelText={t("取消")}
                       danger
-                      onConfirm={() => deleteMutation.mutate(proxy.id)}
+                      disabled={deletingIds.has(proxy.id) || defaultingIds.has(proxy.id)}
+                      onConfirm={() => {
+                        if (deletingIds.has(proxy.id)) return;
+                        deleteMutation.mutate(proxy.id);
+                      }}
                     >
                       <Button
                         size="small"
@@ -296,7 +328,8 @@ export function ProxySettings() {
                         icon={<Trash2 size={14} />}
                         aria-label={`${t("删除代理")} ${displayName}`}
                         title={t("删除代理")}
-                        loading={deleteMutation.isPending && deleteMutation.variables === proxy.id}
+                        loading={deletingIds.has(proxy.id)}
+                        disabled={deletingIds.has(proxy.id) || defaultingIds.has(proxy.id)}
                       />
                     </Popconfirm>
                   </div>
@@ -320,7 +353,10 @@ export function ProxySettings() {
               theme="solid"
               disabled={!canSubmit}
               loading={saveMutation.isPending}
-              onClick={() => saveMutation.mutate()}
+              onClick={() => {
+                if (!canSubmit) return;
+                saveMutation.mutate();
+              }}
             >
               {t("保存")}
             </Button>
@@ -427,4 +463,4 @@ export function ProxySettings() {
       </Modal>
     </SettingsSection>
   );
-}
+});

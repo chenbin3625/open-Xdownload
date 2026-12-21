@@ -4,9 +4,10 @@ import userEvent from "@testing-library/user-event";
 import React from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import * as api from "../../lib/api";
+import { detectQuickInputTab } from "../../lib/quickInput";
 import { act, renderWithProviders, screen, waitFor } from "../../test/render";
 import { toast } from "../semi";
-import { CreateJobModal, detectQuickInputTab, parseBatchInput, parseScreenName } from "./CreateJobModal";
+import { CreateJobModal, parseBatchInput, parseScreenName } from "./CreateJobModal";
 
 it("标记逐行重复和无效位置，保留待后端校验的数字 ID", () => {
   const result = parseBatchInput("@Alice\nhttps://x.com/alice\ninvalid handle!\n44196397", "user");

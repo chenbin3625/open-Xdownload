@@ -1,5 +1,4 @@
 import { t, useTranslation } from "../lib/i18n";
-import { ClearIcon } from "../components/semi/clearIcon";
 import {
   AlertCircle,
   AlertTriangle,
@@ -9,23 +8,17 @@ import {
   Copy,
   FolderCheck,
   HelpCircle,
-  Pin,
-  Plus,
   RefreshCw,
   RotateCcw,
-  Search,
   Trash2,
   X,
   XCircle,
 } from "lucide-react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Button from "@douyinfe/semi-ui/lib/es/button";
 import Checkbox from "@douyinfe/semi-ui/lib/es/checkbox";
-import Input from "@douyinfe/semi-ui/lib/es/input";
 import Progress from "@douyinfe/semi-ui/lib/es/progress";
-import RadioGroup from "@douyinfe/semi-ui/lib/es/radio/radioGroup";
-import Select from "@douyinfe/semi-ui/lib/es/select";
 import Typography from "@douyinfe/semi-ui/lib/es/typography";
 import { getJobProgressDisplay, parseAggregatedErrors } from "../lib/jobErrors";
 import {
@@ -37,7 +30,6 @@ import {
   retryFailedTweets,
   retryJob,
   type DashboardPagination,
-  type DashboardStats,
   type DownloadRecord,
   type FailedMedia,
   type Job,
@@ -54,7 +46,6 @@ import {
   notifyError,
   writeClipboard,
 } from "../components/common/CommonUI";
-import { ArchiveRunsPanel, jobTracksArchiveRuns } from "../components/jobs/ArchiveRunsPanel";
 import {
   cancelableStatuses,
   isJobTerminal,
@@ -63,7 +54,7 @@ import {
 } from "../lib/jobStatus";
 import { invalidateWorkbenchQueries, removeJobFromCaches } from "../lib/useDashboardEvents";
 import { useBreakpointUp } from "../lib/useMediaQuery";
-import { useDebouncedValue } from "../lib/useDebouncedValue";
+import { TaskFilterToolbar } from "../components/tasks/TaskFilterToolbar";
 import { Drawer, Tooltip, Popconfirm } from "../components/semi/overlays";
 import { Alert, Empty, LoadingOverlay, Spinner } from "../components/semi/feedback";
 import { Pagination, Avatar, Tag, type Tone } from "../components/semi/data";
@@ -72,21 +63,15 @@ import { Tabs } from "../components/semi/tabs";
 import { toast } from "../components/semi/toast";
 import { cn } from "../lib/cn";
 
-export type StatusFilterType = "all" | "active" | "completed" | "failed" | "with_errors";
+const LazyArchiveRunsPanel = React.lazy(() =>
+  import("../components/jobs/ArchiveRunsPanel").then((m) => ({ default: m.ArchiveRunsPanel })),
+);
 
-const jobKindFilterValues = [
-  "tweet_link",
-  "thread",
-  "user",
-  "list",
-  "following",
-  "bookmarks",
-  "likes",
-  "search",
-  "failed_retry",
-  "media_url",
-  "asset_migration",
-] as const;
+function jobTracksArchiveRuns(job: Pick<Job, "kind">) {
+  return job.kind === "user" || job.kind === "following";
+}
+
+export type StatusFilterType = "all" | "active" | "completed" | "failed" | "with_errors";
 
 function jobKindAvatarColor(kind: Job["kind"]) {
   const map: Record<string, "blue" | "indigo" | "cyan" | "amber" | "red" | "purple" | "green"> = {
@@ -107,9 +92,6 @@ function jobKindAvatarColor(kind: Job["kind"]) {
 
 export interface TaskCenterPageProps {
   jobs: Job[];
-  stats?: DashboardStats;
-  downloads?: DownloadRecord[];
-  failed?: FailedMedia[];
   failedTweetCount: number;
   pagination: DashboardPagination;
   tableLoading?: boolean;
@@ -130,35 +112,29 @@ export interface TaskCenterPageProps {
   filterCounts?: { all: number; active: number; completed: number; failed: number; withErrors: number };
 }
 
-function getJobStatusPresentation(status: Job["status"]) {
-  const jobStatusPresentation: Record<
-    Job["status"],
-    { label: string; tone: Tone; icon?: React.ReactNode }
-  > = {
-    pending: { label: t("排队中"), tone: "default", icon: <Clock className="size-3" /> },
-    resolving: { label: t("解析中"), tone: "brand", icon: <RefreshCw className="size-3 animate-spin" /> },
-    downloading: { label: t("下载中"), tone: "brand", icon: <RefreshCw className="size-3 animate-spin" /> },
-    completed: { label: t("已完成"), tone: "success", icon: <CheckCircle2 className="size-3" /> },
-    completed_with_errors: {
-      label: t("部分失败"),
-      tone: "warning",
-      icon: <AlertTriangle className="size-3" />,
-    },
-    failed: { label: t("失败"), tone: "danger", icon: <XCircle className="size-3" /> },
-    canceled: { label: t("已取消"), tone: "default" },
-  };
-
-  const unknownStatusPresentation: { label: string; tone: Tone; icon: React.ReactNode } = {
-    label: t("未知"),
-    tone: "default",
-    icon: <HelpCircle className="size-3" />,
-  };
-
-  return jobStatusPresentation[status] ?? unknownStatusPresentation;
+function getJobStatusPresentation(status: Job["status"]): { label: string; tone: Tone; icon?: React.ReactNode } {
+  switch (status) {
+    case "pending":
+      return { label: t("排队中"), tone: "default", icon: <Clock className="size-3" /> };
+    case "resolving":
+      return { label: t("解析中"), tone: "brand", icon: <RefreshCw className="size-3 animate-spin" /> };
+    case "downloading":
+      return { label: t("下载中"), tone: "brand", icon: <RefreshCw className="size-3 animate-spin" /> };
+    case "completed":
+      return { label: t("已完成"), tone: "success", icon: <CheckCircle2 className="size-3" /> };
+    case "completed_with_errors":
+      return { label: t("部分失败"), tone: "warning", icon: <AlertTriangle className="size-3" /> };
+    case "failed":
+      return { label: t("失败"), tone: "danger", icon: <XCircle className="size-3" /> };
+    case "canceled":
+      return { label: t("已取消"), tone: "default" };
+    default:
+      return { label: t("未知"), tone: "default", icon: <HelpCircle className="size-3" /> };
+  }
 }
 
 const pinFailedRetryStorageKey = "open_xdownload_pin_failed_retry";
-const BULK_DELETE_CONCURRENCY = 5;
+const BULK_ACTION_CONCURRENCY = 5;
 
 async function runWithConcurrency<T, R>(
   items: T[],
@@ -214,76 +190,66 @@ export const TaskCenterPage = React.memo(function TaskCenterPage({
   const isMobile = !useBreakpointUp("xl");
   const [localStatusFilter, setLocalStatusFilter] = useState<StatusFilterType>("all");
   const statusFilter = controlledStatusFilter ?? localStatusFilter;
+  const pageRef = useRef(pagination.page);
+  pageRef.current = pagination.page;
+  const onPageChangeRef = useRef(onPageChange);
+  onPageChangeRef.current = onPageChange;
   // 受控时筛选条件由 App 交给服务端；未受控时保留本地筛选，便于独立使用和测试。
-  const changeStatusFilter = (status: StatusFilterType) => {
+  const changeStatusFilter = useCallback((status: StatusFilterType) => {
     if (controlledStatusFilter === undefined) setLocalStatusFilter(status);
     onStatusFilterChange?.(status);
-    if (pagination.page > 1) onPageChange(1);
-  };
+    if (pageRef.current > 1) onPageChangeRef.current(1);
+  }, [controlledStatusFilter, onStatusFilterChange]);
   const [localKindFilter, setLocalKindFilter] = useState<string>("all");
   const [localSearchKeyword, setLocalSearchKeyword] = useState<string>("");
   const kindFilter = controlledKindFilter ?? localKindFilter;
   const searchKeyword = controlledSearchKeyword ?? localSearchKeyword;
   const serverFiltering = controlledKindFilter !== undefined || controlledSearchKeyword !== undefined;
-  // 输入框即时回显；300ms 防抖后才把关键词交给父组件（URL / 服务端查询）。
-  const [searchInput, setSearchInput] = useState(searchKeyword);
-  const debouncedSearchInput = useDebouncedValue(searchInput, 300);
-  const lastSyncedSearchRef = useRef(searchKeyword);
-  // 未受控时本页直接按输入过滤，保留原有"本页筛选"的即时体验。
-  const filterKeyword = controlledSearchKeyword === undefined ? searchInput : searchKeyword;
-  const changeKindFilter = (kind: string) => {
+  const isSearchControlled = controlledSearchKeyword !== undefined;
+  const resetSearchRef = useRef<((keyword: string) => void) | null>(null);
+  const filterKeyword = searchKeyword;
+  const changeKindFilter = useCallback((kind: string) => {
     if (controlledKindFilter === undefined) setLocalKindFilter(kind);
     onKindFilterChange?.(kind);
-    if (pagination.page > 1) onPageChange(1);
-  };
-  // 程序化改动（清除筛选等）立即生效，不经过防抖。
-  const changeSearchKeyword = (keyword: string) => {
-    lastSyncedSearchRef.current = keyword;
-    setSearchInput(keyword);
+    if (pageRef.current > 1) onPageChangeRef.current(1);
+  }, [controlledKindFilter, onKindFilterChange]);
+  const handleSearchCommit = useCallback((keyword: string) => {
     if (controlledSearchKeyword === undefined) setLocalSearchKeyword(keyword);
     onSearchKeywordChange?.(keyword);
-    if (pagination.page > 1) onPageChange(1);
-  };
+  }, [controlledSearchKeyword, onSearchKeywordChange]);
+  const handleSearchImmediate = useCallback((keyword: string) => {
+    setLocalSearchKeyword(keyword);
+  }, []);
+  // 程序化改动（清除筛选等）立即生效，不经过防抖。
+  const changeSearchKeyword = useCallback((keyword: string) => {
+    resetSearchRef.current?.(keyword);
+    if (controlledSearchKeyword === undefined) setLocalSearchKeyword(keyword);
+    onSearchKeywordChange?.(keyword);
+    if (pageRef.current > 1) onPageChangeRef.current(1);
+  }, [controlledSearchKeyword, onSearchKeywordChange]);
 
-  const clearFilters = () => {
-    lastSyncedSearchRef.current = "";
-    setSearchInput("");
+  const clearFilters = useCallback(() => {
+    resetSearchRef.current?.("");
+    if (controlledStatusFilter === undefined) setLocalStatusFilter("all");
+    if (controlledKindFilter === undefined) setLocalKindFilter("all");
+    if (controlledSearchKeyword === undefined) setLocalSearchKeyword("");
     if (onClearFilters) {
-      if (controlledStatusFilter === undefined) setLocalStatusFilter("all");
-      if (controlledKindFilter === undefined) setLocalKindFilter("all");
-      if (controlledSearchKeyword === undefined) setLocalSearchKeyword("");
       onClearFilters();
       return;
     }
-    changeSearchKeyword("");
-    changeKindFilter("all");
-    changeStatusFilter("all");
-  };
-
-  const pageRef = useRef(pagination.page);
-  pageRef.current = pagination.page;
-  const onPageChangeRef = useRef(onPageChange);
-  onPageChangeRef.current = onPageChange;
-
-  const externalSearchChanged = searchKeyword !== lastSyncedSearchRef.current;
-
-  // 外部值（URL 回退、清除筛选）变化时同步回输入框；自己防抖发出的值不回灌，
-  // 避免 flush 时覆盖用户已经继续输入的新内容。
-  useEffect(() => {
-    if (searchKeyword === lastSyncedSearchRef.current) return;
-    lastSyncedSearchRef.current = searchKeyword;
-    setSearchInput(searchKeyword);
-  }, [searchKeyword]);
-
-  useEffect(() => {
-    if (externalSearchChanged) return;
-    if (debouncedSearchInput !== searchInput) return;
-    if (debouncedSearchInput === lastSyncedSearchRef.current) return;
-    lastSyncedSearchRef.current = debouncedSearchInput;
-    if (controlledSearchKeyword === undefined) setLocalSearchKeyword(debouncedSearchInput);
-    onSearchKeywordChange?.(debouncedSearchInput);
+    onSearchKeywordChange?.("");
+    onKindFilterChange?.("all");
+    onStatusFilterChange?.("all");
     if (pageRef.current > 1) onPageChangeRef.current(1);
-  }, [debouncedSearchInput, searchInput, controlledSearchKeyword, onSearchKeywordChange]);
+  }, [
+    controlledKindFilter,
+    controlledSearchKeyword,
+    controlledStatusFilter,
+    onClearFilters,
+    onKindFilterChange,
+    onSearchKeywordChange,
+    onStatusFilterChange,
+  ]);
 
   const [detailId, setDetailId] = useState<number | null>(null);
   const [detailSnapshot, setDetailSnapshot] = useState<Job | null>(null);
@@ -388,7 +354,7 @@ export const TaskCenterPage = React.memo(function TaskCenterPage({
   }, [jobs, statusFilter, kindFilter, filterKeyword, serverFiltering, pinFailedRetry]);
 
   useEffect(() => {
-    setSelectedJobIds(new Set());
+    setSelectedJobIds(current => (current.size === 0 ? current : new Set()));
   }, [pagination.page, pagination.pageSize, statusFilter, kindFilter, filterKeyword]);
 
   useEffect(() => {
@@ -444,7 +410,7 @@ export const TaskCenterPage = React.memo(function TaskCenterPage({
 
   const bulkCancel = useMutation({
     mutationFn: async (ids: number[]) => {
-      const results = await Promise.allSettled(ids.map(async (id) => ({ id, job: await cancelJob(id) })));
+      const results = await runWithConcurrency(ids, BULK_ACTION_CONCURRENCY, async (id) => ({ id, job: await cancelJob(id) }));
       const succeeded: number[] = [];
       const errors: string[] = [];
       for (const result of results) {
@@ -481,7 +447,7 @@ export const TaskCenterPage = React.memo(function TaskCenterPage({
 
   const bulkRetry = useMutation({
     mutationFn: async (ids: number[]) => {
-      const results = await Promise.allSettled(ids.map(async (id) => ({ id, job: await retryJob(id) })));
+      const results = await runWithConcurrency(ids, BULK_ACTION_CONCURRENCY, async (id) => ({ id, job: await retryJob(id) }));
       const succeeded: number[] = [];
       const errors: string[] = [];
       for (const result of results) {
@@ -515,7 +481,7 @@ export const TaskCenterPage = React.memo(function TaskCenterPage({
 
   const bulkDelete = useMutation({
     mutationFn: async (ids: number[]) => {
-      const results = await runWithConcurrency(ids, BULK_DELETE_CONCURRENCY, async (id) => ({ id, result: await deleteJob(id) }));
+      const results = await runWithConcurrency(ids, BULK_ACTION_CONCURRENCY, async (id) => ({ id, result: await deleteJob(id) }));
       const succeeded: number[] = [];
       const errors: string[] = [];
       for (const result of results) {
@@ -624,7 +590,10 @@ export const TaskCenterPage = React.memo(function TaskCenterPage({
   const hasActiveFilter =
     statusFilter !== "all" || kindFilter !== "all" || filterKeyword.trim() !== "";
 
+  const handleRetryAllFailed = useCallback(() => retryAllFailed.mutate(), [retryAllFailed.mutate]);
+
   const bucketCounts = useMemo(() => {
+    if (filterCounts) return null;
     const counts = { active: 0, completed: 0, failed: 0, withErrors: 0 };
     for (const job of jobs) {
       if (isJobFailed(job)) {
@@ -638,21 +607,36 @@ export const TaskCenterPage = React.memo(function TaskCenterPage({
       }
     }
     return counts;
-  }, [jobs]);
+  }, [jobs, filterCounts]);
 
-  const globalFilterCounts = filterCounts ?? {
+  const globalFilterCounts = useMemo(() => filterCounts ?? {
     all: jobs.length,
-    active: bucketCounts.active,
-    completed: bucketCounts.completed,
-    failed: bucketCounts.failed,
-    withErrors: bucketCounts.withErrors,
-  };
+    active: bucketCounts?.active ?? 0,
+    completed: bucketCounts?.completed ?? 0,
+    failed: bucketCounts?.failed ?? 0,
+    withErrors: bucketCounts?.withErrors ?? 0,
+  }, [filterCounts, jobs.length, bucketCounts]);
 
-  const selectedJobs = filteredJobs.filter(job => selectedJobIds.has(job.id));
-  const cancelableSelectedIds = selectedJobs.filter(job => cancelableStatuses.includes(job.status)).map(job => job.id);
-  const retryableSelectedIds = selectedJobs.filter(job => retryableStatuses.includes(job.status)).map(job => job.id);
-  const deletableSelectedIds = selectedJobs.filter(job => isJobTerminal(job.status)).map(job => job.id);
-  const allVisibleSelected = filteredJobs.length > 0 && filteredJobs.every(job => selectedJobIds.has(job.id));
+  const selectedJobs = useMemo(
+    () => filteredJobs.filter(job => selectedJobIds.has(job.id)),
+    [filteredJobs, selectedJobIds],
+  );
+  const cancelableSelectedIds = useMemo(
+    () => selectedJobs.filter(job => cancelableStatuses.includes(job.status)).map(job => job.id),
+    [selectedJobs],
+  );
+  const retryableSelectedIds = useMemo(
+    () => selectedJobs.filter(job => retryableStatuses.includes(job.status)).map(job => job.id),
+    [selectedJobs],
+  );
+  const deletableSelectedIds = useMemo(
+    () => selectedJobs.filter(job => isJobTerminal(job.status)).map(job => job.id),
+    [selectedJobs],
+  );
+  const allVisibleSelected = useMemo(
+    () => filteredJobs.length > 0 && filteredJobs.every(job => selectedJobIds.has(job.id)),
+    [filteredJobs, selectedJobIds],
+  );
   const filteredJobsRef = useRef(filteredJobs);
   filteredJobsRef.current = filteredJobs;
   const toggleSelected = useCallback((id: number, checked: boolean) => {
@@ -675,7 +659,18 @@ export const TaskCenterPage = React.memo(function TaskCenterPage({
 
   // 把 mutation 的瞬时状态收敛成标量，列定义不必随 useMutation 返回的新对象每次重建。
   const retryPendingId = retry.isPending ? retry.variables : undefined;
-  const handleRetryJob = useCallback((id: number) => retry.mutate(id), [retry.mutate]);
+  const bulkRetryPendingRef = useRef(false);
+  bulkRetryPendingRef.current = bulkRetry.isPending;
+  const retryGloballyDisabled = retryPendingId !== undefined || bulkRetry.isPending;
+  const handleRetryJob = useCallback((id: number) => {
+    if (
+      tableLoadingRef.current ||
+      cancelingIdsRef.current.has(id) ||
+      removingIdsRef.current.has(id) ||
+      bulkRetryPendingRef.current
+    ) return;
+    retry.mutate(id);
+  }, [retry.mutate]);
 
   const columns = useMemo<TableColumn<Job>[]>(() => [
     {
@@ -736,7 +731,7 @@ export const TaskCenterPage = React.memo(function TaskCenterPage({
           isCanceling={cancelingJobIds.has(record.id)}
           isRemoving={removingJobIds.has(record.id)}
           isRetrying={retryPendingId === record.id}
-          retryDisabled={retryPendingId !== undefined}
+          retryDisabled={retryGloballyDisabled}
           tableLoading={tableLoading}
           onOpenDetails={openJobDetails}
           onCancel={handleCancelJob}
@@ -745,7 +740,7 @@ export const TaskCenterPage = React.memo(function TaskCenterPage({
         />
       ),
     },
-  ], [allVisibleSelected, cancelingJobIds, filteredJobs.length, handleCancelJob, handleRemoveJob, handleRetryJob, i18n.resolvedLanguage, openJobDetails, pinFailedRetry, removingJobIds, retryPendingId, selectedJobIds, selectedJobs.length, tableLoading, toggleAllVisible, toggleSelected]);
+  ], [allVisibleSelected, cancelingJobIds, filteredJobs.length, handleCancelJob, handleRemoveJob, handleRetryJob, i18n.resolvedLanguage, openJobDetails, pinFailedRetry, removingJobIds, retryGloballyDisabled, retryPendingId, selectedJobIds, selectedJobs.length, tableLoading, toggleAllVisible, toggleSelected]);
 
   const summaryLabel = hasActiveFilter
     ? serverFiltering
@@ -753,7 +748,7 @@ export const TaskCenterPage = React.memo(function TaskCenterPage({
       : t("本页匹配 {{value0}} 条（共 {{value1}} 个任务）", { value0: filteredJobs.length, value1: pagination.total })
     : t("共 {{value0}} 个下载任务", { value0: pagination.total });
 
-  const paginationFooter = (
+  const paginationFooter = useMemo(() => (
     <Pagination
       page={pagination.page}
       pageSize={pagination.pageSize}
@@ -762,165 +757,34 @@ export const TaskCenterPage = React.memo(function TaskCenterPage({
       onPageSizeChange={onPageSizeChange}
       totalLabel={() => summaryLabel}
     />
-  );
+  ), [onPageChange, onPageSizeChange, pagination.page, pagination.pageSize, pagination.total, summaryLabel]);
 
   return (
     <div className="workspace-page task-center">
       {/* 过滤筛选工具栏 */}
-      <div className="page-toolbar">
-        <div className="toolbar-row">
-          <div className="task-toolbar-status">
-            <Tooltip title={serverFiltering ? t("计数来自全部任务，分页只影响当前列表") : t("括号内为当前页的任务计数")}>
-              <div className="toolbar-status" role="radiogroup" aria-label={t("当前状态")}>
-            <RadioGroup
-              type="button"
-              buttonSize="middle"
-              value={statusFilter}
-              onChange={(event) => changeStatusFilter(event.target.value as StatusFilterType)}
-              options={[
-                {
-                  label: isMobile ? (
-                    <span className="flex items-center gap-1.5">
-                      <span>{t("全部")}</span>
-                      <span className="text-xs text-fg-muted tabular-nums">{globalFilterCounts.all}</span>
-                    </span>
-                  ) : (
-                    t("全部 ({{value0}})", { value0: globalFilterCounts.all })
-                  ),
-                  value: "all",
-                },
-                {
-                  label: isMobile ? (
-                    <span className="flex items-center gap-1.5">
-                      {globalFilterCounts.active > 0 && <span className="size-1.5 rounded-full bg-brand-500 animate-pulse" />}
-                      <span>{t("下载中")}</span>
-                      <span className="text-xs text-fg-muted tabular-nums">{globalFilterCounts.active}</span>
-                    </span>
-                  ) : (
-                    <span className="flex items-center gap-1.5">
-                      {globalFilterCounts.active > 0 && <span className="size-1.5 rounded-full bg-brand-500 animate-pulse" />}
-                      <span>{t("下载中 (")}{globalFilterCounts.active})</span>
-                    </span>
-                  ),
-                  value: "active",
-                },
-                {
-                  label: isMobile ? (
-                    <span className="flex items-center gap-1.5">
-                      <span>{t("已完成")}</span>
-                      <span className="text-xs text-fg-muted tabular-nums">{globalFilterCounts.completed}</span>
-                    </span>
-                  ) : (
-                    t("已完成 ({{value0}})", { value0: globalFilterCounts.completed })
-                  ),
-                  value: "completed",
-                },
-                {
-                  label: isMobile ? (
-                    <span className="flex items-center gap-1.5">
-                      {globalFilterCounts.withErrors > 0 && <span className="size-1.5 rounded-full bg-warning" />}
-                      <span>{t("部分失败")}</span>
-                      <span className="text-xs text-fg-muted tabular-nums">{globalFilterCounts.withErrors}</span>
-                    </span>
-                  ) : (
-                    <span className="flex items-center gap-1.5">
-                      {globalFilterCounts.withErrors > 0 && <span className="size-1.5 rounded-full bg-warning" />}
-                      <span>{t("部分失败 (")}{globalFilterCounts.withErrors})</span>
-                    </span>
-                  ),
-                  value: "with_errors",
-                },
-                {
-                  label: isMobile ? (
-                    <span className="flex items-center gap-1.5">
-                      {globalFilterCounts.failed > 0 && <span className="size-1.5 rounded-full bg-danger" />}
-                      <span>{t("失败")}</span>
-                      <span className="text-xs text-fg-muted tabular-nums">{globalFilterCounts.failed}</span>
-                    </span>
-                  ) : (
-                    <span className="flex items-center gap-1.5">
-                      {globalFilterCounts.failed > 0 && <span className="size-1.5 rounded-full bg-danger" />}
-                      <span>{t("失败 (")}{globalFilterCounts.failed})</span>
-                    </span>
-                  ),
-                  value: "failed",
-                },
-              ]}
-            />
-          </div>
-            </Tooltip>
-            <span className="toolbar-summary">{serverFiltering ? t("全量筛选") : t("本页筛选")}</span>
-          </div>
-          <div className="page-actions">
-            {failedTweetCount > 0 && (
-              <Button
-                type="danger"
-                icon={<AlertCircle className="size-4" />}
-                aria-label={`${t("待重试推文")} (${failedTweetCount})`}
-                title={`${t("待重试推文")} (${failedTweetCount})`}
-                onClick={onOpenFailedDrawer}
-              >
-                <span className="task-failure-label">{t("待重试推文")} ({failedTweetCount})</span>
-                <span className="task-failure-count" aria-hidden="true">{failedTweetCount}</span>
-              </Button>
-            )}
-            {failedTweetCount > 0 && (
-              <Button
-                type="tertiary"
-                icon={<RotateCcw className="size-4" />}
-                loading={retryAllFailed.isPending}
-                disabled={retryAllFailed.isPending}
-                aria-busy={retryAllFailed.isPending}
-                onClick={() => retryAllFailed.mutate()}
-              >
-                {t("重试失败推文")}
-              </Button>
-            )}
-            <Button
-              theme="solid"
-              icon={<Plus className="size-4" />}
-              onClick={onOpenCreateModal}
-            >
-              {t("新建任务")}
-            </Button>
-          </div>
-        </div>
-
-        <div className="toolbar-filters">
-          <Input
-            prefix={<Search size={16} />}
-            aria-label={t("按标题、用户名、错误信息或 ID 搜索...")}
-            placeholder={t("搜索本页任务、用户名或错误...")}
-            value={searchInput}
-            onChange={setSearchInput}
-            showClear
-            clearIcon={<ClearIcon />}
-            className="toolbar-search"
-          />
-
-          <Select
-            value={kindFilter}
-            onChange={(value) => changeKindFilter(String(value))}
-            className="toolbar-select"
-            aria-label={t("任务类型")}
-            optionList={[
-              { value: "all", label: t("全部任务类型") },
-              ...jobKindFilterValues.map((kind) => ({ value: kind, label: kindLabel(kind) })),
-            ]}
-          />
-
-          <Button
-            type={pinFailedRetry ? "primary" : "tertiary"}
-            theme={pinFailedRetry ? "light" : "borderless"}
-            className="task-pin-toggle"
-            icon={<Pin size={15} />}
-            aria-pressed={pinFailedRetry}
-            onClick={togglePinFailedRetry}
-          >
-            {t("置顶失败重试")}
-          </Button>
-        </div>
-      </div>
+      <TaskFilterToolbar
+        statusFilter={statusFilter}
+        onStatusFilterChange={changeStatusFilter}
+        kindFilter={kindFilter}
+        onKindFilterChange={changeKindFilter}
+        searchKeyword={searchKeyword}
+        isSearchControlled={isSearchControlled}
+        onSearchCommit={handleSearchCommit}
+        onSearchImmediate={handleSearchImmediate}
+        resetSearchRef={resetSearchRef}
+        serverFiltering={serverFiltering}
+        isMobile={isMobile}
+        page={pagination.page}
+        onPageChange={onPageChange}
+        globalFilterCounts={globalFilterCounts}
+        failedTweetCount={failedTweetCount}
+        retryAllFailedPending={retryAllFailed.isPending}
+        onRetryAllFailed={handleRetryAllFailed}
+        onOpenFailedDrawer={onOpenFailedDrawer}
+        onOpenCreateModal={onOpenCreateModal}
+        pinFailedRetry={pinFailedRetry}
+        onTogglePinFailedRetry={togglePinFailedRetry}
+      />
 
       {hasActiveFilter && (
         <div className="active-filter-tags">
@@ -1081,7 +945,7 @@ export const TaskCenterPage = React.memo(function TaskCenterPage({
                     isCanceling={cancelingJobIds.has(job.id)}
                     isRemoving={removingJobIds.has(job.id)}
                     isRetrying={retryPendingId === job.id}
-                    retryDisabled={retryPendingId !== undefined}
+                    retryDisabled={retryGloballyDisabled}
                     onSelect={toggleSelected}
                     onCancel={handleCancelJob}
                     onRetry={handleRetryJob}
@@ -1111,7 +975,13 @@ export const TaskCenterPage = React.memo(function TaskCenterPage({
             <JobProgress job={detailJob} />
           </div>
           {retryCreatedJobId && <Alert type="success" message={t("重试任务已创建")} action={<a href={`/tasks?q=${retryCreatedJobId}`} className="text-brand-600">{t("查看新任务")}</a>} />}
-          <ExpandedJobDetails key={detailJob.id} job={detailJob} onRetry={() => retry.mutate(detailJob.id)} retryingJobId={retry.isPending ? retry.variables : undefined} />
+          <ExpandedJobDetails
+            key={detailJob.id}
+            job={detailJob}
+            onRetry={() => handleRetryJob(detailJob.id)}
+            retryingJobId={retryPendingId}
+            retryDisabled={retryGloballyDisabled || tableLoading || cancelingJobIds.has(detailJob.id) || removingJobIds.has(detailJob.id)}
+          />
         </>}
       </Drawer>
     </div>
@@ -1530,25 +1400,15 @@ function ExpandedJobDetails({
   job,
   onRetry,
   retryingJobId,
+  retryDisabled = false,
 }: {
   job: Job;
   onRetry: () => void;
   retryingJobId?: number;
+  retryDisabled?: boolean;
 }) {
   useTranslation();
   const filesActive = !isJobTerminal(job.status);
-  const filesQuery = useQuery({
-    queryKey: [...jobFilesQueryRoot, job.id],
-    queryFn: ({ signal }) => getJobFiles(job.id, signal),
-    staleTime: filesActive ? 0 : 60_000,
-    refetchInterval: filesActive ? 3_000 : false,
-  });
-
-  const downloads = filesQuery.data?.downloads ?? [];
-  const pending = filesQuery.data?.pending ?? [];
-  const failed = filesQuery.data?.failed ?? [];
-  const hasAccountTarget = job.kind === "user" || job.kind === "following" ||
-    (job.kind === "likes" && job.input.trim() !== "" && job.input.trim().toLowerCase() !== "self");
   const hasJobError =
     Boolean(job.error) ||
     job.status === "failed" ||
@@ -1558,11 +1418,28 @@ function ExpandedJobDetails({
   // 有错误时先看错误；否则用户/关注归档默认展示逐用户采集情况，便于发现首次采集为 0 的用户。
   const [activeTab, setActiveTab] = useState<string>(hasJobError ? "overview" : tracksRuns ? "users" : "files");
   const hasManualTabSelectionRef = useRef(false);
+  const shouldPollFiles = filesActive && (activeTab === "files" || activeTab === "errors");
+
+  const filesQuery = useQuery({
+    queryKey: [...jobFilesQueryRoot, job.id],
+    queryFn: ({ signal }) => getJobFiles(job.id, signal),
+    staleTime: filesActive ? 0 : 60_000,
+    refetchInterval: shouldPollFiles ? 3_000 : false,
+  });
+
+  const downloads = filesQuery.data?.downloads ?? [];
+  const pending = filesQuery.data?.pending ?? [];
+  const failed = filesQuery.data?.failed ?? [];
+  const hasAccountTarget = job.kind === "user" || job.kind === "following" ||
+    (job.kind === "likes" && job.input.trim() !== "" && job.input.trim().toLowerCase() !== "self");
 
   const handleTabChange = useCallback((tab: string) => {
     hasManualTabSelectionRef.current = true;
     setActiveTab(tab);
-  }, []);
+    if (filesActive && (tab === "files" || tab === "errors")) {
+      void filesQuery.refetch();
+    }
+  }, [filesActive, filesQuery.refetch]);
 
   React.useEffect(() => {
     if (hasManualTabSelectionRef.current || tracksRuns) return;
@@ -1576,6 +1453,7 @@ function ExpandedJobDetails({
   const renderPendingList = () => (
     <PaginatedList<PendingMedia>
       items={pending}
+      getItemKey={(item) => `${item.tweetId}:${item.mediaId}:${item.position}:${item.mediaUrl}`}
       bordered={false}
       listClassName="task-detail-list task-detail-pending-list"
       pageSize={6}
@@ -1635,6 +1513,7 @@ function ExpandedJobDetails({
   const renderDownloadsList = () => (
     <PaginatedList<DownloadRecord>
       items={downloads}
+      getItemKey={(item) => item.id > 0 ? item.id : `${item.tweetId}:${item.filePath}`}
       bordered={false}
       listClassName="task-detail-list"
       pageSize={6}
@@ -1698,6 +1577,7 @@ function ExpandedJobDetails({
   const renderFailedList = () => (
     <PaginatedList<FailedMedia>
       items={failed}
+      getItemKey={(item) => item.id > 0 ? item.id : `${item.jobId}:${item.mediaUrl}:${item.createdAt}`}
       bordered={false}
       listClassName="task-detail-list task-detail-failed-list"
       pageSize={6}
@@ -1840,7 +1720,7 @@ function ExpandedJobDetails({
             onClick={onRetry}
             loading={retryingJobId === job.id}
             aria-busy={retryingJobId === job.id}
-            disabled={retryingJobId !== undefined}
+            disabled={retryDisabled || retryingJobId !== undefined}
           >
             {t("重试此任务")}</Button>
         )}
@@ -1855,7 +1735,25 @@ function ExpandedJobDetails({
         value={activeTab}
         onChange={handleTabChange}
         items={[
-          ...(tracksRuns ? [{ key: "users", label: t("目标用户"), children: <ArchiveRunsPanel job={job} /> }] : []),
+          ...(tracksRuns
+            ? [
+                {
+                  key: "users",
+                  label: t("目标用户"),
+                  children: (
+                    <Suspense
+                      fallback={
+                        <div className="task-detail-loading">
+                          <Spinner className="size-5 mx-auto" />
+                        </div>
+                      }
+                    >
+                      <LazyArchiveRunsPanel job={job} />
+                    </Suspense>
+                  ),
+                },
+              ]
+            : []),
           { key: "overview", label: t("概览"), children: <div className="task-overview space-y-3"><p className="task-overview-message">{job.message || t("暂无状态说明")}</p>{hasJobError ? <JobErrorAlert job={job} /> : <Empty description={t("任务未报告错误")} />}</div> },
           { key: "files", label: <span className="flex items-center gap-1.5"><span>{t("文件列表")}</span>{pending.length > 0 && <Tag tone="brand" size="sm" className="tabular-nums">{pending.length}</Tag>}<Tag tone="success" size="sm" className="tabular-nums">{downloads.length}</Tag></span>, children: renderFilesContent() },
           { key: "errors", label: <span className="flex items-center gap-1.5"><span className={failed.length || hasJobError ? "text-danger" : ""}>{t("错误与日志")}</span>{(failed.length > 0 || hasJobError) && <Tag tone="danger" size="sm" className="tabular-nums">{failed.length || 1}</Tag>}</span>, children: renderErrorsContent() },

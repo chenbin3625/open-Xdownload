@@ -1,5 +1,5 @@
 import "@douyinfe/semi-ui/react19-adapter";
-import React, { useLayoutEffect, useMemo, useRef, useState } from "react";
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import Spin from "@douyinfe/semi-ui/lib/es/spin";
 import STree from "@douyinfe/semi-ui/lib/es/tree";
 import { cn } from "../../lib/cn";
@@ -30,9 +30,19 @@ export function Tree({ nodes, expandedKeys, selectedKey, onExpandedChange, onSel
   const [loading, setLoading] = useState<string[]>([]);
   const loadingKeysRef = useRef<Set<string>>(new Set());
 
+  const hasLoadChildren = Boolean(loadChildren);
+  const mountedRef = useRef(true);
+  const latestNodesRef = useRef(nodes);
+  latestNodesRef.current = nodes;
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
   const { normalizedNodes, visible, visibleByKey, parents, expandedSet } = useMemo(() => {
     const nextExpandedSet = new Set(expandedKeys);
-    const hasLoadChildren = Boolean(loadChildren);
     function treeData(items: TreeNode[]): TreeNode[] {
       return items.map(node => ({
         ...node,
@@ -63,7 +73,7 @@ export function Tree({ nodes, expandedKeys, selectedKey, onExpandedChange, onSel
       parents: nextParents,
       expandedSet: nextExpandedSet,
     };
-  }, [nodes, expandedKeys, loadChildren]);
+  }, [nodes, expandedKeys, hasLoadChildren]);
 
   const activeKey = focused && visibleByKey.has(focused) ? focused : visible[0]?.key;
 
@@ -79,6 +89,17 @@ export function Tree({ nodes, expandedKeys, selectedKey, onExpandedChange, onSel
     }
   }, [visibleByKey, activeKey, selectedKey, loading, i18n.resolvedLanguage]);
 
+  function findNode(items: TreeNode[], key: string): TreeNode | undefined {
+    for (const item of items) {
+      if (item.key === key) return item;
+      if (item.children) {
+        const found = findNode(item.children, key);
+        if (found) return found;
+      }
+    }
+    return undefined;
+  }
+
   async function expand(node: TreeNode, open: boolean) {
     if (open && node.isLeaf) return;
     if (open && loadChildren && !node.children && !node.isLeaf) {
@@ -92,8 +113,13 @@ export function Tree({ nodes, expandedKeys, selectedKey, onExpandedChange, onSel
         return;
       } finally {
         loadingKeysRef.current.delete(node.key);
-        setLoading(current => current.filter(key => key !== node.key));
+        if (mountedRef.current) {
+          setLoading(current => current.filter(key => key !== node.key));
+        }
       }
+      if (!mountedRef.current) return;
+      const latest = findNode(latestNodesRef.current, node.key);
+      if (latest && (latest.isLeaf || (latest.children && latest.children.length === 0))) return;
     }
     expanded.current = open ? [...new Set([...expanded.current, node.key])] : expanded.current.filter(key => key !== node.key);
     onExpandedChange(expanded.current);
@@ -103,6 +129,7 @@ export function Tree({ nodes, expandedKeys, selectedKey, onExpandedChange, onSel
     const item = (e.target as HTMLElement).closest<HTMLElement>('[role="treeitem"]');
     if (item) setFocused(item.dataset.key);
   }} onKeyDown={e => {
+    if (e.altKey || e.ctrlKey || e.metaKey) return;
     const item = (e.target as HTMLElement).closest<HTMLElement>('[role="treeitem"]');
     const index = visible.findIndex(node => node.key === item?.dataset.key);
     if (index < 0) return;

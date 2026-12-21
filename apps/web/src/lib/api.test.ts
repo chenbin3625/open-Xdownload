@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { ApiError, api, formatBytes, getLibraryUsers } from "./api";
+import { ApiError, api, exportMediaZip, formatBytes, getLibraryUsers } from "./api";
 import { noteSessionChange, sessionRevision } from "./session";
 
 describe("formatBytes", () => {
@@ -17,8 +17,12 @@ describe("formatBytes", () => {
     expect(formatBytes(2.5 * 1024 * 1024 * 1024)).toBe("2.5 GB");
   });
 
-  it("handles undefined-ish falsy input", () => {
+  it("handles undefined-ish falsy, negative, non-finite and TB values", () => {
     expect(formatBytes(undefined as unknown as number)).toBe("0 B");
+    expect(formatBytes(-1024)).toBe("0 B");
+    expect(formatBytes(Number.NaN)).toBe("0 B");
+    expect(formatBytes(Number.POSITIVE_INFINITY)).toBe("0 B");
+    expect(formatBytes(2 * 1024 ** 4)).toBe("2.0 TB");
   });
 });
 
@@ -161,6 +165,31 @@ describe("api error handling", () => {
     await getLibraryUsers(controller.signal);
     const init = vi.mocked(fetch).mock.calls[0][1] as RequestInit;
     controller.abort("unmounted");
+    expect(init.signal?.aborted).toBe(true);
+  });
+
+  it("merges Headers instances and tuple arrays cleanly without losing default headers", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockImplementation(async () => new Response("{}", { status: 200 })));
+    await api("/api/jobs", { method: "POST", headers: new Headers({ "X-Custom": "1" }) });
+    const headersA = vi.mocked(fetch).mock.calls[0][1]?.headers as Headers;
+    expect(headersA.get("X-Custom")).toBe("1");
+    expect(headersA.get("Content-Type")).toBe("application/json");
+    expect(headersA.get("X-XDownload-Request")).toBe("1");
+
+    await api("/api/jobs", { method: "POST", headers: [["X-Tuple", "2"]] });
+    const headersB = vi.mocked(fetch).mock.calls[1][1]?.headers as Headers;
+    expect(headersB.get("X-Tuple")).toBe("2");
+    expect(headersB.get("Content-Type")).toBe("application/json");
+  });
+
+  it("invalidates session on 401 and forwards AbortSignal in exportMediaZip", async () => {
+    stubResponse(JSON.stringify({ error: "expired" }), { status: 401 });
+    const before = sessionRevision();
+    const controller = new AbortController();
+    await expect(exportMediaZip({ ids: [1] }, controller.signal)).rejects.toBeInstanceOf(ApiError);
+    expect(sessionRevision()).toBe(before + 1);
+    const init = vi.mocked(fetch).mock.calls[0][1] as RequestInit;
+    controller.abort();
     expect(init.signal?.aborted).toBe(true);
   });
 });

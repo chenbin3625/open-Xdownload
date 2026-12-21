@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import Button from "@douyinfe/semi-ui/lib/es/button";
 import Card from "@douyinfe/semi-ui/lib/es/card";
 import List from "@douyinfe/semi-ui/lib/es/list";
@@ -22,17 +22,11 @@ const LocalDirectoryPicker = React.lazy(() =>
 
 const kinds: AssetKind[] = ["image", "video"];
 
-function directoryOptions() {
-  return [
-    { value: "", label: t("全部放在同一目录") },
-    { value: "{username}", label: t("按用户") },
-    { value: "{display_name} (@{username})", label: t("按用户昵称 (@用户名)") },
-    { value: "{username}/{year}/{month}", label: t("按用户 / 年 / 月") },
-    { value: "{year}/{month}", label: t("按年 / 月") },
-    { value: "{kind}/{username}", label: t("按媒体类型 / 用户") },
-    { value: "{kind}/{display_name} (@{username})", label: t("按媒体类型 / 用户昵称 (@用户名)") },
-    { value: "{author_id}/{tweet_id}", label: t("按用户编号 / 推文编号") },
-  ];
+function nextTargetId(targets: StorageTarget[]): string {
+  const used = new Set(targets.map((item) => item.id));
+  let index = 1;
+  while (used.has(`target-${index}`)) index += 1;
+  return `target-${index}`;
 }
 
 function StoragePathPreview({ document, kind }: { document: StorageDocument; kind: AssetKind }) {
@@ -69,8 +63,8 @@ function StoragePathPreview({ document, kind }: { document: StorageDocument; kin
   </div>;
 }
 
-export function StorageManagement() {
-  useTranslation();
+export const StorageManagement = React.memo(function StorageManagement() {
+  const { t } = useTranslation();
   const client = useQueryClient();
   const query = useQuery({ queryKey: storageQueryKey, queryFn: ({ signal }) => getStorage(signal) });
   const [draft, setDraft] = useState<StorageDocument | null>(null);
@@ -82,6 +76,31 @@ export function StorageManagement() {
   const [targetsModalOpen, setTargetsModalOpen] = useState(false);
   const [editingTarget, setEditingTarget] = useState<StorageTarget | null>(null);
   const [isNewTarget, setIsNewTarget] = useState(false);
+  const baseDirectoryOptions = useMemo(
+    () => [
+      { value: "", label: t("全部放在同一目录") },
+      { value: "{username}", label: t("按用户") },
+      { value: "{display_name} (@{username})", label: t("按用户昵称 (@用户名)") },
+      { value: "{username}/{year}/{month}", label: t("按用户 / 年 / 月") },
+      { value: "{year}/{month}", label: t("按年 / 月") },
+      { value: "{kind}/{username}", label: t("按媒体类型 / 用户") },
+      { value: "{kind}/{display_name} (@{username})", label: t("按媒体类型 / 用户昵称 (@用户名)") },
+      { value: "{author_id}/{tweet_id}", label: t("按用户编号 / 推文编号") },
+    ],
+    [t],
+  );
+  const storageTypeOptions = useMemo(
+    () => [
+      { value: "local", label: t("本地磁盘 (Local)") },
+      { value: "nas", label: t("网络存储 (NAS)") },
+      { value: "s3", label: t("对象存储 (S3 / R2 / MinIO)") },
+    ],
+    [t],
+  );
+  const targetOptions = useMemo(
+    () => (draft?.targets ?? []).map((item) => ({ value: item.id, label: item.name || item.id })),
+    [draft?.targets],
+  );
   useEffect(() => { if (query.data && !dirty) setDraft(query.data); }, [query.data, dirty]);
   useEffect(() => {
     if (!dirty) return;
@@ -129,11 +148,12 @@ export function StorageManagement() {
   }
   function ruleFields(kind: AssetKind | "default", rule: AssetRule, inherited = false) {
     const change = (patch: Partial<AssetRule>) => update(kind === "default" ? { ...draft!, default: { ...rule, ...patch } } : { ...draft!, rules: { ...draft!.rules, [kind]: { ...rule, ...patch } } });
-    const directories = directoryOptions();
-    if (!directories.some(item => item.value === rule.directoryTemplate)) directories.push({ value: rule.directoryTemplate, label: t("保留现有分类方式") });
+    const directories = baseDirectoryOptions.some(item => item.value === rule.directoryTemplate)
+      ? baseDirectoryOptions
+      : [...baseDirectoryOptions, { value: rule.directoryTemplate, label: t("保留现有分类方式") }];
     const ruleTarget = draft!.targets.find(item => item.id === rule.targetId);
     return <>
-      {kind !== "default" && <Field label={t("storage.target")} className="storage-media-field"><Select disabled={inherited} ariaLabel={`${t(`storage.kind.${kind}`)} ${t("storage.target")}`} value={rule.targetId} options={draft!.targets.map(item => ({ value: item.id, label: item.name || item.id }))} onChange={targetId => { if (targetId !== rule.targetId) change({ targetId }); }} /><span className="break-all text-xs text-fg-muted">{ruleTarget?.type === "s3" ? `s3://${ruleTarget.bucket ?? ""}` : ruleTarget?.root}</span></Field>}
+      {kind !== "default" && <Field label={t("storage.target")} className="storage-media-field"><Select disabled={inherited} ariaLabel={`${t(`storage.kind.${kind}`)} ${t("storage.target")}`} value={rule.targetId} options={targetOptions} onChange={targetId => { if (targetId !== rule.targetId) change({ targetId }); }} /><span className="break-all text-xs text-fg-muted">{ruleTarget?.type === "s3" ? `s3://${ruleTarget.bucket ?? ""}` : ruleTarget?.root}</span></Field>}
       <Field label={t("分类存储策略")} className={kind !== "default" ? "storage-media-field" : undefined}>
         <Select disabled={inherited} ariaLabel={kind === "default" ? t("分类存储策略") : `${t(`storage.kind.${kind}`)} ${t("分类存储策略")}`} value={rule.directoryTemplate} options={directories} onChange={directoryTemplate => { if (directoryTemplate !== rule.directoryTemplate) change({ directoryTemplate, directoryTemplateSet: true }); }} />
         {rule.prefix && <span className="break-all text-xs text-fg-muted">{t("storage.prefix")}: {rule.prefix}</span>}
@@ -151,7 +171,7 @@ export function StorageManagement() {
     title={t("存储设置")}
     actions={<>
       {dirty && <Tag tone="warning">{t("storage.unsaved")}</Tag>}
-      <Button theme="solid" icon={<Save size={16} />} disabled={!dirty || save.isPending} loading={save.isPending} onClick={() => save.mutate(draft)}>{t("保存存储设置")}</Button>
+      <Button theme="solid" icon={<Save size={16} />} disabled={!dirty || save.isPending} loading={save.isPending} onClick={() => { if (!dirty || save.isPending) return; save.mutate(draft); }}>{t("保存存储设置")}</Button>
     </>}
   >
     <div className="grid gap-4 lg:grid-cols-12 lg:items-stretch">
@@ -164,7 +184,7 @@ export function StorageManagement() {
         </div>
       }>
         <div className="flex flex-col gap-3">
-          {draft.targets.length > 1 && <Field label={t("storage.target")}><Select ariaLabel={t("storage.target")} value={draft.default.targetId} options={draft.targets.map(item => ({ value: item.id, label: item.name || item.id }))} onChange={targetId => { if (targetId !== draft.default.targetId) update({ ...draft, default: { ...draft.default, targetId } }); }} /></Field>}
+          {draft.targets.length > 1 && <Field label={t("storage.target")}><Select ariaLabel={t("storage.target")} value={draft.default.targetId} options={targetOptions} onChange={targetId => { if (targetId !== draft.default.targetId) update({ ...draft, default: { ...draft.default, targetId } }); }} /></Field>}
           <Field label={t("保存目录")}><div className="flex min-w-0 gap-2"><Input aria-label={t("保存目录")} value={target?.type === "s3" ? `s3://${target.bucket ?? ""}` : target?.root ?? ""} disabled={target?.type === "s3"} onChange={event => changeRoot(event.target.value)} />{target?.type !== "s3" && <Tooltip content={t("选择目录")}><Button type="tertiary" icon={<FolderOpen size={16} />} aria-label={t("选择目录")} onClick={openDirectoryPicker} /></Tooltip>}</div></Field>
         </div>
       </Card>
@@ -198,7 +218,7 @@ export function StorageManagement() {
               <div className="mt-3 flex flex-wrap items-center gap-x-2 gap-y-1 rounded-sm border border-line bg-surface-muted/50 px-3 py-2 text-xs leading-5 text-fg-muted">
                 <span className="break-all font-medium text-fg-body">{target?.name || target?.id} · {target?.type === "s3" ? `s3://${target?.bucket ?? ""}` : target?.root}</span>
                 <span aria-hidden="true">·</span>
-                <span>{directoryOptions().find(option => option.value === draft.default.directoryTemplate)?.label || t("保留现有分类方式")}</span>
+                <span>{baseDirectoryOptions.find(option => option.value === draft.default.directoryTemplate)?.label || t("保留现有分类方式")}</span>
                 <span aria-hidden="true">·</span>
                 <span>{t("命名策略")}: {draft.default.filenameTemplate.replace(/\{(date|display_name|text|tweet_id|media_id|username|index|ext)\}/g, (_token, field: string) => t(({ date: "推文日期", display_name: "用户昵称", text: "正文", tweet_id: "推文编号", media_id: "媒体编号", username: "用户名", index: "媒体序号", ext: "扩展名" } as Record<string, string>)[field]))}</span>
               </div>
@@ -214,7 +234,20 @@ export function StorageManagement() {
         <div className="min-w-0">
           <h3 className="m-0 text-sm font-semibold leading-5 text-fg">{t("历史文件整理")}</h3>
           <p className="m-0 mt-1 text-xs leading-4 text-fg-muted">{dirty ? t("请先保存存储设置") : t("storage.sourceRetained")}</p>
-          {migrationId && <a className="mt-1 inline-block text-xs font-medium text-brand-600" href="/tasks">{t("查看整理任务")} #{migrationId}</a>}
+          {migrationId && (
+            <a
+              className="mt-1 inline-block text-xs font-medium text-brand-600"
+              href="/tasks"
+              onClick={(event) => {
+                if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button !== 0) return;
+                event.preventDefault();
+                window.history.pushState({}, "", "/tasks");
+                window.dispatchEvent(new PopStateEvent("popstate"));
+              }}
+            >
+              {t("查看整理任务")} #{migrationId}
+            </a>
+          )}
         </div>
         <Popconfirm title={t("storage.migrateConfirm")} disabled={!draft.enabled || dirty || migration.isPending} onConfirm={() => { if (!draft.enabled || dirty || migration.isPending) return; migration.mutate(); }}>
           <Button type="tertiary" disabled={!draft.enabled || dirty || migration.isPending} loading={migration.isPending} icon={<RefreshCw size={16} />}>{t("storage.migrate")}</Button>
@@ -240,7 +273,7 @@ export function StorageManagement() {
             onClick={() => {
               setIsNewTarget(true);
               setEditingTarget({
-                id: `target-${draft.targets.length + 1}`,
+                id: nextTargetId(draft.targets),
                 name: "",
                 type: "s3",
                 version: 1,
@@ -294,16 +327,28 @@ export function StorageManagement() {
                       />
                     </Tooltip>
                     {!inUse && draft.targets.length > 1 && (
-                      <Tooltip content={t("移除存储目标")}>
+                      <Popconfirm
+                        title={t("移除存储目标")}
+                        description={t("确定移除存储目标 “{{value0}}”？", { value0: item.name || item.id })}
+                        okText={t("删除")}
+                        cancelText={t("取消")}
+                        danger
+                        onConfirm={() => {
+                          if (!isNewTarget && editingTarget?.id === item.id) {
+                            setEditingTarget(null);
+                          }
+                          update({ ...draft, targets: draft.targets.filter((tItem) => tItem.id !== item.id) });
+                        }}
+                      >
                         <Button
                           size="small"
                           theme="borderless"
                           type="danger"
                           icon={<Trash2 size={14} />}
                           aria-label={`${t("移除存储目标")} ${item.name || item.id}`}
-                          onClick={() => update({ ...draft, targets: draft.targets.filter((tItem) => tItem.id !== item.id) })}
+                          title={t("移除存储目标")}
                         />
-                      </Tooltip>
+                      </Popconfirm>
                     )}
                   </div>
                 }
@@ -336,11 +381,7 @@ export function StorageManagement() {
                     ariaLabel={t("存储类型")}
                     value={editingTarget.type}
                     onChange={(type) => setEditingTarget({ ...editingTarget, type: type as StorageTarget["type"] })}
-                    options={[
-                      { value: "local", label: t("本地磁盘 (Local)") },
-                      { value: "nas", label: t("网络存储 (NAS)") },
-                      { value: "s3", label: t("对象存储 (S3 / R2 / MinIO)") },
-                    ]}
+                    options={storageTypeOptions}
                   />
                 </Field>
               </div>
@@ -413,15 +454,34 @@ export function StorageManagement() {
                   disabled={!editingTarget.id.trim() || (editingTarget.type === "s3" ? !editingTarget.bucket?.trim() : !editingTarget.root?.trim())}
                   onClick={() => {
                     const id = editingTarget.id.trim();
-                    const nextTarget: StorageTarget = { ...editingTarget, id, name: editingTarget.name.trim() || id };
+                    const normalizedTarget: StorageTarget =
+                      editingTarget.type === "s3"
+                        ? {
+                            ...editingTarget,
+                            id,
+                            name: editingTarget.name.trim() || id,
+                            root: "",
+                          }
+                        : {
+                            ...editingTarget,
+                            id,
+                            name: editingTarget.name.trim() || id,
+                            endpoint: "",
+                            region: "",
+                            bucket: "",
+                            accessKey: "",
+                            secretKey: "",
+                            accessKeyEnv: "",
+                            secretKeyEnv: "",
+                          };
                     const exists = draft.targets.some((item) => item.id === id);
                     if (isNewTarget && exists) {
                       toast.error({ message: t("目标 ID 已存在") });
                       return;
                     }
                     const nextTargets = exists
-                      ? draft.targets.map((item) => (item.id === id ? nextTarget : item))
-                      : [...draft.targets, nextTarget];
+                      ? draft.targets.map((item) => (item.id === id ? normalizedTarget : item))
+                      : [...draft.targets, normalizedTarget];
                     update({ ...draft, targets: nextTargets });
                     setEditingTarget(null);
                   }}
@@ -435,4 +495,4 @@ export function StorageManagement() {
       </div>
     </Modal>
   </SettingsSection>;
-}
+});

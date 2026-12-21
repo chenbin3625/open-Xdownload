@@ -14,6 +14,7 @@ const toggleFields = [
   ["incrementalArchive", "增量归档模式", "开启后重复归档从上次成功位置继续，节省 X API 配额。", "切换增量归档模式"],
   ["writeMetadataSidecar", "写入元数据 Sidecar 与 XMP", "归档媒体时同步生成 .json 元数据，并向 JPEG/PNG 无损嵌入 XMP 来源链接与作者信息。", "切换写入元数据"],
   ["offlineThumbnails", "离线优先缩略图", "开启后媒体库与推文页优先使用本地缩略图缓存，不访问外部 X 图床，适合离线或纯内网环境。", "切换离线优先缩略图"],
+  ["autoFollowProtected", "保护账号自动关注", "遇到受保护账号时自动发送关注请求，需使用已登录的 X 账号。", "切换保护账号自动关注"],
 ] as const;
 
 export function DownloadSettingsFields({
@@ -25,24 +26,14 @@ export function DownloadSettingsFields({
 }) {
   useTranslation();
   const filterCount = countArchiveFilterRules(draft.archiveFilter);
-  const toggleItems = [
-    ...toggleFields.map(([key, label, description, ariaLabel]) => ({
-      key,
-      label,
-      description,
-      ariaLabel,
-      checked: draft[key] ?? false,
-      onToggle: (checked: boolean) => onChange((current) => ({ ...current, [key]: checked })),
-    })),
-    {
-      key: "autoFollowProtected" as const,
-      label: "保护账号自动关注",
-      description: "遇到受保护账号时自动发送关注请求，需使用已登录的 X 账号。",
-      ariaLabel: "切换保护账号自动关注",
-      checked: draft.autoFollowProtected,
-      onToggle: (checked: boolean) => onChange((current) => ({ ...current, autoFollowProtected: checked })),
-    },
-  ];
+  const toggleItems = toggleFields.map(([key, label, description, ariaLabel]) => ({
+    key,
+    label,
+    description,
+    ariaLabel,
+    checked: Boolean(draft[key]),
+    onToggle: (checked: boolean) => onChange((current) => ({ ...current, [key]: checked })),
+  }));
 
   return (
     <div className="flex flex-col gap-4">

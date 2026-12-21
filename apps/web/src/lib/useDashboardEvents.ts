@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { notifyManager, type QueryClient, type QueryKey } from "@tanstack/react-query";
 import {
+  archivedMediaQueryRoot,
   archiveScheduleQueryRoot,
   dashboardMetaQueryRoot,
   failedTweetQueryRoot,
@@ -16,10 +17,21 @@ import {
 import { isDashboardMeta } from "./bootstrap";
 import { tweetAuthorsQueryKey, tweetsQueryKey } from "./archive";
 import {
+  adjustBucketCounts,
   dashboardStatsWithJobStatusChange,
   isJobTerminal,
   jobStatusBucket,
 } from "./jobStatus";
+
+export { archivedMediaQueryRoot };
+
+const sharedMediaQueryRoots: readonly QueryKey[] = [
+  libraryDownloadsQueryRoot,
+  libraryUsersQueryRoot,
+  tweetsQueryKey,
+  tweetAuthorsQueryKey,
+  archivedMediaQueryRoot,
+];
 
 export function invalidateWorkbenchQueries(queryClient: QueryClient) {
   // 整体刷新会立即重拉媒体库，挂起的"终态/删除合并刷新"就没必要再发一次了。
@@ -28,11 +40,8 @@ export function invalidateWorkbenchQueries(queryClient: QueryClient) {
   return Promise.all([
     queryClient.invalidateQueries({ queryKey: jobsQueryRoot }),
     queryClient.invalidateQueries({ queryKey: dashboardMetaQueryRoot }),
-    queryClient.invalidateQueries({ queryKey: libraryDownloadsQueryRoot }),
-    queryClient.invalidateQueries({ queryKey: libraryUsersQueryRoot }),
     queryClient.invalidateQueries({ queryKey: archiveScheduleQueryRoot }),
-    queryClient.invalidateQueries({ queryKey: tweetsQueryKey }),
-    queryClient.invalidateQueries({ queryKey: tweetAuthorsQueryKey }),
+    ...sharedMediaQueryRoots.map((queryKey) => queryClient.invalidateQueries({ queryKey })),
   ]);
 }
 
@@ -94,11 +103,15 @@ export function sameJob(left: Job, right: Job) {
     left.id === right.id &&
     left.kind === right.kind &&
     left.status === right.status &&
+    left.targetStatus === right.targetStatus &&
     left.input === right.input &&
     left.title === right.title &&
     left.progress === right.progress &&
     left.message === right.message &&
     left.error === right.error &&
+    left.archiveMode === right.archiveMode &&
+    left.backfill === right.backfill &&
+    left.batchSize === right.batchSize &&
     left.createdAt === right.createdAt &&
     left.updatedAt === right.updatedAt
   );
@@ -118,6 +131,7 @@ export function isStaleJobUpdate(previous: Job, next: Job) {
 // ORDER BY created_at DESC, id DESC 的排序语义它本该出现在第 1 页首位。
 // 这里刻意不比较浏览器时钟（客户端时钟与服务端可能差几十秒），只做服务器排序语义比较；
 // createdAt 非法时直接不保留，避免 NaN 比较把整页排序打乱。
+const MAX_SSE_INSERTED_IDS = 500;
 const sseInsertedJobs = new WeakMap<QueryClient, Set<number>>();
 
 function sseInsertedIdsFor(queryClient: QueryClient): Set<number> {
@@ -127,6 +141,16 @@ function sseInsertedIdsFor(queryClient: QueryClient): Set<number> {
     sseInsertedJobs.set(queryClient, ids);
   }
   return ids;
+}
+
+function trackSseInsertedId(sseIds: Set<number>, id: number) {
+  sseIds.delete(id);
+  sseIds.add(id);
+  while (sseIds.size > MAX_SSE_INSERTED_IDS) {
+    const oldest = sseIds.values().next().value;
+    if (oldest === undefined) break;
+    sseIds.delete(oldest);
+  }
 }
 
 export function mergeNewerJobs(
@@ -207,36 +231,64 @@ function isUnfilteredJobsQuery(query: { queryKey: readonly unknown[] }) {
 
 type TerminalRefreshTimers = { timer: ReturnType<typeof setTimeout> | null };
 const terminalRefreshTimers = new WeakMap<QueryClient, TerminalRefreshTimers>();
+const deleteRefreshTimers = new WeakMap<QueryClient, TerminalRefreshTimers>();
 
-function terminalTimersFor(queryClient: QueryClient): TerminalRefreshTimers {
-  let timers = terminalRefreshTimers.get(queryClient);
+function timersFor(map: WeakMap<QueryClient, TerminalRefreshTimers>, queryClient: QueryClient): TerminalRefreshTimers {
+  let timers = map.get(queryClient);
   if (!timers) {
     timers = { timer: null };
-    terminalRefreshTimers.set(queryClient, timers);
+    map.set(queryClient, timers);
   }
   return timers;
 }
 
-export function scheduleTerminalDataRefresh(queryClient: QueryClient) {
-  void queryClient.invalidateQueries({ queryKey: libraryDownloadsQueryRoot, refetchType: "none" });
-  void queryClient.invalidateQueries({ queryKey: libraryUsersQueryRoot, refetchType: "none" });
-  void queryClient.invalidateQueries({ queryKey: failedTweetQueryRoot, refetchType: "none" });
-  void queryClient.invalidateQueries({ queryKey: archiveScheduleQueryRoot, refetchType: "none" });
-  void queryClient.invalidateQueries({ queryKey: tweetsQueryKey, refetchType: "none" });
-  void queryClient.invalidateQueries({ queryKey: tweetAuthorsQueryKey, refetchType: "none" });
-  void queryClient.invalidateQueries({ queryKey: jobsQueryRoot, predicate: query => !isUnfilteredJobsQuery(query), refetchType: "none" });
-  const timers = terminalTimersFor(queryClient);
+function scheduleRootsRefresh(
+  timersMap: WeakMap<QueryClient, TerminalRefreshTimers>,
+  queryClient: QueryClient,
+  delayMs: number,
+  roots: readonly QueryKey[],
+  predicatedFilters?: Array<{ queryKey: QueryKey; predicate: (query: { queryKey: readonly unknown[] }) => boolean }>,
+) {
+  for (const queryKey of roots) {
+    void queryClient.invalidateQueries({ queryKey, refetchType: "none" });
+  }
+  if (predicatedFilters) {
+    for (const filter of predicatedFilters) {
+      void queryClient.invalidateQueries({ ...filter, refetchType: "none" });
+    }
+  }
+  const timers = timersFor(timersMap, queryClient);
   if (timers.timer) clearTimeout(timers.timer);
   timers.timer = setTimeout(() => {
     timers.timer = null;
-    void queryClient.refetchQueries({ queryKey: libraryDownloadsQueryRoot, type: "active" });
-    void queryClient.refetchQueries({ queryKey: libraryUsersQueryRoot, type: "active" });
-    void queryClient.refetchQueries({ queryKey: failedTweetQueryRoot, type: "active" });
-    void queryClient.refetchQueries({ queryKey: archiveScheduleQueryRoot, type: "active" });
-    void queryClient.refetchQueries({ queryKey: tweetsQueryKey, type: "active" });
-    void queryClient.refetchQueries({ queryKey: tweetAuthorsQueryKey, type: "active" });
-    void queryClient.refetchQueries({ queryKey: jobsQueryRoot, predicate: query => !isUnfilteredJobsQuery(query), type: "active" });
-  }, TERMINAL_REFRESH_DEBOUNCE_MS);
+    for (const queryKey of roots) {
+      void queryClient.refetchQueries({ queryKey, type: "active" });
+    }
+    if (predicatedFilters) {
+      for (const filter of predicatedFilters) {
+        void queryClient.refetchQueries({ ...filter, type: "active" });
+      }
+    }
+  }, delayMs);
+}
+
+const terminalRefreshRoots: readonly QueryKey[] = [
+  ...sharedMediaQueryRoots,
+  failedTweetQueryRoot,
+  archiveScheduleQueryRoot,
+];
+
+const deleteRefreshRoots: readonly QueryKey[] = [
+  jobsQueryRoot,
+  ...sharedMediaQueryRoots,
+];
+
+const filteredJobsFilter = [
+  { queryKey: jobsQueryRoot, predicate: (query: { queryKey: readonly unknown[] }) => !isUnfilteredJobsQuery(query) },
+];
+
+export function scheduleTerminalDataRefresh(queryClient: QueryClient) {
+  scheduleRootsRefresh(terminalRefreshTimers, queryClient, TERMINAL_REFRESH_DEBOUNCE_MS, terminalRefreshRoots, filteredJobsFilter);
 }
 
 /** 取消挂起的终态失效刷新（手动刷新/卸载时调用，避免多余的一次合并请求）。 */
@@ -248,33 +300,8 @@ export function cancelScheduledTerminalRefresh(queryClient: QueryClient) {
   }
 }
 
-const deleteRefreshTimers = new WeakMap<QueryClient, TerminalRefreshTimers>();
-
-function deleteTimersFor(queryClient: QueryClient): TerminalRefreshTimers {
-  let timers = deleteRefreshTimers.get(queryClient);
-  if (!timers) {
-    timers = { timer: null };
-    deleteRefreshTimers.set(queryClient, timers);
-  }
-  return timers;
-}
-
 export function scheduleDeleteDataRefresh(queryClient: QueryClient) {
-  void queryClient.invalidateQueries({ queryKey: jobsQueryRoot, refetchType: "none" });
-  void queryClient.invalidateQueries({ queryKey: libraryDownloadsQueryRoot, refetchType: "none" });
-  void queryClient.invalidateQueries({ queryKey: libraryUsersQueryRoot, refetchType: "none" });
-  void queryClient.invalidateQueries({ queryKey: tweetsQueryKey, refetchType: "none" });
-  void queryClient.invalidateQueries({ queryKey: tweetAuthorsQueryKey, refetchType: "none" });
-  const timers = deleteTimersFor(queryClient);
-  if (timers.timer) clearTimeout(timers.timer);
-  timers.timer = setTimeout(() => {
-    timers.timer = null;
-    void queryClient.refetchQueries({ queryKey: jobsQueryRoot, type: "active" });
-    void queryClient.refetchQueries({ queryKey: libraryDownloadsQueryRoot, type: "active" });
-    void queryClient.refetchQueries({ queryKey: libraryUsersQueryRoot, type: "active" });
-    void queryClient.refetchQueries({ queryKey: tweetsQueryKey, type: "active" });
-    void queryClient.refetchQueries({ queryKey: tweetAuthorsQueryKey, type: "active" });
-  }, DELETE_REFRESH_DEBOUNCE_MS);
+  scheduleRootsRefresh(deleteRefreshTimers, queryClient, DELETE_REFRESH_DEBOUNCE_MS, deleteRefreshRoots);
 }
 
 /** 取消挂起的删除失效刷新（手动刷新/卸载时调用，避免多余的一次合并请求）。 */
@@ -345,19 +372,7 @@ export function patchDashboardJobCaches(queryClient: QueryClient, updatedJob: Jo
 
     const items = [...current.items];
     items[jobIndex] = updatedJob;
-    let counts = current.counts;
-    if (counts && prevBucket !== nextBucket) {
-      const nextCounts = { ...counts };
-      if (prevBucket === "active") nextCounts.active = Math.max(0, nextCounts.active - 1);
-      if (prevBucket === "completed") nextCounts.completed = Math.max(0, nextCounts.completed - 1);
-      if (prevBucket === "failed") nextCounts.failed = Math.max(0, nextCounts.failed - 1);
-      if (prevBucket === "with_errors") nextCounts.withErrors = Math.max(0, nextCounts.withErrors - 1);
-      if (nextBucket === "active") nextCounts.active += 1;
-      if (nextBucket === "completed") nextCounts.completed += 1;
-      if (nextBucket === "failed") nextCounts.failed += 1;
-      if (nextBucket === "with_errors") nextCounts.withErrors += 1;
-      counts = nextCounts;
-    }
+    const counts = current.counts ? adjustBucketCounts(current.counts, prevBucket, nextBucket) : current.counts;
     return { ...current, items, counts };
   });
 
@@ -391,7 +406,7 @@ export function prependJobsToCaches(queryClient: QueryClient, jobs: Job[]) {
 
   const sseIds = sseInsertedIdsFor(queryClient);
   for (const job of fresh) {
-    sseIds.add(job.id);
+    trackSseInsertedId(sseIds, job.id);
   }
 
   queryClient.setQueriesData<JobsPage>({ queryKey: jobsQueryRoot, predicate: isUnfilteredJobsQuery }, (current) => {
@@ -427,16 +442,12 @@ export function removeJobFromCaches(queryClient: QueryClient, jobId: number) {
     if (index === -1) return current;
     removedStatus = current.items[index].status;
     const items = current.items.filter((job) => job.id !== jobId);
-    let counts = current.counts;
-    if (counts) {
-      const nextCounts = { ...counts, all: Math.max(0, counts.all - 1) };
-      const bucket = jobStatusBucket(removedStatus);
-      if (bucket === "active") nextCounts.active = Math.max(0, nextCounts.active - 1);
-      if (bucket === "completed") nextCounts.completed = Math.max(0, nextCounts.completed - 1);
-      if (bucket === "failed") nextCounts.failed = Math.max(0, nextCounts.failed - 1);
-      if (bucket === "with_errors") nextCounts.withErrors = Math.max(0, nextCounts.withErrors - 1);
-      counts = nextCounts;
-    }
+    const counts = current.counts
+      ? {
+          ...adjustBucketCounts(current.counts, jobStatusBucket(removedStatus), undefined),
+          all: Math.max(0, current.counts.all - 1),
+        }
+      : current.counts;
     return {
       ...current,
       items,
@@ -452,12 +463,8 @@ export function removeJobFromCaches(queryClient: QueryClient, jobId: number) {
       return {
         ...current,
         stats: {
-          ...current.stats,
+          ...adjustBucketCounts(current.stats, bucket, undefined),
           total: Math.max(0, current.stats.total - 1),
-          active: bucket === "active" ? Math.max(0, current.stats.active - 1) : current.stats.active,
-          completed: bucket === "completed" ? Math.max(0, current.stats.completed - 1) : current.stats.completed,
-          failed: bucket === "failed" ? Math.max(0, current.stats.failed - 1) : current.stats.failed,
-          withErrors: bucket === "with_errors" ? Math.max(0, current.stats.withErrors - 1) : current.stats.withErrors,
         },
       };
     });
@@ -555,11 +562,18 @@ export function applyDashboardEvent(
     }
     // 任务结束意味着可能落了新文件；媒体库 staleTime 很长，需主动失效（只会重拉活跃查询）。
     // 批量收尾时合并成一次刷新，避免 200 个终态事件打出 200 次媒体库请求。
-    if (isJobTerminal(event.payload.status)) {
+    const terminal = isJobTerminal(event.payload.status);
+    if (terminal) {
       scheduleTerminalDataRefresh(queryClient);
+    } else if (patched.needsFullRefresh || !patched.found) {
+      // 非终态跨桶（如失败任务重试回到 pending）或未在缓存中命中时，立即失效筛选视图避免旧状态残留。
+      void queryClient.invalidateQueries({
+        queryKey: jobsQueryRoot,
+        predicate: (query) => !isUnfilteredJobsQuery(query),
+      });
     }
     if (patched.found) {
-      if (isJobTerminal(event.payload.status)) {
+      if (terminal) {
         void queryClient.invalidateQueries({ queryKey: [...jobFilesQueryRoot, event.payload.id] });
         return applyEventMeta() ? "handled" : "refresh-files-meta";
       }
@@ -584,12 +598,15 @@ export function useDashboardEvents(queryClient: QueryClient, onRefresh: () => vo
   const [epoch, setEpoch] = useState(0);
   const retryDelayRef = useRef(sseRetryBaseDelay);
   const reconnectPendingRef = useRef(false);
+  const hasConnectedRef = useRef(false);
 
   useEffect(() => {
     if (!enabled) {
       setSseConnected(true);
       retryDelayRef.current = sseRetryBaseDelay;
-      reconnectPendingRef.current = true;
+      if (hasConnectedRef.current) {
+        reconnectPendingRef.current = true;
+      }
       return;
     }
     const events = new EventSource("/api/events");
@@ -597,6 +614,7 @@ export function useDashboardEvents(queryClient: QueryClient, onRefresh: () => vo
     let timer: ReturnType<typeof setTimeout> | null = null;
     let metaTimer: ReturnType<typeof setTimeout> | null = null;
     let metaController: AbortController | null = null;
+    let metaRefreshPending = false;
     let disposed = false;
 
     const scheduleRefresh = () => {
@@ -608,11 +626,18 @@ export function useDashboardEvents(queryClient: QueryClient, onRefresh: () => vo
     };
 
     const scheduleMetaRefresh = () => {
-      if (disposed || metaTimer || metaController) return;
+      if (disposed) return;
+      if (metaController) {
+        metaRefreshPending = true;
+        return;
+      }
+      if (metaTimer) return;
       metaTimer = setTimeout(() => {
         metaTimer = null;
+        if (disposed) return;
         const controller = new AbortController();
         metaController = controller;
+        metaRefreshPending = false;
         void getDashboardMeta(controller.signal)
           .then((meta) => { if (!disposed) applyDashboardMeta(queryClient, meta); })
           .catch((error: unknown) => {
@@ -620,6 +645,10 @@ export function useDashboardEvents(queryClient: QueryClient, onRefresh: () => vo
           })
           .finally(() => {
             if (metaController === controller) metaController = null;
+            if (!disposed && metaRefreshPending) {
+              metaRefreshPending = false;
+              scheduleMetaRefresh();
+            }
           });
       }, 800);
     };
@@ -673,17 +702,13 @@ export function useDashboardEvents(queryClient: QueryClient, onRefresh: () => vo
       } else {
         jobUpdates.set(job.id, event);
       }
-      // 终态决定媒体库失效/文件列表刷新，不能等 250ms。
-      if (isJobTerminal(job.status)) {
-        flushJobUpdates();
-        return;
-      }
       if (!jobUpdateTimer) {
         jobUpdateTimer = setTimeout(flushJobUpdates, JOB_UPDATE_FLUSH_MS);
       }
     };
 
     events.onopen = () => {
+      hasConnectedRef.current = true;
       setSseConnected(true);
       retryDelayRef.current = sseRetryBaseDelay;
       if (reconnectPendingRef.current) {

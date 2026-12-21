@@ -14,33 +14,35 @@ export function CountBadge({ count, overflowCount = 99, tone = "default", classN
 type SemiAvatarProps = React.ComponentProps<typeof SAvatar>;
 export function Avatar({ children, className, color = "blue", size = "small" }: { children: React.ReactNode; className?: string; color?: SemiAvatarProps["color"]; size?: SemiAvatarProps["size"] }) { return <SAvatar size={size} color={color} className={className}>{children}</SAvatar>; }
 
-export function Pagination({ page, pageSize, total, onPageChange, onPageSizeChange, pageSizeOptions = [10, 20, 50, 100], totalLabel, className }: { page: number; pageSize: number; total: number; onPageChange: (v: number) => void; onPageSizeChange?: (v: number) => void; pageSizeOptions?: number[]; totalLabel?: (n: number) => React.ReactNode; size?: "sm" | "md"; className?: string }) {
+export function Pagination({ page, pageSize, total, onPageChange, onPageSizeChange, pageSizeOptions = [10, 20, 50, 100], totalLabel, className }: { page: number; pageSize: number; total: number; onPageChange: (v: number) => void; onPageSizeChange?: (v: number) => void; pageSizeOptions?: number[]; totalLabel?: (n: number) => React.ReactNode; className?: string }) {
   const size = Number.isFinite(pageSize) && pageSize > 0 ? pageSize : 1; const count = Number.isFinite(total) && total > 0 ? total : 0;
   const root = useRef<HTMLElement>(null); const labelId = useId(); const { i18n } = useTranslation();
   const labelControlsRef = useRef<() => void>(() => {});
   useLayoutEffect(() => {
     const rootNode = root.current;
+    let observer: MutationObserver | undefined;
     const labelControls = () => {
-    for (const item of root.current?.querySelectorAll<HTMLElement>(".semi-page-item") ?? []) {
-      const isPrev = item.classList.contains("semi-page-prev");
-      const isNext = item.classList.contains("semi-page-next");
-      const label = isPrev ? t("上一页") : isNext ? t("下一页") : /^\d+$/.test(item.textContent?.trim() ?? "") ? t("第 {{value0}} 页", { value0: Number(item.textContent) }) : undefined;
-      if (!label) continue;
-      if (item.getAttribute("role") !== "button") item.setAttribute("role", "button");
-      if (item.getAttribute("aria-label") !== label) item.setAttribute("aria-label", label);
-      if ((isPrev || isNext) && item.getAttribute("title") !== label) item.setAttribute("title", label);
-      const tabIndex = item.getAttribute("aria-disabled") === "true" ? -1 : 0;
-      if (item.tabIndex !== tabIndex) item.tabIndex = tabIndex;
-      if (item.classList.contains("semi-page-item-active")) { if (item.getAttribute("aria-current") !== "page") item.setAttribute("aria-current", "page"); } else item.removeAttribute("aria-current");
-    }
-    const select = root.current?.querySelector('[role="combobox"]');
-    if (select && select.getAttribute("aria-labelledby") !== labelId) select.setAttribute("aria-labelledby", labelId);
+      for (const item of root.current?.querySelectorAll<HTMLElement>(".semi-page-item") ?? []) {
+        const isPrev = item.classList.contains("semi-page-prev");
+        const isNext = item.classList.contains("semi-page-next");
+        const label = isPrev ? t("上一页") : isNext ? t("下一页") : /^\d+$/.test(item.textContent?.trim() ?? "") ? t("第 {{value0}} 页", { value0: Number(item.textContent) }) : undefined;
+        if (!label) continue;
+        if (item.getAttribute("role") !== "button") item.setAttribute("role", "button");
+        if (item.getAttribute("aria-label") !== label) item.setAttribute("aria-label", label);
+        if ((isPrev || isNext) && item.getAttribute("title") !== label) item.setAttribute("title", label);
+        const tabIndex = item.getAttribute("aria-disabled") === "true" ? -1 : 0;
+        if (item.tabIndex !== tabIndex) item.tabIndex = tabIndex;
+        if (item.classList.contains("semi-page-item-active")) { if (item.getAttribute("aria-current") !== "page") item.setAttribute("aria-current", "page"); } else item.removeAttribute("aria-current");
+      }
+      const select = root.current?.querySelector('[role="combobox"]');
+      if (select && select.getAttribute("aria-labelledby") !== labelId) select.setAttribute("aria-labelledby", labelId);
+      observer?.takeRecords();
     };
     labelControlsRef.current = labelControls;
     labelControls();
-    const observer = new MutationObserver(labelControls);
+    observer = new MutationObserver(labelControls);
     if (rootNode) observer.observe(rootNode, { childList: true, subtree: true, attributes: true, attributeFilter: ["role", "aria-label", "aria-disabled", "class"] });
-    return () => { observer.disconnect(); if (labelControlsRef.current === labelControls) labelControlsRef.current = () => {}; };
+    return () => { observer?.disconnect(); if (labelControlsRef.current === labelControls) labelControlsRef.current = () => {}; };
   }, [labelId, i18n.resolvedLanguage]);
   useLayoutEffect(() => { labelControlsRef.current(); }, [page, size, count]);
   return <nav ref={root} aria-label={t("分页")} className={cn("semi-pagination-bar", className)} onKeyDown={e => { if (["Enter", " "].includes(e.key) && (e.target as HTMLElement).getAttribute("role") === "button") { e.preventDefault(); (e.target as HTMLElement).click(); } }}>{(() => { const label = totalLabel ? totalLabel(count) : t("共 {{value0}} 条", { value0: count }); return label !== undefined && label !== null && label !== false ? <span>{label}</span> : null; })()}<span className="sr-only" id={labelId}>{t("每页条数")}</span><SPagination currentPage={Math.max(1, Math.min(Number.isFinite(page) ? page : 1, Math.max(1, Math.ceil(count / size))))} pageSize={size} total={Math.max(1, count)} onPageChange={onPageChange} onPageSizeChange={onPageSizeChange} showSizeChanger={!!onPageSizeChange} pageSizeOpts={pageSizeOptions} /></nav>;

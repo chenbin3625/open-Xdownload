@@ -6,6 +6,7 @@ const listeners = new Set<(pref: ThemePreference) => void>();
 let currentPreference: ThemePreference = "system";
 let initialized = false;
 let mediaQuery: MediaQueryList | null = null;
+let mediaChangeHandler: (() => void) | null = null;
 
 function isValidTheme(value: string | null): value is ThemePreference {
   return value === "system" || value === "light" || value === "dark";
@@ -40,8 +41,25 @@ export function applyThemeToDOM(pref: ThemePreference): "light" | "dark" {
     if (document.documentElement) {
       document.documentElement.style.colorScheme = effective;
     }
+    const metaThemeColor = document.querySelector('meta[name="theme-color"]');
+    if (metaThemeColor) {
+      metaThemeColor.setAttribute("content", effective === "dark" ? "#16161a" : "#ffffff");
+    }
   }
   return effective;
+}
+
+export function cleanupThemeListener(): void {
+  if (mediaQuery && mediaChangeHandler) {
+    if (typeof mediaQuery.removeEventListener === "function") {
+      mediaQuery.removeEventListener("change", mediaChangeHandler);
+    } else if (typeof mediaQuery.removeListener === "function") {
+      mediaQuery.removeListener(mediaChangeHandler);
+    }
+  }
+  mediaQuery = null;
+  mediaChangeHandler = null;
+  initialized = false;
 }
 
 export function initTheme(): ThemePreference {
@@ -50,19 +68,23 @@ export function initTheme(): ThemePreference {
   if (!initialized && typeof window !== "undefined" && typeof window.matchMedia === "function") {
     initialized = true;
     mediaQuery = window.matchMedia("(prefers-color-scheme: dark)");
-    const handleChange = () => {
+    mediaChangeHandler = () => {
       if (currentPreference === "system") {
         applyThemeToDOM("system");
         listeners.forEach((fn) => fn("system"));
       }
     };
     if (typeof mediaQuery.addEventListener === "function") {
-      mediaQuery.addEventListener("change", handleChange);
+      mediaQuery.addEventListener("change", mediaChangeHandler);
     } else if (typeof mediaQuery.addListener === "function") {
-      mediaQuery.addListener(handleChange);
+      mediaQuery.addListener(mediaChangeHandler);
     }
   }
   return currentPreference;
+}
+
+if (import.meta.hot) {
+  import.meta.hot.dispose(cleanupThemeListener);
 }
 
 export function readThemePreference(): ThemePreference {

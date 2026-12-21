@@ -89,15 +89,7 @@ export interface BatchJobRequest {
   items: JobRequest[];
 }
 
-export interface ArchiveScheduleItem {
-  kind: JobKind;
-  input: string;
-  title?: string;
-  archiveMode?: ArchiveMode;
-  backfill?: boolean;
-  batchSize?: number;
-  filter?: ArchiveFilter | null;
-}
+export type ArchiveScheduleItem = JobRequest;
 
 export interface ArchiveScheduleStats {
   runs: number;
@@ -772,6 +764,7 @@ export const downloadArchivedMedia = (items: Array<{ tweetId: string; mediaId: s
 export const downloadArchivedMediaByFilter = (filter: ArchivedMediaFilter) =>
   api<ArchivedMediaDownloadResult>("/api/archive/media/download", { method: "POST", body: JSON.stringify({ filter }), timeoutMs: LONG_TIMEOUT_MS });
 
+export const archivedMediaQueryRoot = ["archived-media"] as const;
 export const jobFilesQueryRoot = ["job-files"] as const;
 export const jobsQueryRoot = ["jobs"] as const;
 export const dashboardMetaQueryRoot = ["dashboard-meta"] as const;
@@ -914,20 +907,27 @@ function createRequestSignal(
   };
 }
 
-export async function api<T>(path: string, init?: ApiInit): Promise<T> {
+async function apiFetch<T>(
+  path: string,
+  init: ApiInit | undefined,
+  readBody: (response: Response) => Promise<T>,
+  fallbackError?: string,
+): Promise<T> {
   const { timeoutMs = DEFAULT_TIMEOUT_MS, ...requestInit } = init ?? {};
   const method = (requestInit.method ?? "GET").toUpperCase();
   const composed = createRequestSignal(requestInit.signal, timeoutMs);
   const revision = sessionRevision();
+  const headers = new Headers(requestInit.headers);
+  if (method !== "GET" && method !== "HEAD") {
+    if (!headers.has("Content-Type")) headers.set("Content-Type", "application/json");
+    if (!headers.has("X-XDownload-Request")) headers.set("X-XDownload-Request", "1");
+  }
   try {
     const response = await fetch(path, {
       ...requestInit,
       credentials: "same-origin",
       signal: composed.signal,
-      headers: {
-        ...(method !== "GET" && method !== "HEAD" ? { "Content-Type": "application/json", "X-XDownload-Request": "1" } : {}),
-        ...(requestInit.headers ?? {}),
-      },
+      headers,
     });
     if (!response.ok) {
       if (response.status === 401 && path !== "/api/auth/login" && revision === sessionRevision()) {
@@ -938,9 +938,18 @@ export async function api<T>(path: string, init?: ApiInit): Promise<T> {
       const message =
         (typeof payload?.error === "string" && payload.error) ||
         response.statusText ||
+        fallbackError ||
         t("请求失败 ({{value0}})", { value0: response.status });
       throw new ApiError(message, response.status);
     }
+    return await readBody(response);
+  } finally {
+    composed.dispose();
+  }
+}
+
+export async function api<T>(path: string, init?: ApiInit): Promise<T> {
+  return apiFetch<T>(path, init, async (response) => {
     // 204/205 按协议就没有响应体，返回 undefined 由调用方决定是否使用。
     if (response.status === 204 || response.status === 205) {
       return undefined as T;
@@ -955,9 +964,7 @@ export async function api<T>(path: string, init?: ApiInit): Promise<T> {
     } catch {
       throw new ApiError(t("响应格式无效"), response.status);
     }
-  } finally {
-    composed.dispose();
-  }
+  });
 }
 
 export interface LoginSession {
@@ -971,7 +978,7 @@ export interface LoginResult {
   token?: string;
 }
 
-export const getLoginSession = () => api<LoginSession>("/api/auth/session");
+export const getLoginSession = (signal?: AbortSignal) => api<LoginSession>("/api/auth/session", { signal });
 export const logoutAccount = () => api<{ ok: boolean }>("/api/auth/logout", { method: "POST" });
 export const loginAccount = (username: string, password: string, setup: boolean) =>
   api<LoginResult>(setup ? "/api/auth/setup" : "/api/auth/login", {
@@ -1247,28 +1254,27 @@ export const batchDeleteDownloads = (ids: number[], deleteFiles = false, library
     body: JSON.stringify({ ids, deleteFiles, ...(library && { byPath: true, orphanPaths: library.orphanPaths }) }),
   });
 
-export async function exportMediaZip(payload: {
-  ids?: number[];
-  user?: string;
-  kind?: string;
-  search?: string;
-  starred?: boolean;
-}): Promise<Blob> {
-  const response = await fetch("/api/export/media-zip", {
-    method: "POST",
-    credentials: "same-origin",
-    headers: {
-      "Content-Type": "application/json",
-      "X-XDownload-Request": "1",
+export async function exportMediaZip(
+  payload: {
+    ids?: number[];
+    user?: string;
+    kind?: string;
+    search?: string;
+    starred?: boolean;
+  },
+  signal?: AbortSignal,
+): Promise<Blob> {
+  return apiFetch(
+    "/api/export/media-zip",
+    {
+      method: "POST",
+      body: JSON.stringify(payload),
+      signal,
+      timeoutMs: LONG_TIMEOUT_MS,
     },
-    body: JSON.stringify(payload),
-  });
-  if (!response.ok) {
-    const body = await response.json().catch(() => null);
-    const msg = (typeof body?.error === "string" && body.error) || response.statusText || t("导出失败");
-    throw new ApiError(msg, response.status);
-  }
-  return response.blob();
+    (response) => response.blob(),
+    t("导出失败"),
+  );
 }
 
 // Maintenance & Storage analytics
@@ -1297,8 +1303,8 @@ export const importConfigBundle = (bundle: unknown) =>
   });
 
 export function formatBytes(bytes: number) {
-  if (!bytes) return "0 B";
-  const units = ["B", "KB", "MB", "GB"];
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
+  const units = ["B", "KB", "MB", "GB", "TB"];
   let value = bytes;
   let index = 0;
   while (value >= 1024 && index < units.length - 1) {

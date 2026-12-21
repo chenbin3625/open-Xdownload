@@ -1,11 +1,19 @@
 import { Languages } from "lucide-react";
-import { useState } from "react";
+import React, { useMemo, useState } from "react";
 import { readLanguagePreference, setLanguagePreference, useTranslation, type LanguagePreference } from "../../lib/i18n";
-import Select from "@douyinfe/semi-ui/lib/es/select";
+import { Select } from "../semi/controls";
 
-export function LanguageSettings() {
+export const LanguageSettings = React.memo(function LanguageSettings() {
   const { t } = useTranslation();
   const [preference, setPreference] = useState(readLanguagePreference);
+  const options = useMemo(
+    () => [
+      { value: "auto", label: t("language.auto") },
+      { value: "zh-CN", label: "中文" },
+      { value: "en", label: "English" },
+    ],
+    [t],
+  );
   return (
     <div className="min-w-0">
       <label
@@ -20,20 +28,16 @@ export function LanguageSettings() {
         <Select
           id="interface-language"
           value={preference}
-          aria-labelledby="interface-language-label"
+          ariaLabel={t("language.label")}
           onChange={(value) => {
             const next = value as LanguagePreference;
             setPreference(next);
             void setLanguagePreference(next);
           }}
-          optionList={[
-            { value: "auto", label: t("language.auto"), showTick: false },
-            { value: "zh-CN", label: "中文", showTick: false },
-            { value: "en", label: "English", showTick: false },
-          ]}
+          options={options}
           className="w-full sm:max-w-xs"
         />
       </div>
     </div>
   );
-}
+});

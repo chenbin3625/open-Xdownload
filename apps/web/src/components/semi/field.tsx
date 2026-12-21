@@ -5,7 +5,7 @@ import "@douyinfe/semi-foundation/lib/es/form/form.css";
 import SInput from "@douyinfe/semi-ui/lib/es/input";
 import { Eye, EyeOff, X } from "lucide-react";
 import { cn } from "../../lib/cn";
-import { t } from "../../lib/i18n";
+import { t, useTranslation } from "../../lib/i18n";
 import { IconButton } from "./button";
 
 const FieldContext = createContext<string | undefined>(undefined);
@@ -38,11 +38,13 @@ export interface InputProps extends Omit<React.InputHTMLAttributes<HTMLInputElem
   mode?: "password";
 }
 
-export const Input = forwardRef<HTMLInputElement, InputProps>(function Input({ size, onChange, onPressEnter, containerClassName, className, id, allowClear, onClear, mode, suffix, readOnly, ...props }, ref) {
+export const Input = forwardRef<HTMLInputElement, InputProps>(function Input({ size, onChange, onPressEnter, containerClassName, className, id, allowClear, onClear, mode, suffix, readOnly, defaultValue, value: controlledValue, ...props }, ref) {
+  useTranslation();
   const fieldId = useFieldId();
   const [visible, setVisible] = useState(false);
-  const [internalValue, setInternalValue] = useState(props.defaultValue ?? "");
-  const value = props.value ?? internalValue;
+  const [internalValue, setInternalValue] = useState(defaultValue ?? "");
+  const isControlled = controlledValue !== undefined;
+  const value = isControlled ? controlledValue : internalValue;
   const generatedId = useId();
   const inputId = id ?? fieldId ?? generatedId;
   const actions = (
@@ -55,10 +57,15 @@ export const Input = forwardRef<HTMLInputElement, InputProps>(function Input({ s
           icon={<X size={14} />}
           aria-label={t("清空")}
           onClick={() => {
-            setInternalValue("");
+            if (!isControlled) setInternalValue("");
             onClear?.();
             const target = { value: "" } as HTMLInputElement;
-            onChange?.({ target, currentTarget: target } as React.ChangeEvent<HTMLInputElement>);
+            onChange?.({
+              target,
+              currentTarget: target,
+              preventDefault: () => {},
+              stopPropagation: () => {},
+            } as React.ChangeEvent<HTMLInputElement>);
           }}
         />
       )}
@@ -86,7 +93,7 @@ export const Input = forwardRef<HTMLInputElement, InputProps>(function Input({ s
       size={size === "sm" ? "small" : "default"}
       className={cn(containerClassName, className)}
       suffix={allowClear || mode || suffix ? actions : undefined}
-      onChange={(v, event) => { setInternalValue(v); onChange?.(event); }}
+      onChange={(v, event) => { if (!isControlled) setInternalValue(v); onChange?.(event); }}
       onEnterPress={e => { if (!e.nativeEvent.isComposing) onPressEnter?.(e); }}
       ref={ref}
     />

@@ -1,13 +1,22 @@
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 import Button from "@douyinfe/semi-ui/lib/es/button";
 import Checkbox from "@douyinfe/semi-ui/lib/es/checkbox";
 import Input from "@douyinfe/semi-ui/lib/es/input";
 import Select from "@douyinfe/semi-ui/lib/es/select";
 import { Download, Search, X } from "lucide-react";
-import { downloadArchivedMedia, downloadArchivedMediaByFilter, getArchivedMediaPage, type ArchivedMediaEntry, type ArchivedMediaFilter } from "../../lib/api";
+import {
+  archivedMediaQueryRoot,
+  downloadArchivedMedia,
+  downloadArchivedMediaByFilter,
+  getArchivedMediaPage,
+  type ArchivedMediaEntry,
+  type ArchivedMediaFilter,
+} from "../../lib/api";
+import { getErrorMessage, notifyError } from "../../lib/format";
 import { t, useTranslation } from "../../lib/i18n";
-import { getErrorMessage, notifyError } from "../common/CommonUI";
+import { handleSPALinkClick } from "../../lib/navigation";
+import { useDebouncedValue } from "../../lib/useDebouncedValue";
 import { IconButton } from "../semi/button";
 import { Alert } from "../semi/feedback";
 import { Pagination, Tag } from "../semi/data";
@@ -34,6 +43,8 @@ export function ArchivedMediaTable({ author = "", search: initialSearch = "", tw
   const [localStatus, setLocalStatus] = useState<"" | "missing" | "downloaded">(controlledStatus ?? "");
   const [localSearch, setLocalSearch] = useState(initialSearch);
   const search = searchValue ?? localSearch;
+  const debouncedSearch = useDebouncedValue(search, 300);
+  const searchSettling = search !== debouncedSearch;
   const status = controlledStatus ?? localStatus;
   const filterKey = `${status}\0${search}\0${author}\0${tweetId}\0${jobId}`;
   const [pageState, setPageState] = useState<{ key: string; value: number }>({ key: filterKey, value: 1 });
@@ -47,8 +58,10 @@ export function ArchivedMediaTable({ author = "", search: initialSearch = "", tw
   const selected = selectionState.key === filterKey ? selectionState.selected : EMPTY_SELECTION;
   const selectAllMatching = selectionState.key === filterKey ? selectionState.selectAllMatching : false;
   const query = useQuery({
-    queryKey: ["archived-media", page, status, search, author, tweetId, jobId],
-    queryFn: ({ signal }) => getArchivedMediaPage({ page, pageSize: 50, status, search, author, tweetId, jobId }, signal),
+    queryKey: [...archivedMediaQueryRoot, page, status, debouncedSearch, author, tweetId, jobId],
+    queryFn: ({ signal }) => getArchivedMediaPage({ page, pageSize: 50, status, search: debouncedSearch, author, tweetId, jobId }, signal),
+    enabled: !searchSettling,
+    placeholderData: keepPreviousData,
     refetchInterval: query => query.state.data?.hasActiveDownloads ? 5000 : 60000,
   });
   const clearSelection = () => {
@@ -65,7 +78,7 @@ export function ArchivedMediaTable({ author = "", search: initialSearch = "", tw
       "items" in input ? downloadArchivedMedia(input.items) : downloadArchivedMediaByFilter(input.filter),
     onSuccess: result => {
       clearSelection();
-      void client.invalidateQueries({ queryKey: ["archived-media"] });
+      void client.invalidateQueries({ queryKey: archivedMediaQueryRoot });
       if (result.jobs.length === 0 && !(result.remaining ?? 0)) {
         toast.info({ message: t("所选媒体已在下载队列中") });
       } else if ((result.remaining ?? 0) > 0) {
@@ -78,7 +91,7 @@ export function ArchivedMediaTable({ author = "", search: initialSearch = "", tw
   });
   const items = query.data?.items ?? [];
   const canDownload = (item: ArchivedMediaEntry) => item.status === "missing" && Boolean(item.sourceUrl.trim());
-  const keyOf = (item: Pick<ArchivedMediaEntry, "tweetId" | "mediaId">) => item.tweetId + "\\x00" + item.mediaId;
+  const keyOf = (item: Pick<ArchivedMediaEntry, "tweetId" | "mediaId">) => item.tweetId + "\0" + item.mediaId;
   const selectableItems = items.filter(canDownload);
   const selectedItems = selectableItems.filter(item => selected.has(keyOf(item)));
   const totalMissing = query.data?.counts.missing ?? 0;
@@ -135,7 +148,10 @@ export function ArchivedMediaTable({ author = "", search: initialSearch = "", tw
     {
       key: "tweet",
       title: t("推文"),
-      render: item => <a className="text-brand-600 hover:underline" href={"/tweets?id=" + encodeURIComponent(item.tweetId)}>{item.tweetId}</a>,
+      render: item => {
+        const href = "/tweets?id=" + encodeURIComponent(item.tweetId);
+        return <a className="text-brand-600 hover:underline" href={href} onClick={handleSPALinkClick(href)}>{item.tweetId}</a>;
+      },
     },
     { key: "author", title: t("作者"), render: item => <>@{item.screenName || "—"}</> },
     { key: "type", title: t("类型"), render: item => <>{item.type}</> },

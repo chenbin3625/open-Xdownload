@@ -1,8 +1,8 @@
 // @vitest-environment jsdom
-import { act, render, screen } from "@testing-library/react";
+import { act, screen } from "@testing-library/react";
 import { Notification } from "@douyinfe/semi-ui";
 import { afterEach, describe, expect, it } from "vitest";
-import { Toaster, toast } from "../semi";
+import { toast } from "../semi";
 
 afterEach(() => {
   act(() => { Notification.destroyAll(); });
@@ -10,8 +10,6 @@ afterEach(() => {
 
 describe("toast", () => {
   it("在 React 树之外命令式调用即可渲染", () => {
-    render(<Toaster />);
-
     act(() => {
       toast.success({ message: "任务已取消" });
     });
@@ -20,8 +18,6 @@ describe("toast", () => {
   });
 
   it("同时存在多条", () => {
-    render(<Toaster />);
-
     act(() => {
       toast.info({ message: "第一条" });
       toast.error({ message: "第二条", description: "失败原因" });
@@ -33,8 +29,6 @@ describe("toast", () => {
   });
 
   it("不同类型通知均可渲染", () => {
-    render(<Toaster />);
-
     act(() => {
       toast.warning({ message: "警告信息" });
     });

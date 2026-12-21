@@ -1,4 +1,4 @@
-export const sessionTokenKey = "open-xdownload-session";
+const sessionTokenKey = "open-xdownload-session";
 export const sessionInvalidatedEvent = "open-xdownload-session-invalidated";
 export const sessionChangedKey = "open-xdownload-session-changed";
 let revision = 0;
@@ -15,7 +15,13 @@ export function noteSessionChange(broadcast = true) {
   } catch { /* Cookie authentication does not require localStorage. */ }
 }
 
-export function invalidateSession() {
+export function invalidateSession(options?: { intentional?: boolean }) {
   noteSessionChange();
-  if (typeof window !== "undefined") window.dispatchEvent(new Event(sessionInvalidatedEvent));
+  if (typeof window !== "undefined") {
+    window.dispatchEvent(
+      new CustomEvent(sessionInvalidatedEvent, {
+        detail: options?.intentional ? { intentional: true } : undefined,
+      }),
+    );
+  }
 }

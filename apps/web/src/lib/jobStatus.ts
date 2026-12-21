@@ -1,4 +1,4 @@
-import type { Dashboard, Job } from "./api";
+import type { DashboardStats, Job } from "./api";
 
 export const cancelableStatuses: Job["status"][] = ["pending", "resolving", "downloading"];
 export const retryableStatuses: Job["status"][] = ["failed", "canceled", "completed", "completed_with_errors"];
@@ -11,34 +11,41 @@ export function jobStatusBucket(status: Job["status"]) {
   return "idle";
 }
 
+export type JobStatusBucket = ReturnType<typeof jobStatusBucket>;
+
+export interface BucketCounts {
+  active: number;
+  completed: number;
+  failed: number;
+  withErrors: number;
+}
+
+export function adjustBucketCounts<T extends BucketCounts>(
+  counts: T,
+  prevBucket?: JobStatusBucket,
+  nextBucket?: JobStatusBucket,
+): T {
+  if (prevBucket === nextBucket) return counts;
+  const next = { ...counts };
+  if (prevBucket === "active") next.active = Math.max(0, next.active - 1);
+  if (prevBucket === "completed") next.completed = Math.max(0, next.completed - 1);
+  if (prevBucket === "failed") next.failed = Math.max(0, next.failed - 1);
+  if (prevBucket === "with_errors") next.withErrors = Math.max(0, next.withErrors - 1);
+  if (nextBucket === "active") next.active += 1;
+  if (nextBucket === "completed") next.completed += 1;
+  if (nextBucket === "failed") next.failed += 1;
+  if (nextBucket === "with_errors") next.withErrors += 1;
+  return next;
+}
+
 export function isJobTerminal(status: Job["status"]) {
   return status === "completed" || status === "completed_with_errors" || status === "failed" || status === "canceled";
 }
 
 export function dashboardStatsWithJobStatusChange(
-  stats: Dashboard["stats"],
+  stats: DashboardStats,
   previousStatus: Job["status"],
   nextStatus: Job["status"],
 ) {
-  const previousBucket = jobStatusBucket(previousStatus);
-  const nextBucket = jobStatusBucket(nextStatus);
-  if (previousBucket === nextBucket) return stats;
-
-  const nextStats = { ...stats };
-  if (previousBucket === "active") nextStats.active = Math.max(0, nextStats.active - 1);
-  if (previousBucket === "completed") nextStats.completed = Math.max(0, nextStats.completed - 1);
-  if (previousBucket === "failed") nextStats.failed = Math.max(0, nextStats.failed - 1);
-  if (previousBucket === "with_errors") nextStats.withErrors = Math.max(0, nextStats.withErrors - 1);
-  if (nextBucket === "active") nextStats.active += 1;
-  if (nextBucket === "completed") nextStats.completed += 1;
-  if (nextBucket === "failed") nextStats.failed += 1;
-  if (nextBucket === "with_errors") nextStats.withErrors += 1;
-  return nextStats;
-}
-
-export function progressStatus(job: Job): "success" | "exception" | "normal" | "active" {
-  if (job.status === "failed" || job.status === "completed_with_errors") return "exception";
-  if (job.status === "completed") return "success";
-  if (job.status === "downloading" || job.status === "resolving") return "active";
-  return "normal";
+  return adjustBucketCounts(stats, jobStatusBucket(previousStatus), jobStatusBucket(nextStatus));
 }

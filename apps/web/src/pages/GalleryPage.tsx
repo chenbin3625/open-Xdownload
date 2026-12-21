@@ -2,28 +2,25 @@ import { t, useTranslation } from "../lib/i18n";
 import { ClearIcon } from "../components/semi/clearIcon";
 import "../styles/gallery.css";
 import {
-  Archive,
-  CalendarDays,
   ChevronLeft,
   ChevronRight,
   Columns3,
   Copy,
   Download,
   ExternalLink,
-  Film,
   HardDrive,
-  LayoutGrid,
+  Image as ImageIcon,
   Link,
   List,
-  Image as ImageIcon,
-  PictureInPicture,
   Search,
   Star,
   Rows3,
   Trash2,
   Users,
-  Video,
   X,
+  Archive,
+  CalendarDays,
+  LayoutGrid,
 } from "lucide-react";
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -49,11 +46,9 @@ import {
   setDownloadStar,
   type AppConfig,
   type DownloadRecord,
-  type LibraryUserSummary,
 } from "../lib/api";
 import { tweetAuthorsQueryKey, tweetsFeedQueryRoot, tweetsQueryKey } from "../lib/archive";
 import { copyToClipboard, formatDateTime, getErrorMessage, notifyError } from "../components/common/CommonUI";
-import { smallTwimgUrl } from "../lib/tweetDisplay";
 import { isKeyboardOwnedTarget } from "../lib/keyboard";
 import { useDebouncedValue } from "../lib/useDebouncedValue";
 import {
@@ -69,29 +64,38 @@ import { Pagination } from "../components/semi/data";
 import { Checkbox as ControlCheckbox } from "../components/semi/controls";
 import { toast } from "../components/semi/toast";
 import { ArchivedMediaTable } from "../components/archive/ArchivedMediaTable";
+import {
+  displayFileName,
+  entryKey,
+  fileURL,
+  GalleryGridItem,
+  sourceTweetURL,
+  UserCard,
+} from "../components/gallery/GalleryGridItem";
+import { GalleryUserNav } from "../components/gallery/GalleryUserNav";
 
 const VIDEO_EXTENSIONS = [".mp4", ".mov", ".m4v", ".webm", ".ogv"];
 const IMAGE_EXTENSIONS = [".jpg", ".jpeg", ".png", ".webp", ".avif"];
 
-function hasExtension(url: string, extensions: string[]) {
-  const path = url.toLowerCase().split(/[?#]/)[0];
-  return extensions.some((ext) => path.endsWith(ext));
+const timelineDateFormatters = new Map<string, Intl.DateTimeFormat>();
+function getTimelineDateFormatter(language: string) {
+  let formatter = timelineDateFormatters.get(language);
+  if (!formatter) {
+    formatter = new Intl.DateTimeFormat(language, {
+      timeZone: "UTC",
+      year: "numeric",
+      month: "short",
+      day: "numeric",
+    });
+    timelineDateFormatters.set(language, formatter);
+  }
+  return formatter;
 }
 
-function displayFileName(item: DownloadRecord) {
-  return item.filePath.split(/[\\/]/).pop() || item.filePath;
-}
-
-function fileURL(item: DownloadRecord) {
-  return item.fileUrl || `/api/library/downloads/${item.id}/file`;
-}
-
-function entryKey(item: DownloadRecord) {
-  return item.id > 0 ? String(item.id) : item.filePath;
-}
-
-function sourceTweetURL(item: DownloadRecord) {
-  return item.tweetId ? `https://x.com/i/status/${encodeURIComponent(item.tweetId)}` : "";
+function persistCoverSize(value: number) {
+  try {
+    localStorage.setItem(GALLERY_COVER_SIZE_STORAGE_KEY, String(clampCoverSize(value)));
+  } catch { /* Storage may be unavailable in private browsing. */ }
 }
 
 export interface GalleryPageProps {
@@ -139,324 +143,6 @@ function readInitialCoverSize() {
   }
 }
 
-function VideoPoster({
-  item,
-  offlineThumbnails,
-  fileName,
-  onOpen,
-  fit,
-}: {
-  item: DownloadRecord;
-  offlineThumbnails: boolean;
-  fileName: string;
-  onOpen: () => void;
-  fit: "contain" | "cover";
-}) {
-  useTranslation();
-  const sources = useMemo(() => {
-    const list: { url: string; remote: boolean }[] = [];
-    if (item.id > 0) {
-      list.push({ url: `/api/library/downloads/${item.id}/preview`, remote: false });
-    }
-    if (!offlineThumbnails && item.previewUrl && !hasExtension(item.previewUrl, VIDEO_EXTENSIONS)) {
-      list.push({ url: smallTwimgUrl(item.previewUrl) ?? item.previewUrl, remote: true });
-    }
-    return list;
-  }, [item.previewUrl, item.id, offlineThumbnails]);
-  const [sourceIndex, setSourceIndex] = useState(0);
-
-  return (
-    <Button
-      theme="borderless"
-      type="tertiary"
-      className="gallery-video-poster group relative h-full w-full cursor-pointer border-0 bg-media-bg p-0 overflow-hidden"
-      onClick={onOpen}
-      aria-label={t("预览视频 {{value0}}", { value0: fileName })}
-      title={t("预览视频 {{value0}}", { value0: fileName })}
-    >
-      <div className="absolute inset-0 flex flex-col items-center justify-center gap-1.5 text-media-fg">
-        <Video className="size-8 text-brand-400" />
-        <span className="text-xs">{t("播放视频")}</span>
-      </div>
-      {sourceIndex < sources.length && (
-        <img
-          src={sources[sourceIndex].url}
-          alt={fileName}
-          loading="lazy"
-          decoding="async"
-          referrerPolicy={sources[sourceIndex].remote ? "no-referrer" : undefined}
-          onError={() => setSourceIndex((current) => current + 1)}
-          className={`relative z-10 h-full w-full ${fit === "cover" ? "object-cover" : "object-contain"} transition-transform duration-200 group-hover:scale-105`}
-        />
-      )}
-      <div className="absolute inset-0 z-20 flex items-center justify-center bg-black/20 opacity-0 transition-opacity group-hover:opacity-100">
-        <div className="flex size-10 items-center justify-center rounded-full bg-brand-500/90 text-brand-contrast shadow-md">
-          <PictureInPicture className="size-5" />
-        </div>
-      </div>
-    </Button>
-  );
-}
-
-const GalleryCard = React.memo(function GalleryCard({
-  item,
-  isVideo,
-  isPreviewableImage,
-  thumbnailFit,
-  offlineThumbnails = false,
-  onOpen,
-  onToggleStar,
-  onRequestDelete,
-}: {
-  item: DownloadRecord;
-  isVideo: boolean;
-  isPreviewableImage: boolean;
-  thumbnailFit: "contain" | "cover";
-  offlineThumbnails?: boolean;
-  onOpen: (previewId: string) => void;
-  onToggleStar?: (item: DownloadRecord) => void;
-  onRequestDelete?: (item: DownloadRecord) => void;
-}) {
-  useTranslation();
-  const fileName = displayFileName(item);
-  const ext = fileName.split(".").pop()?.toUpperCase() || "FILE";
-  const previewURL = fileURL(item);
-  // 缩略图默认优先图床小图，失败先回退本地缩略图再回退原文件；开启离线缩略图时直接走本地缩略图。
-  const imageCandidates = useMemo(() => {
-    const list: { url: string; remote: boolean }[] = [];
-    const push = (url: string | undefined, remote: boolean) => {
-      if (url && !list.some((entry) => entry.url === url)) {
-        list.push({ url, remote });
-      }
-    };
-    const thumbUrl = item.id > 0 ? `/api/library/downloads/${item.id}/thumbnail` : undefined;
-    const fileFallback = item.id > 0 ? `/api/library/downloads/${item.id}/file` : previewURL;
-    if (offlineThumbnails) {
-      push(thumbUrl, false);
-      push(fileFallback, false);
-    } else {
-      push(smallTwimgUrl(item.previewUrl), true);
-      push(thumbUrl, false);
-      push(fileFallback, false);
-    }
-    return list;
-  }, [offlineThumbnails, item.id, item.previewUrl, previewURL]);
-  const [imageIndex, setImageIndex] = useState(0);
-  const [imageFailed, setImageFailed] = useState(false);
-  useEffect(() => {
-    setImageFailed(false);
-    setImageIndex(0);
-  }, [imageCandidates]);
-  const currentImage = imageCandidates[imageIndex];
-
-  return (
-    <Card
-      shadows="hover"
-      className="gallery-card group min-w-0"
-      cover={
-        <div className="gallery-card-cover relative flex items-center justify-center overflow-hidden bg-surface-muted border-b border-line">
-          {isVideo ? (
-            <VideoPoster key={`${item.id}:${item.previewUrl || ""}:${offlineThumbnails}`} item={item} offlineThumbnails={offlineThumbnails} fileName={fileName} fit={thumbnailFit} onOpen={() => onOpen(entryKey(item))} />
-          ) : isPreviewableImage ? (
-            <div className="relative h-full w-full overflow-hidden">
-              {imageFailed ? (
-                <div className="gallery-card-fallback flex h-full flex-col items-center justify-center gap-1.5 text-fg-subtle">
-                  <ImageIcon className="size-8" />
-                  <span className="text-xs">{t("预览不可用")}</span>
-                  <Button theme="borderless" type="primary" className="gallery-card-retry text-xs text-brand-600 hover:underline" onClick={() => { setImageFailed(false); setImageIndex(0); }}>
-                    {t("重试预览")}
-                  </Button>
-                </div>
-              ) : (
-                <Button
-                  theme="borderless"
-                  type="tertiary"
-                  className="group/img gallery-card-open relative block h-full w-full cursor-pointer border-0 bg-transparent p-0 overflow-hidden"
-                  onClick={() => onOpen(entryKey(item))}
-                  aria-label={t("查看图片 {{value0}}", { value0: fileName })}
-                  title={t("查看图片 {{value0}}", { value0: fileName })}
-                >
-                  <div className="absolute inset-0 flex flex-col items-center justify-center gap-1 text-fg-subtle">
-                    <ImageIcon className="size-8" />
-                    <span className="text-xs text-fg-subtle">{ext}</span>
-                  </div>
-                  <img
-                    src={currentImage?.url}
-                    alt={fileName}
-                    loading="lazy"
-                    decoding="async"
-                    referrerPolicy={currentImage?.remote ? "no-referrer" : undefined}
-                    onError={() => {
-                      if (imageIndex + 1 < imageCandidates.length) setImageIndex(imageIndex + 1);
-                      else setImageFailed(true);
-                    }}
-                    className={`relative z-10 h-full w-full ${thumbnailFit === "cover" ? "object-cover" : "object-contain"} transition-transform duration-200 group-hover/img:scale-[1.03]`}
-                  />
-                </Button>
-              )}
-            </div>
-          ) : (
-            <div className="gallery-card-fallback gallery-card-file flex flex-col items-center gap-1 text-fg-subtle">
-              <Film className="size-8" />
-              <span className="text-xs font-medium">{ext} {t(" 文件")}</span>
-            </div>
-          )}
-
-          <span className="gallery-card-badge">
-            {ext} · {formatBytes(item.bytes)}
-          </span>
-        </div>
-      }
-    >
-      <div className="gallery-card-body">
-        <div className="gallery-card-heading flex min-w-0 items-center justify-between gap-1">
-          <div className="gallery-card-title min-w-0 truncate text-sm font-semibold text-fg" title={fileName}>
-            {fileName}
-          </div>
-          {onRequestDelete && (
-            <Button
-              size="small"
-              className="shrink-0"
-              theme="borderless"
-              type="danger"
-              icon={<Trash2 size={16} />}
-              onClick={() => onRequestDelete(item)}
-              title={t("删除媒体")}
-              aria-label={t("删除媒体")}
-            />
-          )}
-        </div>
-
-        <div
-          className="gallery-card-user flex items-center gap-1 truncate text-xs text-fg-muted"
-          title={[item.userName || (!item.userScreenName ? t("未识别用户") : ""), item.userScreenName ? `@${item.userScreenName}` : ""].filter(Boolean).join(" ") || undefined}
-        >
-          {(item.userName || !item.userScreenName) && (
-            <span className="min-w-0 truncate">{item.userName || t("未识别用户")}</span>
-          )}
-          {item.userScreenName && (
-            <span className="min-w-0 truncate">@{item.userScreenName}</span>
-          )}
-        </div>
-
-        <div className="gallery-card-meta">
-          {item.tweetId && <a className="text-brand-600" href={`/tweets?id=${encodeURIComponent(item.tweetId)}`}>{t("archive.title")}</a>}
-          <time dateTime={item.createdAt} title={formatDateTime(item.createdAt)}>{formatDateTime(item.createdAt)}</time>
-          <div className="gallery-card-actions">
-            {item.id > 0 && onToggleStar && (
-              <Button
-                theme="borderless"
-                type={item.starred ? "warning" : "tertiary"}
-                icon={<Star size={16} fill={item.starred ? "currentColor" : "none"} />}
-                onClick={() => onToggleStar(item)}
-                title={item.starred ? t("取消收藏") : t("收藏媒体")}
-                aria-label={item.starred ? t("取消收藏") : t("收藏媒体")}
-                aria-pressed={Boolean(item.starred)}
-              />
-            )}
-            <a
-              className="gallery-download semi-button semi-button-borderless semi-button-tertiary semi-button-size-default semi-button-with-icon-only"
-              href={previewURL}
-              download={fileName}
-              title={t("下载原文件")}
-              aria-label={t("下载原文件")}
-            >
-              <Download size={16} />
-            </a>
-            <Button
-              theme="borderless"
-              type="tertiary"
-              icon={<Copy size={16} />}
-              onClick={() => void copyToClipboard(item.filePath, t("本地路径"))}
-              title={t("复制本地路径")}
-              aria-label={t("复制本地路径")}
-            />
-            <Button
-              theme="borderless"
-              type="tertiary"
-              icon={<Link size={16} />}
-              onClick={() => void copyToClipboard(item.mediaUrl, t("原始下载直链"))}
-              title={t("复制媒体直链")}
-              aria-label={t("复制下载直链")}
-            />
-            {sourceTweetURL(item) && (
-              <a
-                className="gallery-source-link semi-button semi-button-borderless semi-button-tertiary semi-button-size-default semi-button-with-icon-only"
-                href={sourceTweetURL(item)}
-                target="_blank"
-                rel="noreferrer"
-                title={t("打开来源推文")}
-                aria-label={t("打开来源推文")}
-              >
-                <ExternalLink size={16} />
-              </a>
-            )}
-          </div>
-        </div>
-      </div>
-    </Card>
-  );
-});
-
-/** 账号卡片：用头像 + X 名字区分不同归档账号，点击进入该账号的媒体列表。 */
-const UserCard = React.memo(function UserCard({
-  summary,
-  onOpen,
-}: {
-  summary: LibraryUserSummary;
-  onOpen: (screenName: string) => void;
-}) {
-  useTranslation();
-  const initial = (summary.displayName || summary.screenName).trim().charAt(0).toUpperCase();
-  const avatarCandidates = useMemo(() => {
-    const list: { url: string; remote: boolean }[] = [];
-    if (summary.screenName && summary.avatarUrl) {
-      list.push({ url: `/api/avatars/${encodeURIComponent(summary.screenName)}`, remote: false });
-    }
-    if (summary.avatarUrl) {
-      list.push({ url: summary.avatarUrl, remote: true });
-    }
-    return list;
-  }, [summary.screenName, summary.avatarUrl]);
-  const [avatarIdx, setAvatarIdx] = useState(0);
-  useEffect(() => { setAvatarIdx(0); }, [summary.screenName, summary.avatarUrl]);
-  return (
-    <Card shadows="hover" className="gallery-card gallery-user-card min-w-0">
-      <Button
-        theme="borderless"
-        type="tertiary"
-        onClick={() => onOpen(summary.screenName)}
-        className="gallery-user-card-trigger flex w-full cursor-pointer items-center gap-3 border-0 bg-transparent p-0 text-left"
-        aria-label={t("查看 @{{value0}} 的媒体", { value0: summary.screenName })}
-      >
-        {avatarIdx < avatarCandidates.length ? (
-          <img
-            src={avatarCandidates[avatarIdx].url}
-            alt=""
-            loading="lazy"
-            decoding="async"
-            referrerPolicy={avatarCandidates[avatarIdx].remote ? "no-referrer" : undefined}
-            onError={() => setAvatarIdx((i) => i + 1)}
-            className="gallery-user-card-avatar size-12 shrink-0 rounded-full border border-line object-cover"
-          />
-        ) : (
-          <span className="gallery-user-card-avatar flex size-12 shrink-0 items-center justify-center rounded-full border border-line bg-surface-muted text-base font-semibold text-fg-muted">
-            {initial || <Users className="size-5" />}
-          </span>
-        )}
-        <span className="min-w-0 flex-1">
-          <span className="gallery-user-card-name block truncate text-sm font-semibold text-fg" title={summary.displayName || summary.screenName}>{summary.displayName || summary.screenName}</span>
-          <span className="block truncate text-xs text-fg-muted" title={`@${summary.screenName}`}>@{summary.screenName}</span>
-        </span>
-      </Button>
-      <div className="gallery-card-meta gallery-user-card-meta mt-3">
-        <span>{t("{{value0}} 个媒体 · {{value1}}", { value0: summary.mediaCount, value1: formatBytes(summary.totalBytes) })}</span>
-        <time>{formatDateTime(summary.latestAt)}</time>
-      </div>
-    </Card>
-  );
-});
-
 export function GalleryPage({ filter: controlledFilter, onFilterChange }: GalleryPageProps) {
   const { i18n } = useTranslation();
   const queryClient = useQueryClient();
@@ -472,6 +158,20 @@ export function GalleryPage({ filter: controlledFilter, onFilterChange }: Galler
   const [userNavSearch, setUserNavSearch] = useState("");
   const debouncedUserNavSearch = useDebouncedValue(userNavSearch, GALLERY_SEARCH_DEBOUNCE_MS);
   const [cachedUserOptions, setCachedUserOptions] = useState<{ value: string; label: string }[]>([]);
+  const cachedUserOptionsRef = useRef<{ value: string; label: string }[]>([]);
+  cachedUserOptionsRef.current = cachedUserOptions;
+  const mountedRef = useRef(true);
+  const zipExportSeqRef = useRef(0);
+  const zipExportAbortRef = useRef<AbortController | null>(null);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      zipExportSeqRef.current += 1;
+      zipExportAbortRef.current?.abort();
+      zipExportAbortRef.current = null;
+    };
+  }, []);
   const filter = controlledFilter ?? localFilter;
   const configQuery = useQuery<AppConfig, Error, boolean>({
     queryKey: configQueryRoot,
@@ -479,7 +179,7 @@ export function GalleryPage({ filter: controlledFilter, onFilterChange }: Galler
     enabled: false,
     select: (cfg) => Boolean(cfg?.offlineThumbnails),
   });
-  const offlineThumbnails = configQuery.data ?? (configQuery.isLoading || configQuery.isError);
+  const offlineThumbnails = configQuery.data ?? (configQuery.isLoading ? false : configQuery.isError);
   const [deleteTarget, setDeleteTarget] = useState<{ item: DownloadRecord } | { items: DownloadRecord[] } | null>(null);
   const [deleteLocalFiles, setDeleteLocalFiles] = useState(false);
   const [deleteTweetChoice, setDeleteTweetChoice] = useState("");
@@ -513,10 +213,13 @@ export function GalleryPage({ filter: controlledFilter, onFilterChange }: Galler
   useEffect(() => {
     try {
       localStorage.setItem("gallery-view", view);
-      localStorage.setItem(GALLERY_COVER_SIZE_STORAGE_KEY, String(coverSize));
+    } catch { /* Storage may be unavailable in private browsing. */ }
+  }, [view]);
+  useEffect(() => {
+    try {
       localStorage.setItem("gallery-thumbnail-fit", thumbnailFit);
     } catch { /* Storage may be unavailable in private browsing. */ }
-  }, [view, coverSize, thumbnailFit]);
+  }, [thumbnailFit]);
   const mediaStreamStyle = useMemo(
     () => ({ "--gallery-cover-size": `${coverSize}px` }) as React.CSSProperties,
     [coverSize],
@@ -565,15 +268,21 @@ export function GalleryPage({ filter: controlledFilter, onFilterChange }: Galler
       patch.search = debouncedSearch;
       changed = true;
     }
-    if (debouncedMinBytes === minBytesInput && debouncedMinBytes !== lastSyncedInputsRef.current.minBytes) {
-      lastSyncedInputsRef.current.minBytes = debouncedMinBytes;
-      patch.minBytes = debouncedMinBytes;
-      changed = true;
-    }
-    if (debouncedMaxBytes === maxBytesInput && debouncedMaxBytes !== lastSyncedInputsRef.current.maxBytes) {
-      lastSyncedInputsRef.current.maxBytes = debouncedMaxBytes;
-      patch.maxBytes = debouncedMaxBytes;
-      changed = true;
+    const bytesRangeInvalid =
+      debouncedMinBytes !== "" &&
+      debouncedMaxBytes !== "" &&
+      Number(debouncedMinBytes) > Number(debouncedMaxBytes);
+    if (!bytesRangeInvalid) {
+      if (debouncedMinBytes === minBytesInput && debouncedMinBytes !== lastSyncedInputsRef.current.minBytes) {
+        lastSyncedInputsRef.current.minBytes = debouncedMinBytes;
+        patch.minBytes = debouncedMinBytes;
+        changed = true;
+      }
+      if (debouncedMaxBytes === maxBytesInput && debouncedMaxBytes !== lastSyncedInputsRef.current.maxBytes) {
+        lastSyncedInputsRef.current.maxBytes = debouncedMaxBytes;
+        patch.maxBytes = debouncedMaxBytes;
+        changed = true;
+      }
     }
     if (changed) {
       updateFilter({ ...patch, page: 1 }, { replace: true });
@@ -644,7 +353,6 @@ export function GalleryPage({ filter: controlledFilter, onFilterChange }: Galler
     debouncedMinBytes === "" &&
     debouncedMaxBytes === "" &&
     !filter.starred;
-  const shouldOmitUsers = cachedUserOptions.length > 0 && !isDefaultUnfilteredFirstPage;
   const [initialLibraryItems, setInitialLibraryItems] = useState<DownloadRecord[]>();
 
   const libraryQuery = useQuery({
@@ -664,6 +372,7 @@ export function GalleryPage({ filter: controlledFilter, onFilterChange }: Galler
       },
     ],
     queryFn: async ({ signal, queryKey }) => {
+      const omitUsers = cachedUserOptionsRef.current.length > 0 && !isDefaultUnfilteredFirstPage;
       const options = {
         page: filter.page,
         pageSize,
@@ -676,7 +385,7 @@ export function GalleryPage({ filter: controlledFilter, onFilterChange }: Galler
         minBytes: debouncedMinBytes,
         maxBytes: debouncedMaxBytes,
         starred: filter.starred || undefined,
-        omitUsers: shouldOmitUsers,
+        omitUsers,
       };
       if (viewMode === "media" && isDefaultUnfilteredFirstPage && !queryClient.getQueryData(queryKey)) {
         // 保留完整查询的缓存契约，临时列表只在完整首页加载期间显示。
@@ -702,6 +411,7 @@ export function GalleryPage({ filter: controlledFilter, onFilterChange }: Galler
   useEffect(() => {
     const incomingUsers = libraryQuery.data?.users;
     if (incomingUsers && incomingUsers.length > 0) {
+      cachedUserOptionsRef.current = incomingUsers;
       setCachedUserOptions(incomingUsers);
     }
   }, [libraryQuery.data?.users]);
@@ -709,30 +419,30 @@ export function GalleryPage({ filter: controlledFilter, onFilterChange }: Galler
   const allDownloads = libraryQuery.data?.items ?? (showingInitialPage ? initialLibraryItems : undefined) ?? [];
 
   const indexedDownloads = useMemo(() => {
-    const groups = new Map<string, DownloadRecord[]>();
+    const seen = new Set<string>();
+    const items: { item: DownloadRecord; isVideo: boolean; isImage: boolean; isGif: boolean }[] = [];
     for (const item of allDownloads) {
       const key = item.filePath || `record:${item.id}`;
-      const group = groups.get(key);
-      if (group) group.push(item);
-      else groups.set(key, [item]);
-    }
-    return [...groups.values()].map((records) => {
-      const item = records[0];
+      if (seen.has(key)) continue;
+      seen.add(key);
       const lower = item.filePath.toLowerCase().split("?")[0];
-      return {
+      items.push({
         item,
-        records,
         isVideo: VIDEO_EXTENSIONS.some((ext) => lower.endsWith(ext)),
         isImage: IMAGE_EXTENSIONS.some((ext) => lower.endsWith(ext)),
         isGif: lower.endsWith(".gif"),
-      };
-    });
+      });
+    }
+    return items;
   }, [allDownloads]);
 
   const categoryCounts = libraryQuery.data?.counts ?? { all: 0, images: 0, videos: 0, gifs: 0 };
   const userOptions = (libraryQuery.data?.users?.length ?? 0) > 0 ? libraryQuery.data!.users : cachedUserOptions;
   const [userLimit, setUserLimit] = useState(100);
-  const userNavOptions = userOptions.filter((option) => option.value && option.value !== "all");
+  const userNavOptions = useMemo(
+    () => userOptions.filter((option) => option.value && option.value !== "all"),
+    [userOptions],
+  );
   const localUserNavMatches = useMemo(() => {
     if (!normalizedUserNavSearch) return userNavOptions;
     const needle = normalizedUserNavSearch.toLowerCase();
@@ -827,6 +537,7 @@ export function GalleryPage({ filter: controlledFilter, onFilterChange }: Galler
       setDeleteLocalFiles(false);
       setSelected(new Set());
       setPreviewId(null);
+      cachedUserOptionsRef.current = [];
       setCachedUserOptions([]);
       void queryClient.invalidateQueries({ queryKey: libraryDownloadsQueryRoot });
       void queryClient.invalidateQueries({ queryKey: libraryUsersQueryRoot });
@@ -857,9 +568,21 @@ export function GalleryPage({ filter: controlledFilter, onFilterChange }: Galler
     mutationFn: async () => {
       const ids = selectedEntries.map(({ item }) => item.id).filter((id) => id > 0);
       if (ids.length === 0) throw new Error(t("所选文件尚未登记，无法打包"));
-      return exportMediaZip({ ids });
+      zipExportAbortRef.current?.abort();
+      const controller = new AbortController();
+      zipExportAbortRef.current = controller;
+      const seq = ++zipExportSeqRef.current;
+      try {
+        const blob = await exportMediaZip({ ids }, controller.signal);
+        return { blob, seq };
+      } finally {
+        if (zipExportAbortRef.current === controller) {
+          zipExportAbortRef.current = null;
+        }
+      }
     },
-    onSuccess: (blob) => {
+    onSuccess: ({ blob, seq }) => {
+      if (!mountedRef.current || seq !== zipExportSeqRef.current) return;
       const url = URL.createObjectURL(blob);
       const anchor = document.createElement("a");
       anchor.href = url;
@@ -869,7 +592,16 @@ export function GalleryPage({ filter: controlledFilter, onFilterChange }: Galler
       anchor.remove();
       window.setTimeout(() => URL.revokeObjectURL(url), OBJECT_URL_REVOKE_DELAY_MS);
     },
-    onError: notifyError(t("打包下载失败")),
+    onError: (error) => {
+      if (
+        !mountedRef.current ||
+        (error instanceof Error && error.name === "AbortError") ||
+        (typeof DOMException !== "undefined" && error instanceof DOMException && error.name === "AbortError")
+      ) {
+        return;
+      }
+      notifyError(t("打包下载失败"))(error);
+    },
   });
 
   const handleToggleDownloadStar = useCallback((item: DownloadRecord) => {
@@ -955,17 +687,56 @@ export function GalleryPage({ filter: controlledFilter, onFilterChange }: Galler
         ? lastPreviewEntryRef.current
         : undefined;
 
-  if (previewIndex >= 0) {
-    lastPreviewEntryRef.current = visibleEntries[previewIndex];
-  } else if (previewId === null || libraryQuery.isError) {
-    lastPreviewEntryRef.current = undefined;
-  }
+  useEffect(() => {
+    if (previewIndex >= 0) {
+      lastPreviewEntryRef.current = visibleEntries[previewIndex];
+    } else if (previewId === null || libraryQuery.isError) {
+      lastPreviewEntryRef.current = undefined;
+    }
+  }, [previewIndex, visibleEntries, previewId, libraryQuery.isError]);
 
   const openPreview = useCallback((nextId: string) => setPreviewId(nextId), []);
   const openUserMedia = useCallback((screenName: string) => {
     setViewMode("media");
     updateFilter({ user: screenName, page: 1 });
   }, [updateFilter]);
+  const handleLoadMoreUsers = useCallback(() => setUserLimit((limit) => limit + 100), []);
+  const handleViewAccounts = useCallback(() => {
+    if (normalizedUserNavSearch) setUsersSearch(normalizedUserNavSearch);
+    setUsersPage(1);
+    setViewMode("users");
+  }, [normalizedUserNavSearch]);
+  const handleShiftCapture = useCallback((shiftKey: boolean) => {
+    shiftSelectRef.current = shiftKey;
+  }, []);
+  const visibleEntriesRef = useRef(visibleEntries);
+  visibleEntriesRef.current = visibleEntries;
+  const handleToggleSelectEntry = useCallback((key: string, index: number, checked: boolean, nativeShiftKey: boolean) => {
+    const useRange = nativeShiftKey || shiftSelectRef.current;
+    shiftSelectRef.current = false;
+    setSelected((current) => {
+      const next = new Set(current);
+      const entries = visibleEntriesRef.current;
+      const anchorKey = lastSelectedKeyRef.current;
+      const anchorIndex = useRange && anchorKey
+        ? entries.findIndex((entry) => entryKey(entry.item) === anchorKey)
+        : -1;
+      if (anchorIndex >= 0) {
+        const [start, end] = anchorIndex < index ? [anchorIndex, index] : [index, anchorIndex];
+        for (let i = start; i <= end; i += 1) {
+          const rangeKey = entryKey(entries[i].item);
+          if (checked) next.add(rangeKey);
+          else next.delete(rangeKey);
+        }
+      } else if (checked) {
+        next.add(key);
+      } else {
+        next.delete(key);
+      }
+      return next;
+    });
+    lastSelectedKeyRef.current = key;
+  }, []);
 
   const stepPreview = useCallback(
     (delta: number) => {
@@ -1010,6 +781,7 @@ export function GalleryPage({ filter: controlledFilter, onFilterChange }: Galler
   }, [pendingPreviewEdge, libraryQuery.data, libraryQuery.isPlaceholderData, libraryQuery.isError, visibleEntries]);
 
   useEffect(() => {
+    if (deleteTarget) return;
     // 正在跨页续开时不要因为"当前页找不到旧 previewId"就关掉灯箱。
     if (previewId !== null && previewIndex === -1 && !pendingPreviewEdge) {
       setPreviewId(null);
@@ -1025,7 +797,7 @@ export function GalleryPage({ filter: controlledFilter, onFilterChange }: Galler
     };
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [pendingPreviewEdge, previewId, previewIndex, stepPreview]);
+  }, [deleteTarget, pendingPreviewEdge, previewId, previewIndex, stepPreview]);
 
   const goToPage = useCallback(
     (nextPage: number) => {
@@ -1036,28 +808,35 @@ export function GalleryPage({ filter: controlledFilter, onFilterChange }: Galler
     [totalPages, updateFilter],
   );
 
-  const timelineDate = new Intl.DateTimeFormat(i18n.language, { timeZone: "UTC", year: "numeric", month: "short", day: "numeric" });
+  const timelineDate = useMemo(
+    () => (view === "timeline" ? getTimelineDateFormatter(i18n.language) : null),
+    [view, i18n.language],
+  );
 
   return (
     <div className="workspace-page gallery-page">
       <div className="page-toolbar gallery-toolbar gallery-top-toolbar">
         <div className="toolbar-row gallery-heading">
         <div className="page-actions gallery-heading-actions">
-          <RadioGroup
-            type="button"
-            buttonSize="middle"
-            className="gallery-scope-switch"
-            aria-label={t("浏览方式")}
-            value={viewMode}
-            onChange={(event) => setViewMode(String(event.target.value) as "media" | "users" | "archive")}
-            options={[
-              { label: t("媒体"), value: "media" },
-              { label: t("媒体完整性"), value: "archive" },
-              { label: t("按账号"), value: "users" },
-            ]}
-          />
+          <div role="radiogroup" aria-label={t("浏览方式")}>
+            <RadioGroup
+              name="gallery-scope"
+              type="button"
+              buttonSize="middle"
+              className="gallery-scope-switch"
+              value={viewMode}
+              onChange={(event) => setViewMode(String(event.target.value) as "media" | "users" | "archive")}
+              options={[
+                { label: t("媒体"), value: "media" },
+                { label: t("媒体完整性"), value: "archive" },
+                { label: t("按账号"), value: "users" },
+              ]}
+            />
+          </div>
           {viewMode === "media" && <>
-            <RadioGroup type="button" buttonSize="middle" className="gallery-view-switch" aria-label={t("媒体视图")} value={view} onChange={event => setView(event.target.value as typeof view)} options={[{ value: "grid", label: <span title={t("网格视图")} aria-label={t("网格视图")}><LayoutGrid size={16} /></span> }, { value: "masonry", label: <span title={t("瀑布流视图")} aria-label={t("瀑布流视图")}><Columns3 size={16} /></span> }, { value: "timeline", label: <span title={t("时间线视图")} aria-label={t("时间线视图")}><Rows3 size={16} /></span> }, { value: "list", label: <span title={t("列表视图")} aria-label={t("列表视图")}><List size={16} /></span> }]} />
+            <div role="radiogroup" aria-label={t("媒体视图")}>
+              <RadioGroup name="gallery-view" type="button" buttonSize="middle" className="gallery-view-switch" value={view} onChange={event => setView(event.target.value as typeof view)} options={[{ value: "grid", label: <span title={t("网格视图")} aria-label={t("网格视图")}><LayoutGrid size={16} /></span> }, { value: "masonry", label: <span title={t("瀑布流视图")} aria-label={t("瀑布流视图")}><Columns3 size={16} /></span> }, { value: "timeline", label: <span title={t("时间线视图")} aria-label={t("时间线视图")}><Rows3 size={16} /></span> }, { value: "list", label: <span title={t("列表视图")} aria-label={t("列表视图")}><List size={16} /></span> }]} />
+            </div>
             <div className="gallery-cover-size-control" title={t("封面大小")}>
               <ImageIcon size={14} className="gallery-cover-size-icon shrink-0 text-fg-muted" aria-hidden="true" />
               <Slider
@@ -1074,13 +853,21 @@ export function GalleryPage({ filter: controlledFilter, onFilterChange }: Galler
                     setCoverSize(clampCoverSize(value));
                   }
                 }}
+                onAfterChange={(value) => {
+                  if (typeof value === "number" && Number.isFinite(value)) {
+                    persistCoverSize(value);
+                  }
+                }}
               />
               {coverSize !== GALLERY_COVER_SIZE_DEFAULT ? (
                 <Tooltip title={t("恢复默认封面大小")}>
                   <button
                     type="button"
                     className="gallery-cover-size-value gallery-cover-size-reset tabular-nums"
-                    onClick={() => setCoverSize(GALLERY_COVER_SIZE_DEFAULT)}
+                    onClick={() => {
+                      setCoverSize(GALLERY_COVER_SIZE_DEFAULT);
+                      persistCoverSize(GALLERY_COVER_SIZE_DEFAULT);
+                    }}
                     aria-label={t("恢复默认封面大小")}
                   >
                     {coverSize}px
@@ -1097,6 +884,7 @@ export function GalleryPage({ filter: controlledFilter, onFilterChange }: Galler
         {viewMode === "media" && <>
         <div className="toolbar-status" role="radiogroup" aria-label={t("类型")}>
           <RadioGroup
+            name="gallery-kind"
             type="button"
             buttonSize="middle"
             value={filter.kind}
@@ -1255,73 +1043,21 @@ export function GalleryPage({ filter: controlledFilter, onFilterChange }: Galler
         )}
       </div>
       <div className="gallery-workspace">
-        <aside className="gallery-user-nav" aria-label={t("媒体库用户导航")}>
-          <div className="gallery-user-nav-heading">
-            <span className="gallery-user-nav-title text-sm font-semibold text-fg">{t("按用户浏览")}</span>
-            <span className="gallery-user-nav-count text-xs text-fg-muted">{userNavCount}</span>
-          </div>
-          <div className="gallery-user-nav-search">
-            <Input
-              size="small"
-              prefix={<Search size={14} />}
-              aria-label={t("搜索用户...")}
-              placeholder={t("搜索用户...")}
-              value={userNavSearch}
-              onChange={setUserNavSearch}
-              showClear
-              clearIcon={<ClearIcon />}
-            />
-          </div>
-          <div
-            className={`gallery-user-nav-scroll${userNavSearchPending ? " opacity-60 transition-opacity" : ""}`}
-            aria-busy={userNavSearchPending}
-          >
-            <Button
-              type={filter.user === "all" ? "primary" : "tertiary"}
-              theme={filter.user === "all" ? "light" : "borderless"}
-              className={`gallery-user-nav-item gallery-user-nav-all${filter.user === "all" ? " gallery-user-nav-item-active" : ""}`}
-              onClick={() => openUserMedia("all")}
-            >
-              {t("全部用户")}
-            </Button>
-            <div className="gallery-user-nav-list">
-              {(normalizedUserNavSearch ? userNavDisplayOptions : userNavDisplayOptions.slice(0, userLimit)).map((option) => {
-                const screenName = option.value;
-                const label = option.label.replace(/\s*\(@[^)]*\)$/, "");
-                const active = filter.user.toLowerCase() === screenName.toLowerCase();
-                return (
-                  <Button
-                    key={option.value}
-                    type={active ? "primary" : "tertiary"}
-                    theme={active ? "light" : "borderless"}
-                    className={`gallery-user-nav-item${active ? " gallery-user-nav-item-active" : ""}`}
-                    onClick={() => openUserMedia(screenName)}
-                    title={option.label}
-                  >
-                    <span className="truncate">{label || `@${screenName}`}</span>
-                  </Button>
-                );
-              })}
-              {normalizedUserNavSearch && !userNavSearchPending && userNavQuery.isError && userNavDisplayOptions.length === 0 && (
-                <div className="gallery-user-nav-empty">{t("加载账号列表失败")}</div>
-              )}
-              {normalizedUserNavSearch && !userNavSearchPending && !userNavQuery.isError && userNavDisplayOptions.length === 0 && (
-                <div className="gallery-user-nav-empty">{t("没有匹配的用户")}</div>
-              )}
-            </div>
-          </div>
-          {!normalizedUserNavSearch && userNavOptions.length > userLimit && <Button type="tertiary" theme="borderless" className="gallery-user-nav-more" onClick={() => setUserLimit(limit => limit + 100)}>{t("更多用户")}</Button>}
-          <Button
-            type="tertiary"
-            className="gallery-user-nav-more gallery-user-nav-accounts"
-            onClick={() => {
-              if (normalizedUserNavSearch) setUsersSearch(normalizedUserNavSearch);
-              setViewMode("users");
-            }}
-          >
-            {t("查看账号卡片")}
-          </Button>
-        </aside>
+        <GalleryUserNav
+          activeUser={filter.user}
+          search={userNavSearch}
+          onSearchChange={setUserNavSearch}
+          normalizedSearch={normalizedUserNavSearch}
+          options={userNavDisplayOptions}
+          totalCount={userNavCount}
+          userLimit={userLimit}
+          onLoadMore={handleLoadMoreUsers}
+          searchPending={userNavSearchPending}
+          isError={userNavQuery.isError}
+          hasMoreUsers={userNavOptions.length > userLimit}
+          onSelectUser={openUserMedia}
+          onViewAccounts={handleViewAccounts}
+        />
         <div className="gallery-main">
       {viewMode === "media" && <>
       {hasActiveFilter && <div className="active-filter-tags">
@@ -1357,7 +1093,7 @@ export function GalleryPage({ filter: controlledFilter, onFilterChange }: Galler
 
       {/* 按账号浏览：头像 + 名字的分页卡片网格，点卡片回到该账号的媒体列表 */}
       {viewMode === "archive" ? (
-        <ArchivedMediaTable searchValue={debouncedArchiveSearch} onSearchChange={setArchiveSearch} status={archiveStatus} onStatusChange={setArchiveStatus} hideToolbar />
+        <ArchivedMediaTable searchValue={debouncedArchiveSearch} status={archiveStatus} hideToolbar />
       ) : viewMode === "users" ? (
         <>
           {usersQuery.isLoading ? (
@@ -1475,59 +1211,34 @@ export function GalleryPage({ filter: controlledFilter, onFilterChange }: Galler
         >
           {visibleEntries.map(({ item, isVideo, isImage, isGif }, index) => {
             const key = entryKey(item);
-            const date = filter.sort.startsWith("published") && item.publishedAt ? item.publishedAt : item.createdAt;
-            const timestamp = view === "timeline" ? Date.parse(date) : NaN;
+            const date = view === "timeline"
+              ? (filter.sort.startsWith("published") && item.publishedAt ? item.publishedAt : item.createdAt)
+              : undefined;
+            const timestamp = date !== undefined ? Date.parse(date) : NaN;
             return (
-            <div
-              key={key}
-              className={`gallery-entry${selected.has(key) ? " gallery-entry-selected" : ""}`}
-              onClickCapture={(e) => { shiftSelectRef.current = e.shiftKey; }}
-            >
-            {view === "timeline" && <time className="gallery-timeline-date" dateTime={date}>{Number.isFinite(timestamp) ? timelineDate.format(timestamp) : date}</time>}
-            <Checkbox
-              className="gallery-entry-checkbox"
-              aria-label={`${t("选择文件")} ${displayFileName(item)}`}
-              checked={selected.has(key)}
-              disabled={selectionDisabled}
-              onChange={event => {
-                const checked = Boolean(event.target.checked);
-                const useRange = Boolean((event.nativeEvent as MouseEvent | undefined)?.shiftKey || shiftSelectRef.current);
-                shiftSelectRef.current = false;
-                setSelected(current => {
-                  const next = new Set(current);
-                  const anchorKey = lastSelectedKeyRef.current;
-                  const anchorIndex = useRange && anchorKey
-                    ? visibleEntries.findIndex(entry => entryKey(entry.item) === anchorKey)
-                    : -1;
-                  if (anchorIndex >= 0) {
-                    const [start, end] = anchorIndex < index ? [anchorIndex, index] : [index, anchorIndex];
-                    for (let i = start; i <= end; i += 1) {
-                      const rangeKey = entryKey(visibleEntries[i].item);
-                      if (checked) next.add(rangeKey);
-                      else next.delete(rangeKey);
-                    }
-                  } else if (checked) {
-                    next.add(key);
-                  } else {
-                    next.delete(key);
-                  }
-                  return next;
-                });
-                lastSelectedKeyRef.current = key;
-              }}
-            />
-            <GalleryCard
-              key={item.id || item.filePath}
-              item={item}
-              isVideo={isVideo}
-              isPreviewableImage={isImage || isGif}
-              thumbnailFit={thumbnailFit}
-              offlineThumbnails={offlineThumbnails}
-              onOpen={openPreview}
-              onToggleStar={handleToggleDownloadStar}
-              onRequestDelete={handleRequestDeleteDownload}
-            />
-            </div>
+              <GalleryGridItem
+                key={key}
+                item={item}
+                entryKeyValue={key}
+                index={index}
+                isVideo={isVideo}
+                isPreviewableImage={isImage || isGif}
+                selected={selected.has(key)}
+                selectionDisabled={selectionDisabled}
+                thumbnailFit={thumbnailFit}
+                offlineThumbnails={offlineThumbnails}
+                timelineDateAttr={date}
+                timelineDateLabel={
+                  date !== undefined && timelineDate
+                    ? (Number.isFinite(timestamp) ? timelineDate.format(timestamp) : date)
+                    : undefined
+                }
+                onShiftCapture={handleShiftCapture}
+                onToggleSelect={handleToggleSelectEntry}
+                onOpen={openPreview}
+                onToggleStar={handleToggleDownloadStar}
+                onRequestDelete={handleRequestDeleteDownload}
+              />
             );
           })}
         </div>
@@ -1585,6 +1296,7 @@ export function GalleryPage({ filter: controlledFilter, onFilterChange }: Galler
                   <img
                     src={previewURL}
                     alt={fileName}
+                    decoding="async"
                     onClick={() => setPreviewZoomed(z => !z)}
                     className={previewZoomed ? "cursor-zoom-out" : "h-full w-full min-h-0 min-w-0 object-contain cursor-zoom-in"}
                   />
@@ -1596,7 +1308,7 @@ export function GalleryPage({ filter: controlledFilter, onFilterChange }: Galler
                   type="tertiary"
                   icon={<ChevronLeft className="size-5" />}
                   aria-label={t("上一个媒体文件")}
-                  disabled={filter.page === 1 && previewIndex === 0 || Boolean(pendingPreviewEdge)}
+                  disabled={(filter.page === 1 && previewIndex === 0) || Boolean(pendingPreviewEdge) || libraryQuery.isPlaceholderData}
                   onClick={() => stepPreview(-1)}
                   className="gallery-preview-nav absolute left-3 top-1/2 -translate-y-1/2 flex size-10 items-center justify-center rounded-full bg-black/60 text-white hover:bg-black/90 transition-colors cursor-pointer"
                 />
@@ -1605,12 +1317,12 @@ export function GalleryPage({ filter: controlledFilter, onFilterChange }: Galler
                   type="tertiary"
                   icon={<ChevronRight className="size-5" />}
                   aria-label={t("下一个媒体文件")}
-                  disabled={filter.page === totalPages && previewIndex === visibleEntries.length - 1 || Boolean(pendingPreviewEdge)}
+                  disabled={(filter.page === totalPages && previewIndex === visibleEntries.length - 1) || Boolean(pendingPreviewEdge) || libraryQuery.isPlaceholderData}
                   onClick={() => stepPreview(1)}
                   className="gallery-preview-nav absolute right-3 top-1/2 -translate-y-1/2 flex size-10 items-center justify-center rounded-full bg-black/60 text-white hover:bg-black/90 transition-colors cursor-pointer"
                 />
               </div>
-              <div className="gallery-preview-details"><span className="tabular-nums">{showingInitialPage || pendingPreviewEdge || libraryQuery.isPlaceholderData ? t("加载中...") : `${((libraryQuery.data?.pagination.page ?? filter.page) - 1) * pageSize + previewIndex + 1} / ${totalEntries}`}</span><span className="text-fg-subtle">{isVideo ? t("按 ← / → 切换") : t("按 ← / → 切换，点击图片缩放")}</span>{item.jobId > 0 && <a href="/tasks">{t("来源任务")} #{item.jobId}</a>}{item.tweetId && <a href={`/tweets?id=${encodeURIComponent(item.tweetId)}`}>{t("archive.title")} <ExternalLink size={12} /></a>}<code title={item.filePath}>{item.filePath}</code></div>
+              <div className="gallery-preview-details"><span className="tabular-nums">{showingInitialPage || pendingPreviewEdge || libraryQuery.isPlaceholderData ? t("加载中...") : `${((libraryQuery.data?.pagination.page ?? filter.page) - 1) * pageSize + previewIndex + 1} / ${totalEntries}`}</span><span className="text-fg-subtle">{isVideo ? t("按 ← / → 切换") : t("按 ← / → 切换，点击图片缩放")}</span>{item.jobId > 0 && <a href={`/tasks?q=${item.jobId}`}>{t("来源任务")} #{item.jobId}</a>}{item.tweetId && <a href={`/tweets?id=${encodeURIComponent(item.tweetId)}`}>{t("archive.title")} <ExternalLink size={12} /></a>}<code title={item.filePath}>{item.filePath}</code></div>
 
               {/* 弹窗底部操作与详情栏 */}
               <div className="gallery-preview-bar flex flex-wrap items-center justify-between gap-3 border-t border-line bg-surface px-4 py-3 text-xs">

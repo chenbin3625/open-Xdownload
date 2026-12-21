@@ -70,14 +70,25 @@ function precompress(): Plugin {
   };
 }
 
-// 日期选择器只在推文归档页动态加载，避免它的样式阻塞首屏 CSS。
-function deferDatePickerStyles(): Plugin {
+// 构建期剥离 zh-CN.json 中 key === value 的恒等映射（源文件保持完整以便测试校验）。
+function stripIdentityZhCNLocale(): Plugin {
+  const targetSuffix = path.join("src", "locales", "zh-CN.json");
   return {
-    name: "defer-date-picker-styles",
+    name: "strip-identity-zh-cn-locale",
     apply: "build",
-    enforce: "post",
-    transformIndexHtml(html) {
-      return html.replace(/[ \t]*<link rel="stylesheet"[^>]*href="[^"]*datePicker-[^"]+\.css"[^>]*>(?:\r?\n)?/g, "");
+    enforce: "pre",
+    transform(code, id) {
+      const cleanId = id.split("?", 1)[0];
+      if (!path.normalize(cleanId).endsWith(targetSuffix)) return null;
+      const source = JSON.parse(code) as Record<string, string>;
+      const stripped: Record<string, string> = {};
+      for (const [key, value] of Object.entries(source)) {
+        if (value !== key) stripped[key] = value;
+      }
+      return {
+        code: JSON.stringify(stripped),
+        map: null,
+      };
     },
   };
 }
@@ -90,7 +101,7 @@ export default defineConfig({
   define: {
     __APP_VERSION__: JSON.stringify(webPackage.version),
   },
-  plugins: [tailwindcss(), react(), deferDatePickerStyles(), precompress()],
+  plugins: [tailwindcss(), react(), stripIdentityZhCNLocale(), precompress()],
   build: {
     target: "es2022",
     // 保持现状不产出 sourcemap：发布物由 Go embed 进二进制，体积优先。
@@ -98,24 +109,17 @@ export default defineConfig({
     sourcemap: false,
     modulePreload: {
       polyfill: false,
-      // 日期筛选只在推文归档页使用；保留动态 import，避免入口 HTML 预加载这块大依赖。
-      resolveDependencies(_filename, deps, context) {
-        if (context.hostType === "html") {
-          return deps.filter(dep => !dep.includes("/datePicker-"));
-        }
-        return deps;
-      },
     },
     rollupOptions: {
       output: {
         manualChunks(id) {
           if (!id.includes("node_modules")) return undefined;
-          if (id.includes("/react/") || id.includes("/react-dom/") || id.includes("/scheduler/")) return "react";
-          if (/\/@tanstack\/(react-query|query-core)\//.test(id)) return "query";
+          if (/[\\/]node_modules[\\/](react|react-dom|scheduler)[\\/]/.test(id)) return "react";
+          if (/[\\/]node_modules[\\/]@tanstack[\\/](react-query|query-core)[\\/]/.test(id)) return "query";
           // lucide-react / @douyinfe 按页面入口自然分块，避免把非首屏路由的图标和控件提前带入首屏。
           if (id.includes("/@douyinfe/")) return undefined;
           // 只把首屏必需的基础库合并；date-fns、dnd-kit、react-window 等跟着用到它们的页面/组件按需分块。
-          if (/\/node_modules\/(i18next|react-i18next|tailwind-merge|clsx|classnames|prop-types|@babel\/runtime|use-sync-external-store|lodash|lodash-es)\//.test(id)) return "vendor";
+          if (/[\\/]node_modules[\\/](i18next|react-i18next|tailwind-merge|clsx|classnames|prop-types|@babel\/runtime|use-sync-external-store)[\\/]/.test(id)) return "vendor";
           return undefined;
         },
       },

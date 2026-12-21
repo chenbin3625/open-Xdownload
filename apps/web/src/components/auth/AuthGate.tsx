@@ -11,10 +11,7 @@ import { Spinner } from "../semi/feedback";
 
 export const AccountContext = createContext("");
 
-let nextInvalidationIntentional = false;
-export function markIntentionalSessionInvalidation() {
-  nextInvalidationIntentional = true;
-}
+const FOCUS_CHECK_COOLDOWN_MS = 10_000;
 
 export function AuthGate({ children, initialSession = null }: { children: React.ReactNode; initialSession?: LoginSession | null }) {
   useTranslation();
@@ -26,23 +23,43 @@ export function AuthGate({ children, initialSession = null }: { children: React.
   const [loadError, setLoadError] = useState("");
   const [notice, setNotice] = useState("");
   const sessionCheck = useRef(0);
+  const lastFocusCheckRef = useRef(0);
+  const checkAbortRef = useRef<AbortController | null>(null);
 
   const checkSession = useCallback(async () => {
+    checkAbortRef.current?.abort();
+    const controller = new AbortController();
+    checkAbortRef.current = controller;
     const check = ++sessionCheck.current;
     setLoadError("");
     try {
-      const current = await getLoginSession();
-      if (check !== sessionCheck.current) return;
+      const current = await getLoginSession(controller.signal);
+      if (check !== sessionCheck.current || controller.signal.aborted) return;
       if (!current.authenticated) {
         queryClient.clear();
+        if (sessionRef.current?.authenticated) {
+          setNotice(t("登录已失效，请重新登录"));
+        }
       } else {
         setNotice("");
       }
-      setSession(current);
+      setSession((prev) =>
+        prev &&
+        prev.configured === current.configured &&
+        prev.authenticated === current.authenticated &&
+        (prev.username ?? "") === (current.username ?? "")
+          ? prev
+          : current,
+      );
     } catch (error) {
-      if (check !== sessionCheck.current) return;
+      if (check !== sessionCheck.current || controller.signal.aborted) return;
+      if (error instanceof DOMException && error.name === "AbortError") return;
       if (!sessionRef.current) {
         setLoadError(error instanceof Error ? error.message : t("无法连接服务器"));
+      }
+    } finally {
+      if (checkAbortRef.current === controller) {
+        checkAbortRef.current = null;
       }
     }
   }, [queryClient]);
@@ -53,8 +70,9 @@ export function AuthGate({ children, initialSession = null }: { children: React.
     }
     const invalidated = (event: Event) => {
       const detail = (event as CustomEvent<{ intentional?: boolean; silent?: boolean }> | undefined)?.detail;
-      const intentional = nextInvalidationIntentional || Boolean(detail?.intentional || detail?.silent);
-      nextInvalidationIntentional = false;
+      const intentional = Boolean(detail?.intentional || detail?.silent);
+      checkAbortRef.current?.abort();
+      checkAbortRef.current = null;
       sessionCheck.current += 1;
       queryClient.clear();
       setSession({ configured: true, authenticated: false });
@@ -70,6 +88,8 @@ export function AuthGate({ children, initialSession = null }: { children: React.
     window.addEventListener(sessionInvalidatedEvent, invalidated);
     window.addEventListener("storage", storageChanged);
     return () => {
+      checkAbortRef.current?.abort();
+      checkAbortRef.current = null;
       sessionCheck.current += 1;
       window.removeEventListener(sessionInvalidatedEvent, invalidated);
       window.removeEventListener("storage", storageChanged);
@@ -79,6 +99,9 @@ export function AuthGate({ children, initialSession = null }: { children: React.
   useEffect(() => {
     if (!session?.authenticated) return;
     const handleFocus = () => {
+      const now = Date.now();
+      if (now - lastFocusCheckRef.current < FOCUS_CHECK_COOLDOWN_MS) return;
+      lastFocusCheckRef.current = now;
       void checkSession();
     };
     window.addEventListener("focus", handleFocus);
@@ -112,7 +135,6 @@ export function AuthGate({ children, initialSession = null }: { children: React.
             notice={notice}
             onConfigured={() => setSession({ configured: true, authenticated: false })}
             onLogin={(username) => {
-              nextInvalidationIntentional = false;
               sessionCheck.current += 1;
               noteSessionChange();
               queryClient.clear();

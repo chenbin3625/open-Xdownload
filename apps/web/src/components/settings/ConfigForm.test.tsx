@@ -80,22 +80,25 @@ it("saves only local edits when fresh config arrives during editing", async () =
   await waitFor(() => expect(api.updateConfig).toHaveBeenCalledWith({ autoRetryFailed: false }, expect.anything()));
 });
 
-it("sends an empty patch when there are no local edits", async () => {
+it("disables save when there are no local edits", async () => {
   const config = baseConfig();
   vi.mocked(api.updateConfig).mockResolvedValue(config);
   renderWithProviders(<QueryClientProvider client={new QueryClient()}><ConfigForm config={config} /></QueryClientProvider>);
   const user = userEvent.setup();
-  await user.click(screen.getByRole("button", { name: "保存" }));
-  await waitFor(() => expect(api.updateConfig).toHaveBeenCalledWith({}, expect.anything()));
+  const saveButton = screen.getByRole("button", { name: "保存" });
+  expect(saveButton.hasAttribute("disabled")).toBe(true);
+  await user.click(saveButton);
+  expect(api.updateConfig).not.toHaveBeenCalled();
 });
 
 it("syncs the latest GET config when a saved response cannot be confirmed", async () => {
   const config = baseConfig();
-  vi.mocked(api.updateConfig).mockResolvedValue({ ...config, autoFollowProtected: true });
+  vi.mocked(api.updateConfig).mockResolvedValue({ ...config, autoRetryFailed: false, autoFollowProtected: true });
   const client = new QueryClient();
   const form = (value: api.AppConfig) => <QueryClientProvider client={client}><ConfigForm config={value} /></QueryClientProvider>;
   const view = renderWithProviders(form(config));
   const user = userEvent.setup();
+  await user.click(screen.getByRole("switch", { name: "切换失败推文自动重试" }));
   await user.click(screen.getByRole("button", { name: "保存" }));
   const toggle = screen.getByRole("switch", { name: "切换保护账号自动关注" });
   await waitFor(() => expect(toggle.getAttribute("aria-checked")).toBe("true"));
@@ -147,11 +150,12 @@ it("reloads immediately when the draft is clean", async () => {
 
 it("does not overwrite saved values with stale pre-save props even after 3s, until a new server config arrives", async () => {
   const config = baseConfig();
-  vi.mocked(api.updateConfig).mockResolvedValue({ ...config, autoFollowProtected: true });
+  vi.mocked(api.updateConfig).mockResolvedValue({ ...config, autoRetryFailed: false, autoFollowProtected: true });
   const client = new QueryClient();
   const form = (value: api.AppConfig) => <QueryClientProvider client={client}><ConfigForm config={value} /></QueryClientProvider>;
   const view = renderWithProviders(form(config));
   const user = userEvent.setup();
+  await user.click(screen.getByRole("switch", { name: "切换失败推文自动重试" }));
   await user.click(screen.getByRole("button", { name: "保存" }));
   const toggle = screen.getByRole("switch", { name: "切换保护账号自动关注" });
   await waitFor(() => expect(toggle.getAttribute("aria-checked")).toBe("true"));

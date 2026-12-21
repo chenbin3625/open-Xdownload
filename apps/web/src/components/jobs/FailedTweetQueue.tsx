@@ -1,6 +1,6 @@
 import { t, useTranslation } from "../../lib/i18n";
 import { AlertCircle, RotateCcw, Trash2 } from "lucide-react";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useState } from "react";
 import {
   deleteFailedTweet,
@@ -9,16 +9,16 @@ import {
   dashboardMetaQueryRoot,
   failedTweetQueryRoot,
   jobsQueryRoot,
-  type Dashboard,
+  type DashboardPagination,
 } from "../../lib/api";
+import { formatDateTime, notifyError } from "../../lib/format";
 import {
   AppPagination,
   CopyButton,
   LoadingSurface,
-  formatDateTime,
-  notifyError,
 } from "../common/CommonUI";
-import { failedTweetPageSizeOptions } from "../../lib/pagination";
+
+const failedTweetPageSizeOptions = [10, 20, 50];
 import Button from "@douyinfe/semi-ui/lib/es/button";
 import Typography from "@douyinfe/semi-ui/lib/es/typography";
 import { IconButton } from "../semi/button";
@@ -37,9 +37,10 @@ export function FailedTweetQueue({ total }: { total: number }) {
   const failedTweetsQuery = useQuery({
     queryKey: [...failedTweetQueryRoot, page, pageSize],
     queryFn: ({ signal }) => getFailedTweets({ page, pageSize, signal }),
+    placeholderData: keepPreviousData,
   });
 
-  const fallbackPagination: Dashboard["pagination"] = {
+  const fallbackPagination: DashboardPagination = {
     page,
     pageSize,
     total,
@@ -58,16 +59,18 @@ export function FailedTweetQueue({ total }: { total: number }) {
     }
   }, [page, pagination.totalPages, failedTweetsQuery.isSuccess, failedTweetsQuery.isFetching, pageItems.length]);
 
-  const refreshFailedTweets = () => {
+  const refreshFailedTweets = (includeJobs = false) => {
     queryClient.invalidateQueries({ queryKey: failedTweetQueryRoot });
     queryClient.invalidateQueries({ queryKey: dashboardMetaQueryRoot });
-    queryClient.invalidateQueries({ queryKey: jobsQueryRoot });
+    if (includeJobs) {
+      queryClient.invalidateQueries({ queryKey: jobsQueryRoot });
+    }
   };
 
   const retryAll = useMutation({
     mutationFn: retryFailedTweets,
     onSuccess: (job) => {
-      refreshFailedTweets();
+      refreshFailedTweets(true);
       toast.success({
         message: t("失败推文已加入重试"),
         description: job.title || t("已创建重试任务"),

@@ -34,12 +34,27 @@ function isJobsPage(value: unknown): value is JobsPage {
   const page = value as Partial<JobsPage>;
   return Array.isArray(page.items) && typeof page.page === "number" && typeof page.pageSize === "number";
 }
+function isFiniteNumber(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value);
+}
+
 export function isDashboardMeta(value: unknown): value is DashboardMeta {
   if (!value || typeof value !== "object") {
     return false;
   }
   const meta = value as Partial<DashboardMeta>;
-  return Boolean(meta.stats && typeof meta.stats.total === "number");
+  const stats = meta.stats;
+  if (!stats || typeof stats !== "object") {
+    return false;
+  }
+  return (
+    isFiniteNumber(stats.total) &&
+    isFiniteNumber(stats.active) &&
+    isFiniteNumber(stats.completed) &&
+    isFiniteNumber(stats.failed) &&
+    isFiniteNumber(stats.withErrors) &&
+    isFiniteNumber(meta.failedTweetCount)
+  );
 }
 
 function isAppConfig(value: unknown): value is AppConfig {
@@ -60,7 +75,7 @@ export function parseAppBootstrap(text: string | null | undefined): AppBootstrap
     const config = isAppConfig(parsed.config) ? parsed.config : undefined;
     const schedules = Array.isArray(parsed.schedules) ? parsed.schedules : undefined;
     const session = isLoginSession(parsed.session) ? parsed.session : undefined;
-    if (!jobs && !meta && !config && !session) {
+    if (!jobs && !meta && !schedules && !config && !session) {
       return null;
     }
     return session ? { jobs, meta, schedules, config, session } : { jobs, meta, schedules, config };

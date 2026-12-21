@@ -22,13 +22,43 @@ const FOCUSABLE_SELECTOR = [
   '[tabindex]:not([tabindex="-1"])',
 ].join(", ");
 
-const CLOSED_POPUP_TRIGGER_SELECTOR = '[aria-expanded="false"], [data-popupid]:not([aria-expanded="true"])';
+function isClosedPopupTrigger(target: HTMLElement, dialog: Element | null): boolean {
+  let node: HTMLElement | null = target;
+  let foundClosed = false;
+  while (node && node !== dialog) {
+    const expanded = node.getAttribute("aria-expanded");
+    if (expanded === "true") return false;
+    const popupId = node.getAttribute("data-popupid");
+    if (popupId && document.getElementById(popupId)) return false;
+    const describedBy = node.getAttribute("aria-describedby");
+    if (
+      describedBy?.split(/\s+/).some((refId) => {
+        const el = document.getElementById(refId);
+        return Boolean(
+          el &&
+            (el.getAttribute("role") === "tooltip" ||
+              el.closest(".semi-tooltip-wrapper, .semi-popover-wrapper, .semi-popconfirm")),
+        );
+      })
+    ) {
+      return false;
+    }
+    if (expanded === "false" || (popupId && !document.getElementById(popupId))) {
+      foundClosed = true;
+    }
+    node = node.parentElement;
+  }
+  return foundClosed;
+}
 
 function getFocusableElements(container: HTMLElement): HTMLElement[] {
+  const hasLayout = document.body.getClientRects().length > 0;
   return Array.from(container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter(item => {
+    if (item.hidden || item.hasAttribute("inert")) return false;
     if (item.closest('[hidden], [aria-hidden="true"], [inert]')) return false;
     if (item.matches(":disabled")) return false;
     if (item.style.display === "none" || item.style.visibility === "hidden") return false;
+    if (hasLayout && item.offsetParent === null && item.getClientRects().length === 0) return false;
     const computed = window.getComputedStyle(item);
     if (computed.display === "none" || computed.visibility === "hidden") return false;
     return true;
@@ -62,7 +92,8 @@ interface OverlayProps { open: boolean; onClose: () => void; title?: React.React
 export function Modal({ open, onClose, description, footer, bodyClassName, width = "min(94vw, 672px)", children, ...props }: OverlayProps & { description?: React.ReactNode; footer?: React.ReactNode; bodyClassName?: string; width?: string | number }) {
   return <SModal {...props} visible={open} onCancel={onClose} footer={footer ?? null} width={width} closeIcon={<OverlayCloseIcon label={t("关闭")} />} closeOnEsc motion={false} keepDOM={false} maskClosable={false}><div className={bodyClassName} onKeyDownCapture={event => {
     const target = event.target as HTMLElement;
-    if (event.key === "Escape" && !event.nativeEvent.isComposing && target.closest(CLOSED_POPUP_TRIGGER_SELECTOR) && target.closest('[role="dialog"]') === event.currentTarget.closest('[role="dialog"]')) {
+    const dialog = event.currentTarget.closest('[role="dialog"]');
+    if (event.key === "Escape" && !event.nativeEvent.isComposing && target.closest('[role="dialog"]') === dialog && isClosedPopupTrigger(target, dialog)) {
       stopEscPropagation(event);
       onClose();
     }
@@ -108,7 +139,7 @@ export function Drawer({ open, onClose, side = "right", width = "28rem", title, 
       if (event.key !== "Escape" || event.isComposing || !dialog) return;
       const target = event.target as HTMLElement | null;
       if (!target || target.closest('[role="dialog"]') !== dialog) return;
-      if (target.closest(CLOSED_POPUP_TRIGGER_SELECTOR)) {
+      if (isClosedPopupTrigger(target, dialog)) {
         stopEscPropagation(event);
         onCloseRef.current();
       }
@@ -149,7 +180,7 @@ export function Popconfirm({ title, description, okText, cancelText, danger, dis
         if (!disabled) setVisible(current => !current);
       },
     })
-    : <span onClick={event => { captureTrigger(event.currentTarget); if (!disabled) setVisible(true); }}>{children}</span>;
+    : <button type="button" onClick={event => { captureTrigger(event.currentTarget); if (!disabled) setVisible(true); }}>{children}</button>;
   const popconfirmExtraProps = {
     wrapWhenSpecial: false,
     onEscKeyDown: (event?: KeyboardEvent | React.KeyboardEvent) => {
@@ -159,7 +190,7 @@ export function Popconfirm({ title, description, okText, cancelText, danger, dis
       restoreFocus();
     },
   } as Partial<React.ComponentProps<typeof SPopconfirm>>;
-  return <SPopconfirm {...popconfirmExtraProps} visible={effectiveVisible} onVisibleChange={next => { if (!disabled) setVisible(next); }} onClickOutSide={() => setVisible(false)} title={<span id={`${id}-title`} ref={node => { const dialog = node?.closest('[role="alertdialog"], [role="dialog"]'); dialog?.setAttribute("role", "alertdialog"); dialog?.setAttribute("aria-labelledby", `${id}-title`); if (description) dialog?.setAttribute("aria-describedby", `${id}-description`); }}>{title}</span>} content={description ? <span id={`${id}-description`}>{description}</span> : undefined} okText={okText ?? t("确定")} cancelText={cancelText ?? t("取消")} okType={danger ? "danger" : "primary"} onConfirm={() => { if (disabled) return; onConfirm(); setVisible(false); }} onCancel={() => setVisible(false)} motion={false} keepDOM={false} zIndex={1350}>{trigger}</SPopconfirm>;
+  return <SPopconfirm {...popconfirmExtraProps} visible={effectiveVisible} onVisibleChange={next => { if (!disabled) setVisible(next); }} onClickOutSide={() => setVisible(false)} title={<span id={`${id}-title`} ref={node => { const dialog = node?.closest('[role="alertdialog"], [role="dialog"]'); dialog?.setAttribute("role", "alertdialog"); dialog?.setAttribute("aria-labelledby", `${id}-title`); if (description) dialog?.setAttribute("aria-describedby", `${id}-description`); else dialog?.removeAttribute("aria-describedby"); }}>{title}</span>} content={description ? <span id={`${id}-description`}>{description}</span> : undefined} okText={okText ?? t("确定")} cancelText={cancelText ?? t("取消")} okType={danger ? "danger" : "primary"} onConfirm={() => { if (disabled) return; onConfirm(); setVisible(false); }} onCancel={() => { setVisible(false); restoreFocus(); }} motion={false} keepDOM={false} zIndex={1350}>{trigger}</SPopconfirm>;
 }
 function popoverPosition(side: "top" | "right" | "bottom" | "left", align: "start" | "center" | "end") {
   if (align === "center") return side;

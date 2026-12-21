@@ -6,7 +6,7 @@ import {
   ListChecks,
   FileText,
 } from "lucide-react";
-import React, { useLayoutEffect, useRef } from "react";
+import React, { useLayoutEffect, useMemo, useRef } from "react";
 import Button from "@douyinfe/semi-ui/lib/es/button";
 import Nav from "@douyinfe/semi-ui/lib/es/navigation";
 import { isTaskCenterSection, type SectionKey } from "../../lib/useRouteState";
@@ -35,6 +35,7 @@ const navigationGroups = [
   },
 ] as const;
 
+const defaultOpenKeys = navigationGroups.map(({ key }) => key);
 const settingsItem = { key: "settings", icon: Settings, label: "系统配置" } as const;
 const navigationItems = [...navigationGroups[0].items, ...navigationGroups[1].items, settingsItem];
 
@@ -42,13 +43,27 @@ export const AppSidebar = React.memo(function AppSidebar({
   activeSection,
   onSectionChange,
 }: AppSidebarProps) {
-  useTranslation();
+  const { i18n } = useTranslation();
   const currentKey = isTaskCenterSection(activeSection) ? "tasks" : activeSection;
   const sidebar = useRef<HTMLElement>(null);
+  const selectedKeys = useMemo(() => [currentKey], [currentKey]);
+  const language = i18n.resolvedLanguage;
+  const navItems = useMemo(() => [
+    ...navigationGroups.map(({ key, label, items }) => ({
+      itemKey: key,
+      text: t(label),
+      items: items.map(({ key: itemKey, label: itemLabel, icon: ItemIcon }) => ({
+        itemKey,
+        text: t(itemLabel),
+        icon: <ItemIcon className="size-[18px] shrink-0" />,
+      })),
+    })),
+    { itemKey: settingsItem.key, text: t(settingsItem.label), icon: <Settings className="size-[18px] shrink-0" /> },
+  ], [language]);
 
   useLayoutEffect(() => {
     sidebar.current?.querySelector('[role="menu"]')?.setAttribute("aria-label", t("主导航"));
-  });
+  }, [language]);
 
   return (
     <aside ref={sidebar} className="app-sidebar flex min-h-full w-full shrink-0 flex-col justify-between border-r border-line bg-surface select-none lg:w-50">
@@ -64,8 +79,8 @@ export const AppSidebar = React.memo(function AppSidebar({
 
         <Nav
           limitIndent
-          selectedKeys={[currentKey]}
-          defaultOpenKeys={navigationGroups.map(({ key }) => key)}
+          selectedKeys={selectedKeys}
+          defaultOpenKeys={defaultOpenKeys}
           renderWrapper={({ itemElement, props }) => {
             const title = typeof props.text === "string" ? props.text : undefined;
             const extra: { "aria-current"?: string; title?: string } = {};
@@ -74,18 +89,7 @@ export const AppSidebar = React.memo(function AppSidebar({
             return Object.keys(extra).length ? React.cloneElement(itemElement, extra) : itemElement;
           }}
           onSelect={data => onSectionChange(data.itemKey as SectionKey)}
-          items={[
-            ...navigationGroups.map(({ key, label, items }) => ({
-              itemKey: key,
-              text: t(label),
-              items: items.map(({ key: itemKey, label: itemLabel, icon: ItemIcon }) => ({
-                itemKey,
-                text: t(itemLabel),
-                icon: <ItemIcon className="size-[18px] shrink-0" />,
-              })),
-            })),
-            { itemKey: settingsItem.key, text: t(settingsItem.label), icon: <Settings className="size-[18px] shrink-0" /> },
-          ]}
+          items={navItems}
           style={{ border: 0, width: "100%", paddingInline: 0 }}
         />
 

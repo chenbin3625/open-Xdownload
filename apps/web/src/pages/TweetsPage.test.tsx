@@ -119,7 +119,7 @@ it("keeps the full body and available relations when media fails, with local pre
   expect(screen.queryByText("正文已归档")).toBeNull();
   expect(screen.queryByRole("button", { name: "#9" })).toBeNull();
   const image = screen.getByRole("img", { name: "alice · 123" });
-  expect(image.getAttribute("src")).toBe("/api/assets/original");
+  expect(image.getAttribute("src")).toBe("/api/assets/thumbnail");
   await user.click(screen.getByRole("button", { name: /查看图片.*alice.*123.*7/ }));
   expect(within(screen.getByRole("dialog")).getByRole("img", { name: "@alice · 123" }).getAttribute("src")).toBe("/api/assets/original");
   fireEvent.keyDown(document, { key: "Escape", keyCode: 27 });

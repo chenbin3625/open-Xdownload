@@ -5,7 +5,7 @@ import SSelect from "@douyinfe/semi-ui/lib/es/select";
 import SSwitch from "@douyinfe/semi-ui/lib/es/switch";
 import TextArea from "@douyinfe/semi-ui/lib/es/input/textarea";
 import { cn } from "../../lib/cn";
-import { t } from "../../lib/i18n";
+import { t, useTranslation } from "../../lib/i18n";
 import { Field, Input, PasswordInput, useFieldId, type InputProps } from "./field";
 import { Tabs, type TabItem } from "./tabs";
 
@@ -24,10 +24,7 @@ interface SelectProps { value: string; onChange: (value: string) => void; option
 function normalizeSelectValue(value: unknown): string {
   return value === null || value === undefined ? "" : String(value);
 }
-export function Select({ onChange, options, size, ariaLabel, id, ...props }: SelectProps) {
-  const fieldId = useFieldId(); const labelId = useId();
-  const select = useRef<SSelect>(null); const [open, setOpen] = useState(false);
-  const optionList = useMemo(() => options.map(option => ({ ...option, showTick: false })), [options]);
+function useSelectEscapeClose(selectRef: React.RefObject<SSelect | null>, open: boolean) {
   useEffect(() => {
     if (!open) return;
     const handleEsc = (event: KeyboardEvent) => {
@@ -35,16 +32,24 @@ export function Select({ onChange, options, size, ariaLabel, id, ...props }: Sel
       event.preventDefault();
       event.stopPropagation();
       event.stopImmediatePropagation();
-      select.current?.close();
-      select.current?.triggerRef.current?.focus();
+      selectRef.current?.close();
+      selectRef.current?.triggerRef.current?.focus();
     };
     window.addEventListener("keydown", handleEsc, true);
     return () => window.removeEventListener("keydown", handleEsc, true);
-  }, [open]);
+  }, [selectRef, open]);
+}
+
+export function Select({ onChange, options, size, ariaLabel, id, ...props }: SelectProps) {
+  const fieldId = useFieldId(); const labelId = useId();
+  const select = useRef<SSelect>(null); const [open, setOpen] = useState(false);
+  const optionList = useMemo(() => options.map(option => ({ ...option, showTick: false })), [options]);
+  useSelectEscapeClose(select, open);
   return <>{ariaLabel && <span id={labelId} className="sr-only">{ariaLabel}</span>}<SSelect {...props} ref={select} id={id ?? fieldId} aria-labelledby={ariaLabel ? labelId : fieldId ? `${fieldId}-label` : undefined} onDropdownVisibleChange={setOpen} optionList={optionList} onChange={value => onChange(normalizeSelectValue(value))} size={size === "sm" ? "small" : "default"} /></>;
 }
 const VIRTUALIZE_OPTIONS_THRESHOLD = 100;
 export const SearchSelect = React.memo(function SearchSelect({ searchPlaceholder, onChange, options, size, ariaLabel, ...props }: SelectProps & { searchPlaceholder?: string }) {
+  useTranslation();
   const fieldId = useFieldId(); const labelId = useId();
   const select = useRef<SSelect>(null); const [open, setOpen] = useState(false);
   const listId = `${labelId}-listbox`;
@@ -54,28 +59,24 @@ export const SearchSelect = React.memo(function SearchSelect({ searchPlaceholder
     () => (optionList.length > VIRTUALIZE_OPTIONS_THRESHOLD ? { height: 270, width: "100%", itemSize: 36 } : undefined),
     [optionList.length],
   );
-  useEffect(() => {
-    if (!open) return;
-    const handleEsc = (event: KeyboardEvent) => {
-      if (event.key !== "Escape" || event.isComposing) return;
-      event.preventDefault();
-      event.stopPropagation();
-      event.stopImmediatePropagation();
-      select.current?.close();
-      select.current?.triggerRef.current?.focus();
-    };
-    window.addEventListener("keydown", handleEsc, true);
-    return () => window.removeEventListener("keydown", handleEsc, true);
-  }, [open]);
+  useSelectEscapeClose(select, open);
   useLayoutEffect(() => {
     if (!open) return;
-    const observer = new MutationObserver(labelList);
     function labelList() {
       const list = select.current?.optionContainerEl.current?.querySelector('[role="listbox"]');
-      if (list) { list.id = listId; select.current?.triggerRef.current?.setAttribute("aria-controls", listId); observer.disconnect(); }
+      if (list) {
+        list.id = listId;
+        select.current?.triggerRef.current?.setAttribute("aria-controls", listId);
+        return true;
+      }
+      return false;
     }
-    observer.observe(document.body, { childList: true, subtree: true });
-    labelList();
+    if (labelList()) return;
+    const observer = new MutationObserver(() => {
+      if (labelList()) observer.disconnect();
+    });
+    const observeTarget = select.current?.optionContainerEl.current ?? document.body;
+    observer.observe(observeTarget, { childList: true, subtree: true });
     return () => observer.disconnect();
   }, [open, listId]);
   return <>{ariaLabel && <span id={labelId} className="sr-only">{ariaLabel}</span>}<SSelect {...props} ref={select} id={props.id ?? fieldId} aria-labelledby={ariaLabel ? labelId : fieldId ? `${fieldId}-label` : undefined} filter searchPosition="dropdown" virtualize={virtualize} onDropdownVisibleChange={setOpen} inputProps={{ autoFocus: true, role: "combobox", "aria-label": searchLabel, "aria-expanded": open, "aria-controls": listId, "aria-autocomplete": "list", onKeyDownCapture: event => {

@@ -53,8 +53,8 @@ describe("AppSidebar", () => {
     expect(onSectionChange).toHaveBeenCalledWith("tweets");
   });
 
-  it("overview / workbench / tasks 都落在任务调度中心一项上", () => {
-    for (const section of ["overview", "workbench", "tasks"] as const) {
+  it("overview / tasks 都落在任务调度中心一项上", () => {
+    for (const section of ["overview", "tasks"] as const) {
       const { unmount } = render(<AppSidebar {...baseProps} activeSection={section} />);
       expect(
         screen.getByRole("menuitem", { name: /任务中心/ }).getAttribute("aria-current"),

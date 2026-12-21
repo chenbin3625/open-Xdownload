@@ -2,7 +2,7 @@ import "@douyinfe/semi-ui/react19-adapter";
 import ConfigProvider from "@douyinfe/semi-ui/lib/es/configProvider";
 import type { Locale } from "@douyinfe/semi-ui/lib/es/locale/interface";
 import React, { useEffect, useState } from "react";
-import { t, useTranslation } from "../../lib/i18n";
+import { useTranslation } from "../../lib/i18n";
 
 let cachedEnUS: Locale | undefined;
 let inflightEnUS: Promise<Locale> | undefined;
@@ -31,11 +31,13 @@ export function TooltipProvider({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     if (!isEnglish || cachedEnUS) return;
     let active = true;
-    void preloadSemiLocale(i18n.language).then(() => {
-      if (active && cachedEnUS) {
-        setEnLocale(cachedEnUS);
-      }
-    });
+    void preloadSemiLocale(i18n.language)
+      .then(() => {
+        if (active && cachedEnUS) {
+          setEnLocale(cachedEnUS);
+        }
+      })
+      .catch(() => {});
     return () => {
       active = false;
     };
@@ -44,5 +46,3 @@ export function TooltipProvider({ children }: { children: React.ReactNode }) {
   // Semi ConfigProvider defaults to zh_CN internally; only dynamically load en_US when English is active.
   return <ConfigProvider locale={isEnglish ? (cachedEnUS ?? enLocale) : undefined}>{children}</ConfigProvider>;
 }
-
-export { t };

@@ -82,8 +82,8 @@ it("omits/disables invalid original URLs, sets no-referrer on remote photo previ
     expect(screen.queryByRole("link", { name: "原始推文" })).toBeNull();
     expect(screen.getByRole("button", { name: "原始推文" }).hasAttribute("disabled")).toBe(true);
 
-    // Remote photo preview uses no-referrer
-    const img = screen.getByRole("img", { name: "bob · u2" });
+    // Remote photo preview uses no-referrer and QuoteCard owner carries quote.id (2), not author.id (u2)
+    const img = screen.getByRole("img", { name: "bob · 2" });
     expect(img.getAttribute("referrerpolicy")).toBe("no-referrer");
 
     // Retry button appears because quoted tweet has media

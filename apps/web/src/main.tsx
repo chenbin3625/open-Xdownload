@@ -8,7 +8,6 @@ import { createRoot } from "react-dom/client";
 import App from "./App";
 import { ApiError } from "./lib/api";
 import { preloadSemiLocale, TooltipProvider } from "./components/semi/provider";
-import { Toaster } from "./components/semi/toast";
 import { hydrateAppQueries, takeAppBootstrap } from "./lib/bootstrap";
 import { readRouteState } from "./lib/useRouteState";
 
@@ -38,18 +37,16 @@ if (bootstrap) {
 
 const activeLanguage = resolveLanguage();
 
-void Promise.all([
+void Promise.allSettled([
   initI18n(),
   preloadSemiLocale(activeLanguage),
-]).finally(() => {
+]).then(() => {
   createRoot(document.getElementById("root")!).render(
     <React.StrictMode>
       <QueryClientProvider client={queryClient}>
-        {/* Tooltip 的延迟与分组行为需要一个全局 Provider；
-            Toaster 只挂一次，命令式 toast.* 由它统一渲染。 */}
+        {/* Tooltip 的延迟与分组行为需要一个全局 Provider。 */}
         <TooltipProvider>
           <App initialSession={bootstrap?.session ?? null} />
-          <Toaster />
         </TooltipProvider>
       </QueryClientProvider>
     </React.StrictMode>,

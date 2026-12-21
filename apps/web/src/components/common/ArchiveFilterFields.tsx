@@ -3,7 +3,7 @@ import { t, useTranslation } from "../../lib/i18n";
 import type { ArchiveFilter } from "../../lib/api";
 import { Checkbox, Field, Input, NumberInput } from "../semi/controls";
 
-export function isArchiveFilterEmpty(filter?: ArchiveFilter | null): boolean {
+function isArchiveFilterEmpty(filter?: ArchiveFilter | null): boolean {
   if (!filter) return true;
   return (
     (!filter.mediaTypes || filter.mediaTypes.length === 0) &&
