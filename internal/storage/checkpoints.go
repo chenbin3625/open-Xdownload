@@ -9,17 +9,6 @@ import (
 	"github.com/jmoiron/sqlx"
 )
 
-// JobCheckpoint 是长任务（列表/关注归档、失败批次重试等）在用户/批次边界保存的
-// 分段进度。payload 由 jobs 包定义具体格式；storage 只负责持久化。
-//
-// 检查点必须在本段数据已落库、可重试失败已入队之后写入，保证进程重启或限流让出后
-// 从已提交位置继续，而不是跳过历史数据或重复处理。
-type JobCheckpoint struct {
-	JobID     int64
-	Payload   []byte
-	UpdatedAt time.Time
-}
-
 // SaveJobCheckpoint 覆盖写入任务检查点。与任务行在同一 SQLite 写者上串行，无需额外锁。
 func (s *Store) SaveJobCheckpoint(ctx context.Context, jobID int64, payload []byte) error {
 	_, err := s.db.ExecContext(ctx, `

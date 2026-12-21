@@ -131,6 +131,15 @@ func TestStorageValidateChecksDefaultLegacyRulesAndS3Names(t *testing.T) {
 			t.Fatalf("expected S3 bucket %q to fail Validate", badBucket)
 		}
 	}
+
+	// S3 endpoint must reject ForceQuery and blocked metadata hosts.
+	doc.Targets[1].Bucket = "media"
+	for _, badEndpoint := range []string{"https://s3.example.com?", "http://169.254.169.254", "http://100.100.100.200"} {
+		doc.Targets[1].Endpoint = badEndpoint
+		if err := doc.Validate(); err == nil {
+			t.Fatalf("expected S3 endpoint %q to fail Validate", badEndpoint)
+		}
+	}
 }
 
 func TestMergeStorageSecretsDoesNotMutateOrLeakOnValidationFailure(t *testing.T) {

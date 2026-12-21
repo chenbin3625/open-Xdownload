@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net"
 	"net/http"
+	"net/url"
 	"sort"
 	"strings"
 	"sync"
@@ -185,28 +186,43 @@ func newPool(cfg config.AppConfig, accounts []Account, opts Options) (*Pool, err
 // newAccountClient 构建一个账号的客户端。proxyURL 是已解析好的代理（账号代理优先，
 // 否则全局代理）；opts.Transport 非空时忽略代理。
 func newAccountClient(account Account, proxyURL string, opts Options) (*Client, error) {
+	resolvedProxy := ""
 	var transport http.RoundTripper = opts.Transport
 	if transport == nil {
+		resolvedProxy = strings.TrimSpace(proxyURL)
 		// 复用带连接池、链路本地地址拨号防护（M1/S2）与短拨号超时的 Transport；空代理时尊重环境变量代理。
-		shared, err := accountTransportForProxy(proxyURL)
+		shared, err := accountTransportForProxy(resolvedProxy)
 		if err != nil {
 			return nil, err
 		}
-		transport = httpx.GuardProxy(proxyURL, shared)
+		transport = httpx.GuardProxy(resolvedProxy, httpx.GuardedRoundTripper(shared))
+	}
+	var accountStore *storage.Store
+	if opts.AccountStore != nil && account.ID > 0 {
+		accountStore = opts.AccountStore
+	}
+	baseURL := strings.TrimRight(strings.TrimSpace(opts.BaseURL), "/")
+	if baseURL == "" {
+		baseURL = host
+	}
+	parsedBaseURL, _ := url.Parse(baseURL)
+	viewerKey := ""
+	if account.AuthToken != "" {
+		viewerKey = xapi.ViewerKey(account.AuthToken)
 	}
 	client := &Client{
 		http:             newHTTPClient(transport),
-		baseURL:          strings.TrimRight(strings.TrimSpace(opts.BaseURL), "/"),
+		baseURL:          baseURL,
+		parsedBaseURL:    parsedBaseURL,
+		proxyURL:         resolvedProxy,
 		retryBackoff:     requestRetryDelay,
 		authToken:        account.AuthToken,
 		csrfToken:        account.CSRFToken,
+		viewerKey:        viewerKey,
 		accountUserAgent: strings.TrimSpace(account.UserAgent),
 		extraCookies:     sortedExtraCookies(account.ExtraCookies),
 		accountID:        account.ID,
-		accountStore:     opts.AccountStore,
-	}
-	if client.baseURL == "" {
-		client.baseURL = host
+		accountStore:     accountStore,
 	}
 	if opts.DisablePacing {
 		// 去掉每账号执行槽、3 秒间隔、进程级节流和重试退避；按接口的限流器保留，但每次

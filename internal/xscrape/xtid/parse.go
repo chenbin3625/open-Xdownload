@@ -1,6 +1,7 @@
 package xtid
 
 import (
+	"bytes"
 	"encoding/base64"
 	"errors"
 	"fmt"
@@ -12,7 +13,7 @@ import (
 )
 
 var (
-	tagRE          = regexp.MustCompile(`(?is)<[a-zA-Z][^>]*>`)
+	metaTagRE      = regexp.MustCompile(`(?is)<meta\b[^>]*>`)
 	attrRE         = regexp.MustCompile(`(?is)([a-zA-Z_:][-a-zA-Z0-9_:.]*)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>]+))`)
 	animationSVGRE = regexp.MustCompile(`(?is)<svg\b[^>]*\bid\s*=\s*["']loading-x-anim-\d+["'][^>]*>`)
 	svgEndRE       = regexp.MustCompile(`(?i)</svg>`)
@@ -56,13 +57,14 @@ func parseAttrs(tag string) map[string]string {
 }
 
 func parseVerificationKey(page []byte) ([]byte, error) {
-	pageStr := string(page)
-	for _, tag := range tagRE.FindAllString(pageStr, -1) {
-		lower := strings.ToLower(tag)
-		if !strings.HasPrefix(lower, "<meta") {
-			continue
+	for pos := 0; pos < len(page); {
+		loc := metaTagRE.FindIndex(page[pos:])
+		if loc == nil {
+			break
 		}
-		attrs := parseAttrs(tag)
+		tag := page[pos+loc[0] : pos+loc[1]]
+		pos += loc[1]
+		attrs := parseAttrs(string(tag))
 		if attrs["name"] != "twitter-site-verification" {
 			continue
 		}
@@ -89,21 +91,20 @@ func parseVerificationKey(page []byte) ([]byte, error) {
 // parseAnimationPaths 返回首页中所有 loading-x-anim SVG 的第二个 path 的 d 属性。
 // 选择第二个 path 与参考实现的 g:first-child path:nth-child(2) 一致。
 func parseAnimationPaths(page []byte) ([]string, error) {
-	pageStr := string(page)
-	locs := animationSVGRE.FindAllStringIndex(pageStr, -1)
+	locs := animationSVGRE.FindAllIndex(page, -1)
 	paths := make([]string, 0, len(locs))
 	for _, loc := range locs {
-		rest := pageStr[loc[1]:]
-		endLoc := svgEndRE.FindStringIndex(rest)
+		rest := page[loc[1]:]
+		endLoc := svgEndRE.FindIndex(rest)
 		if endLoc == nil {
 			continue
 		}
 		block := rest[:endLoc[0]]
-		tags := pathTagRE.FindAllString(block, -1)
+		tags := pathTagRE.FindAllIndex(block, 2)
 		if len(tags) < 2 {
 			continue
 		}
-		d := strings.TrimSpace(parseAttrs(tags[1])["d"])
+		d := strings.TrimSpace(parseAttrs(string(block[tags[1][0]:tags[1][1]]))["d"])
 		if d == "" {
 			continue
 		}
@@ -166,27 +167,27 @@ func matchesIndicesFile(rawURL string) bool {
 
 // extractScriptURLs 提取首页引用的脚本地址，兼容两种旧 chunk 映射格式：
 // 7 位与 16 位十六进制 hash（twscrape #327/#328 的修复）。
-func extractScriptURLs(page string) []string {
+func extractScriptURLs(page []byte) []string {
 	var urls []string
+	seenURLs := make(map[string]struct{})
 	add := func(u string) {
 		u = strings.TrimSpace(u)
 		if u == "" {
 			return
 		}
-		for _, existing := range urls {
-			if existing == u {
-				return
-			}
+		if _, ok := seenURLs[u]; ok {
+			return
 		}
+		seenURLs[u] = struct{}{}
 		urls = append(urls, u)
 	}
 
-	for _, u := range assetURLRE.FindAllString(page, -1) {
-		add(u)
+	for _, u := range assetURLRE.FindAll(page, -1) {
+		add(string(u))
 	}
 
-	if m := legacyMainRE.FindStringSubmatch(page); m != nil {
-		add(legacyScriptBase + "main." + m[1] + ".js")
+	if m := legacyMainRE.FindSubmatch(page); m != nil {
+		add(legacyScriptBase + "main." + string(m[1]) + ".js")
 	}
 
 	blocks := legacyScriptBlocks(page)
@@ -196,33 +197,34 @@ func extractScriptURLs(page string) []string {
 			hash string
 		}
 		var hashes []hashEntry
-		seen := make(map[string]bool)
-		for _, idx := range legacyHashMapRE.FindAllStringSubmatchIndex(block, -1) {
+		seen := make(map[string]struct{})
+		for _, idx := range legacyHashMapRE.FindAllSubmatchIndex(block, -1) {
 			if !hasLegacyMapTrailingDelim(block, idx[1]) {
 				continue
 			}
-			id := block[idx[2]:idx[3]]
-			hash := block[idx[4]:idx[5]]
-			if seen[id] {
+			id := string(block[idx[2]:idx[3]])
+			hash := string(block[idx[4]:idx[5]])
+			if _, ok := seen[id]; ok {
 				continue
 			}
-			seen[id] = true
+			seen[id] = struct{}{}
 			hashes = append(hashes, hashEntry{id: id, hash: hash})
 		}
 		if len(hashes) == 0 {
 			continue
 		}
 		names := make(map[string]string, len(hashes))
-		for _, idx := range legacyAnyMapRE.FindAllStringSubmatchIndex(block, -1) {
+		for _, idx := range legacyAnyMapRE.FindAllSubmatchIndex(block, -1) {
 			if !hasLegacyMapTrailingDelim(block, idx[1]) {
 				continue
 			}
-			id := block[idx[2]:idx[3]]
-			if !seen[id] {
+			id := string(block[idx[2]:idx[3]])
+			if _, ok := seen[id]; !ok {
 				continue
 			}
-			name := block[idx[4]:idx[5]]
-			if legacyHashValueRE.MatchString(name) || !isValidLegacyChunkName(name) {
+			nameBytes := block[idx[4]:idx[5]]
+			name := string(nameBytes)
+			if legacyHashValueRE.Match(nameBytes) || !isValidLegacyChunkName(name) {
 				continue
 			}
 			existing, ok := names[id]
@@ -245,21 +247,21 @@ func extractScriptURLs(page string) []string {
 	return urls
 }
 
-func legacyScriptBlocks(page string) []string {
-	matches := scriptBlockRE.FindAllStringSubmatch(page, -1)
+func legacyScriptBlocks(page []byte) [][]byte {
+	matches := scriptBlockRE.FindAllSubmatch(page, -1)
 	if len(matches) == 0 {
-		return []string{page}
+		return [][]byte{page}
 	}
-	blocks := make([]string, 0, len(matches))
+	blocks := make([][]byte, 0, len(matches))
 	for _, m := range matches {
-		if strings.TrimSpace(m[1]) != "" {
+		if len(bytes.TrimSpace(m[1])) > 0 {
 			blocks = append(blocks, m[1])
 		}
 	}
 	return blocks
 }
 
-func hasLegacyMapTrailingDelim(text string, pos int) bool {
+func hasLegacyMapTrailingDelim(text []byte, pos int) bool {
 	for pos < len(text) {
 		switch text[pos] {
 		case ' ', '\t', '\r', '\n':
@@ -299,27 +301,27 @@ func chunkReferences(body []byte, baseURL string) (priority, normal []string) {
 		}
 		return base.ResolveReference(u).String()
 	}
-	appendUnique := func(dst []string, rawURL string) []string {
+	seenPriority := make(map[string]struct{})
+	seenNormal := make(map[string]struct{})
+	appendUnique := func(dst []string, seen map[string]struct{}, rawURL string) []string {
 		if rawURL == "" {
 			return dst
 		}
-		for _, existing := range dst {
-			if existing == rawURL {
-				return dst
-			}
+		if _, ok := seen[rawURL]; ok {
+			return dst
 		}
+		seen[rawURL] = struct{}{}
 		return append(dst, rawURL)
 	}
 
-	text := string(body)
-	for _, m := range dynamicDefaultImportRE.FindAllStringSubmatch(text, -1) {
-		priority = appendUnique(priority, resolve(m[1]))
+	for _, m := range dynamicDefaultImportRE.FindAllSubmatch(body, -1) {
+		priority = appendUnique(priority, seenPriority, resolve(string(m[1])))
 	}
-	for _, m := range staticImportRE.FindAllStringSubmatch(text, -1) {
-		normal = appendUnique(normal, resolve(m[1]))
+	for _, m := range staticImportRE.FindAllSubmatch(body, -1) {
+		normal = appendUnique(normal, seenNormal, resolve(string(m[1])))
 	}
-	for _, m := range dynamicImportRE.FindAllStringSubmatch(text, -1) {
-		normal = appendUnique(normal, resolve(m[1]))
+	for _, m := range dynamicImportRE.FindAllSubmatch(body, -1) {
+		normal = appendUnique(normal, seenNormal, resolve(string(m[1])))
 	}
 	return priority, normal
 }

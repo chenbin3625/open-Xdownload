@@ -41,9 +41,22 @@ func (m *Manager) processAssetMigration(ctx, saveCtx context.Context, job storag
 		m.fail(saveCtx, job, "", err)
 		return
 	}
+	openedRoots := make(map[string]*os.Root, len(roots))
+	defer func() {
+		for _, root := range openedRoots {
+			_ = root.Close()
+		}
+	}()
+	for _, rootPath := range roots {
+		if root, openErr := os.OpenRoot(rootPath); openErr == nil {
+			openedRoots[rootPath] = root
+		}
+	}
 	// 进度行每处理一条都要写（崩溃后从 LastID 继续）；但 job 行更新会顺带发布一次
 	// SSE，逐条发布在大批量迁移时既抢写锁又刷爆前端事件流，按 progressWriteInterval
 	// 节流即可，终态仍即时写入。
+	sliceStart := time.Now()
+	processedInSlice := 0
 	lastProgressWrite := time.Time{}
 	for {
 		records, err := m.store.AssetMigrationDownloads(saveCtx, progress.LastID, progress.MaxID)
@@ -59,13 +72,18 @@ func (m *Manager) processAssetMigration(ctx, saveCtx context.Context, job storag
 				m.handleInterrupt(ctx, saveCtx, job)
 				return
 			}
-			if err := m.migrateDownloadAsset(ctx, saveCtx, job, document, record, roots); err != nil {
+			if processedInSlice > 0 && time.Since(sliceStart) >= archiveSliceBudget {
+				m.yieldJob(saveCtx, job, fmt.Sprintf("历史资源迁移：已处理 %d/%d，稍后继续", progress.Processed, progress.Total))
+				return
+			}
+			if err := m.migrateDownloadAssetWithRoots(ctx, saveCtx, job, document, record, roots, openedRoots); err != nil {
 				if ctx.Err() != nil {
 					m.handleInterrupt(ctx, saveCtx, job)
 					return
 				}
-				if isProxyFatalError(err) {
-					m.fail(saveCtx, job, record.MediaURL, fmt.Errorf("媒体下载代理不可用，中止迁移: %w", err))
+				var databaseError interface{ Code() int }
+				if storage.IsSQLiteBusyError(err) || errors.As(err, &databaseError) {
+					m.fail(saveCtx, job, record.MediaURL, err)
 					return
 				}
 				if isDiskFatalError(err) {
@@ -78,12 +96,14 @@ func (m *Manager) processAssetMigration(ctx, saveCtx context.Context, job storag
 					return
 				}
 			}
+			processedInSlice++
 			progress.Processed++
 			progress.LastID = record.ID
 			if err := m.store.SaveAssetMigrationProgress(saveCtx, progress); err != nil {
 				m.fail(saveCtx, job, "", err)
 				return
 			}
+			m.markProgress(job.ID)
 			if now := time.Now(); now.Sub(lastProgressWrite) >= progressWriteInterval {
 				lastProgressWrite = now
 				job.Status = storage.JobDownloading
@@ -103,6 +123,10 @@ func (m *Manager) processAssetMigration(ctx, saveCtx context.Context, job storag
 }
 
 func (m *Manager) migrateDownloadAsset(ctx, saveCtx context.Context, job storage.Job, document config.StorageDocument, record storage.DownloadRecord, roots []string) error {
+	return m.migrateDownloadAssetWithRoots(ctx, saveCtx, job, document, record, roots, nil)
+}
+
+func (m *Manager) migrateDownloadAssetWithRoots(ctx, saveCtx context.Context, job storage.Job, document config.StorageDocument, record storage.DownloadRecord, roots []string, openedRoots map[string]*os.Root) error {
 	key := downloader.MediaIdentity(record.MediaURL)
 	if key == "" {
 		key = fmt.Sprintf("legacy-%d", record.ID)
@@ -129,28 +153,16 @@ func (m *Manager) migrateDownloadAsset(ctx, saveCtx context.Context, job storage
 			_ = os.RemoveAll(tempDir)
 		}
 	}()
-	ensureTempDir := func() (string, bool, error) {
+	ensureTempDir := func() (string, error) {
 		if tempDir != "" {
-			return tempDir, true, nil
+			return tempDir, nil
 		}
-		// 本地/NAS 目标优先在 target.Root/.xdl-tmp 下创建临时目录，复制后可直接零拷贝硬链接/重命名。
-		if hasDestTargetErr == nil && destTarget.Type != "s3" && filepath.IsAbs(destTarget.Root) {
-			if config.ValidateDownloadRoot(destTarget.Root) == nil {
-				tmpBase := filepath.Join(destTarget.Root, ".xdl-tmp")
-				if mkErr := os.MkdirAll(tmpBase, 0o700); mkErr == nil {
-					if dir, dirErr := os.MkdirTemp(tmpBase, "migration-"); dirErr == nil {
-						tempDir = dir
-						return tempDir, true, nil
-					}
-				}
-			}
-		}
-		dir, dirErr := os.MkdirTemp("", "open-xdownload-migration-")
+		dir, dirErr := createAssetTempDir(document, kind, "migration-")
 		if dirErr != nil {
-			return "", false, dirErr
+			return "", dirErr
 		}
 		tempDir = dir
-		return tempDir, true, nil
+		return tempDir, nil
 	}
 
 	reuseExistingHash := func(hash string) (bool, error) {
@@ -184,15 +196,16 @@ func (m *Manager) migrateDownloadAsset(ctx, saveCtx context.Context, job storage
 		}
 		if original.PolicyVersion == document.Version {
 			if target, found := findStorageTarget(document, original.TargetID, original.TargetVersion); found {
-				file, _, openErr := filestore.OpenAsset(ctx, target, original.Key)
+				file, size, openErr := filestore.OpenAsset(ctx, target, original.Key)
 				if openErr == nil {
 					file.Close()
-					if err := m.store.SetMediaAsset(saveCtx, storage.MediaAsset{MediaKey: key, Kind: kind, AssetID: original.ID, JobID: job.ID, Status: "ready"}); err != nil {
-						return err
+					if size == original.Size {
+						if err := m.store.SetMediaAsset(saveCtx, storage.MediaAsset{MediaKey: key, Kind: kind, AssetID: original.ID, JobID: job.ID, Status: "ready"}); err != nil {
+							return err
+						}
+						return nil
 					}
-					return nil
-				}
-				if !isAssetNotExistError(openErr) {
+				} else if !isAssetNotExistError(openErr) {
 					return openErr
 				}
 			}
@@ -203,7 +216,7 @@ func (m *Manager) migrateDownloadAsset(ctx, saveCtx context.Context, job storage
 			} else if reused {
 				return nil
 			}
-			dir, tempOwned, dirErr := ensureTempDir()
+			dir, dirErr := ensureTempDir()
 			if dirErr != nil {
 				return dirErr
 			}
@@ -219,7 +232,7 @@ func (m *Manager) migrateDownloadAsset(ctx, saveCtx context.Context, job storage
 				source = assetInput{}
 				err = nil
 			} else {
-				source.tempOwned = tempOwned
+				source.tempOwned = true
 			}
 		}
 	}
@@ -230,12 +243,20 @@ func (m *Manager) migrateDownloadAsset(ctx, saveCtx context.Context, job storage
 			if relErr != nil || !filepath.IsLocal(relative) {
 				continue
 			}
-			root, openErr := os.OpenRoot(rootPath)
-			if openErr != nil {
-				continue
+			root := openedRoots[rootPath]
+			var closeRoot bool
+			if root == nil {
+				opened, openErr := os.OpenRoot(rootPath)
+				if openErr != nil {
+					continue
+				}
+				root = opened
+				closeRoot = true
 			}
 			file, openErr := root.Open(relative)
-			root.Close()
+			if closeRoot {
+				_ = root.Close()
+			}
 			if openErr != nil {
 				err = openErr
 				continue
@@ -265,7 +286,7 @@ func (m *Manager) migrateDownloadAsset(ctx, saveCtx context.Context, job storage
 				file.Close()
 				return seekErr
 			}
-			dir, tempOwned, dirErr := ensureTempDir()
+			dir, dirErr := ensureTempDir()
 			if dirErr != nil {
 				file.Close()
 				return dirErr
@@ -277,6 +298,9 @@ func (m *Manager) migrateDownloadAsset(ctx, saveCtx context.Context, job storage
 				return createErr
 			}
 			copiedSize, copyErr := io.Copy(out, &migrationReader{ctx: ctx, source: file})
+			if copyErr == nil {
+				copyErr = out.Sync()
+			}
 			closeErr := out.Close()
 			file.Close()
 			if copyErr == nil {
@@ -285,9 +309,12 @@ func (m *Manager) migrateDownloadAsset(ctx, saveCtx context.Context, job storage
 			err = copyErr
 			if err == nil {
 				if copiedSize != size {
-					size = copiedSize
+					_ = os.Remove(tmpPath)
+					return fmt.Errorf("迁移复制期间源文件大小发生变化: 预期 %d 字节，实际 %d 字节", size, copiedSize)
 				}
-				source = assetInput{path: tmpPath, hash: hash, size: size, tempOwned: tempOwned}
+				source = assetInput{path: tmpPath, hash: hash, size: size, tempOwned: true}
+			} else {
+				_ = os.Remove(tmpPath)
 			}
 			break
 		}

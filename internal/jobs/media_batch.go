@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/chenbin3625/open-Xdownload/internal/config"
+	"github.com/chenbin3625/open-Xdownload/internal/filestore"
 	"github.com/chenbin3625/open-Xdownload/internal/httpx"
 	"github.com/chenbin3625/open-Xdownload/internal/parser"
 	"github.com/chenbin3625/open-Xdownload/internal/storage"
@@ -40,7 +41,45 @@ type preparedTweetMediaBatch struct {
 	tweets         []parser.TweetData
 	works          []mediaDownloadWork
 	workIndexByPos [][]int
-	TweetsCount    int
+}
+
+type avatarTarget struct {
+	userID, screenName, avatarURL string
+}
+
+const maxConcurrentAvatarFetches = 4
+
+func (m *Manager) cacheAuthorAvatarsAsync(parentCtx context.Context, cfg config.AppConfig, targets []avatarTarget) {
+	if len(targets) == 0 {
+		return
+	}
+	base := m.avatarBaseContext(parentCtx)
+	m.mu.Lock()
+	if m.stopped {
+		m.mu.Unlock()
+		return
+	}
+	if m.avatarSem == nil {
+		m.avatarSem = make(chan struct{}, maxConcurrentAvatarFetches)
+	}
+	sem := m.avatarSem
+	m.bgWG.Add(1)
+	m.mu.Unlock()
+
+	avatarCtx, cancelAvatars := context.WithTimeout(base, 5*time.Second)
+	go func() {
+		defer m.bgWG.Done()
+		defer cancelAvatars()
+		for _, t := range targets {
+			select {
+			case sem <- struct{}{}:
+			case <-avatarCtx.Done():
+				return
+			}
+			m.cacheAuthorAvatar(avatarCtx, cfg, t.userID, t.screenName, t.avatarURL)
+			<-sem
+		}
+	}()
 }
 
 func (p *preparedTweetMediaBatch) hasMediaWork() bool {
@@ -49,7 +88,7 @@ func (p *preparedTweetMediaBatch) hasMediaWork() bool {
 
 // prepareTweetMediaBatch 负责推文过滤、作者头像缓存、推文正文落库并生成媒体下载清单。
 // 不执行任何媒体网络下载，便于推文队列完成后把媒体交给独立队列。
-func (m *Manager) prepareTweetMediaBatch(ctx, saveCtx context.Context, job storage.Job, cfg config.AppConfig, user xapi.User, entity storage.UserEntity, dir string, tweets []parser.TweetData, updateDownloading func(message string)) (*preparedTweetMediaBatch, archiveStats, error) {
+func (m *Manager) prepareTweetMediaBatch(ctx, saveCtx context.Context, job storage.Job, cfg config.AppConfig, user xapi.User, entity storage.UserEntity, dir string, tweets []parser.TweetData) (*preparedTweetMediaBatch, archiveStats, error) {
 	stats := archiveStats{Tweets: len(tweets)}
 	if len(tweets) == 0 {
 		return nil, stats, nil
@@ -74,9 +113,6 @@ func (m *Manager) prepareTweetMediaBatch(ctx, saveCtx context.Context, job stora
 		}
 	}
 
-	type avatarTarget struct {
-		userID, screenName, avatarURL string
-	}
 	var avatarTargets []avatarTarget
 	cachedAvatars := map[string]bool{}
 	for _, tweet := range tweets {
@@ -92,28 +128,8 @@ func (m *Manager) prepareTweetMediaBatch(ctx, saveCtx context.Context, job stora
 			}
 		}
 	}
-	var avatarWG sync.WaitGroup
-	avatarCtx, cancelAvatars := context.WithTimeout(ctx, 5*time.Second)
-	defer func() {
-		cancelAvatars()
-		avatarWG.Wait()
-	}()
 	if len(avatarTargets) > 0 && ctx.Err() == nil {
-		workers := min(4, len(avatarTargets))
-		sem := make(chan struct{}, workers)
-		for _, target := range avatarTargets {
-			avatarWG.Add(1)
-			go func(t avatarTarget) {
-				defer avatarWG.Done()
-				select {
-				case sem <- struct{}{}:
-				case <-avatarCtx.Done():
-					return
-				}
-				defer func() { <-sem }()
-				m.cacheAuthorAvatar(avatarCtx, cfg, t.userID, t.screenName, t.avatarURL)
-			}(target)
-		}
+		m.cacheAuthorAvatarsAsync(ctx, cfg, avatarTargets)
 	}
 
 	if ctx.Err() != nil {
@@ -185,7 +201,6 @@ func (m *Manager) prepareTweetMediaBatch(ctx, saveCtx context.Context, job stora
 		tweets:         tweets,
 		works:          works,
 		workIndexByPos: workIndexByPos,
-		TweetsCount:    stats.Tweets,
 	}, stats, nil
 }
 
@@ -207,9 +222,19 @@ func (m *Manager) downloadPreparedTweetMediaBatch(ctx, saveCtx context.Context, 
 
 	outcomes := make([]mediaDownloadOutcome, len(works))
 	var batchFatalErr error
+	var sharedStore filestore.Store
 	if len(works) > 0 {
+		if !prepared.frozenDoc.Enabled {
+			if store, storeErr := filestore.New(cfg); storeErr == nil {
+				sharedStore = store
+			}
+		}
 		if updateDownloading != nil {
-			updateDownloading(fmt.Sprintf("下载 @%s 的媒体", fallbackUserName(user)))
+			if name := fallbackUserName(user); name != "" {
+				updateDownloading(fmt.Sprintf("下载 @%s 的媒体", name))
+			} else {
+				updateDownloading("下载媒体")
+			}
 		}
 		if workers < 1 {
 			workers = 1
@@ -221,7 +246,7 @@ func (m *Manager) downloadPreparedTweetMediaBatch(ctx, saveCtx context.Context, 
 					break
 				}
 				tweet := tweets[work.tweetIdx]
-				res, dlErr := m.downloadMediaWithContext(ctx, saveCtx, job, cfg, mediaDownloadOptions{document: &prepared.frozenDoc, tweet: &tweet}, work.mediaURL, tweet.ID, dir, work.filenameHint, work.media.Type == parser.MediaPhoto, tweet.CreatedAt, work.media.PreviewURL)
+				res, dlErr := m.downloadMediaWithContext(ctx, saveCtx, job, cfg, mediaDownloadOptions{document: &prepared.frozenDoc, tweet: &tweet, store: sharedStore}, work.mediaURL, tweet.ID, dir, work.filenameHint, work.media.Type == parser.MediaPhoto, tweet.CreatedAt, work.media.PreviewURL)
 				outcomes[i] = mediaDownloadOutcome{result: res, err: dlErr}
 				if dlErr != nil {
 					var databaseError interface{ Code() int }
@@ -260,7 +285,7 @@ func (m *Manager) downloadPreparedTweetMediaBatch(ctx, saveCtx context.Context, 
 						}
 						work := works[i]
 						tweet := tweets[work.tweetIdx]
-						res, dlErr := m.downloadMediaWithContext(batchCtx, saveCtx, job, cfg, mediaDownloadOptions{document: &prepared.frozenDoc, tweet: &tweet}, work.mediaURL, tweet.ID, dir, work.filenameHint, work.media.Type == parser.MediaPhoto, tweet.CreatedAt, work.media.PreviewURL)
+						res, dlErr := m.downloadMediaWithContext(batchCtx, saveCtx, job, cfg, mediaDownloadOptions{document: &prepared.frozenDoc, tweet: &tweet, store: sharedStore}, work.mediaURL, tweet.ID, dir, work.filenameHint, work.media.Type == parser.MediaPhoto, tweet.CreatedAt, work.media.PreviewURL)
 						outcomes[i] = mediaDownloadOutcome{result: res, err: dlErr}
 						if dlErr != nil {
 							var databaseError interface{ Code() int }
@@ -293,6 +318,8 @@ func (m *Manager) downloadPreparedTweetMediaBatch(ctx, saveCtx context.Context, 
 			return stats, context.Canceled
 		}
 		succeeded := 0
+		hasRetryableFailure := false
+		rememberedFailed := false
 		tweetErrors := []string{}
 		for mediaIndex, media := range tweet.Media {
 			workIdx := workIndexByPos[tweetIdx][mediaIndex]
@@ -348,9 +375,13 @@ func (m *Manager) downloadPreparedTweetMediaBatch(ctx, saveCtx context.Context, 
 					return stats, recordErr
 				}
 				if shouldRetryMediaError(out.err) || isPermanentlyUnavailableMediaError(out.err) {
-					if rememberErr := m.rememberFailedTweet(saveCtx, job, prepared.entity, tweet, out.err); rememberErr != nil {
-						_ = flushResults()
-						return stats, rememberErr
+					hasRetryableFailure = true
+					if !rememberedFailed {
+						if rememberErr := m.rememberFailedTweet(saveCtx, job, prepared.entity, tweet, out.err); rememberErr != nil {
+							_ = flushResults()
+							return stats, rememberErr
+						}
+						rememberedFailed = true
 					}
 				}
 				continue
@@ -363,13 +394,13 @@ func (m *Manager) downloadPreparedTweetMediaBatch(ctx, saveCtx context.Context, 
 					tweetErrors = append(tweetErrors, "媒体永久不可用")
 					stats.SkippedUnavailable++
 				}
+				continue
+			}
+			succeeded++
+			if out.result.skipped {
+				stats.SkippedMedia++
 			} else {
-				succeeded++
-				if out.result.skipped {
-					stats.SkippedMedia++
-				} else {
-					stats.Downloaded++
-				}
+				stats.Downloaded++
 			}
 			if err := m.store.LinkRelatedTweetMedia(saveCtx, job.ID, tweet, media); err != nil {
 				_ = flushResults()
@@ -377,7 +408,7 @@ func (m *Manager) downloadPreparedTweetMediaBatch(ctx, saveCtx context.Context, 
 			}
 		}
 		status := "completed"
-		if len(tweetErrors) > 0 {
+		if len(tweetErrors) > 0 && hasRetryableFailure {
 			status = "failed"
 			if succeeded > 0 {
 				status = "partial"
@@ -390,7 +421,7 @@ func (m *Manager) downloadPreparedTweetMediaBatch(ctx, saveCtx context.Context, 
 			Tweet:       tweet,
 			Status:      status,
 			Message:     strings.Join(tweetErrors, "; "),
-			ClearFailed: status == "completed",
+			ClearFailed: status == "completed" && !hasRetryableFailure && len(tweetErrors) == 0,
 		})
 	}
 	if err := flushResults(); err != nil {

@@ -1,6 +1,7 @@
 package downloader
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/sha256"
@@ -8,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"mime"
 	"net"
 	"net/http"
@@ -20,9 +22,9 @@ import (
 	"syscall"
 	"time"
 	"unicode"
-	"unicode/utf8"
 
 	"github.com/chenbin3625/open-Xdownload/internal/config"
+	"github.com/chenbin3625/open-Xdownload/internal/fsutil"
 	"github.com/chenbin3625/open-Xdownload/internal/httpx"
 )
 
@@ -59,10 +61,10 @@ type Result struct {
 }
 
 type Downloader struct {
-	client *http.Client
+	timeout time.Duration
 	// allowedHost 判定"这个主机是否属于允许的媒体 CDN"。生产实例固定为
-	// isAllowedTwimgHost；测试用 newTestDownloader 注入回环主机，避免单元测试依赖
-	// 真实 twimg.com 域名。为 nil 时按 isAllowedTwimgHost 处理（零值 Downloader 安全）。
+	// httpx.IsTwimgHost；测试用 NewWithAllowedHostForTest 注入回环主机，避免单元测试依赖
+	// 真实 twimg.com 域名。为 nil 时按 httpx.IsTwimgHost 处理（零值 Downloader 安全）。
 	allowedHost func(host string) bool
 }
 
@@ -104,8 +106,8 @@ func New() *Downloader {
 // NewWithTimeout 返回单次媒体请求（含读取 body）总超时为 timeout 的下载器。
 func NewWithTimeout(timeout time.Duration) *Downloader {
 	return &Downloader{
-		client:      httpx.Client("", timeout),
-		allowedHost: isAllowedTwimgHost,
+		timeout:     timeout,
+		allowedHost: httpx.IsTwimgHost,
 	}
 }
 
@@ -131,7 +133,7 @@ func (d *Downloader) hostAllowed(host string) bool {
 	if d != nil && d.allowedHost != nil {
 		return d.allowedHost(host)
 	}
-	return isAllowedTwimgHost(host)
+	return httpx.IsTwimgHost(host)
 }
 
 func (d *Downloader) Download(ctx context.Context, rawURL string, dir string, filenameHint string) (Result, error) {
@@ -213,34 +215,46 @@ func (d *Downloader) DownloadWithOptions(ctx context.Context, rawURL string, dir
 		return Result{}, err
 	}
 	tempPath := tempFile.Name()
+	committed := false
+	tempClosed := false
+	defer func() {
+		if !tempClosed {
+			_ = tempFile.Close()
+		}
+		if !committed {
+			_ = os.Remove(tempPath)
+		}
+	}()
+	bw := bufio.NewWriterSize(tempFile, 256<<10)
 	hasher := sha256.New()
 	var sniffer nonMediaSniffer
-	writtenBytes, copyErr := httpx.CopyLimited(io.MultiWriter(tempFile, hasher, &sniffer), response.Body, maxMediaBytes)
+	writtenBytes, copyErr := httpx.CopyLimited(io.MultiWriter(&sniffer, bw, hasher), response.Body, maxMediaBytes)
+	flushErr := bw.Flush()
 	closeErr := tempFile.Close()
+	tempClosed = true
 	if copyErr != nil {
-		_ = os.Remove(tempPath)
 		return Result{}, copyErr
 	}
+	if flushErr != nil {
+		return Result{}, flushErr
+	}
 	if closeErr != nil {
-		_ = os.Remove(tempPath)
 		return Result{}, closeErr
 	}
 	if sniffer.isNonMedia() {
-		_ = os.Remove(tempPath)
 		return Result{}, errNonMediaPayload
 	}
 	// 拒绝 0 字节媒体：200 + Content-Length:0 或空 body 会产生空文件，之后被永久
 	// 当成"完整下载"跳过（size 0 == CL 0），永远无法自愈。
 	if writtenBytes == 0 {
-		_ = os.Remove(tempPath)
 		return Result{}, fmt.Errorf("下载得到 0 字节媒体: %s", rawURL)
 	}
 	contentHash := hex.EncodeToString(hasher.Sum(nil))
 	result, skipped, err := publishTempFile(tempPath, basePath, writtenBytes, response.ContentLength, maxFilenameLength, replaceExisting)
 	if err != nil {
-		_ = os.Remove(tempPath)
 		return Result{}, err
 	}
+	committed = true
 	if skipped {
 		// 冲突分支在磁盘上发现了完整文件：返回它的哈希，而不是刚下载的临时文件哈希
 		// （两者内容可能不同，例如同名但内容不同的媒体）。
@@ -372,10 +386,9 @@ func existingFileState(path string, contentLength int64) (Result, bool, bool, er
 const maxFilenameConflicts = 10000
 
 func publishTempFile(tempPath string, basePath string, bytes int64, contentLength int64, maxFilenameLength int, replaceBase bool) (Result, bool, error) {
-	triedReplaceBase := false
 	for index := 0; index <= maxFilenameConflicts; index++ {
 		candidate := suffixedPath(basePath, index, maxFilenameLength)
-		handled, err := publishFile(tempPath, candidate, bytes)
+		handled, err := publishFile(tempPath, candidate)
 		if err != nil {
 			return Result{}, false, err
 		}
@@ -384,7 +397,7 @@ func publishTempFile(tempPath string, basePath string, bytes int64, contentLengt
 		}
 		// 冲突分支：candidate 已存在（硬链接报 EEXIST，或退化路径命中），
 		// 必要时用 os.Rename 原子替换属于本次下载的残缺目标，避免 Remove+Link 空窗。
-		if index == 0 && replaceBase && !triedReplaceBase {
+		if index == 0 && replaceBase {
 			result, complete, replace, err := existingFileState(candidate, contentLength)
 			if err != nil {
 				return Result{}, false, err
@@ -393,7 +406,6 @@ func publishTempFile(tempPath string, basePath string, bytes int64, contentLengt
 				_ = os.Remove(tempPath)
 				return result, true, nil
 			}
-			triedReplaceBase = true
 			if replace {
 				if err := os.Rename(tempPath, candidate); err != nil {
 					return Result{}, false, err
@@ -408,63 +420,27 @@ func publishTempFile(tempPath string, basePath string, bytes int64, contentLengt
 // linkFile 是 os.Link 的间接引用，便于测试注入不支持硬链接的错误。
 var linkFile = os.Link
 
-var errNoReplaceUnsupported = errors.New("RENAME_NOREPLACE unsupported")
-
 // publishFile 尝试把 tempPath 发布为 candidate：优先走硬链接（原子，且绝不覆盖
 // 已有文件）。在不支持硬链接的文件系统（exFAT/FAT32、部分网络盘/FUSE 挂载）上
-// os.Link 会返回 EPERM/EOPNOTSUPP 等错误，优先尝试原子 renameat2(RENAME_NOREPLACE)
-// 避免留下 0 字节占位文件；不支持时再退化为 O_EXCL 占位 + os.Rename。
+// os.Link 会返回 EPERM/EOPNOTSUPP 等错误，委派给 fsutil.PublishNoReplace
+// （优先 renameat2(RENAME_NOREPLACE)，不支持时退化为 O_EXCL 占位 + os.Rename）。
 // 返回 handled=false 且 err=nil 表示 candidate 已存在（文件名冲突），调用方应继续
 // 尝试下一个编号后缀；返回 err 非 nil 表示发布失败。
-func publishFile(tempPath string, candidate string, bytes int64) (bool, error) {
+func publishFile(tempPath string, candidate string) (bool, error) {
 	err := linkFile(tempPath, candidate)
 	if err == nil {
-		if err := os.Remove(tempPath); err != nil && !os.IsNotExist(err) {
-			return false, err
+		if rmErr := os.Remove(tempPath); rmErr != nil && !os.IsNotExist(rmErr) {
+			log.Printf("[downloader] warning: failed to remove temp file %s after publishing %s: %v", tempPath, candidate, rmErr)
 		}
 		return true, nil
 	}
 	if os.IsExist(err) {
 		return false, nil
 	}
-	if !hardLinksUnsupported(err) {
+	if !fsutil.IsHardLinkUnsupported(err) {
 		return false, err
 	}
-	if renameErr := renameNoReplace(tempPath, candidate); renameErr == nil {
-		return true, nil
-	} else if os.IsExist(renameErr) {
-		return false, nil
-	} else if !errors.Is(renameErr, errNoReplaceUnsupported) {
-		return false, renameErr
-	}
-	// 先创建独占占位文件。即使多个进程同时发布同一候选名，也只有一个能拿到占位，
-	// 之后 Rename 只会替换我们自己创建的占位文件，而不会覆盖原有文件。
-	reservation, reserveErr := os.OpenFile(candidate, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
-	if reserveErr != nil {
-		if os.IsExist(reserveErr) {
-			return false, nil
-		}
-		return false, reserveErr
-	}
-	if err := reservation.Close(); err != nil {
-		_ = os.Remove(candidate)
-		return false, err
-	}
-	if err := os.Rename(tempPath, candidate); err != nil {
-		_ = os.Remove(candidate)
-		return false, err
-	}
-	return true, nil
-}
-
-// hardLinksUnsupported 报告 err 是否表示文件系统不支持硬链接。这些错误不是
-// os.IsExist，原实现会直接失败导致下载全部中断。
-func hardLinksUnsupported(err error) bool {
-	return errors.Is(err, syscall.EPERM) ||
-		errors.Is(err, syscall.EOPNOTSUPP) ||
-		errors.Is(err, syscall.ENOTSUP) ||
-		errors.Is(err, syscall.ENOSYS) ||
-		errors.Is(err, syscall.EXDEV)
+	return fsutil.PublishNoReplace(tempPath, candidate)
 }
 
 func suffixedPath(path string, index int, maxFilenameLength int) string {
@@ -499,41 +475,20 @@ func (d *Downloader) Open(ctx context.Context, rawURL string, options Options) (
 	if !d.hostAllowed(parsedURL.Hostname()) {
 		return nil, fmt.Errorf("拒绝非 twimg.com 媒体 URL: %s", parsedURL.Hostname())
 	}
-	transport, err := transportForProxy(options.ProxyURL)
+	transport, err := httpx.Transport(options.ProxyURL)
 	if err != nil {
 		return nil, err
 	}
 	timeout := defaultDownloadTimeout
-	if d != nil && d.client != nil {
-		timeout = d.client.Timeout
+	if d != nil && d.timeout > 0 {
+		timeout = d.timeout
 	}
-	// 空代理也必须使用 httpx.Transport + GuardedRoundTripper，确保直连与代理路径均受保护。
+	// 空代理也必须使用 httpx.Transport + GuardedRoundTripper + GuardProxy，确保直连与代理路径均受保护。
 	client := &http.Client{
 		Timeout:   timeout,
-		Transport: httpx.GuardedRoundTripper(transport),
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			if len(via) >= 10 {
-				return errors.New("媒体重定向超过 10 次")
-			}
-			if len(via) == 0 {
-				return nil
-			}
-			if req.URL.Scheme != "http" && req.URL.Scheme != "https" {
-				return fmt.Errorf("拒绝非 HTTP 媒体重定向: %s", req.URL.String())
-			}
-			if strings.EqualFold(req.URL.Scheme, "http") {
-				for _, prev := range via {
-					if prev != nil && prev.URL != nil && strings.EqualFold(prev.URL.Scheme, "https") {
-						return errors.New("拒绝 HTTPS 媒体降级重定向")
-					}
-				}
-			}
-			if !d.hostAllowed(req.URL.Hostname()) {
-				return fmt.Errorf("拒绝媒体重定向到非 twimg.com 域名: %s", req.URL.Hostname())
-			}
-			return nil
-		},
+		Transport: httpx.GuardProxy(options.ProxyURL, httpx.GuardedRoundTripper(transport)),
 	}
+	httpx.RestrictRedirects(client, d.hostAllowed)
 
 	var lastErr error
 	for attempt := 0; attempt < openMaxAttempts; attempt++ {
@@ -618,22 +573,6 @@ func shouldRetryOpenError(ctx context.Context, err error) bool {
 	}
 	var opErr *net.OpError
 	return errors.As(err, &opErr)
-}
-
-// transportForProxy 返回按代理地址复用的 Transport（底层拨号带链路本地防护）。
-// 空代理也返回受保护的直连 Transport，并尊重环境变量代理。
-func transportForProxy(proxyURL string) (*http.Transport, error) {
-	return httpx.Transport(proxyURL)
-}
-
-// isAllowedTwimgHost 报告 host 是否为 twimg.com 或其子域。
-//
-// 注意：本函数与 internal/parser.isTwimgHost、internal/httpapi.isAllowedPreviewHost、
-// internal/jobs.isTwimgPreviewHost 是同一策略的 4 份实现（另见 downloader.MediaIdentity
-// 内的等价判断）。本轮只统一 downloader 内部的两处调用点，未做跨包去重；统一时抽到
-// internal/httpx 或独立的 twimg 白名单包，避免任一包先改导致漂移。
-func isAllowedTwimgHost(host string) bool {
-	return httpx.IsTwimgHost(host)
 }
 
 // isPhotoSizingHost 报告该主机是否用 ?name= 表示图片尺寸。仅 pbs.twimg.com（图片与
@@ -769,7 +708,7 @@ func largePhotoURL(rawURL string) string {
 func MediaIdentity(rawURL string) string {
 	trimmed := strings.TrimSpace(rawURL)
 	parsed, err := url.Parse(trimmed)
-	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || !isAllowedTwimgHost(parsed.Hostname()) {
+	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || !httpx.IsTwimgHost(parsed.Hostname()) {
 		return trimmed
 	}
 	if id := videoMediaID(parsed); id != "" {
@@ -865,7 +804,7 @@ func NormalizeMediaURL(rawURL string) string {
 	if err != nil || parsed.RawQuery == "" {
 		return rawURL
 	}
-	if (parsed.Scheme != "http" && parsed.Scheme != "https") || !isAllowedTwimgHost(parsed.Hostname()) {
+	if (parsed.Scheme != "http" && parsed.Scheme != "https") || !httpx.IsTwimgHost(parsed.Hostname()) {
 		return rawURL
 	}
 	query := parsed.Query()
@@ -910,31 +849,11 @@ func sanitizeFilename(name string) string {
 	// Detect Windows reserved device names (CON, PRN, AUX, NUL, COM1-9, LPT1-9).
 	// If the base name (without extension) matches, prefix with underscore.
 	base, _, _ := strings.Cut(name, ".")
-	if isWindowsReservedName(strings.TrimRightFunc(base, unicode.IsSpace)) {
+	if fsutil.IsWindowsReservedName(strings.TrimRightFunc(base, unicode.IsSpace)) {
 		name = "_" + name
 	}
 
 	return name
-}
-
-// isWindowsReservedName reports whether name (case-insensitive) is a Windows
-// reserved device name: CON, PRN, AUX, NUL, CONIN$, CONOUT$, COM1-COM9, LPT1-LPT9.
-func isWindowsReservedName(name string) bool {
-	if len(name) == 0 {
-		return false
-	}
-	upper := strings.ToUpper(name)
-	switch upper {
-	case "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$":
-		return true
-	}
-	if len(upper) == 4 && (strings.HasPrefix(upper, "COM") || strings.HasPrefix(upper, "LPT")) {
-		digit := upper[3]
-		if digit >= '1' && digit <= '9' {
-			return true
-		}
-	}
-	return false
 }
 
 // normalizedMaxFilenameLength 复用 internal/config 的边界常量，避免本包再维护一套
@@ -962,22 +881,22 @@ func composeFilename(stem string, ext string, suffix string, maxFilenameLength i
 		ext = ""
 	}
 	if len(suffix) >= maxFilenameLength {
-		suffix = truncateUTF8Bytes(suffix, maxFilenameLength-1)
+		suffix = fsutil.TruncateUTF8Bytes(suffix, maxFilenameLength-1)
 	}
 	available := maxFilenameLength - len(ext) - len(suffix)
 	if available < 1 {
 		available = 1
 	}
-	stem = strings.TrimFunc(truncateUTF8Bytes(stem, available), isFilenameEdgeTrimRune)
+	stem = strings.TrimFunc(fsutil.TruncateUTF8Bytes(stem, available), isFilenameEdgeTrimRune)
 	if stem == "" {
-		stem = truncateUTF8Bytes("media", available)
+		stem = fsutil.TruncateUTF8Bytes("media", available)
 	}
 	base, _, _ := strings.Cut(stem+suffix, ".")
-	if isWindowsReservedName(strings.TrimRightFunc(base, unicode.IsSpace)) {
+	if fsutil.IsWindowsReservedName(strings.TrimRightFunc(base, unicode.IsSpace)) {
 		if len(stem)+1 <= available {
 			stem = "_" + stem
 		} else if available > 1 {
-			if trimmed := strings.TrimFunc(truncateUTF8Bytes(stem, available-1), isFilenameEdgeTrimRune); trimmed != "" {
+			if trimmed := strings.TrimFunc(fsutil.TruncateUTF8Bytes(stem, available-1), isFilenameEdgeTrimRune); trimmed != "" {
 				stem = "_" + trimmed
 			}
 		}
@@ -990,24 +909,6 @@ func composeFilename(stem string, ext string, suffix string, maxFilenameLength i
 		}
 	}
 	return out
-}
-
-func truncateUTF8Bytes(value string, maxBytes int) string {
-	if maxBytes <= 0 {
-		return ""
-	}
-	var builder strings.Builder
-	for _, ch := range value {
-		size := utf8.RuneLen(ch)
-		if size < 0 {
-			size = len(string(ch))
-		}
-		if builder.Len()+size > maxBytes {
-			break
-		}
-		builder.WriteRune(ch)
-	}
-	return strings.TrimSpace(builder.String())
 }
 
 // staleTempFilePatterns 匹配下载器与海报回填写出的临时文件（见 DownloadWithOptions 与

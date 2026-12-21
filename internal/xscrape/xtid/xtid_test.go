@@ -230,12 +230,19 @@ func TestCachingTTLAndInvalidate(t *testing.T) {
 		t.Fatalf("TTL 内首页请求数 = %d, want 1", got)
 	}
 
-	// 超过 1 小时后重新抓取。
+	// 超过 1 小时后先返回 stale key，同时在后台异步刷新。
 	mu.Lock()
 	now = now.Add(2 * time.Minute)
 	mu.Unlock()
 	if _, err := gen.Generate(ctx, "GET", path); err != nil {
 		t.Fatalf("TTL 过期 Generate: %v", err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for fs.count("/") < 2 {
+		if time.Now().After(deadline) {
+			t.Fatalf("TTL 过期后首页请求数 = %d, want 2", fs.count("/"))
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 	if got := fs.count("/"); got != 2 {
 		t.Fatalf("TTL 过期后首页请求数 = %d, want 2", got)
@@ -394,7 +401,7 @@ func TestMissingSigningScript(t *testing.T) {
 func TestExtractScriptURLsLegacyChunkMaps(t *testing.T) {
 	// 同时覆盖 7 位（旧）与 16 位（新）chunk hash 映射。
 	page := `<script>,3:"ondemand.s",4:"chunk-name",3:"abcdef1",4:"0123456789abcdef"</script>`
-	urls := extractScriptURLs(page)
+	urls := extractScriptURLs([]byte(page))
 	joined := strings.Join(urls, "\n")
 
 	for _, want := range []string{

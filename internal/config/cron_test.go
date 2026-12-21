@@ -58,4 +58,29 @@ func TestCronScheduleNext(t *testing.T) {
 	if err := ValidateCron("0 3 * * *", "Invalid/Zone"); err == nil {
 		t.Fatal("expected invalid timezone error")
 	}
+	if err := ValidateCron("0 0 31 2 *", "UTC"); err == nil {
+		t.Fatal("expected unsatisfiable cron 0 0 31 2 * to fail")
+	}
+	if err := ValidateCron("0 0 30 2 *", "UTC"); err == nil {
+		t.Fatal("expected unsatisfiable cron 0 0 30 2 * to fail")
+	}
+	if err := ValidateCron("0 0 31 4 *", "UTC"); err == nil {
+		t.Fatal("expected unsatisfiable cron 0 0 31 4 * to fail")
+	}
+	if err := ValidateCron("0 0 29 2 *", "UTC"); err != nil {
+		t.Fatalf("Feb 29 cron should be satisfiable: %v", err)
+	}
+	if err := ValidateCron("0 0 31 2 1", "UTC"); err != nil {
+		t.Fatalf("dom OR dow cron should be satisfiable: %v", err)
+	}
+	// wrapSunday 7/2 should match Sun, Tue, Thu, Sat (0, 2, 4, 6).
+	sched, err := ParseCron("0 0 * * 7/2")
+	if err != nil {
+		t.Fatalf("ParseCron 7/2 failed: %v", err)
+	}
+	for day, want := range [7]bool{true, false, true, false, true, false, true} {
+		if sched.weekdays[day] != want {
+			t.Fatalf("7/2 weekday[%d] = %v, want %v", day, sched.weekdays[day], want)
+		}
+	}
 }

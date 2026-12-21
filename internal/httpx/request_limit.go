@@ -3,6 +3,7 @@ package httpx
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -15,6 +16,7 @@ type xRequestLimiter struct {
 	last      time.Time
 	slowUntil time.Time
 	waiters   []*xWaiter
+	lastUsed  atomic.Int64
 }
 
 var xRequests xRequestLimiter
@@ -22,7 +24,7 @@ var xRequests xRequestLimiter
 const maxScopedXRequestLimiters = 64
 
 var scopedXRequests = struct {
-	sync.Mutex
+	sync.RWMutex
 	items map[string]*xRequestLimiter
 }{
 	items: map[string]*xRequestLimiter{},
@@ -32,32 +34,47 @@ func xLimiterForScope(scope string) *xRequestLimiter {
 	if scope == "" {
 		return &xRequests
 	}
+	now := time.Now()
+	nowNano := now.UnixNano()
+	scopedXRequests.RLock()
+	if limiter, ok := scopedXRequests.items[scope]; ok {
+		limiter.lastUsed.Store(nowNano)
+		scopedXRequests.RUnlock()
+		return limiter
+	}
+	scopedXRequests.RUnlock()
+
 	scopedXRequests.Lock()
 	defer scopedXRequests.Unlock()
 	if limiter, ok := scopedXRequests.items[scope]; ok {
+		limiter.lastUsed.Store(nowNano)
 		return limiter
 	}
 	if len(scopedXRequests.items) >= maxScopedXRequestLimiters {
 		var oldestKey string
-		var oldestTime time.Time
+		var oldestNano int64
+		first := true
 		for key, item := range scopedXRequests.items {
 			item.Lock()
 			idle := len(item.waiters) == 0
-			last := item.last
+			slowActive := now.Before(item.slowUntil)
 			item.Unlock()
-			if !idle {
+			if !idle || slowActive {
 				continue
 			}
-			if oldestKey == "" || last.Before(oldestTime) {
+			ts := item.lastUsed.Load()
+			if first || ts < oldestNano {
 				oldestKey = key
-				oldestTime = last
+				oldestNano = ts
+				first = false
 			}
 		}
-		if oldestKey != "" {
+		if !first {
 			delete(scopedXRequests.items, oldestKey)
 		}
 	}
 	limiter := &xRequestLimiter{}
+	limiter.lastUsed.Store(nowNano)
 	scopedXRequests.items[scope] = limiter
 	return limiter
 }
@@ -111,6 +128,7 @@ func (l *xRequestLimiter) wait(ctx context.Context) error {
 
 	l.Lock()
 	now := time.Now()
+	l.lastUsed.Store(now.UnixNano())
 	slot := l.nextSlotLocked(now)
 	if len(l.waiters) == 0 && !slot.After(now) {
 		l.last = now
@@ -207,7 +225,9 @@ func (l *xRequestLimiter) wait(ctx context.Context) error {
 func (l *xRequestLimiter) slow() {
 	l.Lock()
 	defer l.Unlock()
-	l.slowUntil = time.Now().Add(15 * time.Minute)
+	now := time.Now()
+	l.lastUsed.Store(now.UnixNano())
+	l.slowUntil = now.Add(15 * time.Minute)
 	if len(l.waiters) > 0 {
 		signalXWaiter(l.waiters[0])
 	}

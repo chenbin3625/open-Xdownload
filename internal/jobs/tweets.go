@@ -23,8 +23,10 @@ func mergeRefreshedMedia(original, fresh []parser.Media) []parser.Media {
 			continue
 		}
 		found := false
+		mediaKey := downloader.MediaIdentity(parser.MediaDownloadURL(media))
 		for index, prior := range result {
-			if (media.ID != "" && prior.ID == media.ID) || downloader.MediaIdentity(parser.MediaDownloadURL(prior)) == downloader.MediaIdentity(parser.MediaDownloadURL(media)) {
+			priorKey := downloader.MediaIdentity(parser.MediaDownloadURL(prior))
+			if (media.ID != "" && prior.ID == media.ID) || (mediaKey != "" && priorKey == mediaKey) {
 				if media.PreviewURL == "" {
 					media.PreviewURL = prior.PreviewURL
 				}
@@ -132,6 +134,13 @@ func (m *Manager) archiveFullTimeline(ctx, saveCtx context.Context, job storage.
 		if err := m.store.SaveTweetSync(saveCtx, state); err != nil {
 			return err
 		}
+		if progress.mediaBatchSink != nil {
+			if err := m.updateArchiveCheckpointProgress(saveCtx, job.ID, func(target *archiveCheckpoint) {
+				target.addUserStats(user.ID, part, stats.runPrior, stats.runIncremental, true)
+			}); err != nil {
+				return err
+			}
+		}
 		m.markProgress(job.ID)
 		if progress.archived != nil {
 			progress.archived(stats)
@@ -183,17 +192,18 @@ func (m *Manager) archiveFullTimeline(ctx, saveCtx context.Context, job storage.
 		stats.IncrementalUsers = 1
 	}
 	if job.ArchiveMode == storage.ArchiveBoth {
-		state := &tweetMediaReplay{UserID: user.ID, ArchivedBefore: time.Now().UTC()}
+		replayState := &tweetMediaReplay{UserID: user.ID, ArchivedBefore: time.Now().UTC()}
 		if progress.mediaBatchSink != nil {
-			// 拆分执行：只登记待重放的本地媒体状态，具体下载由媒体队列处理。
+			// 拆分执行：只登记待重放的本地媒体状态与已取得的运行元数据，具体下载由媒体队列处理。
 			if err := m.updateArchiveCheckpointProgress(saveCtx, job.ID, func(target *archiveCheckpoint) {
-				target.setReplay(user.ID, state)
+				target.setReplay(user.ID, replayState)
+				target.addUserStats(user.ID, archiveStats{}, stats.runPrior, stats.runIncremental, true)
 			}); err != nil {
 				return stats, err
 			}
 			return stats, nil
 		}
-		cp.Replay = state
+		cp.Replay = replayState
 		payload, err := json.Marshal(cp.progress())
 		if err != nil {
 			return stats, err
@@ -237,13 +247,7 @@ func (m *Manager) replayArchivedTweetMedia(ctx, saveCtx context.Context, job sto
 			if err != nil {
 				return stats, err
 			}
-			stats.Downloaded += part.Downloaded
-			stats.SkippedMedia += part.SkippedMedia
-			stats.SkippedUnavailable += part.SkippedUnavailable
-			stats.SkippedOversized += part.SkippedOversized
-			stats.SkippedPersistent += part.SkippedPersistent
-			stats.Failed += part.Failed
-			stats.mergeIssues(part.Issues, part.DroppedIssues)
+			stats.mergeNoUsers(part)
 			if progress.archived != nil {
 				progress.archived(stats)
 			}

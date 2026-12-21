@@ -195,3 +195,62 @@ func TestEnqueueArchivedMediaDownloadsByFilterBatchesDistinctMissingMedia(t *tes
 		t.Fatalf("bob filter batch = %+v", bob)
 	}
 }
+
+func TestArchivedMediaSafeUDFsFTSSearchAndCanonicalDedupe(t *testing.T) {
+	store, err := Open(filepath.Join(t.TempDir(), "media-fixes.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	ctx := t.Context()
+
+	// Safe UDFs must never panic on NULL or mismatched types.
+	var key string
+	if err := store.reader().GetContext(ctx, &key, `SELECT archive_media_key(NULL)`); err != nil || key != "" {
+		t.Fatalf("archive_media_key(NULL) = %q err=%v", key, err)
+	}
+	if err := store.reader().GetContext(ctx, &key, `SELECT archive_media_key(123)`); err != nil || key != "" {
+		t.Fatalf("archive_media_key(123) = %q err=%v", key, err)
+	}
+	var avail bool
+	if err := store.reader().GetContext(ctx, &avail, `SELECT archive_file_available(NULL, '', '', 0)`); err != nil || avail {
+		t.Fatalf("archive_file_available(NULL) = %v err=%v", avail, err)
+	}
+	if err := store.reader().GetContext(ctx, &avail, `SELECT archive_file_available('file', '', '/nope', 'bad')`); err != nil || avail {
+		t.Fatalf("archive_file_available(bad size) = %v err=%v", avail, err)
+	}
+
+	job, err := store.CreateArchiveJob(ctx, JobDraft{Kind: JobKindTweetLink, ArchiveMode: ArchiveTweets})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tw1 := parser.TweetData{ID: "10", Text: "glorious sunset hi", Author: parser.Author{ScreenName: "alice"}, Media: []parser.Media{
+		{ID: "m10", Type: parser.MediaPhoto, URL: "https://pbs.twimg.com/media/dupmedia.jpg"},
+	}}
+	tw2 := parser.TweetData{ID: "11", Text: "rainy morning", Author: parser.Author{ScreenName: "bob"}, Media: []parser.Media{
+		{ID: "m11", Type: parser.MediaPhoto, URL: "https://pbs.twimg.com/media/dupmedia?format=jpg&name=large"},
+	}}
+	for _, tw := range []parser.TweetData{tw1, tw2} {
+		if err := store.ArchiveTweet(ctx, job.ID, tw, "not_requested"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// >= 3-rune search matches via tweets_fts.
+	page, err := store.ListArchivedMedia(ctx, "", 0, "", "sunset", "", 1, 10)
+	if err != nil || page.Pagination.Total != 1 || page.Items[0].TweetID != "10" {
+		t.Fatalf("fts search page = %+v err=%v", page, err)
+	}
+	// < 3-rune search falls back to substring match.
+	shortPage, err := store.ListArchivedMedia(ctx, "", 0, "", "hi", "", 1, 10)
+	if err != nil || shortPage.Pagination.Total != 1 || shortPage.Items[0].TweetID != "10" {
+		t.Fatalf("short search page = %+v err=%v", shortPage, err)
+	}
+	// Canonical MediaIdentity deduplication across two selections sharing the same media identity.
+	queued, err := store.EnqueueArchivedMediaDownloads(ctx, []ArchivedMediaSelection{
+		{TweetID: "10", MediaID: "m10"},
+		{TweetID: "11", MediaID: "m11"},
+	})
+	if err != nil || len(queued) != 1 {
+		t.Fatalf("expected 1 deduplicated job, got %+v err=%v", queued, err)
+	}
+}

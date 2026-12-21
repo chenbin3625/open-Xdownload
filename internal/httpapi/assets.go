@@ -68,12 +68,7 @@ func (s *Server) updateStorage(w http.ResponseWriter, r *http.Request) {
 	}
 	d, err := s.store.SaveStorageDocument(r.Context(), document)
 	if err != nil {
-		var validation *storage.UserFacingError
-		if errors.As(err, &validation) {
-			writeError(w, validation.Status, err)
-		} else {
-			writeError(w, 500, err)
-		}
+		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
 	s.invalidateRootCache()
@@ -132,10 +127,7 @@ func (s *Server) previewStoragePath(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]string{"key": key, "location": location})
 }
 func (s *Server) serveAsset(w http.ResponseWriter, r *http.Request) {
-	s.serveAssetID(w, r, chi.URLParam(r, "assetID"))
-}
-func (s *Server) serveAssetID(w http.ResponseWriter, r *http.Request, id string) {
-	_ = s.serveAssetIDResult(w, r, id, true)
+	_ = s.serveAssetIDResult(w, r, chi.URLParam(r, "assetID"), true)
 }
 
 func (s *Server) getStorageVersionCached(ctx context.Context, version int64) (config.StorageDocument, error) {
@@ -162,20 +154,20 @@ func (s *Server) getStorageVersionCached(ctx context.Context, version int64) (co
 	return doc, nil
 }
 
-// openAssetByID resolves an asset's versioned storage target and opens it,
-// rejecting objects whose size no longer matches the record. On failure it
-// returns the HTTP status that the single-file endpoint reports.
-func (s *Server) openAssetByID(ctx context.Context, id string) (storage.Asset, io.ReadSeekCloser, int, error) {
+// lookupAssetByID resolves an asset's record and versioned storage target
+// without opening the underlying object, so conditional requests can return
+// 304 Not Modified before hitting disk or S3.
+func (s *Server) lookupAssetByID(ctx context.Context, id string) (storage.Asset, config.StorageTarget, int, error) {
 	a, err := s.store.GetAsset(ctx, id)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
-			return a, nil, http.StatusNotFound, fmt.Errorf("asset not found")
+			return a, config.StorageTarget{}, http.StatusNotFound, fmt.Errorf("asset not found")
 		}
-		return a, nil, http.StatusInternalServerError, err
+		return a, config.StorageTarget{}, http.StatusInternalServerError, err
 	}
 	d, err := s.getStorageVersionCached(ctx, a.PolicyVersion)
 	if err != nil {
-		return a, nil, http.StatusInternalServerError, err
+		return a, config.StorageTarget{}, http.StatusInternalServerError, err
 	}
 	var target config.StorageTarget
 	for _, t := range d.Targets {
@@ -185,21 +177,54 @@ func (s *Server) openAssetByID(ctx context.Context, id string) (storage.Asset, i
 		}
 	}
 	if target.ID == "" {
-		return a, nil, http.StatusInternalServerError, fmt.Errorf("asset target version not found")
+		return a, config.StorageTarget{}, http.StatusInternalServerError, fmt.Errorf("asset target version not found")
 	}
+	return a, target, http.StatusOK, nil
+}
+
+func openAssetTarget(ctx context.Context, a storage.Asset, target config.StorageTarget) (io.ReadSeekCloser, int, error) {
 	file, size, err := filestore.OpenAsset(ctx, target, a.Key)
 	if err != nil {
 		status := http.StatusBadGateway
 		if errors.Is(err, os.ErrNotExist) || minio.ToErrorResponse(err).StatusCode == 404 {
 			status = http.StatusNotFound
 		}
-		return a, nil, status, &storage.UserFacingError{Status: status, Message: "asset unavailable", Cause: err}
+		return nil, status, &storage.UserFacingError{Status: status, Message: "asset unavailable", Cause: err}
 	}
 	if size != a.Size {
 		_ = file.Close()
-		return a, nil, http.StatusConflict, fmt.Errorf("asset size changed")
+		return nil, http.StatusConflict, fmt.Errorf("asset size changed")
+	}
+	return file, http.StatusOK, nil
+}
+
+// openAssetByID resolves an asset's versioned storage target and opens it,
+// rejecting objects whose size no longer matches the record. On failure it
+// returns the HTTP status that the single-file endpoint reports.
+func (s *Server) openAssetByID(ctx context.Context, id string) (storage.Asset, io.ReadSeekCloser, int, error) {
+	a, target, status, err := s.lookupAssetByID(ctx, id)
+	if err != nil {
+		return a, nil, status, err
+	}
+	file, status, err := openAssetTarget(ctx, a, target)
+	if err != nil {
+		return a, nil, status, err
 	}
 	return a, file, http.StatusOK, nil
+}
+
+func assetETagMatches(header, etag string) bool {
+	if header == "" {
+		return false
+	}
+	target := strings.TrimPrefix(etag, "W/")
+	for _, part := range strings.Split(header, ",") {
+		part = strings.TrimSpace(part)
+		if part == "*" || strings.TrimPrefix(part, "W/") == target {
+			return true
+		}
+	}
+	return false
 }
 
 // serveAssetIDResult writes an asset response and reports whether bytes were
@@ -207,7 +232,29 @@ func (s *Server) openAssetByID(ctx context.Context, id string) (storage.Asset, i
 // have a fallback must be able to try that path when the versioned asset is
 // missing or temporarily unavailable.
 func (s *Server) serveAssetIDResult(w http.ResponseWriter, r *http.Request, id string, writeErrors bool) bool {
-	a, file, status, err := s.openAssetByID(r.Context(), id)
+	a, target, status, err := s.lookupAssetByID(r.Context(), id)
+	if err != nil {
+		if writeErrors {
+			writeError(w, status, err)
+		}
+		return false
+	}
+	var etag string
+	if contentHash := strings.TrimSpace(a.ContentHash); contentHash != "" && !strings.ContainsAny(contentHash, "\"\r\n") {
+		etag = `"` + contentHash + `"`
+	}
+	if etag != "" && assetETagMatches(r.Header.Get("If-None-Match"), etag) {
+		if contentType := strings.TrimSpace(a.ContentType); contentType != "" {
+			w.Header().Set("Content-Type", contentType)
+		}
+		w.Header().Set("ETag", etag)
+		w.Header().Set("Cache-Control", "private, max-age=3600")
+		w.Header().Set("Content-Disposition", `inline`)
+		setMediaSecurityHeaders(w)
+		w.WriteHeader(http.StatusNotModified)
+		return true
+	}
+	file, status, err := openAssetTarget(r.Context(), a, target)
 	if err != nil {
 		if writeErrors {
 			writeError(w, status, err)
@@ -218,8 +265,8 @@ func (s *Server) serveAssetIDResult(w http.ResponseWriter, r *http.Request, id s
 	if contentType := strings.TrimSpace(a.ContentType); contentType != "" {
 		w.Header().Set("Content-Type", contentType)
 	}
-	if contentHash := strings.TrimSpace(a.ContentHash); contentHash != "" && !strings.ContainsAny(contentHash, "\"\r\n") {
-		w.Header().Set("ETag", `"`+contentHash+`"`)
+	if etag != "" {
+		w.Header().Set("ETag", etag)
 	}
 	w.Header().Set("Cache-Control", "private, max-age=3600")
 	w.Header().Set("Content-Disposition", `inline`)
@@ -233,6 +280,10 @@ func (s *Server) serveDownloadAsset(w http.ResponseWriter, r *http.Request, id i
 		writeError(w, 500, err)
 		return true
 	}
+	return s.serveDownloadAssetWithMap(w, r, assets, preview)
+}
+
+func (s *Server) serveDownloadAssetWithMap(w http.ResponseWriter, r *http.Request, assets map[config.AssetKind]string, preview bool) bool {
 	kinds := []config.AssetKind{config.AssetImage, config.AssetVideo}
 	if preview {
 		// Derived thumbnails are no longer generated. An image can still be
@@ -300,12 +351,7 @@ func (s *Server) migrateStorage(w http.ResponseWriter, r *http.Request) {
 		Source: storage.JobSourceMaintenance,
 	}})
 	if err != nil {
-		var validation *storage.UserFacingError
-		if errors.As(err, &validation) {
-			writeError(w, validation.Status, err)
-			return
-		}
-		writeError(w, 500, err)
+		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
 	if len(created) == 0 {
@@ -313,7 +359,11 @@ func (s *Server) migrateStorage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	job := created[0]
-	s.manager.Notify()
-	s.publish(s.withMeta(r.Context(), jobs.Event{Type: "job.created", JobID: job.ID, Payload: job}))
+	if s.manager != nil {
+		s.manager.Notify()
+	}
+	if s.eventBus != nil && s.eventBus.HasSubscribers() {
+		s.publish(s.withMeta(r.Context(), jobs.Event{Type: "job.created", JobID: job.ID, Payload: job}))
+	}
 	writeJSON(w, 201, job)
 }

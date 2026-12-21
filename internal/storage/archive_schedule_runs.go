@@ -126,6 +126,7 @@ CREATE TABLE IF NOT EXISTS archive_schedule_run_jobs (
 	finished_at DATETIME
 );
 CREATE INDEX IF NOT EXISTS idx_archive_schedule_run_jobs_run ON archive_schedule_run_jobs (run_id, position, id);
+CREATE INDEX IF NOT EXISTS idx_archive_schedule_run_jobs_schedule ON archive_schedule_run_jobs (schedule_id);
 CREATE TABLE IF NOT EXISTS archive_schedule_stats (
 	schedule_id INTEGER PRIMARY KEY REFERENCES archive_schedules(id) ON DELETE CASCADE,
 	runs INTEGER NOT NULL DEFAULT 0,
@@ -154,12 +155,13 @@ func insertArchiveScheduleRunTx(ctx context.Context, tx *sqlx.Tx, schedule Archi
 	}
 	now := time.Now().UTC()
 	var runID int64
+	startedAt := formatSortableTime(runAt)
 	if err := tx.GetContext(ctx, &runID, `
 INSERT INTO archive_schedule_runs (
 	schedule_id, schedule_name, trigger_source, status, started_at, job_count, running_jobs, updated_at
 ) VALUES (?, ?, ?, 'running', ?, ?, ?, ?)
 RETURNING id`,
-		schedule.ID, schedule.Name, trigger, runAt.UTC(), len(jobs), len(jobs), now); err != nil {
+		schedule.ID, schedule.Name, trigger, startedAt, len(jobs), len(jobs), now); err != nil {
 		return err
 	}
 	for position, job := range jobs {
@@ -168,7 +170,7 @@ INSERT INTO archive_schedule_run_jobs (
 	run_id, schedule_id, job_id, position, kind, input, title, archive_mode, status, created_at, updated_at
 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			runID, schedule.ID, job.ID, position, job.Kind, job.Input, job.Title,
-			job.ArchiveMode.Normalized(), job.Status, runAt.UTC(), now); err != nil {
+			job.ArchiveMode.Normalized(), job.Status, startedAt, now); err != nil {
 			return err
 		}
 	}
@@ -180,7 +182,7 @@ ON CONFLICT(schedule_id) DO UPDATE SET
 	jobs = jobs + excluded.jobs,
 	last_run_at = excluded.last_run_at,
 	updated_at = excluded.updated_at`,
-		schedule.ID, len(jobs), runAt.UTC(), now)
+		schedule.ID, len(jobs), startedAt, now)
 	return err
 }
 
@@ -262,7 +264,7 @@ WHERE id = ?`,
 	if err := tx.GetContext(ctx, &agg, `
 SELECT COUNT(*) AS job_count,
 	COALESCE(SUM(CASE WHEN status = 'completed' THEN 1 ELSE 0 END), 0) AS success_jobs,
-	COALESCE(SUM(CASE WHEN status IN ('failed','completed_with_errors') THEN 1 ELSE 0 END), 0) AS failed_jobs,
+	COALESCE(SUM(CASE WHEN status IN (`+failedJobStatusesSQL+`) THEN 1 ELSE 0 END), 0) AS failed_jobs,
 	COALESCE(SUM(CASE WHEN status = 'canceled' THEN 1 ELSE 0 END), 0) AS canceled_jobs,
 	COALESCE(SUM(CASE WHEN status IN (`+activeJobStatusesSQL+`) THEN 1 ELSE 0 END), 0) AS running_jobs,
 	COALESCE(SUM(tweets), 0) AS tweets,
@@ -296,18 +298,22 @@ FROM archive_schedule_run_jobs WHERE run_id = ?`, current.RunID); err != nil {
 		runFinishedAt = &now
 	}
 	var runMessage string
-	_ = tx.GetContext(ctx, &runMessage, `
+	if err := tx.GetContext(ctx, &runMessage, `
 SELECT COALESCE(NULLIF(error, ''), message)
 FROM archive_schedule_run_jobs
 WHERE run_id = ?
-ORDER BY CASE WHEN status IN ('failed','completed_with_errors') THEN 0 ELSE 1 END, position, id
-LIMIT 1`, current.RunID)
+ORDER BY CASE WHEN status IN (`+failedJobStatusesSQL+`) THEN 0 ELSE 1 END, position, id
+LIMIT 1`, current.RunID); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
 	var runError string
-	_ = tx.GetContext(ctx, &runError, `
+	if err := tx.GetContext(ctx, &runError, `
 SELECT COALESCE(error, '')
 FROM archive_schedule_run_jobs
-WHERE run_id = ? AND status IN ('failed','completed_with_errors') AND error <> ''
-ORDER BY position, id LIMIT 1`, current.RunID)
+WHERE run_id = ? AND status IN (`+failedJobStatusesSQL+`) AND error <> ''
+ORDER BY position, id LIMIT 1`, current.RunID); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
 	if _, err := tx.ExecContext(ctx, `
 UPDATE archive_schedule_runs SET
 	status = ?, finished_at = ?, job_count = ?, success_jobs = ?, failed_jobs = ?, canceled_jobs = ?, running_jobs = ?,
@@ -330,35 +336,11 @@ WHERE id = ?`,
 			deltaCanceledRuns = 1
 		}
 	}
-	if _, err := tx.ExecContext(ctx, `
-INSERT INTO archive_schedule_stats (schedule_id, runs, jobs, updated_at)
-VALUES (?,
-	(SELECT COUNT(*) FROM archive_schedule_runs WHERE schedule_id = ?),
-	(SELECT COUNT(*) FROM archive_schedule_run_jobs WHERE schedule_id = ?),
-	?)
-ON CONFLICT(schedule_id) DO NOTHING`, current.ScheduleID, current.ScheduleID, current.ScheduleID, now); err != nil {
-		return err
-	}
+	var lastFinishedArg any
 	if runFinishedNow {
-		_, err = tx.ExecContext(ctx, `
-UPDATE archive_schedule_stats SET
-	success_runs = success_runs + ?,
-	failed_runs = failed_runs + ?,
-	canceled_runs = canceled_runs + ?,
-	success_jobs = success_jobs + ?,
-	failed_jobs = failed_jobs + ?,
-	canceled_jobs = canceled_jobs + ?,
-	tweets = tweets + ?,
-	media = media + ?,
-	last_finished_at = ?,
-	updated_at = ?
-WHERE schedule_id = ?`,
-			deltaSuccessRuns, deltaFailedRuns, deltaCanceledRuns,
-			deltaSuccessJobs, deltaFailedJobs, deltaCanceledJobs,
-			deltaTweets, deltaMedia, now, now, current.ScheduleID)
-		return err
+		lastFinishedArg = now
 	}
-	_, err = tx.ExecContext(ctx, `
+	res, err := tx.ExecContext(ctx, `
 UPDATE archive_schedule_stats SET
 	success_runs = success_runs + ?,
 	failed_runs = failed_runs + ?,
@@ -368,12 +350,45 @@ UPDATE archive_schedule_stats SET
 	canceled_jobs = canceled_jobs + ?,
 	tweets = tweets + ?,
 	media = media + ?,
+	last_finished_at = COALESCE(?, last_finished_at),
 	updated_at = ?
 WHERE schedule_id = ?`,
 		deltaSuccessRuns, deltaFailedRuns, deltaCanceledRuns,
 		deltaSuccessJobs, deltaFailedJobs, deltaCanceledJobs,
-		deltaTweets, deltaMedia, now, current.ScheduleID)
-	return err
+		deltaTweets, deltaMedia, lastFinishedArg, now, current.ScheduleID)
+	if err != nil {
+		return err
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if affected == 0 {
+		_, err = tx.ExecContext(ctx, `
+INSERT INTO archive_schedule_stats (
+	schedule_id, runs, success_runs, failed_runs, canceled_runs, jobs,
+	success_jobs, failed_jobs, canceled_jobs, tweets, media,
+	last_run_at, last_finished_at, updated_at
+) SELECT
+	?,
+	COUNT(*),
+	COALESCE(SUM(CASE WHEN status = 'success' THEN 1 ELSE 0 END), 0),
+	COALESCE(SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END), 0),
+	COALESCE(SUM(CASE WHEN status = 'canceled' THEN 1 ELSE 0 END), 0),
+	COALESCE(SUM(job_count), 0),
+	COALESCE(SUM(success_jobs), 0),
+	COALESCE(SUM(failed_jobs), 0),
+	COALESCE(SUM(canceled_jobs), 0),
+	COALESCE(SUM(tweets), 0),
+	COALESCE(SUM(media), 0),
+	MAX(started_at),
+	MAX(finished_at),
+	?
+FROM archive_schedule_runs WHERE schedule_id = ?
+ON CONFLICT(schedule_id) DO NOTHING`, current.ScheduleID, now, current.ScheduleID)
+		return err
+	}
+	return nil
 }
 
 func scheduleJobCollectedCountsTx(ctx context.Context, tx *sqlx.Tx, jobID int64) (int, int, error) {
@@ -438,18 +453,23 @@ func (s *Store) ListArchiveScheduleRuns(ctx context.Context, scheduleID int64, p
 	if pageSize <= 0 || pageSize > 100 {
 		pageSize = 10
 	}
+	tx, err := s.reader().BeginTxx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return ArchiveScheduleRunPage{}, err
+	}
+	defer tx.Rollback()
 	var exists int
-	if err := s.reader().GetContext(ctx, &exists, `SELECT COUNT(*) FROM archive_schedules WHERE id = ?`, scheduleID); err != nil {
+	if err := tx.GetContext(ctx, &exists, `SELECT COUNT(*) FROM archive_schedules WHERE id = ?`, scheduleID); err != nil {
 		return ArchiveScheduleRunPage{}, err
 	}
 	if exists == 0 {
 		return ArchiveScheduleRunPage{}, sql.ErrNoRows
 	}
 	result := ArchiveScheduleRunPage{Items: []ArchiveScheduleRun{}, Page: page, PageSize: pageSize}
-	if err := s.reader().GetContext(ctx, &result.Total, `SELECT COUNT(*) FROM archive_schedule_runs WHERE schedule_id = ?`, scheduleID); err != nil {
+	if err := tx.GetContext(ctx, &result.Total, `SELECT COUNT(*) FROM archive_schedule_runs WHERE schedule_id = ?`, scheduleID); err != nil {
 		return result, err
 	}
-	if err := s.reader().SelectContext(ctx, &result.Items, `
+	if err := tx.SelectContext(ctx, &result.Items, `
 SELECT * FROM archive_schedule_runs
 WHERE schedule_id = ?
 ORDER BY started_at DESC, id DESC
@@ -459,7 +479,7 @@ LIMIT ? OFFSET ?`, scheduleID, pageSize, (page-1)*pageSize); err != nil {
 	if result.Items == nil {
 		result.Items = []ArchiveScheduleRun{}
 	}
-	stats, err := s.getArchiveScheduleStats(ctx, s.reader(), scheduleID)
+	stats, err := s.getArchiveScheduleStats(ctx, tx, scheduleID)
 	if err != nil {
 		return result, err
 	}
@@ -478,7 +498,7 @@ ORDER BY rj.run_id, rj.position, rj.id`, runIDs)
 		return result, err
 	}
 	jobs := []ArchiveScheduleRunJob{}
-	if err := s.reader().SelectContext(ctx, &jobs, s.db.Rebind(query), args...); err != nil {
+	if err := tx.SelectContext(ctx, &jobs, s.db.Rebind(query), args...); err != nil {
 		return result, err
 	}
 	byRun := make(map[int64][]ArchiveScheduleRunJob, len(result.Items))
@@ -613,12 +633,23 @@ FROM jobs WHERE id IN (?)`, ids)
 		runMessage := ""
 		runError := ""
 		for _, job := range jobs {
-			if job.Error != "" || job.Message != "" {
+			if slices.Contains(FailedJobStatuses, job.Status) && (job.Error != "" || job.Message != "") {
 				runMessage = job.Error
 				if runMessage == "" {
 					runMessage = job.Message
 				}
 				break
+			}
+		}
+		if runMessage == "" {
+			for _, job := range jobs {
+				if job.Error != "" || job.Message != "" {
+					runMessage = job.Error
+					if runMessage == "" {
+						runMessage = job.Message
+					}
+					break
+				}
 			}
 		}
 		for _, job := range jobs {
@@ -628,6 +659,7 @@ FROM jobs WHERE id IN (?)`, ids)
 			}
 		}
 		now := time.Now().UTC()
+		startedAtSortable := formatSortableTime(startedAt)
 		var runID int64
 		if err := exec.Get(&runID, `
 INSERT INTO archive_schedule_runs (
@@ -635,7 +667,7 @@ INSERT INTO archive_schedule_runs (
 	success_jobs, failed_jobs, canceled_jobs, running_jobs, tweets, media, message, error, updated_at
 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 RETURNING id`,
-			schedule.ID, schedule.Name, trigger, runStatus, startedAt.UTC(), finishedAt,
+			schedule.ID, schedule.Name, trigger, runStatus, startedAtSortable, finishedAt,
 			len(jobs), successJobs, failedJobs, canceledJobs, runningJobs, totalTweets, totalMedia,
 			runMessage, runError, now); err != nil {
 			return err
@@ -670,7 +702,7 @@ INSERT INTO archive_schedule_stats (
 ON CONFLICT(schedule_id) DO NOTHING`,
 			schedule.ID, boolToInt(runStatus == "success"), boolToInt(runStatus == "failed"), boolToInt(runStatus == "canceled"),
 			len(jobs), successJobs, failedJobs, canceledJobs, totalTweets, totalMedia,
-			startedAt.UTC(), lastFinishedAt, now); err != nil {
+			startedAtSortable, lastFinishedAt, now); err != nil {
 			return err
 		}
 	}

@@ -2,7 +2,6 @@ package xclient
 
 import (
 	"context"
-	"crypto/sha256"
 	"fmt"
 
 	"github.com/chenbin3625/open-Xdownload/internal/xapi"
@@ -14,7 +13,10 @@ func viewerKeyForClient(client *Client) string {
 	if client == nil {
 		return ""
 	}
-	return fmt.Sprintf("%x", sha256.Sum256([]byte(client.authToken)))
+	if client.viewerKey != "" {
+		return client.viewerKey
+	}
+	return xapi.ViewerKey(client.authToken)
 }
 
 func (p *Pool) clientByViewerKey(viewerKey string) *Client {
@@ -32,7 +34,7 @@ func (p *Pool) GetListMembersPage(ctx context.Context, list List, cursor, viewer
 		viewerKey = list.ViewerKey
 	}
 	return p.memberPage(ctx, listMembersPath, "data.list.members_timeline.timeline.instructions",
-		map[string]any{"listId": list.ID, "count": 200, "withSafetyModeUserFields": true}, cursor, viewerKey, nil)
+		xapi.ListMembersVariables(list.ID, cursor), cursor, viewerKey, nil)
 }
 
 func (p *Pool) GetFollowingPage(ctx context.Context, user User, cursor, viewerKey string) (UserPage, error) {
@@ -44,7 +46,7 @@ func (p *Pool) GetFollowingPage(ctx context.Context, user User, cursor, viewerKe
 		}
 	}
 	return p.memberPage(ctx, followingPath, "data.user.result.timeline.timeline.instructions",
-		map[string]any{"userId": user.ID, "count": 200, "includePromotedContent": false}, cursor, viewerKey, preferred)
+		xapi.FollowingVariables(user.ID, cursor), cursor, viewerKey, preferred)
 }
 
 // A saved cursor is bound to the original viewer, including after a pool is recreated.

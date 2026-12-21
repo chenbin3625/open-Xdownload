@@ -4,8 +4,46 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
+
+var cronLocationCache sync.Map // map[string]*time.Location
+
+func loadCronLocation(tz string) (*time.Location, error) {
+	tz = strings.TrimSpace(tz)
+	if tz == "" || tz == "UTC" {
+		return time.UTC, nil
+	}
+	if cached, ok := cronLocationCache.Load(tz); ok {
+		return cached.(*time.Location), nil
+	}
+	loaded, err := time.LoadLocation(tz)
+	if err != nil {
+		return nil, fmt.Errorf("无效的时区: %s", tz)
+	}
+	cronLocationCache.Store(tz, loaded)
+	return loaded, nil
+}
+
+var maxDaysInMonth = [13]int{0, 31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31}
+
+func (s *CronSchedule) isSatisfiable() bool {
+	if !s.domWild && !s.dowWild {
+		return true
+	}
+	for m := 1; m <= 12; m++ {
+		if !s.months[m] {
+			continue
+		}
+		for d := 1; d <= maxDaysInMonth[m]; d++ {
+			if s.days[d] {
+				return true
+			}
+		}
+	}
+	return false
+}
 
 // CronSchedule 表示一个标准 5 字段 Cron 表达式（分 时 日 月 周）。
 // 支持 *、*/n、a-b、a-b/n、逗号列表以及 @hourly/@daily/@weekly/@monthly 宏。
@@ -63,13 +101,15 @@ func ParseCron(expr string) (*CronSchedule, error) {
 
 // ValidateCron 校验 Cron 表达式和可选时区。
 func ValidateCron(expr, tz string) error {
-	if _, err := ParseCron(expr); err != nil {
+	sched, err := ParseCron(expr)
+	if err != nil {
 		return err
 	}
-	if tz = strings.TrimSpace(tz); tz != "" {
-		if _, err := time.LoadLocation(tz); err != nil {
-			return fmt.Errorf("无效的时区: %s", tz)
-		}
+	if !sched.isSatisfiable() {
+		return fmt.Errorf("Cron 表达式永远无法匹配有效日期: %s", strings.TrimSpace(expr))
+	}
+	if _, err := loadCronLocation(tz); err != nil {
+		return err
 	}
 	return nil
 }
@@ -80,13 +120,12 @@ func NextCronRun(expr, tz string, from time.Time) (time.Time, error) {
 	if err != nil {
 		return time.Time{}, err
 	}
-	loc := time.UTC
-	if tz = strings.TrimSpace(tz); tz != "" {
-		loaded, err := time.LoadLocation(tz)
-		if err != nil {
-			return time.Time{}, fmt.Errorf("无效的时区: %s", tz)
-		}
-		loc = loaded
+	if !sched.isSatisfiable() {
+		return time.Time{}, fmt.Errorf("Cron 表达式永远无法匹配有效日期: %s", strings.TrimSpace(expr))
+	}
+	loc, err := loadCronLocation(tz)
+	if err != nil {
+		return time.Time{}, err
 	}
 	next, ok := sched.Next(from.In(loc))
 	if !ok {
@@ -98,9 +137,28 @@ func NextCronRun(expr, tz string, from time.Time) (time.Time, error) {
 // Next 返回严格晚于 from 的下一次触发时刻（保持 from 的时区）。
 func (s *CronSchedule) Next(from time.Time) (time.Time, bool) {
 	t := from.Truncate(time.Minute).Add(time.Minute)
+	loc := t.Location()
 	limit := t.AddDate(5, 0, 0)
 	for !t.After(limit) {
-		if !s.months[int(t.Month())] || !s.matchesDay(t) || !s.hours[t.Hour()] {
+		if !s.months[int(t.Month())] {
+			y, m, _ := t.Date()
+			nextMonth := time.Date(y, m+1, 1, 0, 0, 0, 0, loc)
+			if !nextMonth.After(t) {
+				nextMonth = t.Add(time.Duration(60-t.Minute()) * time.Minute)
+			}
+			t = nextMonth
+			continue
+		}
+		if !s.matchesDay(t) {
+			y, m, d := t.Date()
+			nextDay := time.Date(y, m, d+1, 0, 0, 0, 0, loc)
+			if !nextDay.After(t) {
+				nextDay = t.Add(time.Duration(60-t.Minute()) * time.Minute)
+			}
+			t = nextDay
+			continue
+		}
+		if !s.hours[t.Hour()] {
 			// 按实际时间前进，避免构造夏令时跳过的本地时刻后退回当前小时。
 			t = t.Add(time.Duration(60-t.Minute()) * time.Minute)
 			continue
@@ -180,8 +238,13 @@ func parseCronField(raw string, minVal, maxVal int, wrapSunday bool, target []bo
 			start = v
 			if strings.Contains(part, "/") {
 				end = maxVal
-				if wrapSunday && end == 7 {
-					end = 6
+				if wrapSunday {
+					if start == 7 {
+						start = 0
+					}
+					if end == 7 {
+						end = 6
+					}
 				}
 			} else {
 				end = v

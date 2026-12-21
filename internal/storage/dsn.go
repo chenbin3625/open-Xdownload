@@ -44,6 +44,13 @@ func sqliteReadDSNForOS(path, goos string) (string, error) {
 }
 
 func sqliteDSNForOSWithOptions(path, goos, options string) (string, error) {
+	if isMemorySQLitePath(path) {
+		trimmed := strings.TrimSpace(path)
+		if strings.Contains(trimmed, "?") {
+			return trimmed + "&" + strings.TrimPrefix(options, "?"), nil
+		}
+		return trimmed + options, nil
+	}
 	if isWindowsStylePathForOS(path, goos) {
 		if !strings.ContainsAny(path, "#?%") {
 			return path + options, nil
@@ -87,17 +94,7 @@ func isMemorySQLitePath(path string) bool {
 }
 
 func isWindowsStylePathForOS(path, goos string) bool {
-	if goos != "windows" {
-		return false
-	}
-	if len(path) >= 2 && path[1] == ':' && isASCIIAlpha(path[0]) {
-		return true
-	}
-	// UNC：`\\server\share` 或 `//server/share`。
-	if strings.HasPrefix(path, `\\`) || strings.HasPrefix(path, "//") {
-		return true
-	}
-	return true
+	return goos == "windows"
 }
 
 func isASCIIAlpha(b byte) bool {

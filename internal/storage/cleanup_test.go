@@ -1171,3 +1171,131 @@ func TestCleanupOrphansSymlinkedRootPreservesKnownFiles(t *testing.T) {
 		t.Fatalf("orphan file should be deleted: %v", err)
 	}
 }
+
+func TestCleanupValidationOrphanFiltersAuxAssetAndSafetyFixes(t *testing.T) {
+	env := newCleanupTestEnv(t)
+	ctx := context.Background()
+
+	// AfterDate > BeforeDate rejected.
+	_, err := env.store.PreviewStorageCleanup(ctx, CleanupRequest{
+		Mode: CleanupModeMedia, AfterDate: "2024-05-02", BeforeDate: "2024-05-01",
+	})
+	expectValidation(t, err)
+
+	// Unsupported filters rejected in duplicates mode.
+	for _, req := range []CleanupRequest{
+		{Mode: CleanupModeDuplicates, ExcludeStarred: boolPtr(true)},
+		{Mode: CleanupModeDuplicates, OlderThanDays: 5},
+		{Mode: CleanupModeDuplicates, BeforeDate: "2024-05-01"},
+		{Mode: CleanupModeDuplicates, AfterDate: "2024-05-01"},
+		{Mode: CleanupModeDuplicates, TargetIDs: []string{"local"}},
+		{Mode: CleanupModeDuplicates, Users: []string{"alice"}},
+		{Mode: CleanupModeDuplicates, MaxBytes: int64Ptr(100)},
+		{Mode: CleanupModeDuplicates, DeleteTweets: true},
+	} {
+		_, err := env.store.PreviewStorageCleanup(ctx, req)
+		expectValidation(t, err)
+	}
+
+	// cleanupAsset.localPath blocks '..' traversal.
+	evil := &cleanupAsset{HasTarget: true, Target: env.localTarget, Key: "../escape.jpg"}
+	if got := evil.localPath(); got != "" {
+		t.Fatalf("expected traversal localPath blocked, got %q", got)
+	}
+
+	// Media sample populates Starred; execute with only starred matches keeps warning.
+	env.addTweet(t, "st1", "alice", time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC))
+	starredPath := env.writeFile(t, "st1.jpg", 99)
+	dStar := env.addDownload(t, "st1", "https://x.test/st1.jpg", starredPath, 99, "st-hash")
+	if err := env.store.SetDownloadStarred(ctx, dStar.ID, true); err != nil {
+		t.Fatal(err)
+	}
+	prev, err := env.store.PreviewStorageCleanup(ctx, CleanupRequest{
+		Mode: CleanupModeMedia, Users: []string{"alice"}, ExcludeStarred: boolPtr(false),
+	})
+	if err != nil || len(prev.Samples) != 1 || !prev.Samples[0].Starred {
+		t.Fatalf("expected starred sample flag, got %+v err=%v", prev.Samples, err)
+	}
+	execRes, err := env.store.ExecuteStorageCleanup(ctx, CleanupRequest{
+		Mode: CleanupModeMedia, Users: []string{"alice"}, ExcludeStarred: boolPtr(true),
+	})
+	if err != nil || execRes.ExcludedStarredCount != 1 || len(execRes.Warnings) == 0 {
+		t.Fatalf("expected skipped-starred warning when 0 candidates, got %+v err=%v", execRes, err)
+	}
+
+	// Orphan filters enforce BeforeDate, AfterDate, TargetIDs, Users.
+	now := time.Now().UTC()
+	if _, err := env.store.db.Exec(`INSERT INTO users (id, screen_name, name, avatar_url, updated_at) VALUES ('uo1','orphanuser','Orphan','',?)`, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := env.store.db.Exec(`INSERT INTO user_entities (user_id, name, parent_dir, updated_at) VALUES ('uo1','orphanuser',?,?)`, env.root+"/", now); err != nil {
+		t.Fatal(err)
+	}
+	oldOrphan := env.writeFile(t, "orphanuser/old.jpg", 50)
+	newOrphan := env.writeFile(t, "other/new.jpg", 50)
+	oldTime := time.Date(2024, 2, 10, 12, 0, 0, 0, time.UTC)
+	newTime := time.Date(2024, 8, 10, 12, 0, 0, 0, time.UTC)
+	if err := os.Chtimes(oldOrphan, oldTime, oldTime); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(newOrphan, newTime, newTime); err != nil {
+		t.Fatal(err)
+	}
+	oPrev, err := env.store.PreviewStorageCleanup(ctx, CleanupRequest{
+		Mode: CleanupModeOrphans, AfterDate: "2024-02-01", BeforeDate: "2024-02-28", Users: []string{"orphanuser"}, TargetIDs: []string{"local"},
+	})
+	if err != nil || oPrev.FileCount != 1 || oPrev.Samples[0].Path != oldOrphan {
+		t.Fatalf("filtered orphan preview = %+v err=%v", oPrev, err)
+	}
+
+	// Canceled context in executeOrphanCleanup returns context.Canceled instead of swallowing as SkippedFiles.
+	canceledCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err := env.store.ExecuteStorageCleanup(canceledCtx, CleanupRequest{Mode: CleanupModeOrphans}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+
+	// Duplicate cleanup adopts auxiliary asset (poster) that keeper lacks rather than unlinking/deleting it.
+	env.addTweet(t, "aux1", "alice", time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC))
+	env.addTweet(t, "aux2", "alice", time.Date(2024, 2, 1, 0, 0, 0, 0, time.UTC))
+	vidA := env.writeFile(t, "aux/a.mp4", 300)
+	vidB := env.writeFile(t, "aux/b.mp4", 300)
+	posterB := env.writeFile(t, "aux/b.preview.jpg", 40)
+	assetVA := env.addAsset(t, "aux-va", config.AssetVideo, env.localTarget, "aux/a.mp4", 300)
+	assetVB := env.addAsset(t, "aux-vb", config.AssetVideo, env.localTarget, "aux/b.mp4", 300)
+	assetPB := env.addAsset(t, "aux-pb", config.AssetKind("poster"), env.localTarget, "aux/b.preview.jpg", 40)
+	dlAuxA := env.addDownload(t, "aux1", "https://x.test/aux1.mp4", vidA, 300, "aux-dup-hash")
+	dlAuxB := env.addDownload(t, "aux2", "https://x.test/aux2.mp4", vidB, 300, "aux-dup-hash")
+	if err := env.store.LinkDownloadAsset(ctx, dlAuxA.ID, config.AssetVideo, assetVA.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := env.store.LinkDownloadAsset(ctx, dlAuxB.ID, config.AssetVideo, assetVB.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := env.store.LinkDownloadAsset(ctx, dlAuxB.ID, config.AssetKind("poster"), assetPB.ID); err != nil {
+		t.Fatal(err)
+	}
+	env.setCreatedAt(t, dlAuxA.ID, time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC))
+	env.setCreatedAt(t, dlAuxB.ID, time.Date(2024, 2, 1, 0, 0, 0, 0, time.UTC))
+	dupRes, err := env.store.ExecuteStorageCleanup(ctx, CleanupRequest{Mode: CleanupModeDuplicates})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dupRes.DeletedFiles != 1 {
+		t.Fatalf("expected only duplicate video deleted, got %+v", dupRes)
+	}
+	if _, err := os.Stat(vidB); !os.IsNotExist(err) {
+		t.Fatalf("duplicate video should be removed: %v", err)
+	}
+	if _, err := os.Stat(posterB); err != nil {
+		t.Fatalf("auxiliary poster must be preserved: %v", err)
+	}
+	if _, err := env.store.GetAsset(ctx, assetPB.ID); err != nil {
+		t.Fatalf("auxiliary poster asset row must be preserved: %v", err)
+	}
+	keeperLinks, err := env.store.DownloadAssets(ctx, dlAuxA.ID)
+	if err != nil || keeperLinks[config.AssetKind("poster")] != assetPB.ID {
+		t.Fatalf("keeper should adopt auxiliary poster link: %+v err=%v", keeperLinks, err)
+	}
+	_ = newOrphan
+}

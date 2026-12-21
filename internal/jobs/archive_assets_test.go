@@ -1033,8 +1033,8 @@ func TestAssetModeReusesIdenticalLegacyContent(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if result.skipped {
-		t.Fatal("new media should be downloaded once before content-hash reuse")
+	if !result.skipped {
+		t.Fatal("content-hash reused legacy file should be counted as skipped")
 	}
 	record, err := store.GetDownloadByTweetMedia(ctx, "tweet-new", mediaURL)
 	if err != nil {

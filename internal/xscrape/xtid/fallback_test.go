@@ -123,7 +123,7 @@ func TestCrawlForIndicesBFSAndPriorityOrder(t *testing.T) {
 			case "/prio1.js":
 				_, _ = w.Write([]byte(`export const x = 1;`))
 			case "/seed2.js":
-				_, _ = w.Write([]byte(`function f(e){return parseInt(e[12],16)}`))
+				_, _ = w.Write([]byte(`function f(e){return parseInt(e[12],16)+parseInt(e[15],16)}`))
 			default:
 				_, _ = w.Write([]byte(`export const noop = 0;`))
 			}
@@ -131,12 +131,12 @@ func TestCrawlForIndicesBFSAndPriorityOrder(t *testing.T) {
 		defer srv.Close()
 
 		gen := New(srv.Client(), srv.URL, testUserAgent)
-		body, err := gen.crawlForIndices(context.Background(), []string{srv.URL + "/seed1.js", srv.URL + "/seed2.js"})
+		indices, err := gen.crawlForIndices(context.Background(), []string{srv.URL + "/seed1.js", srv.URL + "/seed2.js"}, 20)
 		if err != nil {
 			t.Fatalf("crawlForIndices: %v", err)
 		}
-		if !matchesKeyByteIndices(body) {
-			t.Fatalf("unexpected body: %q", string(body))
+		if len(indices) != 2 || indices[0] != 12 || indices[1] != 15 {
+			t.Fatalf("unexpected indices: %v", indices)
 		}
 	})
 
@@ -159,7 +159,7 @@ func TestCrawlForIndicesBFSAndPriorityOrder(t *testing.T) {
 			case "/entry.js":
 				_, _ = w.Write([]byte(entryBody.String()))
 			case "/prio1.js":
-				_, _ = w.Write([]byte(`function f(e){return parseInt(e[12],16)}`))
+				_, _ = w.Write([]byte(`function f(e){return parseInt(e[12],16)+parseInt(e[15],16)}`))
 			default:
 				_, _ = w.Write([]byte(`export const noop = 0;`))
 			}
@@ -167,12 +167,12 @@ func TestCrawlForIndicesBFSAndPriorityOrder(t *testing.T) {
 		defer srv.Close()
 
 		gen := New(srv.Client(), srv.URL, testUserAgent)
-		body, err := gen.crawlForIndices(context.Background(), []string{srv.URL + "/entry.js"})
+		indices, err := gen.crawlForIndices(context.Background(), []string{srv.URL + "/entry.js"}, 20)
 		if err != nil {
 			t.Fatalf("crawlForIndices: %v", err)
 		}
-		if !matchesKeyByteIndices(body) {
-			t.Fatalf("unexpected body: %q", string(body))
+		if len(indices) != 2 || indices[0] != 12 || indices[1] != 15 {
+			t.Fatalf("unexpected indices: %v", indices)
 		}
 		mu.Lock()
 		visitedPrio := visited["/prio1.js"]
@@ -187,7 +187,7 @@ func TestExtractScriptURLsLegacyMapScopedToScriptBlock(t *testing.T) {
 	// Cross-script JSON/text noise with matching ID "3" must not override or leak into another script block.
 	page := `<script>{3:"noise-from-other-script",4:"../traversal"}</script>` +
 		`<script>{3:"ondemand.s",3:"abcdef1",4:"0123456789abcdef"}</script>`
-	urls := extractScriptURLs(page)
+	urls := extractScriptURLs([]byte(page))
 	joined := strings.Join(urls, "\n")
 	if !strings.Contains(joined, "ondemand.s.abcdef1a.js") {
 		t.Fatalf("expected ondemand.s chunk, got:\n%s", joined)

@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
+	"math"
+	"mime"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -59,7 +61,8 @@ func sinceStopTweetID(filter *config.ArchiveFilter) string {
 		return ""
 	}
 	ms := since.UTC().UnixMilli() - twitterEpochMillis
-	if ms <= 0 {
+	const maxTwitterMillis = math.MaxInt64 >> 22
+	if ms <= 0 || ms > maxTwitterMillis {
 		return ""
 	}
 	// 该毫秒内最小的 ID 减一：当天及之后发布的推文都严格新于边界。
@@ -122,6 +125,10 @@ func (m *Manager) cacheAuthorAvatar(ctx context.Context, cfg config.AppConfig, u
 	if screenName == "" || avatarURL == "" || m.store == nil {
 		return
 	}
+	parsedAvatar, err := url.Parse(avatarURL)
+	if err != nil || (parsedAvatar.Scheme != "http" && parsedAvatar.Scheme != "https") || !httpx.IsTwimgHost(parsedAvatar.Hostname()) {
+		return
+	}
 	avatarCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	if existing, err := m.store.GetAvatarCache(avatarCtx, screenName); err == nil && existing != nil {
@@ -145,6 +152,7 @@ func (m *Manager) cacheAuthorAvatar(ctx context.Context, cfg config.AppConfig, u
 		return
 	}
 	client := httpx.Client(avatarProxyURL, 5*time.Second)
+	httpx.RestrictRedirects(client, httpx.IsTwimgHost)
 	resp, err := client.Do(req)
 	if err != nil {
 		return
@@ -153,18 +161,19 @@ func (m *Manager) cacheAuthorAvatar(ctx context.Context, cfg config.AppConfig, u
 	if resp.StatusCode != http.StatusOK {
 		return
 	}
-	data, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
-	if err != nil || len(data) == 0 {
+	ct := resp.Header.Get("Content-Type")
+	mediaType, _, parseErr := mime.ParseMediaType(ct)
+	if parseErr != nil || !strings.HasPrefix(strings.ToLower(mediaType), "image/") {
 		return
 	}
-	ct := resp.Header.Get("Content-Type")
 	ext := ".jpg"
-	if strings.Contains(ct, "png") {
+	switch strings.ToLower(mediaType) {
+	case "image/png":
 		ext = ".png"
-	} else if strings.Contains(ct, "webp") {
+	case "image/webp":
 		ext = ".webp"
-	} else if ct == "" {
-		ct = "image/jpeg"
+	case "image/gif":
+		ext = ".gif"
 	}
 	safeName := strings.ToLower(strings.Map(func(r rune) rune {
 		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' || r == '-' {
@@ -173,12 +182,23 @@ func (m *Manager) cacheAuthorAvatar(ctx context.Context, cfg config.AppConfig, u
 		return '_'
 	}, screenName))
 	destPath := filepath.Join(avatarDir, safeName+ext)
-	tmp := destPath + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+	tmpFile, err := os.CreateTemp(avatarDir, ".avatar-*.tmp")
+	if err != nil {
 		return
 	}
-	if err := os.Rename(tmp, destPath); err != nil {
-		_ = os.Remove(tmp)
+	tmpPath := tmpFile.Name()
+	written, err := httpx.CopyLimited(tmpFile, resp.Body, 2<<20)
+	if err != nil || written == 0 {
+		_ = tmpFile.Close()
+		_ = os.Remove(tmpPath)
+		return
+	}
+	if err := tmpFile.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return
+	}
+	if err := os.Rename(tmpPath, destPath); err != nil {
+		_ = os.Remove(tmpPath)
 		return
 	}
 	_ = m.store.UpsertAvatarCache(avatarCtx, storage.AvatarCache{
@@ -186,7 +206,7 @@ func (m *Manager) cacheAuthorAvatar(ctx context.Context, cfg config.AppConfig, u
 		ScreenName:  screenName,
 		SourceURL:   avatarURL,
 		FilePath:    destPath,
-		ContentType: ct,
+		ContentType: mediaType,
 	})
 }
 
@@ -238,6 +258,10 @@ func (m *Manager) processLikes(ctx context.Context, saveCtx context.Context, job
 	if input != "" && !strings.EqualFold(input, "self") {
 		resolved, err := pool.GetUserByInput(ctx, input)
 		if err != nil {
+			if isCancellation(ctx, err) {
+				m.handleInterrupt(ctx, saveCtx, job)
+				return
+			}
 			m.failTarget(saveCtx, job, xapi.User{}, err)
 			return
 		}
@@ -310,9 +334,12 @@ func (m *Manager) processThread(ctx context.Context, saveCtx context.Context, jo
 	_, tweetID, err := parser.ExtractTweetURL(input)
 	if err != nil {
 		// 也支持直接输入纯数字推文 ID
-		if isDigits(input) {
-			tweetID = input
-		} else {
+		if input != "" {
+			if _, parseErr := strconv.ParseUint(input, 10, 64); parseErr == nil {
+				tweetID = input
+			}
+		}
+		if tweetID == "" {
 			m.fail(saveCtx, job, "", err)
 			return
 		}
@@ -375,7 +402,7 @@ func (m *Manager) processThread(ctx context.Context, saveCtx context.Context, jo
 		m.fail(saveCtx, job, "", err)
 		return
 	}
-	m.completeArchive(saveCtx, job, stats, 0)
+	m.completeArchive(saveCtx, job, stats)
 }
 
 func (m *Manager) runTimelineStreamJob(
@@ -403,7 +430,7 @@ func (m *Manager) runTimelineStreamJob(
 	}
 	stopID := ""
 	if cfg.IncrementalArchive && !job.Backfill && strings.HasPrefix(syncKey, "search:latest:") {
-		stopID = state.LastID
+		stopID = archiveStopID(state.LastID, effectiveFilter(cfg, job))
 	}
 	state.Status = "running"
 	state.Error = ""
@@ -426,6 +453,8 @@ func (m *Manager) runTimelineStreamJob(
 		}
 	}
 	pages := 0
+	sliceStart := time.Now()
+	lastProgressWrite := time.Time{}
 
 	job.Status = storage.JobDownloading
 	job.Message = fmt.Sprintf("正在执行%s", label)
@@ -438,9 +467,12 @@ func (m *Manager) runTimelineStreamJob(
 			return context.Canceled
 		}
 		if len(page.Tweets) > 0 {
-			part, err := m.archiveTweetsBatch(ctx, saveCtx, job, cfg, xapi.User{ScreenName: label}, storage.UserEntity{}, baseDir, page.Tweets, func(msg string) {
-				job.Message = msg
-				m.save(saveCtx, job)
+			part, err := m.archiveTweetsBatch(ctx, saveCtx, job, cfg, xapi.User{}, storage.UserEntity{}, baseDir, page.Tweets, func(msg string) {
+				if time.Since(lastProgressWrite) >= progressWriteInterval {
+					lastProgressWrite = time.Now()
+					job.Message = msg
+					m.save(saveCtx, job)
+				}
 			})
 			if err != nil {
 				return err
@@ -461,9 +493,16 @@ func (m *Manager) runTimelineStreamJob(
 		if err := m.store.SaveTweetSync(saveCtx, state); err != nil {
 			return err
 		}
+		m.markProgress(job.ID)
 		job.Progress = min(0.95, 0.15+float64(pages)*0.05)
 		job.Message = fmt.Sprintf("%s：已处理 %d 条推文，下载 %d 个媒体", label, stats.Tweets, stats.Downloaded)
-		m.save(saveCtx, job)
+		if page.Complete || time.Since(lastProgressWrite) >= progressWriteInterval {
+			lastProgressWrite = time.Now()
+			m.save(saveCtx, job)
+		}
+		if !page.Complete && time.Since(sliceStart) >= archiveSliceBudget {
+			return errYieldExecution
+		}
 		return nil
 	}
 	var walkErr error
@@ -486,9 +525,10 @@ func (m *Manager) runTimelineStreamJob(
 		walkErr = errors.New("时间线未返回完成标记")
 	}
 	if walkErr != nil {
-		resume := errors.Is(walkErr, xapi.ErrTimelinePageLimit) && state.Cursor != ""
+		yielded := errors.Is(walkErr, errYieldExecution)
+		resume := (yielded || errors.Is(walkErr, xapi.ErrTimelinePageLimit)) && state.Cursor != ""
 		state.Status = "failed"
-		if _, limited := xapi.RateLimitRetryAt(walkErr); resume || limited || ctx.Err() != nil {
+		if _, limited := xapi.RateLimitRetryAt(walkErr); resume || yielded || limited || ctx.Err() != nil {
 			state.Status = "interrupted"
 		}
 		state.Error = walkErr.Error()
@@ -515,17 +555,5 @@ func (m *Manager) runTimelineStreamJob(
 		m.failTarget(saveCtx, job, target, walkErr)
 		return
 	}
-	m.completeArchive(saveCtx, job, stats, 0)
-}
-
-func isDigits(s string) bool {
-	if s == "" {
-		return false
-	}
-	for _, r := range s {
-		if r < '0' || r > '9' {
-			return false
-		}
-	}
-	return true
+	m.completeArchive(saveCtx, job, stats)
 }

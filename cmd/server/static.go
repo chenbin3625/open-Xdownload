@@ -126,85 +126,93 @@ func webAppHandlerWithMode(api http.Handler, fsys http.FileSystem, inject htmlIn
 			return
 		}
 
-		item, ok := cache.get(name)
+		// Byte ranges apply to the identity file. Sidecar-only embed has no
+		// identity on disk — ignore Range and serve the negotiated body.
+		// Skip http.FileServer for index.html because FileServer redirects
+		// .../index.html to ./ with 301, causing an infinite redirect loop on /.
+		// Check Range and oversized mutable files BEFORE hitting assetCache so we
+		// never buffer huge or ranged files into RAM.
+		isIndexLike := name == "index.html" || strings.HasSuffix("/"+name, "/index.html")
+		var preStat assetSource
+		var hasPreStat bool
+		if !isIndexLike && (!immutable || r.Header.Get("Range") != "") {
+			if file, err := fsys.Open(name); err == nil {
+				if info, statErr := file.Stat(); statErr == nil && !info.IsDir() {
+					preStat = assetSource{size: info.Size(), modified: info.ModTime()}
+					hasPreStat = true
+				}
+				_ = file.Close()
+			}
+			if hasPreStat && (r.Header.Get("Range") != "" || (!immutable && preStat.size > maxStaticAssetBytes)) {
+				setCacheControl(w, name)
+				rangeReq := r.Clone(r.Context())
+				rangeReq.URL.Path = "/" + name
+				fileServer.ServeHTTP(w, rangeReq)
+				return
+			}
+		}
+
+		compressible := compressibleExt[strings.ToLower(path.Ext(name))]
+		encoding := ""
+		if compressible {
+			encoding = httpx.NegotiateEncoding(r.Header.Get("Accept-Encoding"), httpx.EncodingBrotli, httpx.EncodingGzip)
+		}
+
+		var pre *assetSource
+		if hasPreStat {
+			pre = &preStat
+		}
+		item, ok := cache.getWithEncoding(name, encoding, compressible, pre)
 		if !ok {
 			if strings.HasPrefix(name, "assets/") || contentTypeFor(name) != "" {
 				http.NotFound(w, r)
 				return
 			}
-			item, ok = cache.get("index.html")
+			name = "index.html"
+			compressible = true
+			encoding = httpx.NegotiateEncoding(r.Header.Get("Accept-Encoding"), httpx.EncodingBrotli, httpx.EncodingGzip)
+			item, ok = cache.getWithEncoding(name, encoding, true, nil)
 			if !ok {
 				http.NotFound(w, r)
 				return
 			}
-			name = "index.html"
 		}
-		if compressibleExt[strings.ToLower(path.Ext(name))] {
+		if compressible {
 			w.Header().Add("Vary", "Accept-Encoding")
 		}
 
-		if name == "index.html" && inject != nil {
+		if name == "index.html" && inject != nil && r.Method != http.MethodHead {
 			identity := item.body("")
 			injected := inject(r, identity)
 			if len(injected) > 0 && !bytes.Equal(injected, identity) {
-				encoding := httpx.NegotiateEncoding(r.Header.Get("Accept-Encoding"), httpx.EncodingBrotli, httpx.EncodingGzip)
 				serveInjectedHTML(w, r, injected, encoding)
 				return
 			}
 		}
 
-		// Byte ranges apply to the identity file. Sidecar-only embed has no
-		// identity on disk — ignore Range and serve the negotiated body.
-		// Skip http.FileServer for index.html because FileServer redirects
-		// .../index.html to ./ with 301, causing an infinite redirect loop on /.
-		if r.Header.Get("Range") != "" && name != "index.html" && !strings.HasSuffix("/"+name, "/index.html") && fileExists(fsys, name) {
-			setCacheControl(w, name)
-			rangeReq := r.Clone(r.Context())
-			rangeReq.URL.Path = "/" + name
-			fileServer.ServeHTTP(w, rangeReq)
-			return
-		}
-
-		encoding := ""
-		if compressibleExt[strings.ToLower(path.Ext(name))] {
-			encoding = httpx.NegotiateEncoding(r.Header.Get("Accept-Encoding"), httpx.EncodingBrotli, httpx.EncodingGzip)
-		}
 		serveAsset(w, r, name, item, encoding)
 	})
 }
 
 func serveInjectedHTML(w http.ResponseWriter, r *http.Request, html []byte, encoding string) {
-	hasher := fnv.New64a()
-	_, _ = hasher.Write(html)
-	sum := hasher.Sum64()
-	etag := fmt.Sprintf(`"%x-html"`, sum)
-	if encoding != "" {
-		etag = fmt.Sprintf(`"%x-html-%s"`, sum, encoding)
-	}
 	header := w.Header()
 	header.Set("Cache-Control", "no-store")
 	header.Set("Content-Type", "text/html; charset=utf-8")
-	header.Set("ETag", etag)
 	// Vary 已由 webAppHandler 按可压缩扩展名统一添加；这里不再重复 Add，
 	// 避免响应出现两行相同的 Vary。
 	if encoding != "" {
-		header.Set("Content-Encoding", encoding)
-	}
-	if etagMatch(r.Header.Get("If-None-Match"), etag) {
-		w.WriteHeader(http.StatusNotModified)
-		return
-	}
-	if encoding != "" {
-		buf := getStaticBuffer()
-		defer putStaticBuffer(buf)
-		compressBytesInto(buf, html, encoding)
-		header.Set("Content-Length", strconv.Itoa(buf.Len()))
-		if r.Method == http.MethodHead {
-			w.WriteHeader(http.StatusOK)
+		buf := httpx.AcquireBuffer()
+		defer httpx.ReleaseBuffer(buf)
+		if err := compressBytesInto(buf, html, encoding); err == nil {
+			header.Set("Content-Encoding", encoding)
+			header.Set("Content-Length", strconv.Itoa(buf.Len()))
+			if r.Method == http.MethodHead {
+				w.WriteHeader(http.StatusOK)
+				return
+			}
+			_, _ = w.Write(buf.Bytes())
 			return
 		}
-		_, _ = w.Write(buf.Bytes())
-		return
 	}
 	header.Set("Content-Length", strconv.Itoa(len(html)))
 	if r.Method == http.MethodHead {
@@ -216,6 +224,10 @@ func serveInjectedHTML(w http.ResponseWriter, r *http.Request, html []byte, enco
 
 func serveAsset(w http.ResponseWriter, r *http.Request, name string, item *cachedAsset, encoding string) {
 	body, etag := item.bodyAndETag(encoding)
+	if body == nil {
+		http.NotFound(w, r)
+		return
+	}
 	header := w.Header()
 	setCacheControl(w, name)
 	if item.ctype != "" {
@@ -246,6 +258,9 @@ func setCacheControl(w http.ResponseWriter, name string) {
 }
 
 func etagMatch(header, etag string) bool {
+	if header == "" {
+		return false
+	}
 	for _, part := range strings.Split(header, ",") {
 		part = strings.TrimSpace(part)
 		if part == "*" || strings.TrimPrefix(part, "W/") == strings.TrimPrefix(etag, "W/") {
@@ -260,16 +275,14 @@ func etagMatch(header, etag string) bool {
 // once (instead of on every request) is the dominant static-serving win:
 // antd.js ~477KB Brotli is tens of milliseconds of CPU per hit without a cache.
 type cachedAsset struct {
-	mu       sync.Mutex
+	mu       sync.RWMutex
 	identity []byte
 	gzip     []byte
 	brotli   []byte
 	ctype    string
 	sources  [3]assetSource
-	// hashes 缓存"该表示实际发送的字节"的哈希。ETag 必须由真正发出的字节算出：
-	// 外部 webDir 部分重建时 identity 与 .br/.gz 可能来自不同版本，若 ETag 取自
-	// identity 而 body 取自 sidecar，就会出现同一 ETag 对应两份内容（缓存串味）。
-	hashes map[string]uint64
+	// etags 缓存"该表示实际发送的字节"对应的预格式化 ETag 字符串。
+	etags map[string]string
 	// cachedBytes 由 assetCache.mu 保护；onGrow 在表示惰性生成时更新预算。
 	cachedBytes int64
 	onGrow      func(int64)
@@ -280,20 +293,33 @@ type assetSource struct {
 	modified time.Time
 }
 
+func (a *cachedAsset) hasSidecar(encoding string) bool {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	switch encoding {
+	case httpx.EncodingBrotli:
+		return len(a.brotli) > 0
+	case httpx.EncodingGzip:
+		return len(a.gzip) > 0
+	default:
+		return a.identity != nil
+	}
+}
+
 func (a *cachedAsset) ensureIdentity() []byte {
 	if a.identity != nil {
 		return a.identity
 	}
 	if len(a.brotli) > 0 {
 		a.identity = decompressBytes(a.brotli, httpx.EncodingBrotli)
-		if a.onGrow != nil {
+		if a.identity != nil && a.onGrow != nil {
 			a.onGrow(int64(len(a.identity)))
 		}
 		return a.identity
 	}
 	if len(a.gzip) > 0 {
 		a.identity = decompressBytes(a.gzip, httpx.EncodingGzip)
-		if a.onGrow != nil {
+		if a.identity != nil && a.onGrow != nil {
 			a.onGrow(int64(len(a.identity)))
 		}
 		return a.identity
@@ -302,12 +328,43 @@ func (a *cachedAsset) ensureIdentity() []byte {
 }
 
 func (a *cachedAsset) body(encoding string) []byte {
+	a.mu.RLock()
+	switch encoding {
+	case httpx.EncodingBrotli:
+		if len(a.brotli) > 0 {
+			b := a.brotli
+			a.mu.RUnlock()
+			return b
+		}
+	case httpx.EncodingGzip:
+		if len(a.gzip) > 0 {
+			b := a.gzip
+			a.mu.RUnlock()
+			return b
+		}
+	default:
+		if a.identity != nil {
+			b := a.identity
+			a.mu.RUnlock()
+			return b
+		}
+	}
+	a.mu.RUnlock()
+
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	switch encoding {
 	case httpx.EncodingBrotli:
 		if len(a.brotli) == 0 {
-			a.brotli = compressBytes(a.ensureIdentity(), encoding)
+			id := a.ensureIdentity()
+			if id == nil {
+				return nil
+			}
+			compressed, err := compressBytesChecked(id, encoding)
+			if err != nil {
+				return nil
+			}
+			a.brotli = compressed
 			if a.onGrow != nil {
 				a.onGrow(int64(len(a.brotli)))
 			}
@@ -315,7 +372,15 @@ func (a *cachedAsset) body(encoding string) []byte {
 		return a.brotli
 	case httpx.EncodingGzip:
 		if len(a.gzip) == 0 {
-			a.gzip = compressBytes(a.ensureIdentity(), encoding)
+			id := a.ensureIdentity()
+			if id == nil {
+				return nil
+			}
+			compressed, err := compressBytesChecked(id, encoding)
+			if err != nil {
+				return nil
+			}
+			a.gzip = compressed
 			if a.onGrow != nil {
 				a.onGrow(int64(len(a.gzip)))
 			}
@@ -330,22 +395,35 @@ func (a *cachedAsset) body(encoding string) []byte {
 // 因此不会出现 ETag 与 body 不是同一版本的问题。
 func (a *cachedAsset) bodyAndETag(encoding string) ([]byte, string) {
 	body := a.body(encoding)
+	if body == nil {
+		return nil, ""
+	}
+	a.mu.RLock()
+	if etag, ok := a.etags[encoding]; ok {
+		a.mu.RUnlock()
+		return body, etag
+	}
+	a.mu.RUnlock()
+
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if a.hashes == nil {
-		a.hashes = make(map[string]uint64, 3)
+	if a.etags == nil {
+		a.etags = make(map[string]string, 3)
 	}
-	sum, ok := a.hashes[encoding]
-	if !ok {
-		hasher := fnv.New64a()
-		_, _ = hasher.Write(body)
-		sum = hasher.Sum64()
-		a.hashes[encoding] = sum
+	if etag, ok := a.etags[encoding]; ok {
+		return body, etag
 	}
+	hasher := fnv.New64a()
+	_, _ = hasher.Write(body)
+	sum := hasher.Sum64()
+	var etag string
 	if encoding == "" {
-		return body, fmt.Sprintf(`"%x"`, sum)
+		etag = fmt.Sprintf(`"%x"`, sum)
+	} else {
+		etag = fmt.Sprintf(`"%x-%s"`, sum, encoding)
 	}
-	return body, fmt.Sprintf(`"%x-%s"`, sum, encoding)
+	a.etags[encoding] = etag
+	return body, etag
 }
 
 type assetLoadCall struct {
@@ -358,7 +436,7 @@ type assetLoadCall struct {
 type assetCache struct {
 	fsys      http.FileSystem
 	immutable bool
-	mu        sync.Mutex
+	mu        sync.RWMutex
 	items     map[string]*cachedAsset
 	inflight  map[string]*assetLoadCall
 	bytes     int64
@@ -374,13 +452,24 @@ func newAssetCacheWithMode(fsys http.FileSystem, immutable bool) *assetCache {
 }
 
 func (c *assetCache) get(name string) (*cachedAsset, bool) {
+	return c.getWithEncoding(name, "", compressibleExt[strings.ToLower(path.Ext(name))], nil)
+}
+
+func (c *assetCache) getWithEncoding(name, encoding string, compressible bool, preStat *assetSource) (*cachedAsset, bool) {
 	if c.immutable {
 		return c.getImmutable(name)
 	}
-	return c.getMutable(name)
+	return c.getMutable(name, encoding, compressible, preStat)
 }
 
 func (c *assetCache) getImmutable(name string) (*cachedAsset, bool) {
+	c.mu.RLock()
+	if item, ok := c.items[name]; ok {
+		c.mu.RUnlock()
+		return item, true
+	}
+	c.mu.RUnlock()
+
 	c.mu.Lock()
 	if item, ok := c.items[name]; ok {
 		c.mu.Unlock()
@@ -407,7 +496,7 @@ func (c *assetCache) getImmutable(name string) (*cachedAsset, bool) {
 		close(call.done)
 	}()
 
-	item, ok := c.loadAsset(name, [3]assetSource{}, false)
+	item, ok := c.loadAsset(name, [3]assetSource{}, true, true)
 	if !ok {
 		return nil, false
 	}
@@ -417,20 +506,78 @@ func (c *assetCache) getImmutable(name string) (*cachedAsset, bool) {
 	return stored, true
 }
 
-func (c *assetCache) getMutable(name string) (*cachedAsset, bool) {
-	var sources [3]assetSource
-	for i, suffix := range []string{"", ".gz", ".br"} {
-		if file, err := c.fsys.Open(name + suffix); err == nil {
-			if info, err := file.Stat(); err == nil && !info.IsDir() {
-				sources[i] = assetSource{size: info.Size(), modified: info.ModTime()}
+func (c *assetCache) statFile(name string) assetSource {
+	if file, err := c.fsys.Open(name); err == nil {
+		var src assetSource
+		if info, err := file.Stat(); err == nil && !info.IsDir() {
+			src = assetSource{size: info.Size(), modified: info.ModTime()}
+		}
+		_ = file.Close()
+		return src
+	}
+	return assetSource{}
+}
+
+func (c *assetCache) mutableHitValid(item *cachedAsset, sources [3]assetSource, encoding string) bool {
+	if item.sources[0] != sources[0] {
+		return false
+	}
+	switch encoding {
+	case httpx.EncodingGzip:
+		if item.sources[1] != sources[1] {
+			return false
+		}
+		if sources[1].size > 0 && !item.hasSidecar(httpx.EncodingGzip) {
+			return false
+		}
+	case httpx.EncodingBrotli:
+		if item.sources[2] != sources[2] {
+			return false
+		}
+		if sources[2].size > 0 && !item.hasSidecar(httpx.EncodingBrotli) {
+			return false
+		}
+	default:
+		if sources[0].modified.IsZero() && sources[0].size == 0 {
+			if item.sources[1] != sources[1] || item.sources[2] != sources[2] {
+				return false
 			}
-			_ = file.Close()
+		}
+	}
+	return true
+}
+
+func (c *assetCache) getMutable(name, encoding string, compressible bool, preStat *assetSource) (*cachedAsset, bool) {
+	var sources [3]assetSource
+	if preStat != nil {
+		sources[0] = *preStat
+	} else {
+		sources[0] = c.statFile(name)
+	}
+	loadGzip := false
+	loadBrotli := false
+	hasIdentityOnDisk := sources[0].size > 0 || !sources[0].modified.IsZero()
+	if compressible {
+		if encoding == httpx.EncodingGzip || !hasIdentityOnDisk {
+			sources[1] = c.statFile(name + ".gz")
+			loadGzip = sources[1].size > 0
+		}
+		if encoding == httpx.EncodingBrotli || !hasIdentityOnDisk {
+			sources[2] = c.statFile(name + ".br")
+			loadBrotli = sources[2].size > 0
 		}
 	}
 
 	for attempt := 0; attempt < 2; attempt++ {
+		c.mu.RLock()
+		if item, ok := c.items[name]; ok && c.mutableHitValid(item, sources, encoding) {
+			c.mu.RUnlock()
+			return item, true
+		}
+		c.mu.RUnlock()
+
 		c.mu.Lock()
-		if item, ok := c.items[name]; ok && item.sources == sources {
+		if item, ok := c.items[name]; ok && c.mutableHitValid(item, sources, encoding) {
 			c.mu.Unlock()
 			return item, true
 		}
@@ -458,7 +605,7 @@ func (c *assetCache) getMutable(name string) (*cachedAsset, bool) {
 			close(call.done)
 		}()
 
-		item, ok := c.loadAsset(name, sources, true)
+		item, ok := c.loadAsset(name, sources, loadGzip, loadBrotli)
 		if !ok {
 			return nil, false
 		}
@@ -468,24 +615,32 @@ func (c *assetCache) getMutable(name string) (*cachedAsset, bool) {
 		return stored, true
 	}
 
-	item, ok := c.loadAsset(name, sources, true)
+	item, ok := c.loadAsset(name, sources, loadGzip, loadBrotli)
 	if !ok {
 		return nil, false
 	}
 	return c.storeItem(name, item), true
 }
 
-func (c *assetCache) loadAsset(name string, sources [3]assetSource, validateSidecars bool) (*cachedAsset, bool) {
+func (c *assetCache) loadAsset(name string, sources [3]assetSource, loadGzip, loadBrotli bool) (*cachedAsset, bool) {
 	identity, hasIdentity := readOptional(c.fsys, name)
-	gzipBody, hasGzip := readOptional(c.fsys, name+".gz")
-	brotliBody, hasBrotli := readOptional(c.fsys, name+".br")
-	if hasGzip && (len(gzipBody) == 0 || (validateSidecars && decompressBytes(gzipBody, httpx.EncodingGzip) == nil)) {
-		gzipBody = nil
-		hasGzip = false
+	var gzipBody []byte
+	var hasGzip bool
+	if loadGzip {
+		gzipBody, hasGzip = readOptional(c.fsys, name+".gz")
+		if len(gzipBody) == 0 {
+			gzipBody = nil
+			hasGzip = false
+		}
 	}
-	if hasBrotli && (len(brotliBody) == 0 || (validateSidecars && decompressBytes(brotliBody, httpx.EncodingBrotli) == nil)) {
-		brotliBody = nil
-		hasBrotli = false
+	var brotliBody []byte
+	var hasBrotli bool
+	if loadBrotli {
+		brotliBody, hasBrotli = readOptional(c.fsys, name+".br")
+		if len(brotliBody) == 0 {
+			brotliBody = nil
+			hasBrotli = false
+		}
 	}
 	if !hasIdentity && !hasGzip && !hasBrotli {
 		return nil, false
@@ -527,9 +682,15 @@ func (c *assetCache) storeItem(name string, item *cachedAsset) *cachedAsset {
 		c.bytes -= previous.cachedBytes
 	}
 	itemBytes := item.cachedBytes
-	if len(c.items) >= 128 || c.bytes+itemBytes > maxStaticCacheBytes {
+	if c.bytes+itemBytes > maxStaticCacheBytes {
 		clear(c.items)
 		c.bytes = 0
+	} else if _, exists := c.items[name]; !exists && len(c.items) >= 128 {
+		for k, evicted := range c.items {
+			c.bytes -= evicted.cachedBytes
+			delete(c.items, k)
+			break
+		}
 	}
 	c.items[name] = item
 	c.bytes += itemBytes
@@ -617,67 +778,41 @@ func decompressBytes(data []byte, encoding string) []byte {
 	}
 }
 
-const maxPooledStaticBufferCap = 256 << 10
-
-var staticBrotliPool = sync.Pool{
-	New: func() any {
-		return brotli.NewWriterLevel(io.Discard, 4)
-	},
-}
-
-var staticGzipPool = sync.Pool{
-	New: func() any {
-		return gzip.NewWriter(io.Discard)
-	},
-}
-
-var staticBufferPool = sync.Pool{
-	New: func() any {
-		return new(bytes.Buffer)
-	},
-}
-
-func getStaticBuffer() *bytes.Buffer {
-	buf := staticBufferPool.Get().(*bytes.Buffer)
-	buf.Reset()
-	return buf
-}
-
-func putStaticBuffer(buf *bytes.Buffer) {
-	if buf == nil || buf.Cap() > maxPooledStaticBufferCap {
-		return
-	}
-	buf.Reset()
-	staticBufferPool.Put(buf)
-}
-
-func compressBytesInto(dst *bytes.Buffer, data []byte, encoding string) {
+func compressBytesInto(dst *bytes.Buffer, data []byte, encoding string) error {
 	switch encoding {
 	case httpx.EncodingBrotli:
-		bw := staticBrotliPool.Get().(*brotli.Writer)
+		bw := httpx.BrotliWriterPool.Get().(*brotli.Writer)
 		bw.Reset(dst)
 		defer func() {
 			bw.Reset(io.Discard)
-			staticBrotliPool.Put(bw)
+			httpx.BrotliWriterPool.Put(bw)
 		}()
-		_, _ = bw.Write(data)
-		_ = bw.Close()
+		if _, err := bw.Write(data); err != nil {
+			_ = bw.Close()
+			return err
+		}
+		return bw.Close()
 	default:
-		gz := staticGzipPool.Get().(*gzip.Writer)
+		gz := httpx.GzipWriterPool.Get().(*gzip.Writer)
 		gz.Reset(dst)
 		defer func() {
 			gz.Reset(io.Discard)
-			staticGzipPool.Put(gz)
+			httpx.GzipWriterPool.Put(gz)
 		}()
-		_, _ = gz.Write(data)
-		_ = gz.Close()
+		if _, err := gz.Write(data); err != nil {
+			_ = gz.Close()
+			return err
+		}
+		return gz.Close()
 	}
 }
 
-func compressBytes(data []byte, encoding string) []byte {
+func compressBytesChecked(data []byte, encoding string) ([]byte, error) {
 	var buf bytes.Buffer
-	compressBytesInto(&buf, data, encoding)
-	return buf.Bytes()
+	if err := compressBytesInto(&buf, data, encoding); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
 }
 
 func fileExists(fsys http.FileSystem, name string) bool {

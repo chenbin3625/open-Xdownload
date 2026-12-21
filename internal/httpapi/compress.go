@@ -10,45 +10,10 @@ import (
 	"runtime/debug"
 	"strconv"
 	"strings"
-	"sync"
 
 	"github.com/andybalholm/brotli"
 	"github.com/chenbin3625/open-Xdownload/internal/httpx"
 )
-
-var gzipWriterPool = sync.Pool{
-	New: func() any {
-		return gzip.NewWriter(io.Discard)
-	},
-}
-
-var brotliWriterPool = sync.Pool{
-	New: func() any {
-		return brotli.NewWriterLevel(io.Discard, 4)
-	},
-}
-
-const maxPooledCompressBufferCap = 256 << 10
-
-var compressBufferPool = sync.Pool{
-	New: func() any {
-		return new(bytes.Buffer)
-	},
-}
-
-func getCompressBuffer() *bytes.Buffer {
-	buf := compressBufferPool.Get().(*bytes.Buffer)
-	buf.Reset()
-	return buf
-}
-
-func putCompressBuffer(buf *bytes.Buffer) {
-	if buf == nil || buf.Cap() > maxPooledCompressBufferCap {
-		return
-	}
-	buf.Reset()
-	compressBufferPool.Put(buf)
-}
 
 // maxBufferedJSON caps how much of a JSON response we buffer before deciding
 // whether to compress. The largest JSON payloads this API produces are paged
@@ -76,7 +41,11 @@ func isStreamingPath(path string) bool {
 	if strings.HasPrefix(path, "/api/events") ||
 		strings.HasPrefix(path, "/api/assets/") ||
 		strings.HasPrefix(path, "/api/avatars/") ||
-		path == "/api/library/file" {
+		path == "/api/library/file" ||
+		path == "/api/export/media-zip" ||
+		path == "/api/export/tweets" ||
+		path == "/api/maintenance/backup" ||
+		path == "/api/rss/tweets" {
 		return true
 	}
 	if strings.HasPrefix(path, "/api/library/") {
@@ -143,15 +112,36 @@ func (w *streamingResponseWriter) Write(p []byte) (int, error) {
 	return w.ResponseWriter.Write(p)
 }
 
-func (w *streamingResponseWriter) Flush() {
+type writerOnly struct {
+	io.Writer
+}
+
+func (w *streamingResponseWriter) ReadFrom(src io.Reader) (int64, error) {
 	if !w.wroteHeader {
 		w.WriteHeader(http.StatusOK)
 	}
-	if err := http.NewResponseController(w.ResponseWriter).Flush(); err != nil {
-		if flusher, ok := w.ResponseWriter.(http.Flusher); ok {
-			flusher.Flush()
-		}
+	if rf, ok := w.ResponseWriter.(io.ReaderFrom); ok {
+		return rf.ReadFrom(src)
 	}
+	return io.Copy(writerOnly{w.ResponseWriter}, src)
+}
+
+func (w *streamingResponseWriter) FlushError() error {
+	if !w.wroteHeader {
+		w.WriteHeader(http.StatusOK)
+	}
+	if f, ok := w.ResponseWriter.(interface{ FlushError() error }); ok {
+		return f.FlushError()
+	}
+	if f, ok := w.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+		return nil
+	}
+	return http.ErrNotSupported
+}
+
+func (w *streamingResponseWriter) Flush() {
+	_ = w.FlushError()
 }
 
 func (w *streamingResponseWriter) Unwrap() http.ResponseWriter {
@@ -232,14 +222,14 @@ func newSniffCompressWriter(w http.ResponseWriter, encoding string, isHead bool)
 		ResponseWriter: w,
 		encoding:       encoding,
 		isHead:         isHead,
-		buffer:         getCompressBuffer(),
+		buffer:         httpx.AcquireBuffer(),
 		handlerStatus:  http.StatusOK,
 	}
 }
 
 func (g *sniffCompressWriter) release() {
 	if g.buffer != nil {
-		putCompressBuffer(g.buffer)
+		httpx.ReleaseBuffer(g.buffer)
 		g.buffer = nil
 	}
 }
@@ -283,6 +273,20 @@ func (g *sniffCompressWriter) Write(p []byte) (int, error) {
 		return g.ResponseWriter.Write(p)
 	}
 	return g.buffer.Write(p)
+}
+
+func (g *sniffCompressWriter) ReadFrom(src io.Reader) (int64, error) {
+	if !g.handlerWroteHeader {
+		g.WriteHeader(http.StatusOK)
+	}
+	if g.forceRaw {
+		g.emitRaw()
+		if rf, ok := g.ResponseWriter.(io.ReaderFrom); ok {
+			return rf.ReadFrom(src)
+		}
+		return io.Copy(writerOnly{g.ResponseWriter}, src)
+	}
+	return io.Copy(writerOnly{g}, src)
 }
 
 func (g *sniffCompressWriter) Unwrap() http.ResponseWriter {
@@ -330,8 +334,8 @@ func (g *sniffCompressWriter) finish() {
 	body := g.buffer.Bytes()
 	noBody := statusForbidsBody(g.handlerStatus)
 	if g.encoding != "" && !noBody && len(body) >= minCompressJSON && isJSONContentType(g.contentType) {
-		compressed := getCompressBuffer()
-		defer putCompressBuffer(compressed)
+		compressed := httpx.AcquireBuffer()
+		defer httpx.ReleaseBuffer(compressed)
 		if err := writeCompressed(compressed, g.encoding, body); err == nil {
 			header := g.ResponseWriter.Header()
 			header.Set("Content-Encoding", g.encoding)
@@ -358,11 +362,11 @@ func (g *sniffCompressWriter) finish() {
 func writeCompressed(w io.Writer, encoding string, body []byte) error {
 	switch encoding {
 	case httpx.EncodingBrotli:
-		bw := brotliWriterPool.Get().(*brotli.Writer)
+		bw := httpx.BrotliWriterPool.Get().(*brotli.Writer)
 		bw.Reset(w)
 		defer func() {
 			bw.Reset(io.Discard)
-			brotliWriterPool.Put(bw)
+			httpx.BrotliWriterPool.Put(bw)
 		}()
 		if _, err := bw.Write(body); err != nil {
 			_ = bw.Close()
@@ -370,11 +374,11 @@ func writeCompressed(w io.Writer, encoding string, body []byte) error {
 		}
 		return bw.Close()
 	default:
-		gz := gzipWriterPool.Get().(*gzip.Writer)
+		gz := httpx.GzipWriterPool.Get().(*gzip.Writer)
 		gz.Reset(w)
 		defer func() {
 			gz.Reset(io.Discard)
-			gzipWriterPool.Put(gz)
+			httpx.GzipWriterPool.Put(gz)
 		}()
 		if _, err := gz.Write(body); err != nil {
 			_ = gz.Close()

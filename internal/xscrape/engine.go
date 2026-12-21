@@ -136,10 +136,14 @@ func (e *Engine) Source(ctx context.Context, cfg config.AppConfig) (xapi.Source,
 		return nil, err
 	}
 	// 全局代理变化时重建 xtid 生成器；queryId 发现延迟到首个真实 GraphQL 请求时后台触发。
+	// 未配置全局代理且之前也未设置全局代理时，保留已粘性绑定的账号代理生成器。
 	e.globalMu.Lock()
+	prevGlobal := e.globalProxy
 	e.globalProxy = proxy
 	e.globalMu.Unlock()
-	e.generatorFor(proxy)
+	if proxy != "" || prevGlobal != "" {
+		e.generatorFor(proxy)
+	}
 	return &source{engine: e, proxy: proxy}, nil
 }
 
@@ -162,7 +166,7 @@ func (e *Engine) transport(proxy string) (http.RoundTripper, error) {
 	if cached, ok := e.transports[key]; ok {
 		e.touchTransportOrderLocked(key)
 		e.transportMu.Unlock()
-		return httpx.GuardProxy(key, cached), nil
+		return httpx.GuardProxy(key, httpx.GuardedRoundTripper(cached)), nil
 	}
 	e.transportMu.Unlock()
 
@@ -177,7 +181,7 @@ func (e *Engine) transport(proxy string) (http.RoundTripper, error) {
 	if cached, ok := e.transports[key]; ok {
 		cloned.CloseIdleConnections()
 		e.touchTransportOrderLocked(key)
-		return httpx.GuardProxy(key, cached), nil
+		return httpx.GuardProxy(key, httpx.GuardedRoundTripper(cached)), nil
 	}
 	if e.transports == nil {
 		e.transports = make(map[string]*http.Transport, maxCachedTransports)
@@ -192,7 +196,7 @@ func (e *Engine) transport(proxy string) (http.RoundTripper, error) {
 	}
 	e.transports[key] = cloned
 	e.transportOrder = append(e.transportOrder, key)
-	return httpx.GuardProxy(key, cloned), nil
+	return httpx.GuardProxy(key, httpx.GuardedRoundTripper(cloned)), nil
 }
 
 func (e *Engine) touchTransportOrderLocked(key string) {
@@ -240,7 +244,7 @@ func (e *Engine) metaProxyFor(accountProxy string) string {
 	e.tidMu.Lock()
 	sticky := e.tidProxy
 	e.tidMu.Unlock()
-	if sticky != "" {
+	if sticky != "" && httpx.CheckProxy(sticky) == nil {
 		return sticky
 	}
 	return strings.TrimSpace(accountProxy)
@@ -274,6 +278,23 @@ func (e *Engine) currentGenerator() TransactionIDGenerator {
 	}
 	e.tidMu.Lock()
 	defer e.tidMu.Unlock()
+	return e.tid
+}
+
+// currentGeneratorFor 在已有生成器且未因直连生成器而绕过代理时返回它。
+func (e *Engine) currentGeneratorFor(proxy string) TransactionIDGenerator {
+	if e.opts.TransactionIDs != nil {
+		return e.opts.TransactionIDs
+	}
+	proxy = strings.TrimSpace(proxy)
+	e.tidMu.Lock()
+	defer e.tidMu.Unlock()
+	if e.tid == nil {
+		return nil
+	}
+	if e.tidProxy == "" && proxy != "" {
+		return nil
+	}
 	return e.tid
 }
 

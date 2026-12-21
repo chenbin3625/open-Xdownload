@@ -42,23 +42,15 @@ var (
 // —— 常量别名 ——
 
 const (
-	host                           = xapi.Host
-	userAgent                      = xapi.UserAgent
-	timelineFeatures               = xapi.TimelineFeatures
-	maxConsecutiveEmptyPages       = xapi.MaxConsecutiveEmptyPages
-	maxConsecutiveEmptyMemberPages = xapi.MaxConsecutiveEmptyPages
+	host                     = xapi.Host
+	userAgent                = xapi.UserAgent
+	maxConsecutiveEmptyPages = xapi.MaxConsecutiveEmptyPages
 	// MaxConsecutiveEmptyMemberPages 供分段成员收集使用：X 翻到列表末尾后仍会持续
 	// 返回新的 Bottom cursor，连续这么多页没有新增用户即视为已到末尾。
 	MaxConsecutiveEmptyMemberPages = xapi.MaxConsecutiveEmptyPages
-	// PaginationPageDelay 是分页之间的请求间隔，与其他时间线分页保持一致。
-	PaginationPageDelay  = xapi.PaginationPageDelay
-	paginationPageDelay  = xapi.PaginationPageDelay
-	maxErrorPayloadBytes = xapi.MaxErrorPayloadBytes
-	apiErrDependency     = xapi.APIErrDependency
-	apiErrTimeout        = xapi.APIErrTimeout
-	apiErrRateLimit      = xapi.APIErrRateLimit
-	apiErrOverCapacity   = xapi.APIErrOverCapacity
-	apiErrAccountLocked  = xapi.APIErrAccountLocked
+	maxErrorPayloadBytes           = xapi.MaxErrorPayloadBytes
+	apiErrRateLimit                = xapi.APIErrRateLimit
+	apiErrAccountLocked            = xapi.APIErrAccountLocked
 )
 
 var (

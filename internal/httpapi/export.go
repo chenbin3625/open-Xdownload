@@ -8,13 +8,16 @@ import (
 	"fmt"
 	"html"
 	"io"
+	"log"
 	"net/http"
+	"net/url"
 	"os"
 	"path"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/chenbin3625/open-Xdownload/internal/config"
 	"github.com/chenbin3625/open-Xdownload/internal/storage"
@@ -48,22 +51,39 @@ func (s *Server) exportMediaZIP(w http.ResponseWriter, r *http.Request) {
 		}
 		records = fetched
 	} else {
-		page, err := s.store.ListLibraryDownloadsPage(r.Context(), storage.LibraryPageOptions{
-			Page:     1,
-			PageSize: min(storage.MaxLibraryPageSize, maxExportZIPFiles),
-			Filter: storage.LibraryFilter{
-				Kind:    req.Kind,
-				User:    req.User,
-				Search:  req.Search,
-				Starred: req.Starred,
-			},
-			Sort: "date_desc",
-		})
-		if err != nil {
-			writeError(w, http.StatusInternalServerError, err)
-			return
+		pageSize := min(storage.MaxLibraryPageSize, maxExportZIPFiles)
+		filter := storage.LibraryFilter{
+			Kind:    req.Kind,
+			User:    req.User,
+			Search:  req.Search,
+			Starred: req.Starred,
 		}
-		records = page.Items
+		for pageNum := 1; len(records) < maxExportZIPFiles; pageNum++ {
+			if r.Context().Err() != nil {
+				return
+			}
+			page, err := s.store.ListLibraryDownloadsPage(r.Context(), storage.LibraryPageOptions{
+				Page:      pageNum,
+				PageSize:  pageSize,
+				Filter:    filter,
+				Sort:      "date_desc",
+				OmitUsers: true,
+			})
+			if err != nil {
+				writeError(w, http.StatusInternalServerError, err)
+				return
+			}
+			if len(page.Items) == 0 {
+				break
+			}
+			records = append(records, page.Items...)
+			if pageNum >= page.Pagination.TotalPages {
+				break
+			}
+		}
+		if len(records) > maxExportZIPFiles {
+			records = records[:maxExportZIPFiles]
+		}
 	}
 	if len(records) == 0 {
 		writeError(w, http.StatusNotFound, storage.ErrNotFound("没有可导出的媒体文件", nil))
@@ -74,40 +94,48 @@ func (s *Server) exportMediaZIP(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
-	roots, _ := s.store.DownloadRoots(r.Context())
-	if cfg.DownloadDir != "" {
-		roots = append([]string{cfg.DownloadDir}, roots...)
-	}
 
-	ids := make([]int64, len(records))
+	ids := make([]int64, 0, len(records))
 	for i := range records {
-		ids[i] = records[i].ID
+		if records[i].ID > 0 {
+			ids = append(ids, records[i].ID)
+		}
 	}
-	assetsByID, err := s.store.DownloadAssetsBatch(r.Context(), ids)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, err)
-		return
+	var assetsByID map[int64]map[config.AssetKind]string
+	if len(ids) > 0 {
+		assetsByID, err = s.store.DownloadAssetsBatch(r.Context(), ids)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err)
+			return
+		}
 	}
 
 	// 响应头延迟到第一个条目成功打开后再写：全部条目都取不到时返回 404，
 	// 而不是一个零条目的 200 压缩包。
 	var zw *zip.Writer
+	closed := false
 	defer func() {
-		if zw != nil {
-			_ = zw.Close()
+		if zw != nil && !closed {
+			if err := zw.Close(); err != nil {
+				log.Printf("exportMediaZIP: close zip: %v", err)
+			}
 		}
 	}()
 	usedNames := map[string]int{}
 	var totalWritten int64
 	for _, rec := range records {
-		if totalWritten >= maxExportZIPBytes {
+		if r.Context().Err() != nil {
+			return
+		}
+		remaining := maxExportZIPBytes - totalWritten
+		if remaining <= 0 {
 			break
 		}
-		entry, ok := s.openExportEntry(r.Context(), rec, assetsByID[rec.ID], roots)
+		entry, ok := s.openExportEntry(r.Context(), rec, assetsByID[rec.ID], cfg.DownloadDir)
 		if !ok {
 			continue
 		}
-		if totalWritten+entry.size > maxExportZIPBytes && totalWritten > 0 {
+		if entry.size > remaining && totalWritten > 0 {
 			_ = entry.file.Close()
 			break
 		}
@@ -117,9 +145,12 @@ func (s *Server) exportMediaZIP(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, filename))
 			zw = zip.NewWriter(w)
 		}
-		base := entry.name
-		if rec.UserScreenName != "" {
-			base = rec.UserScreenName + "/" + base
+		base := sanitizeZIPPathSegment(path.Base(strings.ReplaceAll(entry.name, "\\", "/")))
+		if base == "" {
+			base = "media"
+		}
+		if userSeg := sanitizeZIPPathSegment(strings.TrimPrefix(rec.UserScreenName, "@")); userSeg != "" {
+			base = userSeg + "/" + base
 		}
 		hdr := &zip.FileHeader{
 			Name:     uniqueZIPEntryName(base, usedNames),
@@ -130,14 +161,24 @@ func (s *Server) exportMediaZIP(w http.ResponseWriter, r *http.Request) {
 		entryWriter, err := zw.CreateHeader(hdr)
 		if err != nil {
 			_ = entry.file.Close()
-			continue
+			log.Printf("exportMediaZIP: create header %q: %v", hdr.Name, err)
+			return
 		}
-		n, _ := io.Copy(entryWriter, entry.file)
-		totalWritten += n
+		n, copyErr := io.Copy(entryWriter, io.LimitReader(entry.file, remaining))
 		_ = entry.file.Close()
+		totalWritten += n
+		if copyErr != nil {
+			log.Printf("exportMediaZIP: write entry %q: %v", hdr.Name, copyErr)
+			return
+		}
 	}
 	if zw == nil {
 		writeError(w, http.StatusNotFound, storage.ErrNotFound("所选媒体文件均不可读取", nil))
+		return
+	}
+	closed = true
+	if err := zw.Close(); err != nil {
+		log.Printf("exportMediaZIP: close zip: %v", err)
 	}
 }
 
@@ -148,9 +189,31 @@ type exportEntry struct {
 	modified time.Time
 }
 
+type rootFileReadCloser struct {
+	file *os.File
+	root *os.Root
+}
+
+func (c rootFileReadCloser) Read(p []byte) (int, error) {
+	return c.file.Read(p)
+}
+
+func (c rootFileReadCloser) Seek(offset int64, whence int) (int64, error) {
+	return c.file.Seek(offset, whence)
+}
+
+func (c rootFileReadCloser) Close() error {
+	fileErr := c.file.Close()
+	rootErr := c.root.Close()
+	if fileErr != nil {
+		return fileErr
+	}
+	return rootErr
+}
+
 // openExportEntry 与单文件下载接口一致：优先读取记录关联的版本化资产
 // （本地/NAS/S3），资产不可用时再回退到 downloads.file_path 旧路径。
-func (s *Server) openExportEntry(ctx context.Context, rec storage.DownloadRecord, assets map[config.AssetKind]string, roots []string) (exportEntry, bool) {
+func (s *Server) openExportEntry(ctx context.Context, rec storage.DownloadRecord, assets map[config.AssetKind]string, downloadDir string) (exportEntry, bool) {
 	for _, kind := range []config.AssetKind{config.AssetImage, config.AssetVideo} {
 		assetID := assets[kind]
 		if assetID == "" {
@@ -162,20 +225,32 @@ func (s *Server) openExportEntry(ctx context.Context, rec storage.DownloadRecord
 		}
 		return exportEntry{file: file, name: path.Base(a.Key), size: a.Size, modified: a.CreatedAt}, true
 	}
-	resolved, ok := resolvePathWithinRoots(rec.FilePath, roots)
-	if !ok {
-		return exportEntry{}, false
-	}
-	f, err := os.Open(resolved)
+	archive, f, info, rel, err := s.openDownloadFileInfo(ctx, downloadDir, rec.FilePath)
 	if err != nil {
 		return exportEntry{}, false
 	}
-	info, err := f.Stat()
-	if err != nil || !info.Mode().IsRegular() {
-		_ = f.Close()
-		return exportEntry{}, false
+	return exportEntry{file: rootFileReadCloser{file: f, root: archive}, name: filepath.Base(rel), size: info.Size(), modified: info.ModTime()}, true
+}
+
+func sanitizeZIPPathSegment(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
 	}
-	return exportEntry{file: f, name: filepath.Base(resolved), size: info.Size(), modified: info.ModTime()}, true
+	var b strings.Builder
+	b.Grow(len(raw))
+	for _, r := range raw {
+		if unicode.IsControl(r) || r == '/' || r == '\\' || r == 0 {
+			b.WriteByte('_')
+			continue
+		}
+		b.WriteRune(r)
+	}
+	seg := strings.TrimSpace(b.String())
+	if seg == "" || seg == "." || seg == ".." {
+		return ""
+	}
+	return seg
 }
 
 // uniqueZIPEntryName 返回未被占用的条目名并登记（大小写不敏感）。
@@ -199,29 +274,39 @@ func uniqueZIPEntryName(name string, used map[string]int) string {
 	}
 }
 
-func resolvePathWithinRoots(target string, roots []string) (string, bool) {
-	if strings.TrimSpace(target) == "" {
-		return "", false
+type stickyStringWriter struct {
+	bw  *bufio.Writer
+	err error
+}
+
+func (w *stickyStringWriter) WriteString(s string) (int, error) {
+	if w.err != nil {
+		return 0, w.err
 	}
-	absTarget, err := filepath.Abs(target)
+	n, err := w.bw.WriteString(s)
 	if err != nil {
-		return "", false
+		w.err = err
 	}
-	cleanTarget := filepath.Clean(absTarget)
-	for _, root := range roots {
-		if strings.TrimSpace(root) == "" {
-			continue
-		}
-		absRoot, err := filepath.Abs(root)
-		if err != nil {
-			continue
-		}
-		rel, err := filepath.Rel(filepath.Clean(absRoot), cleanTarget)
-		if err == nil && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
-			return cleanTarget, true
-		}
+	return n, err
+}
+
+func (w *stickyStringWriter) Write(p []byte) (int, error) {
+	if w.err != nil {
+		return 0, w.err
 	}
-	return "", false
+	n, err := w.bw.Write(p)
+	if err != nil {
+		w.err = err
+	}
+	return n, err
+}
+
+func isSafeHTTPURL(raw string) bool {
+	parsed, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return false
+	}
+	return (strings.EqualFold(parsed.Scheme, "http") || strings.EqualFold(parsed.Scheme, "https")) && parsed.Host != ""
 }
 
 func (s *Server) exportTweets(w http.ResponseWriter, r *http.Request) {
@@ -264,31 +349,50 @@ func (s *Server) exportTweets(w http.ResponseWriter, r *http.Request) {
 	}
 
 	bw := bufio.NewWriterSize(w, 32<<10)
-	defer bw.Flush()
+	sw := &stickyStringWriter{bw: bw}
 
 	exportedCount := min(page.Pagination.Total, maxExportTweets)
 	switch format {
 	case "json":
 		if len(page.Items) == 0 {
-			_, _ = bw.WriteString("[]\n")
+			_, _ = sw.WriteString("[]\n")
+			if sw.err != nil {
+				log.Printf("exportTweets: write empty json: %v", sw.err)
+				return
+			}
+			if err := bw.Flush(); err != nil {
+				log.Printf("exportTweets: flush empty json: %v", err)
+			}
 			return
 		}
-		_, _ = bw.WriteString("[\n")
+		_, _ = sw.WriteString("[\n")
 	case "markdown":
-		writeTweetsMarkdownHeader(bw, exportedCount)
+		writeTweetsMarkdownHeader(sw, exportedCount)
 	case "html":
-		writeTweetsHTMLHeader(bw)
+		writeTweetsHTMLHeader(sw)
+	}
+	if sw.err != nil {
+		log.Printf("exportTweets: write header: %v", sw.err)
+		return
 	}
 
 	written := 0
 	for {
+		if r.Context().Err() != nil {
+			return
+		}
 		items := page.Items
 		if remaining := maxExportTweets - written; len(items) > remaining {
 			items = items[:remaining]
 		}
 		if len(items) > 0 {
-			s.enrichTweetsDownloads(r, items)
+			if format == "json" {
+				s.enrichTweetsDownloads(r, items)
+			}
 			for _, tw := range items {
+				if r.Context().Err() != nil {
+					return
+				}
 				switch format {
 				case "json":
 					encoded, encErr := json.MarshalIndent(tw, "  ", "  ")
@@ -296,14 +400,18 @@ func (s *Server) exportTweets(w http.ResponseWriter, r *http.Request) {
 						continue
 					}
 					if written > 0 {
-						_, _ = bw.WriteString(",\n")
+						_, _ = sw.WriteString(",\n")
 					}
-					_, _ = bw.WriteString("  ")
-					_, _ = bw.Write(encoded)
+					_, _ = sw.WriteString("  ")
+					_, _ = sw.Write(encoded)
 				case "markdown":
-					writeTweetMarkdownItem(bw, tw)
+					writeTweetMarkdownItem(sw, tw)
 				case "html":
-					writeTweetHTMLItem(bw, tw)
+					writeTweetHTMLItem(sw, tw)
+				}
+				if sw.err != nil {
+					log.Printf("exportTweets: write item: %v", sw.err)
+					return
 				}
 				written++
 			}
@@ -315,6 +423,7 @@ func (s *Server) exportTweets(w http.ResponseWriter, r *http.Request) {
 		filter.PageSize = min(exportPageSize, maxExportTweets-written)
 		nextPage, nextErr := s.store.ListTweets(r.Context(), filter)
 		if nextErr != nil {
+			log.Printf("exportTweets: list next page: %v", nextErr)
 			break
 		}
 		page = nextPage
@@ -322,9 +431,16 @@ func (s *Server) exportTweets(w http.ResponseWriter, r *http.Request) {
 
 	switch format {
 	case "json":
-		_, _ = bw.WriteString("\n]\n")
+		_, _ = sw.WriteString("\n]\n")
 	case "html":
-		_, _ = bw.WriteString("</body></html>")
+		_, _ = sw.WriteString("</body></html>")
+	}
+	if sw.err != nil {
+		log.Printf("exportTweets: write footer: %v", sw.err)
+		return
+	}
+	if err := bw.Flush(); err != nil {
+		log.Printf("exportTweets: flush: %v", err)
 	}
 }
 
@@ -400,8 +516,8 @@ func writeTweetHTMLItem(w io.StringWriter, tw storage.ArchivedTweet) {
 	if tw.Metrics != nil {
 		_, _ = w.WriteString(fmt.Sprintf("❤ %d · ↻ %d · 💬 %d · 👁 %d · ", tw.Metrics.Likes, tw.Metrics.Retweets, tw.Metrics.Replies, tw.Metrics.Views))
 	}
-	if tw.URL != "" {
-		_, _ = w.WriteString(fmt.Sprintf(`<a href="%s" target="_blank" rel="noreferrer">原推文</a>`, html.EscapeString(tw.URL)))
+	if tw.URL != "" && isSafeHTTPURL(tw.URL) {
+		_, _ = w.WriteString(fmt.Sprintf(`<a href="%s" target="_blank" rel="noreferrer">原推文</a>`, html.EscapeString(strings.TrimSpace(tw.URL))))
 	}
 	_, _ = w.WriteString("</div></article>")
 }

@@ -117,9 +117,37 @@ func (t *rateLimitTracker) snapshot(accountID int64, now time.Time) map[string]x
 			continue
 		}
 		if !meta.reset.IsZero() && !meta.reset.After(now) {
+			delete(t.entries, key)
 			continue
 		}
 		out[key.queue] = xapi.RateLimitSnapshot{
+			Path:      key.queue,
+			Limit:     meta.limit,
+			Remaining: meta.remaining,
+			Reset:     meta.reset,
+		}
+	}
+	return out
+}
+
+func (t *rateLimitTracker) snapshotAll(now time.Time) map[int64]map[string]xapi.RateLimitSnapshot {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if len(t.entries) == 0 {
+		return nil
+	}
+	out := map[int64]map[string]xapi.RateLimitSnapshot{}
+	for key, meta := range t.entries {
+		if !meta.reset.IsZero() && !meta.reset.After(now) {
+			delete(t.entries, key)
+			continue
+		}
+		perAccount := out[key.accountID]
+		if perAccount == nil {
+			perAccount = map[string]xapi.RateLimitSnapshot{}
+			out[key.accountID] = perAccount
+		}
+		perAccount[key.queue] = xapi.RateLimitSnapshot{
 			Path:      key.queue,
 			Limit:     meta.limit,
 			Remaining: meta.remaining,
@@ -145,9 +173,15 @@ func parseRateLimitResetStrict(header http.Header, now time.Time) (time.Time, bo
 	if header == nil {
 		return time.Time{}, false
 	}
-	raw := strings.TrimSpace(header.Get("X-Rate-Limit-Reset"))
-	if raw == "" {
+	if raw := strings.TrimSpace(header.Get("X-Rate-Limit-Reset")); raw != "" {
+		// Reject ErrRange overflow instead of clamping it to maxRateLimitWait during proactive header tracking.
+		if _, err := strconv.ParseInt(raw, 10, 64); err != nil {
+			return time.Time{}, false
+		}
+	}
+	reset, ok := xapi.ParseRateLimitResetStrict(header, now)
+	if !ok {
 		return time.Time{}, false
 	}
-	return rateLimitReset(header, now), true
+	return reset.UTC(), true
 }

@@ -45,6 +45,7 @@ func (m *Manager) collectArchiveMembersWithRecheck(ctx, saveCtx context.Context,
 		seenCursors[cursor] = true
 	}
 	started := time.Now()
+	lastProgressWrite := time.Time{}
 	startCursor := state.Cursor
 	retriedStaleCursor := false
 	unsavedPages := 0
@@ -155,10 +156,13 @@ func (m *Manager) collectArchiveMembersWithRecheck(ctx, saveCtx context.Context,
 				return nil, err
 			}
 		}
-		// 人数随分页更新，不必等整份成员快照落盘。
+		// 人数随分页更新，不必等整份成员快照落盘；按 progressWriteInterval 节流避免写放大。
 		if job.Kind == storage.JobKindFollowing && !state.Complete && len(state.Users) > before {
-			job.Message = fmt.Sprintf("%s已获取 %d 个关注用户", followingProgressPrefix(job), len(state.Users))
-			m.save(saveCtx, job)
+			if time.Since(lastProgressWrite) >= progressWriteInterval {
+				lastProgressWrite = time.Now()
+				job.Message = fmt.Sprintf("%s已获取 %d 个关注用户", followingProgressPrefix(job), len(state.Users))
+				m.save(saveCtx, job)
+			}
 		}
 		if shouldYield {
 			return state.Users, errYieldExecution

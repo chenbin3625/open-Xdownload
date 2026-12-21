@@ -16,6 +16,7 @@ import (
 	"github.com/chenbin3625/open-Xdownload/internal/filestore"
 	"github.com/chenbin3625/open-Xdownload/internal/httpx"
 	"github.com/chenbin3625/open-Xdownload/internal/storage"
+	"github.com/chenbin3625/open-Xdownload/internal/xapi"
 )
 
 const (
@@ -46,13 +47,7 @@ func (m *Manager) ensureVideoPoster(ctx context.Context, cfg config.AppConfig, t
 			posterURL = storage.VideoPreviewURL(record.MediaURL)
 		}
 	}
-	if posterURL != "" && posterURL != record.PreviewURL {
-		if err := m.store.UpdateDownloadPreviewURL(ctx, record.ID, posterURL); err != nil {
-			log.Printf("backfill download %d preview url: %v", record.ID, err)
-		} else {
-			record.PreviewURL = posterURL
-		}
-	}
+	m.updateVideoPreviewURL(ctx, record, posterURL)
 	if posterURL == "" || target.Type() != config.StorageLocal {
 		return false, true
 	}
@@ -90,11 +85,11 @@ func isVideoLikePath(value string) bool {
 // 便于测试注入。
 var savePosterImage = func(ctx context.Context, proxyURL string, rawURL string, destPath string) error {
 	parsed, err := url.Parse(rawURL)
-	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || !isTwimgPreviewHost(parsed.Hostname()) {
+	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || !httpx.IsTwimgHost(parsed.Hostname()) {
 		return fmt.Errorf("预览图地址无效")
 	}
 	client := httpx.Client(proxyURL, posterFetchTimeout)
-	httpx.RestrictRedirects(client, isTwimgPreviewHost)
+	httpx.RestrictRedirects(client, httpx.IsTwimgHost)
 	return fetchPosterImage(ctx, client, rawURL, destPath, maxPosterBytes)
 }
 
@@ -107,6 +102,7 @@ func fetchPosterImage(ctx context.Context, client *http.Client, rawURL string, d
 	if err != nil {
 		return err
 	}
+	request.Header.Set("User-Agent", xapi.UserAgent)
 	response, err := client.Do(request)
 	if err != nil {
 		return err
@@ -125,10 +121,16 @@ func fetchPosterImage(ctx context.Context, client *http.Client, rawURL string, d
 		return err
 	}
 	temporaryPath := temporary.Name()
-	if _, err = httpx.CopyLimited(temporary, response.Body, maxBytes); err != nil {
+	written, err := httpx.CopyLimited(temporary, response.Body, maxBytes)
+	if err != nil {
 		_ = temporary.Close()
 		_ = os.Remove(temporaryPath)
 		return err
+	}
+	if written == 0 {
+		_ = temporary.Close()
+		_ = os.Remove(temporaryPath)
+		return fmt.Errorf("预览图为空")
 	}
 	if err = temporary.Close(); err != nil {
 		_ = os.Remove(temporaryPath)
@@ -141,7 +143,13 @@ func fetchPosterImage(ctx context.Context, client *http.Client, rawURL string, d
 	return nil
 }
 
-func isTwimgPreviewHost(host string) bool {
-	host = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
-	return host == "twimg.com" || strings.HasSuffix(host, ".twimg.com")
+func (m *Manager) updateVideoPreviewURL(ctx context.Context, record *storage.DownloadRecord, posterURL string) {
+	if record == nil || record.ID <= 0 || posterURL == "" || isVideoLikePath(posterURL) || posterURL == record.PreviewURL {
+		return
+	}
+	if err := m.store.UpdateDownloadPreviewURL(ctx, record.ID, posterURL); err != nil {
+		log.Printf("backfill download %d preview url: %v", record.ID, err)
+		return
+	}
+	record.PreviewURL = posterURL
 }

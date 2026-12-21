@@ -483,7 +483,7 @@ func TestPublishFileLinkSucceeds(t *testing.T) {
 		t.Fatalf("write temp file: %v", err)
 	}
 
-	handled, err := publishFile(tempPath, candidate, 10)
+	handled, err := publishFile(tempPath, candidate)
 	if err != nil {
 		t.Fatalf("publishFile: %v", err)
 	}
@@ -509,7 +509,7 @@ func TestPublishFileExistingCandidateIsConflict(t *testing.T) {
 		t.Fatalf("write candidate: %v", err)
 	}
 
-	handled, err := publishFile(tempPath, candidate, 10)
+	handled, err := publishFile(tempPath, candidate)
 	if err != nil {
 		t.Fatalf("publishFile: %v", err)
 	}
@@ -538,7 +538,7 @@ func TestPublishFileFallsBackToRenameWhenHardLinksUnsupported(t *testing.T) {
 	// 模拟不支持硬链接的文件系统：os.Link 一律返回 EPERM。
 	linkFile = func(oldname, newname string) error { return syscall.EPERM }
 
-	handled, err := publishFile(tempPath, candidate, 10)
+	handled, err := publishFile(tempPath, candidate)
 	if err != nil {
 		t.Fatalf("publishFile: %v", err)
 	}
@@ -575,7 +575,7 @@ func TestPublishFilePreservesEmptyReservation(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			handled, err := publishFile(tempPath, candidate, 9)
+			handled, err := publishFile(tempPath, candidate)
 			if err != nil || handled {
 				t.Fatalf("publishFile = %v, %v; want a filename conflict", handled, err)
 			}
@@ -603,7 +603,7 @@ func TestPublishFileTreatsExistingCandidateAsConflictInFallback(t *testing.T) {
 
 	linkFile = func(oldname, newname string) error { return syscall.EPERM }
 
-	handled, err := publishFile(tempPath, candidate, 10)
+	handled, err := publishFile(tempPath, candidate)
 	if err != nil {
 		t.Fatalf("publishFile: %v", err)
 	}
@@ -633,7 +633,7 @@ func TestPublishFileReturnsUnrelatedLinkErrors(t *testing.T) {
 	// 与硬链接支持无关的错误必须原样返回，不进入退化分支。
 	linkFile = func(oldname, newname string) error { return os.ErrNotExist }
 
-	handled, err := publishFile(tempPath, candidate, 10)
+	handled, err := publishFile(tempPath, candidate)
 	if err == nil {
 		t.Fatal("err = nil, want unrelated link error to be returned")
 	}
@@ -690,8 +690,8 @@ func TestOpenRejectsRedirectOutsideTwimg(t *testing.T) {
 	defer server.Close()
 
 	_, err := newTestDownloader().Open(context.Background(), server.URL+"/media.mp4", Options{})
-	if err == nil || !strings.Contains(err.Error(), "非 twimg.com") {
-		t.Fatalf("Open(redirect) error = %v, want non-twimg redirect rejection", err)
+	if err == nil || !strings.Contains(err.Error(), "拒绝重定向到 evil.example") {
+		t.Fatalf("Open(redirect) error = %v, want redirect rejection", err)
 	}
 }
 
@@ -763,7 +763,7 @@ func TestRemoveStaleTempFilesKeepsFreshAndRegularFiles(t *testing.T) {
 func newTestDownloader() *Downloader {
 	return newDownloaderAllowingHosts(func(host string) bool {
 		lower := strings.ToLower(host)
-		return isAllowedTwimgHost(host) || lower == "127.0.0.1" || lower == "localhost" || lower == "::1"
+		return httpx.IsTwimgHost(host) || lower == "127.0.0.1" || lower == "localhost" || lower == "::1"
 	})
 }
 
@@ -1070,7 +1070,7 @@ func TestAllowedHostInjectionKeepsProductionWhitelist(t *testing.T) {
 	}
 	// 注入回环主机后：请求能通过白名单（随后是连接失败，而不是白名单拒绝）。
 	allowed := NewWithAllowedHostForTest(func(host string) bool {
-		return host == "127.0.0.1" || isAllowedTwimgHost(host)
+		return host == "127.0.0.1" || httpx.IsTwimgHost(host)
 	})
 	_, err := allowed.Open(context.Background(), "http://127.0.0.1:1/media.mp4", Options{})
 	if err == nil {

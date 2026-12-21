@@ -12,18 +12,15 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"syscall"
 
 	"github.com/chenbin3625/open-Xdownload/internal/config"
 	"github.com/chenbin3625/open-Xdownload/internal/downloader"
-	"github.com/chenbin3625/open-Xdownload/internal/httpx"
+	"github.com/chenbin3625/open-Xdownload/internal/fsutil"
 )
 
 // ErrTargetExists 表示 Rename 的目标路径已存在且不是源本身。调用方（jobs 的
 // renameEntityDir）据此保留旧目录名并回滚，绝不允许把两条实体记录合并到同一目录。
 var ErrTargetExists = errors.New("改名目标已存在")
-
-var errNoReplaceUnsupported = errors.New("RENAME_NOREPLACE unsupported")
 
 // MediaDownloader 是 filestore 需要的最小下载能力。定义在本包内，Store 接口不再直接
 // 依赖 downloader 的具体类型（*downloader.Downloader），实现与测试都可以替换；
@@ -44,9 +41,6 @@ type Store interface {
 
 func New(cfg config.AppConfig) (Store, error) {
 	cfg = cfg.Normalized()
-	if err := httpx.ValidateProxyURL(cfg.ProxyURL); err != nil {
-		return nil, err
-	}
 	root, err := filepath.Abs(cfg.DownloadDir)
 	if err != nil {
 		return nil, err
@@ -84,20 +78,12 @@ func targetExistsError(oldPath, newPath string) error {
 	return &os.LinkError{Op: "rename", Old: oldPath, New: newPath, Err: fmt.Errorf("%w: %w", ErrTargetExists, fs.ErrExist)}
 }
 
-func isHardLinkUnsupported(err error) bool {
-	return errors.Is(err, syscall.EPERM) ||
-		errors.Is(err, syscall.EOPNOTSUPP) ||
-		errors.Is(err, syscall.ENOTSUP) ||
-		errors.Is(err, syscall.ENOSYS) ||
-		errors.Is(err, syscall.EXDEV)
-}
-
 func renameNoOverwrite(oldPath, newPath string, isDir bool) error {
-	err := renameNoReplace(oldPath, newPath)
+	err := fsutil.RenameNoReplace(oldPath, newPath)
 	if err == nil {
 		return nil
 	}
-	if !errors.Is(err, errNoReplaceUnsupported) {
+	if !errors.Is(err, fsutil.ErrNoReplaceUnsupported) {
 		return err
 	}
 	if !isDir {
@@ -109,7 +95,7 @@ func renameNoOverwrite(oldPath, newPath string, isDir bool) error {
 			}
 			return nil
 		}
-		if os.IsExist(linkErr) || os.IsNotExist(linkErr) || !isHardLinkUnsupported(linkErr) {
+		if os.IsExist(linkErr) || os.IsNotExist(linkErr) || !fsutil.IsHardLinkUnsupported(linkErr) {
 			return linkErr
 		}
 	}

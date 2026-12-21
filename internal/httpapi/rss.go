@@ -4,10 +4,13 @@ import (
 	"encoding/xml"
 	"fmt"
 	"mime"
+	"net"
 	"net/http"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
+	"unicode"
 )
 
 type rssFeed struct {
@@ -40,6 +43,62 @@ type rssEnclosure struct {
 	Type   string `xml:"type,attr"`
 }
 
+func isTrustedProxyRequest(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	host := extractRemoteHost(r.RemoteAddr)
+	if host == "" {
+		return false
+	}
+	return isTrustedLoginProxy(net.ParseIP(host))
+}
+
+func requestForwardedProtoHTTPS(r *http.Request) bool {
+	if r == nil || !isTrustedProxyRequest(r) {
+		return false
+	}
+	for _, value := range r.Header.Values("X-Forwarded-Proto") {
+		for _, part := range strings.Split(value, ",") {
+			proto := strings.TrimSpace(part)
+			if proto == "" {
+				continue
+			}
+			return strings.EqualFold(proto, "https")
+		}
+	}
+	return false
+}
+
+func sanitizeHTTPHost(raw string) string {
+	host := strings.TrimSpace(raw)
+	if host == "" || len(host) > 255 {
+		return "127.0.0.1"
+	}
+	if strings.ContainsAny(host, "/\\?#@\"'<>") || strings.ContainsFunc(host, func(r rune) bool {
+		return unicode.IsControl(r) || unicode.IsSpace(r)
+	}) {
+		return "127.0.0.1"
+	}
+	if h, port, err := net.SplitHostPort(host); err == nil {
+		p, pErr := strconv.Atoi(port)
+		if h == "" || pErr != nil || p < 1 || p > 65535 {
+			return "127.0.0.1"
+		}
+		return host
+	}
+	if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+		if net.ParseIP(strings.TrimSuffix(strings.TrimPrefix(host, "["), "]")) == nil {
+			return "127.0.0.1"
+		}
+		return host
+	}
+	if strings.Contains(host, ":") {
+		return "127.0.0.1"
+	}
+	return host
+}
+
 func (s *Server) serveTweetRSS(w http.ResponseWriter, r *http.Request) {
 	filter, err := parseTweetFilterFromRequest(r)
 	if err != nil {
@@ -54,13 +113,12 @@ func (s *Server) serveTweetRSS(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
-	s.enrichTweetsDownloads(r, page.Items)
 
 	scheme := "http"
-	if r.TLS != nil || strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https") {
+	if r.TLS != nil || requestForwardedProtoHTTPS(r) {
 		scheme = "https"
 	}
-	origin := fmt.Sprintf("%s://%s", scheme, r.Host)
+	origin := fmt.Sprintf("%s://%s", scheme, sanitizeHTTPHost(r.Host))
 	title := "open-Xdownload 推文归档"
 	if filter.Author != "" {
 		title = fmt.Sprintf("@%s · open-Xdownload", strings.TrimPrefix(filter.Author, "@"))

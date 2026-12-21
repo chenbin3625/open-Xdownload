@@ -278,14 +278,30 @@ func TestPerformanceIndexesPresentAndRedundantDropped(t *testing.T) {
 		"idx_media_dedup_candidates_unhashed",
 		"idx_jobs_kind_status",
 		"idx_jobs_kind_input_id",
+		"idx_jobs_kind_created_at_id",
 		"idx_jobs_status_created_at_id",
+		"idx_downloads_media_key_path",
+		"idx_downloads_file_path_created",
+		"idx_downloads_job_created_at",
+		"idx_failed_media_job_created_at",
+		"idx_tweet_jobs_pending",
+		"idx_tweets_starred",
+		"idx_tweets_author",
 	}
 	for _, idx := range required {
 		if !have[idx] {
 			t.Errorf("missing expected index %q", idx)
 		}
 	}
-	dropped := []string{"idx_tweet_jobs_job", "idx_tweets_likes"}
+	dropped := []string{
+		"idx_tweet_jobs_job",
+		"idx_tweets_likes",
+		"idx_jobs_status_created_at",
+		"idx_user_links_user_id",
+		"idx_avatar_cache_user_id",
+		"idx_api_tokens_hash",
+		"idx_downloads_content_hash",
+	}
 	for _, idx := range dropped {
 		if have[idx] {
 			t.Errorf("redundant index %q should have been dropped", idx)

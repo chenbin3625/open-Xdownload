@@ -123,6 +123,7 @@ CREATE TABLE IF NOT EXISTS x_account_stats (
   PRIMARY KEY(account_id, queue, day)
 );
 CREATE INDEX IF NOT EXISTS idx_x_account_stats_account_day ON x_account_stats(account_id, day);
+CREATE INDEX IF NOT EXISTS idx_x_account_stats_day ON x_account_stats(day, account_id, queue);
 `)
 	return err
 }
@@ -276,13 +277,6 @@ func (s *Store) CreateXAccount(ctx context.Context, account XAccount) (XAccount,
 	}
 	defer tx.Rollback() // Commit 后为 no-op
 
-	var duplicate int
-	if err := tx.GetContext(ctx, &duplicate, `SELECT COUNT(*) FROM x_accounts WHERE auth_token = ?`, account.AuthToken); err != nil {
-		return XAccount{}, err
-	}
-	if duplicate > 0 {
-		return XAccount{}, ErrValidation("auth_token 已存在")
-	}
 	var primaries int
 	if err := tx.GetContext(ctx, &primaries, `SELECT COUNT(*) FROM x_accounts WHERE is_primary = 1`); err != nil {
 		return XAccount{}, err
@@ -300,7 +294,6 @@ func (s *Store) CreateXAccount(ctx context.Context, account XAccount) (XAccount,
 	if account.VerifiedAt.Valid {
 		account.VerifiedAt.Time = account.VerifiedAt.Time.UTC()
 	}
-	proxyCreated := false
 	if account.ProxyID > 0 {
 		bound, err := lookupAPIProxyTx(ctx, tx, account.ProxyID)
 		if err != nil {
@@ -309,18 +302,12 @@ func (s *Store) CreateXAccount(ctx context.Context, account XAccount) (XAccount,
 		account.Proxy = bound.URL
 	} else if strings.TrimSpace(account.Proxy) != "" {
 		// 旧调用方直接传代理 URL：在同一事务里绑定到代理列表（复用或新建 API 用途代理）。
-		bound, createdProxy, err := resolveOrCreateAPIProxyTx(ctx, tx, account.Proxy, "")
+		bound, _, err := resolveOrCreateAPIProxyTx(ctx, tx, account.Proxy, "")
 		if err != nil {
 			return XAccount{}, err
 		}
 		account.ProxyID = bound.ID
 		account.Proxy = bound.URL
-		proxyCreated = createdProxy
-		if proxyCreated {
-			if err := syncLegacyProxyMirror(tx); err != nil {
-				return XAccount{}, err
-			}
-		}
 	}
 	created := XAccount{}
 	err = tx.GetContext(ctx, &created, `
@@ -340,9 +327,6 @@ RETURNING *`,
 	}
 	if err := tx.Commit(); err != nil {
 		return XAccount{}, err
-	}
-	if proxyCreated {
-		s.invalidateStoredConfigCache()
 	}
 	return created, nil
 }
@@ -456,48 +440,57 @@ func (s *Store) UpdateXAccount(ctx context.Context, id int64, patch XAccountPatc
 		sets = append(sets, "daily_429_limit = ?")
 		args = append(args, *patch.Daily429Limit)
 	}
-	proxyCreated := false
+	proxySet := false
+	var nextProxyID int64
+	var nextProxy string
 	if patch.ProxyID != nil {
 		if *patch.ProxyID > 0 {
 			bound, bindErr := lookupAPIProxyTx(ctx, tx, *patch.ProxyID)
 			if bindErr != nil {
 				return XAccount{}, bindErr
 			}
-			sets = append(sets, "proxy_id = ?", "proxy = ?")
-			args = append(args, bound.ID, bound.URL)
-		} else {
-			sets = append(sets, "proxy_id = ?", "proxy = ?")
-			args = append(args, int64(0), "")
+			nextProxyID, nextProxy = bound.ID, bound.URL
 		}
+		proxySet = true
 	} else if patch.ProxyResolver != nil {
 		resolvedProxy, resolveErr := patch.ProxyResolver(current.Proxy)
 		if resolveErr != nil {
 			return XAccount{}, resolveErr
 		}
+		resolvedProxy = strings.TrimSpace(resolvedProxy)
 		// 同一写事务内把最终代理地址映射到代理列表（复用已有记录或新建 API 用途代理），
 		// 并同步 proxy_id 与 proxy 冗余列，保证并发打码回传不会丢失凭据更新。
-		if resolvedProxy != current.Proxy || resolvedProxy != "" {
-			if strings.TrimSpace(resolvedProxy) == "" {
-				sets = append(sets, "proxy_id = ?", "proxy = ?")
-				args = append(args, int64(0), "")
-			} else {
-				bound, createdProxy, bindErr := resolveOrCreateAPIProxyTx(ctx, tx, resolvedProxy, current.Proxy)
-				if bindErr != nil {
-					return XAccount{}, bindErr
-				}
-				if createdProxy {
-					proxyCreated = true
-					if err := syncLegacyProxyMirror(tx); err != nil {
-						return XAccount{}, err
-					}
-				}
-				sets = append(sets, "proxy_id = ?", "proxy = ?")
-				args = append(args, bound.ID, bound.URL)
+		if resolvedProxy == "" {
+			if current.Proxy != "" || current.ProxyID != 0 {
+				nextProxyID, nextProxy = 0, ""
+				proxySet = true
 			}
+		} else if resolvedProxy != current.Proxy || current.ProxyID == 0 {
+			bound, _, bindErr := resolveOrCreateAPIProxyTx(ctx, tx, resolvedProxy, current.Proxy)
+			if bindErr != nil {
+				return XAccount{}, bindErr
+			}
+			nextProxyID, nextProxy = bound.ID, bound.URL
+			proxySet = true
 		}
 	} else if patch.Proxy != nil {
-		sets = append(sets, "proxy = ?")
-		args = append(args, *patch.Proxy)
+		submitted := strings.TrimSpace(*patch.Proxy)
+		if submitted == "" {
+			nextProxyID, nextProxy = 0, ""
+		} else {
+			bound, _, bindErr := resolveOrCreateAPIProxyTx(ctx, tx, submitted, current.Proxy)
+			if bindErr != nil {
+				return XAccount{}, bindErr
+			}
+			nextProxyID, nextProxy = bound.ID, bound.URL
+		}
+		proxySet = true
+	}
+	proxyChanged := false
+	if proxySet {
+		sets = append(sets, "proxy_id = ?", "proxy = ?")
+		args = append(args, nextProxyID, nextProxy)
+		proxyChanged = nextProxyID != current.ProxyID || nextProxy != current.Proxy
 	}
 	if patch.AuthToken != nil {
 		sets = append(sets, "auth_token = ?")
@@ -535,21 +528,29 @@ func (s *Store) UpdateXAccount(ctx context.Context, id int64, patch XAccountPatc
 		}
 	}
 	if authTokenChanged {
-		// auth_token 变更代表换了 X 账号，旧账号的按 queue 限流锁与 '*' 冷却锁一并清除。
+		// auth_token 变更代表换了 X 账号，旧账号的限流锁、冷却锁与日统计一并清除。
 		if _, err := tx.ExecContext(ctx, `DELETE FROM x_account_locks WHERE account_id = ?`, id); err != nil {
 			return XAccount{}, err
 		}
-	} else if ct0Changed {
-		// 仅更换 ct0 仍是同一 X 账号：清掉 '*' 账号级冷却锁，保留按 queue 的限流锁。
-		if _, err := tx.ExecContext(ctx, `DELETE FROM x_account_locks WHERE account_id = ? AND queue = '*'`, id); err != nil {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM x_account_stats WHERE account_id = ?`, id); err != nil {
 			return XAccount{}, err
+		}
+	} else {
+		if ct0Changed {
+			// 仅更换 ct0 仍是同一 X 账号：清掉 '*' 账号级冷却锁，保留按 queue 的限流锁。
+			if _, err := tx.ExecContext(ctx, `DELETE FROM x_account_locks WHERE account_id = ? AND queue = '*'`, id); err != nil {
+				return XAccount{}, err
+			}
+		}
+		if proxyChanged {
+			// 代理变更后旧代理的超限/停用锁不再适用。
+			if _, err := tx.ExecContext(ctx, `DELETE FROM x_account_locks WHERE account_id = ? AND reason IN (?, ?)`, id, ProxyQuotaLockReason, ProxyDisabledLockReason); err != nil {
+				return XAccount{}, err
+			}
 		}
 	}
 	if err := tx.Commit(); err != nil {
 		return XAccount{}, err
-	}
-	if proxyCreated {
-		s.invalidateStoredConfigCache()
 	}
 	return updated, nil
 }
@@ -816,12 +817,10 @@ WHERE a.active = 1
 	args := make([]any, 0, len(exclude)+3)
 	args = append(args, queue, "*", nowText)
 	if len(exclude) > 0 {
-		placeholders := make([]string, len(exclude))
-		for index, id := range exclude {
-			placeholders[index] = "?"
+		for _, id := range exclude {
 			args = append(args, id)
 		}
-		query += ` AND a.id NOT IN (` + strings.Join(placeholders, ",") + `)`
+		query += ` AND a.id NOT IN (` + sqlPlaceholders(len(exclude)) + `)`
 	}
 	query += ` GROUP BY l.account_id ORDER BY unlock_at ASC LIMIT 1`
 
@@ -871,27 +870,6 @@ func (s *Store) DeactivateXAccount(ctx context.Context, id int64, msg string) er
 	}
 	_, err := s.ApplyXAccountCheck(ctx, id, XAccountCheck{Unauthorized: true, Err: msg}, time.Now())
 	return err
-}
-
-// ActivateXAccount 启用账号并清空 error_msg。
-func (s *Store) ActivateXAccount(ctx context.Context, id int64) error {
-	active := true
-	_, err := s.UpdateXAccount(ctx, id, XAccountPatch{Active: &active})
-	return err
-}
-
-// MarkXAccountVerified 记录一次成功校验；screenName 为空时保留原值。
-func (s *Store) MarkXAccountVerified(ctx context.Context, id int64, screenName string, at time.Time) error {
-	screenName = strings.TrimSpace(screenName)
-	if at.IsZero() {
-		at = time.Now().UTC()
-	}
-	return s.updateXAccountState(ctx, `
-UPDATE x_accounts SET
-	verified_at = ?,
-	screen_name = CASE WHEN ? <> '' THEN ? ELSE screen_name END,
-	updated_at = ?
-WHERE id = ?`, at.UTC(), screenName, screenName, time.Now().UTC(), id)
 }
 
 // SetXAccountError 只记录错误信息，不停用账号；保留用户手动停用标记（active=0 且 error_msg 为空）。
@@ -963,7 +941,7 @@ func (s *Store) ApplyXAccountCheckIfUnchanged(ctx context.Context, expected XAcc
 	if xAccountCredentialsChanged(expected, latest) {
 		return latest, false, nil
 	}
-	updated, err := applyXAccountCheckTx(ctx, tx, expected.ID, check, at)
+	updated, err := applyXAccountCheckWithCurrentTx(ctx, tx, latest, check, at)
 	if err != nil {
 		return XAccount{}, false, err
 	}
@@ -990,6 +968,11 @@ func applyXAccountCheckTx(ctx context.Context, tx *sqlx.Tx, id int64, check XAcc
 		}
 		return XAccount{}, err
 	}
+	return applyXAccountCheckWithCurrentTx(ctx, tx, current, check, at)
+}
+
+func applyXAccountCheckWithCurrentTx(ctx context.Context, tx *sqlx.Tx, current XAccount, check XAccountCheck, at time.Time) (XAccount, error) {
+	id := current.ID
 	systemDisabled := !current.Active && current.ErrorMsg != ""
 	updated := XAccount{}
 	var err error

@@ -178,7 +178,17 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING *`,
 }
 
 func (s *Store) UpdateWebhook(ctx context.Context, id int64, input Webhook) (Webhook, error) {
-	current, err := s.GetWebhook(ctx, id)
+	tx, err := s.db.BeginTxx(ctx, nil)
+	if err != nil {
+		return Webhook{}, err
+	}
+	defer tx.Rollback()
+
+	var current Webhook
+	err = tx.GetContext(ctx, &current, `SELECT * FROM webhooks WHERE id = ?`, id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Webhook{}, ErrNotFound("通知通道不存在", err)
+	}
 	if err != nil {
 		return Webhook{}, err
 	}
@@ -196,11 +206,17 @@ func (s *Store) UpdateWebhook(ctx context.Context, id int64, input Webhook) (Web
 	}
 	now := formatSortableTime(time.Now().UTC())
 	var updated Webhook
-	err = s.db.GetContext(ctx, &updated, `
+	err = tx.GetContext(ctx, &updated, `
 UPDATE webhooks SET name = ?, kind = ?, url = ?, secret = ?, events_json = ?, enabled = ?, updated_at = ?
 WHERE id = ? RETURNING *`,
 		validated.Name, validated.Kind, validated.URL, validated.Secret, validated.EventsJSON, validated.Enabled, now, id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Webhook{}, ErrNotFound("通知通道不存在", err)
+	}
 	if err != nil {
+		return Webhook{}, err
+	}
+	if err := tx.Commit(); err != nil {
 		return Webhook{}, err
 	}
 	return hydrateWebhook(updated), nil
@@ -211,7 +227,11 @@ func (s *Store) DeleteWebhook(ctx context.Context, id int64) error {
 	if err != nil {
 		return err
 	}
-	if n, err := res.RowsAffected(); err == nil && n == 0 {
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
 		return ErrNotFound("通知通道不存在", sql.ErrNoRows)
 	}
 	return nil

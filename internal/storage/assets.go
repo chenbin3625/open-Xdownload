@@ -62,6 +62,7 @@ CREATE INDEX IF NOT EXISTS idx_media_assets_asset_id ON media_assets(asset_id);
 CREATE TABLE IF NOT EXISTS download_assets(download_id INTEGER NOT NULL REFERENCES downloads(id) ON DELETE CASCADE,kind TEXT NOT NULL,asset_id TEXT NOT NULL REFERENCES assets(id),PRIMARY KEY(download_id,kind));
 CREATE INDEX IF NOT EXISTS idx_download_assets_asset_id ON download_assets(asset_id, download_id);
 CREATE TABLE IF NOT EXISTS media_context(media_key TEXT PRIMARY KEY,tweet_id TEXT NOT NULL,payload TEXT NOT NULL,position INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS idx_media_context_tweet_id ON media_context(tweet_id);
 CREATE TABLE IF NOT EXISTS asset_migration_progress(
  job_id INTEGER PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,last_id INTEGER NOT NULL DEFAULT 0,
  max_id INTEGER NOT NULL,total INTEGER NOT NULL,processed INTEGER NOT NULL DEFAULT 0,failed INTEGER NOT NULL DEFAULT 0
@@ -89,15 +90,25 @@ func (s *Store) GetStorageDocument(ctx context.Context) (config.StorageDocument,
 	return d, err
 }
 
+func cloneAssetRule(src config.AssetRule) config.AssetRule {
+	dst := src
+	if src.SeparateFolder != nil {
+		v := *src.SeparateFolder
+		dst.SeparateFolder = &v
+	}
+	return dst
+}
+
 func cloneStorageDocument(src config.StorageDocument) config.StorageDocument {
 	dst := src
+	dst.Default = cloneAssetRule(src.Default)
 	if src.Targets != nil {
 		dst.Targets = append([]config.StorageTarget(nil), src.Targets...)
 	}
 	if src.Rules != nil {
 		dst.Rules = make(map[config.AssetKind]config.AssetRule, len(src.Rules))
 		for k, v := range src.Rules {
-			dst.Rules[k] = v
+			dst.Rules[k] = cloneAssetRule(v)
 		}
 	}
 	return dst
@@ -131,6 +142,23 @@ func (s *Store) GetStorageVersion(ctx context.Context, version int64) (config.St
 }
 
 func (s *Store) SaveStorageDocument(ctx context.Context, next config.StorageDocument) (config.StorageDocument, error) {
+	rootsToKeep := make([]string, 0, len(next.Targets)+1)
+	for _, target := range next.Targets {
+		if target.Type != "local" && target.Type != "nas" {
+			continue
+		}
+		if strings.TrimSpace(target.Root) == "" {
+			continue
+		}
+		if err := validateTrustedDownloadRoot(target.Root); err != nil {
+			return next, ErrValidation(err.Error())
+		}
+		abs, absErr := filepath.Abs(target.Root)
+		if absErr != nil {
+			return next, ErrValidation(absErr.Error())
+		}
+		rootsToKeep = append(rootsToKeep, filepath.Clean(abs))
+	}
 	tx, err := s.db.BeginTxx(ctx, nil)
 	if err != nil {
 		return next, err
@@ -165,23 +193,6 @@ func (s *Store) SaveStorageDocument(ctx context.Context, next config.StorageDocu
 				break
 			}
 		}
-	}
-	rootsToKeep := make([]string, 0, len(next.Targets)+1)
-	for _, target := range next.Targets {
-		if target.Type != "local" && target.Type != "nas" {
-			continue
-		}
-		if strings.TrimSpace(target.Root) == "" {
-			continue
-		}
-		if err := validateTrustedDownloadRoot(target.Root); err != nil {
-			return next, ErrValidation(err.Error())
-		}
-		abs, absErr := filepath.Abs(target.Root)
-		if absErr != nil {
-			return next, ErrValidation(absErr.Error())
-		}
-		rootsToKeep = append(rootsToKeep, filepath.Clean(abs))
 	}
 	next.Version = version + 1
 	encoded, err := json.Marshal(next)
@@ -257,8 +268,17 @@ ON CONFLICT(target_id,target_version,object_key) DO UPDATE SET
 	content_hash=excluded.content_hash,
 	size=excluded.size,
 	content_type=excluded.content_type
+WHERE assets.kind <> excluded.kind
+   OR assets.policy_version <> excluded.policy_version
+   OR assets.content_hash <> excluded.content_hash
+   OR assets.size <> excluded.size
+   OR assets.content_type <> excluded.content_type
 RETURNING *`,
 		a.ID, a.Kind, a.PolicyVersion, a.TargetID, a.TargetVersion, a.Key, a.ContentHash, a.Size, a.ContentType, formatSortableTime(a.CreatedAt))
+	if errors.Is(err, sql.ErrNoRows) {
+		err = getter.GetContext(ctx, &created, `SELECT * FROM assets WHERE target_id=? AND target_version=? AND object_key=?`,
+			a.TargetID, a.TargetVersion, a.Key)
+	}
 	return created, err
 }
 
@@ -269,7 +289,11 @@ func (s *Store) CreateAsset(ctx context.Context, a Asset) (Asset, error) {
 func setMediaAssetTx(ctx context.Context, exec sqlx.ExtContext, m MediaAsset) error {
 	m.UpdatedAt = time.Now().UTC()
 	_, err := sqlx.NamedExecContext(ctx, exec, `INSERT INTO media_assets(media_key,kind,asset_id,status,error,job_id,updated_at) VALUES(:media_key,:kind,:asset_id,:status,:error,:job_id,:updated_at)
-ON CONFLICT(media_key,kind) DO UPDATE SET asset_id=excluded.asset_id,status=excluded.status,error=excluded.error,job_id=excluded.job_id,updated_at=excluded.updated_at`, m)
+ON CONFLICT(media_key,kind) DO UPDATE SET asset_id=excluded.asset_id,status=excluded.status,error=excluded.error,job_id=excluded.job_id,updated_at=excluded.updated_at
+WHERE media_assets.asset_id <> excluded.asset_id
+   OR media_assets.status <> excluded.status
+   OR media_assets.error <> excluded.error
+   OR media_assets.job_id <> excluded.job_id`, m)
 	return err
 }
 
@@ -380,7 +404,8 @@ ORDER BY (policy_version = ?) DESC, COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ', crea
 // 下载路径用它避免"同一个媒体在不同策略版本下各存一份"。
 func (s *Store) FindAssetsByHash(ctx context.Context, hash string, kind config.AssetKind) ([]Asset, error) {
 	items := []Asset{}
-	err := s.reader().SelectContext(ctx, &items, `SELECT * FROM assets WHERE content_hash=? AND kind=? ORDER BY created_at ASC, id ASC LIMIT 32`, hash, kind)
+	err := s.reader().SelectContext(ctx, &items, `SELECT * FROM assets WHERE content_hash=? AND kind=?
+ORDER BY COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ', created_at), created_at) ASC, created_at ASC, id ASC LIMIT 32`, hash, kind)
 	return items, err
 }
 func (s *Store) GetMediaAsset(ctx context.Context, key string, kind config.AssetKind) (*Asset, error) {
@@ -392,10 +417,7 @@ func (s *Store) GetMediaAsset(ctx context.Context, key string, kind config.Asset
 	return &a, err
 }
 func (s *Store) SetMediaAsset(ctx context.Context, m MediaAsset) error {
-	m.UpdatedAt = time.Now().UTC()
-	_, err := s.db.NamedExecContext(ctx, `INSERT INTO media_assets(media_key,kind,asset_id,status,error,job_id,updated_at) VALUES(:media_key,:kind,:asset_id,:status,:error,:job_id,:updated_at)
-ON CONFLICT(media_key,kind) DO UPDATE SET asset_id=excluded.asset_id,status=excluded.status,error=excluded.error,job_id=excluded.job_id,updated_at=excluded.updated_at`, m)
-	return err
+	return setMediaAssetTx(ctx, s.db, m)
 }
 func (s *Store) LinkDownloadAsset(ctx context.Context, downloadID int64, kind config.AssetKind, assetID string) error {
 	_, err := s.db.ExecContext(ctx, `INSERT INTO download_assets VALUES(?,?,?) ON CONFLICT(download_id,kind) DO UPDATE SET asset_id=excluded.asset_id`, downloadID, kind, assetID)
@@ -428,7 +450,7 @@ func (s *Store) DownloadAssetsBatch(ctx context.Context, ids []int64) (map[int64
 	for start := 0; start < len(ids); start += chunkSize {
 		end := min(start+chunkSize, len(ids))
 		chunk := ids[start:end]
-		placeholders := strings.TrimSuffix(strings.Repeat("?,", len(chunk)), ",")
+		placeholders := sqlPlaceholders(len(chunk))
 		args := make([]any, len(chunk))
 		for i, id := range chunk {
 			args[i] = id
@@ -512,11 +534,18 @@ type AssetMigrationProgress struct {
 }
 
 func (s *Store) GetAssetMigrationProgress(ctx context.Context, jobID int64) (AssetMigrationProgress, error) {
+	var progress AssetMigrationProgress
+	err := s.reader().GetContext(ctx, &progress, `SELECT * FROM asset_migration_progress WHERE job_id=?`, jobID)
+	if err == nil {
+		return progress, nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return AssetMigrationProgress{}, err
+	}
 	if _, err := s.db.ExecContext(ctx, `INSERT INTO asset_migration_progress(job_id,max_id,total) SELECT ?,COALESCE(MAX(id),0),COUNT(*) FROM downloads WHERE 1 ON CONFLICT(job_id) DO NOTHING`, jobID); err != nil {
 		return AssetMigrationProgress{}, err
 	}
-	var progress AssetMigrationProgress
-	err := s.reader().GetContext(ctx, &progress, `SELECT * FROM asset_migration_progress WHERE job_id=?`, jobID)
+	err = s.reader().GetContext(ctx, &progress, `SELECT * FROM asset_migration_progress WHERE job_id=?`, jobID)
 	return progress, err
 }
 

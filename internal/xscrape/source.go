@@ -77,7 +77,7 @@ func (s *source) doPinned(ctx context.Context, account storage.XAccount, method,
 	if !current.Active {
 		return nil, xapi.ErrClientDisabled
 	}
-	queue := queueForPath(path)
+	queue := xapi.RequestQueue(path)
 	if block, err := s.engine.store.XAccountRequestBlock(ctx, current.ID, queue, s.engine.now()); err != nil {
 		return nil, err
 	} else if !block.Until.IsZero() {
@@ -97,8 +97,15 @@ func (s *source) doPinned(ctx context.Context, account storage.XAccount, method,
 			release()
 			return nil, xapi.ErrClientDisabled
 		}
+		if block, err := s.engine.store.XAccountRequestBlock(ctx, current.ID, queue, s.engine.now()); err != nil {
+			release()
+			return nil, err
+		} else if !block.Until.IsZero() {
+			release()
+			return nil, &xapi.RateLimitedError{Path: queue, RetryAt: block.Until, PoolExhausted: true, DailyBudget: block.Daily}
+		}
 	}
-	return s.executeAccountRequest(ctx, current, release, queue, method, path, query, form, true)
+	return s.executeAccountRequest(ctx, current, release, queue, method, path, query, form, true, nil)
 }
 
 func (s *source) GetUserByInput(ctx context.Context, input string) (xapi.User, error) {
@@ -365,6 +372,9 @@ func (s *source) RecheckDisabledClients(ctx context.Context) bool {
 		return true
 	}
 	if len(candidates) > 0 {
+		if ctx.Err() != nil {
+			return false
+		}
 		for _, candidate := range candidates {
 			s.engine.probes.markRechecked(candidate.ID, now)
 		}
@@ -418,14 +428,20 @@ func (s *source) checkAccount(ctx context.Context, account storage.XAccount) {
 		if result.Err != nil {
 			check.Err = result.Err.Error()
 		}
-		s.engine.probes.forget(account.ID)
 	case result.Err != nil:
 		check.Err = result.Err.Error()
 	default:
 		check.ScreenName = result.ScreenName
-		s.engine.probes.mark(account.ID, s.engine.now())
 	}
-	_, _ = s.engine.store.ApplyXAccountCheck(ctx, account.ID, check, s.engine.now())
+	now := s.engine.now()
+	if _, applied, err := s.engine.store.ApplyXAccountCheckIfUnchanged(ctx, account, check, now); err == nil && applied {
+		switch {
+		case result.Unauthorized:
+			s.engine.probes.forget(account.ID)
+		case result.Err == nil:
+			s.engine.probes.mark(account.ID, now)
+		}
+	}
 }
 
 func (s *source) accountCredentials(account storage.XAccount) xapi.AccountCredentials {
@@ -471,9 +487,10 @@ func (s *source) Diagnostics() xapi.PoolDiagnostics {
 		statsByAccount[stat.AccountID] += stat.Requests
 	}
 
+	allRateLimits := e.rateLimits.snapshotAll(now)
 	diagnostics := xapi.PoolDiagnostics{Total: len(accounts), Clients: make([]xapi.ClientStatus, 0, len(accounts))}
 	for index, account := range accounts {
-		rateLimits := mergeAccountRateLimits(locksByAccount[account.ID], e.rateLimits.snapshot(account.ID, now))
+		rateLimits := mergeAccountRateLimits(locksByAccount[account.ID], allRateLimits[account.ID])
 		status := xapi.ClientStatus{
 			Index:        index,
 			Primary:      account.IsPrimary,

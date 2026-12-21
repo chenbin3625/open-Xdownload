@@ -281,8 +281,19 @@ func TestFollowingSQLiteBusyRequeuesAndPreservesCheckpoint(t *testing.T) {
 	if got.DeferredSeconds != int64(rateLimitWait/time.Second) || got.SQLiteBusySeconds != 1 {
 		t.Fatalf("after pending requeue: rate limit=%d SQLite=%d", got.DeferredSeconds, got.SQLiteBusySeconds)
 	}
-	if payload, ok, err := store.LoadJobCheckpoint(ctx, job.ID); err != nil || !ok || string(payload) != checkpoint {
-		t.Fatalf("checkpoint after requeue: %s ok=%v err=%v", payload, ok, err)
+	if payload, ok, err := store.LoadJobCheckpoint(ctx, job.ID); err != nil || !ok {
+		t.Fatalf("checkpoint after requeue missing: ok=%v err=%v", ok, err)
+	} else {
+		var saved archiveCheckpoint
+		if err := json.Unmarshal(payload, &saved); err != nil {
+			t.Fatalf("unmarshal checkpoint after requeue: %v (%s)", err, payload)
+		}
+		if saved.Members == nil || saved.Members.Cursor != "next" || len(saved.Members.Users) != 1 || saved.Members.Users[0].ID != "u1" {
+			t.Fatalf("checkpoint members lost after requeue: %s", payload)
+		}
+		if saved.TargetUser == nil || saved.TargetUser.ID != "42" {
+			t.Fatalf("checkpoint targetUser not cached: %s", payload)
+		}
 	}
 
 	// 第二次冲突在重排前解锁，直接写入与调度器补写应使用相同的计数。
@@ -357,7 +368,7 @@ func TestRenameEntityDirRollsBackWhenDatabaseRewriteFails(t *testing.T) {
 	if err := store.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := manager.renameEntityDir(context.Background(), target, root, "old", "new"); err == nil {
+	if _, err := manager.renameEntityDir(context.Background(), target, root, "old", "new", true); err == nil {
 		t.Fatal("closed database accepted rewrite")
 	}
 	if _, err := os.Stat(oldPath); err != nil {
@@ -996,7 +1007,7 @@ func TestCompleteArchivePersistsUserIssueDetails(t *testing.T) {
 		Users:  1,
 		Failed: 1,
 		Issues: []string{"读取 @alice 的媒体时间线失败: timeout"},
-	}, 0)
+	})
 
 	got, err := store.GetJob(ctx, job.ID)
 	if err != nil {
@@ -1035,7 +1046,7 @@ func TestCompleteArchiveReportsRemainingFailedTweets(t *testing.T) {
 	}
 
 	manager := NewManager(store, parser.NewService(), NewEventBus())
-	manager.completeArchive(ctx, job, archiveStats{Users: 1}, 0)
+	manager.completeArchive(ctx, job, archiveStats{Users: 1})
 
 	got, err := store.GetJob(ctx, job.ID)
 	if err != nil {
@@ -1076,7 +1087,7 @@ func TestCompleteArchiveIgnoresOtherJobsFailedTweets(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			manager.completeArchive(ctx, job, archiveStats{Users: 1}, 0)
+			manager.completeArchive(ctx, job, archiveStats{Users: 1})
 			got, err := store.GetJob(ctx, job.ID)
 			if err != nil {
 				t.Fatal(err)
@@ -1119,7 +1130,7 @@ func TestArchiveIssueSummaryAggregation(t *testing.T) {
 				"读取 @user7 的媒体时间线失败: X 客户端暂时全部限流，请稍后重试",
 			},
 			want: []string{
-				"读取媒体时间线失败: X 客户端暂时全部限流，请稍后重试 (共 7 个账号: @user1、@user2、@user3、@user4、@user5、@user6、@user7)",
+				"读取媒体时间线失败: X 客户端暂时全部限流，请稍后重试 (共 7 个账号: @user1、@user2、@user3、@user4、@user5 等)",
 			},
 		},
 		{
@@ -1186,7 +1197,7 @@ func TestArchiveUserTasksPrioritizesPrimaryOnlyAndMissingMedia(t *testing.T) {
 		{ID: "public-large", Name: "Large", ScreenName: "large", MediaCount: 100},
 	}
 
-	tasks, skipped, skippedIssues, err := manager.archiveUserTasksWithPrimary(ctx, cfg, users, false)
+	tasks, skipped, skippedIssues, err := manager.archiveUserTasksWithPrimary(ctx, users, false)
 	if err != nil {
 		t.Fatalf("archive user tasks: %v", err)
 	}

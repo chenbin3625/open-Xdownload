@@ -29,7 +29,7 @@ type splitWorkQueue struct {
 	closeOne sync.Once
 }
 
-func newSplitWorkQueue(parent context.Context, name string, workers int) *splitWorkQueue {
+func newSplitWorkQueue(parent context.Context, workers int) *splitWorkQueue {
 	if workers < 1 {
 		workers = 1
 	}
@@ -75,9 +75,9 @@ type mediaProxyConcurrencyProvider interface {
 
 // mediaQueueConcurrency 返回媒体队列并发数：默认一个可用媒体代理对应一个并发，
 // 没有配置可用媒体代理（直连/全局出口）时为 1。
-func (m *Manager) mediaQueueConcurrency(_ config.AppConfig) int {
-	if m.proxyPool != nil {
-		if provider, ok := m.proxyPool.(mediaProxyConcurrencyProvider); ok {
+func (m *Manager) mediaQueueConcurrency() int {
+	if pool := m.getProxyPool(); pool != nil {
+		if provider, ok := pool.(mediaProxyConcurrencyProvider); ok {
 			if count := provider.AvailableMediaProxyCount(); count > 0 {
 				return count
 			}
@@ -118,22 +118,18 @@ type splitStageResult struct {
 }
 
 type splitTargetContext struct {
-	user       xapi.User
-	entity     storage.UserEntity
-	dir        string
-	frozenDoc  config.StorageDocument
-	listEntity *storage.ListEntity
-	release    func()
-	prepared   []*preparedTweetMediaBatch
-	collected  map[string]bool
+	user      xapi.User
+	entity    storage.UserEntity
+	dir       string
+	release   func()
+	prepared  []*preparedTweetMediaBatch
+	collected map[string]bool
 }
 
 type splitArchiveTarget struct {
 	index          int
 	task           archiveUserTask
 	user           xapi.User
-	tweetDone      bool
-	mediaDone      bool
 	finalReady     bool
 	mediaSubmitted bool
 	tweetRes       splitStageResult
@@ -188,19 +184,11 @@ func (m *Manager) archiveUsersBoth(ctx, saveCtx context.Context, job storage.Job
 	}
 
 	addStats := func(delta archiveStats) {
-		stats.IncrementalUsers += delta.IncrementalUsers
-		stats.Tweets += delta.Tweets
-		stats.Downloaded += delta.Downloaded
-		stats.SkippedUsers += delta.SkippedUsers
-		stats.SkippedMedia += delta.SkippedMedia
-		stats.SkippedUnavailable += delta.SkippedUnavailable
-		stats.SkippedOversized += delta.SkippedOversized
-		stats.SkippedPersistent += delta.SkippedPersistent
-		stats.Failed += delta.Failed
-		stats.mergeIssues(delta.Issues, delta.DroppedIssues)
+		stats.mergeNoUsers(delta)
 	}
 	lastProgressWrite := time.Time{}
 	saveProgress := func(status storage.JobStatus, message string, completedNow int) {
+		lastProgressWrite = time.Now()
 		progressJob.Status = status
 		progressJob.Progress = start + (end-start)*float64(completedNow)/float64(total)
 		progressJob.Message = prefix + message
@@ -271,16 +259,15 @@ func (m *Manager) archiveUsersBoth(ctx, saveCtx context.Context, job storage.Job
 		return m.saveArchiveCheckpoint(saveCtx, job.ID, tasks, idx, stats)
 	}
 
-	mediaWorkers := m.mediaQueueConcurrency(cfg)
+	mediaWorkers := m.mediaQueueConcurrency()
 	batchMediaWorkers := 1
 	if total == 1 {
 		batchMediaWorkers = mediaWorkers
 	}
 	qctx, cancelQueues := context.WithCancel(ctx)
-	defer cancelQueues()
 	events := make(chan splitEvent, 256)
-	tweetQ := newSplitWorkQueue(qctx, "tweets", 1)
-	mediaQ := newSplitWorkQueue(qctx, "media", mediaWorkers)
+	tweetQ := newSplitWorkQueue(qctx, 1)
+	mediaQ := newSplitWorkQueue(qctx, mediaWorkers)
 	queuesClosed := false
 	closeQueues := func() {
 		if queuesClosed {
@@ -291,9 +278,33 @@ func (m *Manager) archiveUsersBoth(ctx, saveCtx context.Context, job storage.Job
 		tweetQ.close()
 		mediaQ.close()
 	}
-	defer closeQueues()
 
 	targets := make(map[int]*splitArchiveTarget)
+	// Single cleanup guaranteeing exact order:
+	// (1) wait for all mediaQ/tweetQ workers to exit,
+	// (2) drain buffered events and release any splitEvTweetDone target locks,
+	// (3) release locks for all targets still tracked in targets.
+	defer func() {
+		closeQueues()
+		for {
+			select {
+			case ev := <-events:
+				if ev.kind == splitEvTweetDone && ev.res.targetCtx != nil && ev.res.targetCtx.release != nil {
+					ev.res.targetCtx.release()
+					ev.res.targetCtx.release = nil
+				}
+			default:
+				for id, t := range targets {
+					t.releaseTarget()
+					t.targetCtx = nil
+					t.tweetRes.targetCtx = nil
+					delete(targets, id)
+				}
+				return
+			}
+		}
+	}()
+
 	nextSubmit := completed
 	ordered := completed
 	tweetOutstanding := false
@@ -301,13 +312,15 @@ func (m *Manager) archiveUsersBoth(ctx, saveCtx context.Context, job storage.Job
 	noMoreSubmits := false
 	abortSubmitting := false
 	maxInFlight := max(2, mediaWorkers+1)
-	maxMediaPending := max(2, mediaWorkers*2)
-	var lastFinalizeErr error
 
 	sendEvent := func(ev splitEvent, runCtx context.Context) {
 		select {
 		case events <- ev:
 		case <-runCtx.Done():
+			if ev.kind == splitEvTweetDone && ev.res.targetCtx != nil && ev.res.targetCtx.release != nil {
+				ev.res.targetCtx.release()
+				ev.res.targetCtx.release = nil
+			}
 		}
 	}
 	applyActivity := func(t *splitArchiveTarget, msg string) {
@@ -323,9 +336,14 @@ func (m *Manager) archiveUsersBoth(ctx, saveCtx context.Context, job storage.Job
 		}
 		if progressJob.Status != storage.JobDownloading {
 			progressJob.Status = storage.JobDownloading
+			if (job.Kind == storage.JobKindList || job.Kind == storage.JobKindUser) && msg != "" {
+				progressJob.Message = prefix + msg
+				lastProgressWrite = time.Now()
+			}
 			m.save(saveCtx, progressJob)
+			return
 		}
-		if job.Kind == storage.JobKindList && msg != "" {
+		if (job.Kind == storage.JobKindList || job.Kind == storage.JobKindUser) && msg != "" {
 			if time.Since(lastProgressWrite) >= progressWriteInterval {
 				lastProgressWrite = time.Now()
 				progressJob.Message = prefix + msg
@@ -372,73 +390,231 @@ func (m *Manager) archiveUsersBoth(ctx, saveCtx context.Context, job storage.Job
 	}
 
 	submitNextTweet := func() {
-		if tweetOutstanding || abortSubmitting || noMoreSubmits || nextSubmit >= total {
-			return
-		}
-		if nextSubmit > sliceStartIndex && time.Since(sliceStart) >= archiveSliceBudget {
-			noMoreSubmits = true
-			return
-		}
-		if nextSubmit > ordered && nextSubmit-ordered >= maxInFlight {
-			return
-		}
-		if nextSubmit > ordered && mediaPending >= maxMediaPending {
-			return
-		}
-		index := nextSubmit
-		task := tasks[index]
-		nextSubmit++
-		t := &splitArchiveTarget{index: index, task: task, user: task.user}
-		targets[index] = t
-		if isSuspended(task.user) {
-			// 检查点恢复时目标可能已被标记封禁：不发请求，直接回传封禁结果。
-			t.tweetDone = true
-			t.finalReady = true
-			t.tweetRes = splitStageResult{
-				suspended: true, runStatus: storage.ArchiveRunSuspended, runNote: "目标账号已封禁", countUser: true,
+		for !tweetOutstanding && !abortSubmitting && !noMoreSubmits && nextSubmit < total {
+			if nextSubmit > sliceStartIndex && time.Since(sliceStart) >= archiveSliceBudget {
+				noMoreSubmits = true
+				return
 			}
-			select {
-			case events <- splitEvent{kind: splitEvTweetDone, index: index, res: t.tweetRes}:
-			default:
-				go func() {
-					select {
-					case events <- splitEvent{kind: splitEvTweetDone, index: index, res: t.tweetRes}:
-					case <-qctx.Done():
+			if nextSubmit > ordered && nextSubmit-ordered >= maxInFlight {
+				return
+			}
+			index := nextSubmit
+			task := tasks[index]
+			nextSubmit++
+			t := &splitArchiveTarget{index: index, task: task, user: task.user}
+			targets[index] = t
+			if isSuspended(task.user) {
+				// 检查点恢复时目标可能已被标记封禁：不发请求，直接内联标记完成，避免伪造事件污染 tweetOutstanding。
+				t.finalReady = true
+				t.tweetRes = splitStageResult{
+					suspended: true, runStatus: storage.ArchiveRunSuspended, runNote: "目标账号已封禁", countUser: true,
+				}
+				continue
+			}
+			tweetOutstanding = true
+			if !tweetQ.submit(func(runCtx context.Context) {
+				defer func() {
+					if r := recover(); r != nil {
+						log.Printf("split tweet worker panic: %v\n%s", r, debug.Stack())
+						sendEvent(splitEvent{kind: splitEvTweetDone, index: index, res: splitStageResult{err: errors.New("internal panic"), countUser: true}}, runCtx)
 					}
 				}()
+				sendEvent(splitEvent{kind: splitEvTweetStarted, index: index}, runCtx)
+				res := m.runSplitTweetStage(runCtx, saveCtx, job, cfg, pool, task, listEntity, func(msg string) {
+					sendEvent(splitEvent{kind: splitEvActivity, index: index, message: msg}, runCtx)
+				}, sliceStart)
+				sendEvent(splitEvent{kind: splitEvTweetDone, index: index, res: res}, runCtx)
+			}) {
+				tweetOutstanding = false
+				t.finalReady = true
+				t.tweetRes = splitStageResult{err: context.Canceled, countUser: true}
+				return
 			}
 			return
-		}
-		tweetOutstanding = true
-		if !tweetQ.submit(func(runCtx context.Context) {
-			defer func() {
-				if r := recover(); r != nil {
-					log.Printf("split tweet worker panic: %v\n%s", r, debug.Stack())
-					sendEvent(splitEvent{kind: splitEvTweetDone, index: index, res: splitStageResult{err: errors.New("internal panic"), countUser: true}}, runCtx)
-				}
-			}()
-			sendEvent(splitEvent{kind: splitEvTweetStarted, index: index}, runCtx)
-			res := m.runSplitTweetStage(runCtx, saveCtx, job, cfg, pool, task, listEntity, func(msg string) {
-				sendEvent(splitEvent{kind: splitEvActivity, index: index, message: msg}, runCtx)
-			}, sliceStart)
-			sendEvent(splitEvent{kind: splitEvTweetDone, index: index, res: res}, runCtx)
-		}) {
-			tweetOutstanding = false
-			t.tweetDone = true
-			t.finalReady = true
-			t.tweetRes = splitStageResult{err: context.Canceled, countUser: true}
 		}
 	}
 
-	submitNextTweet()
-	emitStart(ordered)
+	releaseAndAdvance := func(t *splitArchiveTarget) {
+		t.releaseTarget()
+		t.targetCtx = nil
+		t.tweetRes.targetCtx = nil
+		delete(targets, ordered)
+		ordered++
+		if ordered < total && targets[ordered] != nil {
+			emitStart(ordered)
+		}
+	}
+
+	loadRunStats := func(userID string, fallback archiveStats) archiveStats {
+		if userID == "" {
+			return fallback
+		}
+		cp, ok, err := m.loadArchiveCheckpointProgress(saveCtx, job.ID)
+		if err != nil || !ok {
+			return fallback
+		}
+		if staged := cp.UserStats[userID]; staged != nil {
+			restored := staged.toArchiveStats()
+			restored.runStatus, restored.runNote = fallback.runStatus, fallback.runNote
+			return restored
+		}
+		return fallback
+	}
+
+	// finalizeReady finalizes completed targets strictly in task order so stats,
+	// checkpoints, and progress match the original sequential contract.
+	finalizeReady := func() error {
+		for ordered < total {
+			t := targets[ordered]
+			if t == nil || !t.finalReady {
+				break
+			}
+			emitStart(ordered)
+			res := t.tweetRes
+			mediaRes := t.mediaRes
+			combined := res.stats
+			combined.mergeNoUsers(mediaRes.stats)
+			if combined.runStatus == "" && mediaRes.runStatus != "" {
+				combined.runStatus, combined.runNote = mediaRes.runStatus, mediaRes.runNote
+			}
+
+			// 1) Suspended target.
+			if res.suspended {
+				recordRun(t.user, archiveStats{}, storage.ArchiveRunSuspended, "目标账号已封禁",
+					storage.ArchivePhaseCompleted, storage.ArchiveStageSkipped, storage.ArchiveStageNotRequested)
+				if !isSuspended(t.user) {
+					if err := m.store.MarkTargetSuspended(saveCtx, t.user.ID, t.user.ScreenName); err != nil {
+						return err
+					}
+				}
+				recordSuspended(t.user)
+				stats.Users++
+				saveProgress(storage.JobResolving, finishMessage(ordered+1), ordered+1)
+				if err := m.saveArchiveCheckpoint(saveCtx, job.ID, tasks, ordered+1, stats); err != nil {
+					return err
+				}
+				m.markProgress(job.ID)
+				releaseAndAdvance(t)
+				continue
+			}
+
+			// 2) Tweet-stage fatal/yield error.
+			if res.err != nil {
+				addStats(combined)
+				if _, limited := xapi.RateLimitRetryAt(res.err); limited && nextSubmit == ordered+1 && canDeferPrimaryRateLimit(ordered, t.task) {
+					recordRun(t.user, loadRunStats(t.user.ID, combined), storage.ArchiveRunRunning, "", storage.ArchivePhaseFetchingTweets, storage.ArchiveStageRunning, storage.ArchiveStagePending)
+					if cpErr := deferPrimaryTask(ordered); cpErr != nil {
+						return cpErr
+					}
+					t.releaseTarget()
+					t.targetCtx = nil
+					t.tweetRes.targetCtx = nil
+					delete(targets, ordered)
+					nextSubmit = ordered
+					abortSubmitting = false
+					submitNextTweet()
+					emitStart(ordered)
+					return nil
+				}
+				var pathErr *os.PathError
+				var linkErr *os.LinkError
+				perUserFS := errors.Is(res.err, errUserDirectoryConflict) || errors.As(res.err, &pathErr) || errors.As(res.err, &linkErr)
+				userUnauthorized := !isCancellation(ctx, res.err) && xapi.IsUnauthorized(res.err) && pool != nil && pool.RecheckDisabledClients(ctx)
+				if errors.Is(res.err, errYieldExecution) || (!userUnauthorized && !perUserFS) {
+					recordRun(t.user, loadRunStats(t.user.ID, combined), storage.ArchiveRunRunning, "", storage.ArchivePhaseFetchingTweets, storage.ArchiveStageRunning, storage.ArchiveStagePending)
+					_ = m.saveArchiveCheckpoint(saveCtx, job.ID, tasks, ordered, stats)
+					return res.err
+				}
+				// Per-user failure (filesystem/path/link or unauthorized timeline): record failure, continue.
+				issue := fmt.Sprintf("归档 @%s 失败: %v", fallbackUserName(t.user), res.err)
+				failed := loadRunStats(t.user.ID, combined)
+				failed.Failed++
+				failed.addIssue(issue)
+				addStats(archiveStats{Failed: 1, Issues: []string{issue}})
+				log.Printf("archiveUserBoth @%s: %v", fallbackUserName(t.user), res.err)
+				recordRun(t.user, failed, storage.ArchiveRunFailed, res.err.Error(),
+					storage.ArchivePhaseCompleted, storage.ArchiveStageFailed, storage.ArchiveStageNotRequested)
+				if job.ArchiveMode.IncludesTweets() && t.user.ID != "" {
+					if touchErr := m.store.TouchTweetSync(saveCtx, t.user.ID); touchErr != nil {
+						log.Printf("touch tweet sync for @%s: %v", fallbackUserName(t.user), touchErr)
+					}
+				}
+				stats.Users++
+				saveProgress(storage.JobResolving, finishMessage(ordered+1), ordered+1)
+				if err := m.saveArchiveCheckpoint(saveCtx, job.ID, tasks, ordered+1, stats); err != nil {
+					return err
+				}
+				m.markProgress(job.ID)
+				abortSubmitting = false
+				releaseAndAdvance(t)
+				continue
+			}
+
+			// 3) Media-stage errors.
+			if mediaRes.err != nil {
+				addStats(combined)
+				recordRun(t.user, loadRunStats(t.user.ID, combined), storage.ArchiveRunRunning, "", storage.ArchivePhaseDownloadingMedia, storage.ArchiveStageCompleted, storage.ArchiveStageRunning)
+				_ = m.saveArchiveCheckpoint(saveCtx, job.ID, tasks, ordered, stats)
+				return mediaRes.err
+			}
+
+			// 4) Target finished normally (or per-user failed/skipped).
+			addStats(combined)
+			runStats := loadRunStats(t.user.ID, combined)
+			countUser := res.countUser
+			mediaStage := storage.ArchiveStageNotRequested
+			tweetStage := storage.ArchiveStageCompleted
+			if res.skipped || res.runStatus == storage.ArchiveRunSkipped {
+				tweetStage = storage.ArchiveStageSkipped
+			} else if res.runStatus == storage.ArchiveRunFailed || runStats.runStatus == storage.ArchiveRunFailed {
+				tweetStage = storage.ArchiveStageFailed
+			}
+			if mediaRes.mediaWork {
+				if runStats.Failed > 0 {
+					if runStats.Downloaded > 0 || runStats.SkippedMedia > 0 {
+						mediaStage = storage.ArchiveStagePartial
+					} else {
+						mediaStage = storage.ArchiveStageFailed
+					}
+				} else {
+					mediaStage = storage.ArchiveStageCompleted
+				}
+			}
+			recordRun(t.user, runStats, "", "", storage.ArchivePhaseCompleted, tweetStage, mediaStage)
+			if runStats.Failed > 0 && job.ArchiveMode.IncludesTweets() && t.user.ID != "" {
+				if touchErr := m.store.TouchTweetSync(saveCtx, t.user.ID); touchErr != nil {
+					log.Printf("touch tweet sync for @%s: %v", fallbackUserName(t.user), touchErr)
+				}
+			}
+			if countUser {
+				stats.Users++
+			}
+			saveProgress(storage.JobResolving, finishMessage(ordered+1), ordered+1)
+			if err := m.saveArchiveCheckpoint(saveCtx, job.ID, tasks, ordered+1, stats); err != nil {
+				return err
+			}
+			m.markProgress(job.ID)
+			releaseAndAdvance(t)
+		}
+		return nil
+	}
 
 	for {
+		if err := finalizeReady(); err != nil {
+			return stats, err
+		}
 		if ordered >= total {
 			break
 		}
-		// If no event can arrive (ordered target not submitted and no in-flight work), stop.
-		if targets[ordered] == nil && !tweetOutstanding && mediaPending == 0 && nextSubmit <= ordered {
+		submitNextTweet()
+		if targets[ordered] != nil && targets[ordered].finalReady {
+			continue
+		}
+		if targets[ordered] == nil {
+			break
+		}
+		emitStart(ordered)
+		if !tweetOutstanding && mediaPending == 0 {
 			break
 		}
 		select {
@@ -452,9 +628,12 @@ func (m *Manager) archiveUsersBoth(ctx, saveCtx context.Context, job storage.Job
 			case splitEvTweetDone:
 				t := targets[ev.index]
 				if t == nil {
+					if ev.res.targetCtx != nil && ev.res.targetCtx.release != nil {
+						ev.res.targetCtx.release()
+						ev.res.targetCtx.release = nil
+					}
 					continue
 				}
-				t.tweetDone = true
 				t.tweetRes = ev.res
 				tweetOutstanding = false
 				res := ev.res
@@ -508,7 +687,6 @@ func (m *Manager) archiveUsersBoth(ctx, saveCtx context.Context, job storage.Job
 				if t == nil {
 					continue
 				}
-				t.mediaDone = true
 				t.mediaRes = ev.res
 				if t.mediaSubmitted {
 					mediaPending--
@@ -527,214 +705,16 @@ func (m *Manager) archiveUsersBoth(ctx, saveCtx context.Context, job storage.Job
 				applyActivity(t, ev.message)
 			}
 		case <-ctx.Done():
-			for _, t := range targets {
-				t.releaseTarget()
-			}
 			closeQueues()
+			_ = m.saveArchiveCheckpoint(saveCtx, job.ID, tasks, ordered, stats)
 			return stats, ctx.Err()
 		}
-
-		// Finalize completed targets strictly in task order so stats/checkpoint/progress
-		// match the original sequential contract.
-		for ordered < total {
-			t := targets[ordered]
-			if t == nil || !t.finalReady {
-				break
-			}
-			emitStart(ordered)
-			res := t.tweetRes
-			mediaRes := t.mediaRes
-			combined := res.stats
-			mergeSplitStats(&combined, mediaRes.stats)
-			if combined.runStatus == "" && mediaRes.runStatus != "" {
-				combined.runStatus, combined.runNote = mediaRes.runStatus, mediaRes.runNote
-			}
-
-			// 1) Suspended target.
-			if res.suspended {
-				recordRun(t.user, archiveStats{}, storage.ArchiveRunSuspended, "目标账号已封禁",
-					storage.ArchivePhaseCompleted, storage.ArchiveStageSkipped, storage.ArchiveStageNotRequested)
-				if !isSuspended(t.user) {
-					if err := m.store.MarkTargetSuspended(saveCtx, t.user.ID, t.user.ScreenName); err != nil {
-						t.releaseTarget()
-						closeQueues()
-						return stats, err
-					}
-				}
-				recordSuspended(t.user)
-				stats.Users++
-				saveProgress(storage.JobResolving, finishMessage(ordered+1), ordered+1)
-				if err := m.saveArchiveCheckpoint(saveCtx, job.ID, tasks, ordered+1, stats); err != nil {
-					t.releaseTarget()
-					closeQueues()
-					return stats, err
-				}
-				m.markProgress(job.ID)
-				t.releaseTarget()
-				ordered++
-				if ordered < total && targets[ordered] != nil {
-					emitStart(ordered)
-				}
-				continue
-			}
-
-			// 2) Tweet-stage fatal/yield error.
-			if res.err != nil {
-				addStats(combined)
-				if _, limited := xapi.RateLimitRetryAt(res.err); limited && nextSubmit == ordered+1 && canDeferPrimaryRateLimit(ordered, t.task) {
-					recordRun(t.user, combined, storage.ArchiveRunRunning, "", storage.ArchivePhaseFetchingTweets, storage.ArchiveStageRunning, storage.ArchiveStagePending)
-					if cpErr := deferPrimaryTask(ordered); cpErr != nil {
-						t.releaseTarget()
-						closeQueues()
-						return stats, cpErr
-					}
-					t.releaseTarget()
-					delete(targets, ordered)
-					nextSubmit = ordered
-					abortSubmitting = false
-					submitNextTweet()
-					emitStart(ordered)
-					continue
-				}
-				var pathErr *os.PathError
-				var linkErr *os.LinkError
-				perUserFS := errors.Is(res.err, errUserDirectoryConflict) || errors.As(res.err, &pathErr) || errors.As(res.err, &linkErr)
-				userUnauthorized := !isCancellation(ctx, res.err) && xapi.IsUnauthorized(res.err) && pool != nil && pool.RecheckDisabledClients(ctx)
-				if errors.Is(res.err, errYieldExecution) || (!userUnauthorized && !perUserFS) {
-					recordRun(t.user, combined, storage.ArchiveRunRunning, "", storage.ArchivePhaseFetchingTweets, storage.ArchiveStageRunning, storage.ArchiveStagePending)
-					_ = m.saveArchiveCheckpoint(saveCtx, job.ID, tasks, ordered, stats)
-					t.releaseTarget()
-					for _, other := range targets {
-						other.releaseTarget()
-					}
-					closeQueues()
-					return stats, res.err
-				}
-				// Per-user failure (filesystem/path/link or unauthorized timeline): record failure, continue.
-				failed := combined
-				failed.Failed++
-				failed.addIssue(fmt.Sprintf("归档 @%s 失败: %v", fallbackUserName(t.user), res.err))
-				addStats(archiveStats{Failed: 1, Issues: []string{fmt.Sprintf("归档 @%s 失败: %v", fallbackUserName(t.user), res.err)}})
-				log.Printf("archiveUserBoth @%s: %v", fallbackUserName(t.user), res.err)
-				recordRun(t.user, failed, storage.ArchiveRunFailed, res.err.Error(),
-					storage.ArchivePhaseCompleted, storage.ArchiveStageFailed, storage.ArchiveStageNotRequested)
-				if job.ArchiveMode.IncludesTweets() && t.user.ID != "" {
-					if touchErr := m.store.TouchTweetSync(saveCtx, t.user.ID); touchErr != nil {
-						log.Printf("touch tweet sync for @%s: %v", fallbackUserName(t.user), touchErr)
-					}
-				}
-				stats.Users++
-				saveProgress(storage.JobResolving, finishMessage(ordered+1), ordered+1)
-				if err := m.saveArchiveCheckpoint(saveCtx, job.ID, tasks, ordered+1, stats); err != nil {
-					t.releaseTarget()
-					closeQueues()
-					return stats, err
-				}
-				m.markProgress(job.ID)
-				t.releaseTarget()
-				ordered++
-				if ordered < total && targets[ordered] != nil {
-					emitStart(ordered)
-				}
-				continue
-			}
-
-			// 3) Media-stage errors.
-			if mediaRes.err != nil {
-				addStats(combined)
-				recordRun(t.user, combined, storage.ArchiveRunRunning, "", storage.ArchivePhaseDownloadingMedia, storage.ArchiveStageCompleted, storage.ArchiveStageRunning)
-				_ = m.saveArchiveCheckpoint(saveCtx, job.ID, tasks, ordered, stats)
-				t.releaseTarget()
-				for _, other := range targets {
-					other.releaseTarget()
-				}
-				closeQueues()
-				return stats, mediaRes.err
-			}
-
-			// 4) Target finished normally (or per-user failed/skipped).
-			addStats(combined)
-			countUser := res.countUser
-			mediaStage := storage.ArchiveStageNotRequested
-			tweetStage := storage.ArchiveStageCompleted
-			if res.skipped || res.runStatus == storage.ArchiveRunSkipped {
-				tweetStage = storage.ArchiveStageSkipped
-			} else if res.runStatus == storage.ArchiveRunFailed || combined.runStatus == storage.ArchiveRunFailed {
-				tweetStage = storage.ArchiveStageFailed
-			}
-			if mediaRes.mediaWork {
-				if combined.Failed > 0 {
-					if combined.Downloaded > 0 || combined.SkippedMedia > 0 {
-						mediaStage = storage.ArchiveStagePartial
-					} else {
-						mediaStage = storage.ArchiveStageFailed
-					}
-				} else {
-					mediaStage = storage.ArchiveStageCompleted
-				}
-			}
-			recordRun(t.user, combined, "", "", storage.ArchivePhaseCompleted, tweetStage, mediaStage)
-			if combined.Failed > 0 && job.ArchiveMode.IncludesTweets() && t.user.ID != "" {
-				if touchErr := m.store.TouchTweetSync(saveCtx, t.user.ID); touchErr != nil {
-					log.Printf("touch tweet sync for @%s: %v", fallbackUserName(t.user), touchErr)
-				}
-			}
-			if countUser {
-				stats.Users++
-			}
-			saveProgress(storage.JobResolving, finishMessage(ordered+1), ordered+1)
-			if err := m.saveArchiveCheckpoint(saveCtx, job.ID, tasks, ordered+1, stats); err != nil {
-				lastFinalizeErr = err
-				t.releaseTarget()
-				closeQueues()
-				return stats, err
-			}
-			m.markProgress(job.ID)
-			t.releaseTarget()
-			ordered++
-			if ordered < total && targets[ordered] != nil {
-				emitStart(ordered)
-			}
-		}
-		if ordered >= total {
-			break
-		}
-		if targets[ordered] == nil {
-			submitNextTweet()
-			if targets[ordered] == nil {
-				// No submitted target left to finalize in this slice.
-				break
-			}
-		} else {
-			submitNextTweet()
-		}
 	}
-	for _, t := range targets {
-		t.releaseTarget()
-	}
-	closeQueues()
 	if ordered < total {
 		return stats, errYieldExecution
 	}
 	m.clearCheckpointTasksCache(job.ID)
-	return stats, lastFinalizeErr
-}
-
-// mergeSplitStats 把媒体阶段增量合并进推文阶段统计，保持各自字段口径。
-func mergeSplitStats(dst *archiveStats, delta archiveStats) {
-	dst.IncrementalUsers += delta.IncrementalUsers
-	dst.Tweets += delta.Tweets
-	dst.Downloaded += delta.Downloaded
-	dst.SkippedUsers += delta.SkippedUsers
-	dst.SkippedMedia += delta.SkippedMedia
-	dst.SkippedUnavailable += delta.SkippedUnavailable
-	dst.SkippedOversized += delta.SkippedOversized
-	dst.SkippedPersistent += delta.SkippedPersistent
-	dst.Failed += delta.Failed
-	dst.mergeIssues(delta.Issues, delta.DroppedIssues)
-	if dst.runStatus == "" {
-		dst.runStatus, dst.runNote = delta.runStatus, delta.runNote
-	}
+	return stats, nil
 }
 
 // runSplitTweetStage 执行目标 A 子任务：账号相关的推文获取与落库，不下载媒体。
@@ -763,11 +743,6 @@ func (m *Manager) runSplitTweetStage(ctx, saveCtx context.Context, job storage.J
 			res.stats.addIssue(fmt.Sprintf("读取 @%s 的主账号关系失败: %v", fallbackUserName(user), err))
 			res.runStatus = storage.ArchiveRunFailed
 			res.runNote = fmt.Sprintf("读取主账号关系失败: %v", err)
-			if job.ArchiveMode.IncludesTweets() && user.ID != "" {
-				if touchErr := m.store.TouchTweetSync(saveCtx, user.ID); touchErr != nil {
-					log.Printf("touch tweet sync for @%s: %v", fallbackUserName(user), touchErr)
-				}
-			}
 			return res
 		}
 		user = refreshed
@@ -814,7 +789,7 @@ func (m *Manager) runSplitTweetStage(ctx, saveCtx context.Context, job storage.J
 		res.err = err
 		return res
 	}
-	entity, dir, err := m.ensureUserEntityWithDocument(saveCtx, target, document, user)
+	entity, dir, plans, err := m.ensureUserEntityWithPlans(saveCtx, target, document, user)
 	if err != nil {
 		res.err = err
 		return res
@@ -834,7 +809,7 @@ func (m *Manager) runSplitTweetStage(ctx, saveCtx context.Context, job storage.J
 			}
 			res.stats.Failed++
 			res.stats.addIssue(fmt.Sprintf("创建 @%s 的归档链接失败: %v", fallbackUserName(user), err))
-		} else if err := m.ensureUserKindLinks(saveCtx, target, *listEntity, user, document, dir); err != nil {
+		} else if err := m.ensureUserKindLinksWithPlans(target, *listEntity, plans, dir); err != nil {
 			var databaseError interface{ Code() int }
 			if errors.As(err, &databaseError) {
 				res.err = err
@@ -889,10 +864,16 @@ func (m *Manager) runSplitTweetStage(ctx, saveCtx context.Context, job storage.J
 		}
 		return nil
 	}
+	if res.stats.Failed > 0 {
+		linkErrStats := res.stats
+		_ = m.updateArchiveCheckpointProgress(saveCtx, job.ID, func(cp *archiveCheckpoint) {
+			cp.addUserStats(user.ID, linkErrStats, false, false, false)
+		})
+	}
 	shouldYield := func() bool { return time.Since(sliceStart) >= archiveSliceBudget }
 	part, tlErr := m.archiveFullTimeline(ctx, saveCtx, job, cfg, pool, user, entity, dir, progress, shouldYield)
 	if tlErr != nil {
-		res.stats = part
+		res.stats.mergeNoUsers(part)
 		if errors.Is(tlErr, xapi.ErrTargetSuspended) {
 			res.suspended = true
 			res.runStatus = storage.ArchiveRunSuspended
@@ -913,17 +894,16 @@ func (m *Manager) runSplitTweetStage(ctx, saveCtx context.Context, job storage.J
 		res.runStatus = storage.ArchiveRunFailed
 		return res
 	}
-	res.stats = part
+	res.stats.mergeNoUsers(part)
+	res.stats.runPrior, res.stats.runIncremental = part.runPrior, part.runIncremental
 	res.mediaNeeded = job.ArchiveMode == storage.ArchiveBoth
 	res.targetCtx = &splitTargetContext{
-		user:       user,
-		entity:     entity,
-		dir:        dir,
-		frozenDoc:  document,
-		listEntity: listEntity,
-		release:    release,
-		prepared:   prepared,
-		collected:  collected,
+		user:      user,
+		entity:    entity,
+		dir:       dir,
+		release:   release,
+		prepared:  prepared,
+		collected: collected,
 	}
 	handedOff = true
 	return res
@@ -940,7 +920,13 @@ func (m *Manager) runSplitMediaStage(ctx, saveCtx context.Context, job storage.J
 	}
 	var stats archiveStats
 	hadMedia := false
-	for _, batch := range target.prepared {
+	for i, batch := range target.prepared {
+		if i > 0 && shouldYield != nil && shouldYield() {
+			res.stats = stats
+			res.err = errYieldExecution
+			res.mediaWork = hadMedia
+			return res
+		}
 		if batch == nil {
 			continue
 		}
@@ -948,7 +934,12 @@ func (m *Manager) runSplitMediaStage(ctx, saveCtx context.Context, job storage.J
 			hadMedia = true
 		}
 		part, err := m.downloadPreparedTweetMediaBatch(ctx, saveCtx, batch, batchWorkers, emitActivity)
-		mergeSplitStats(&stats, part)
+		stats.mergeNoUsers(part)
+		if cpErr := m.updateArchiveCheckpointProgress(saveCtx, job.ID, func(cp *archiveCheckpoint) {
+			cp.addUserStats(target.user.ID, part, false, false, false)
+		}); cpErr != nil && err == nil {
+			err = cpErr
+		}
 		if err != nil {
 			res.stats = stats
 			res.err = err
@@ -965,8 +956,8 @@ func (m *Manager) runSplitMediaStage(ctx, saveCtx context.Context, job storage.J
 	}
 	if ok {
 		if state := cp.replayFor(target.user.ID); state != nil && !state.Complete {
-			part, replayWorked, err := m.replayArchivedTweetMediaSplit(ctx, saveCtx, job, cfg, target, state, shouldYield, emitActivity)
-			mergeSplitStats(&stats, part)
+			part, replayWorked, err := m.replayArchivedTweetMediaSplit(ctx, saveCtx, job, cfg, target, state, batchWorkers, shouldYield, emitActivity)
+			stats.mergeNoUsers(part)
 			if replayWorked {
 				hadMedia = true
 			}
@@ -983,9 +974,11 @@ func (m *Manager) runSplitMediaStage(ctx, saveCtx context.Context, job storage.J
 	return res
 }
 
+const replayMediaBatchSize = 20
+
 // replayArchivedTweetMediaSplit 与 replayArchivedTweetMedia 语义一致，但按用户更新检查点
-// 中的 replay 状态，支持多个目标的媒体子任务并发执行。
-func (m *Manager) replayArchivedTweetMediaSplit(ctx, saveCtx context.Context, job storage.Job, cfg config.AppConfig, target *splitTargetContext, initial *tweetMediaReplay, shouldYield func() bool, emitActivity func(string)) (archiveStats, bool, error) {
+// 中的 replay 状态，支持多个目标的媒体子任务并发执行，并按批次并发下载媒体。
+func (m *Manager) replayArchivedTweetMediaSplit(ctx, saveCtx context.Context, job storage.Job, cfg config.AppConfig, target *splitTargetContext, initial *tweetMediaReplay, batchWorkers int, shouldYield func() bool, emitActivity func(string)) (archiveStats, bool, error) {
 	stats := archiveStats{}
 	hadMedia := false
 	state := *initial
@@ -1003,25 +996,49 @@ func (m *Manager) replayArchivedTweetMediaSplit(ctx, saveCtx context.Context, jo
 		if err != nil {
 			return stats, hadMedia, err
 		}
-		for _, archived := range local {
-			if len(archived.Media) == 0 {
-				continue
-			}
-			if target.collected[archived.ID] {
-				continue
+		var pageDelta archiveStats
+		eligible := make([]parser.TweetData, 0, min(len(local), replayMediaBatchSize))
+		flushEligible := func() error {
+			if len(eligible) == 0 {
+				return nil
 			}
 			hadMedia = true
-			part, err := m.archiveTweetsWithSeen(ctx, saveCtx, job, cfg, target.user, target.entity, target.dir, []parser.TweetData{archived}, emitActivity, "")
-			if err != nil {
-				return stats, hadMedia, err
+			prepared, _, prepErr := m.prepareTweetMediaBatch(ctx, saveCtx, job, cfg, target.user, target.entity, target.dir, eligible)
+			if prepErr != nil {
+				return prepErr
 			}
-			stats.Downloaded += part.Downloaded
-			stats.SkippedMedia += part.SkippedMedia
-			stats.SkippedUnavailable += part.SkippedUnavailable
-			stats.SkippedOversized += part.SkippedOversized
-			stats.SkippedPersistent += part.SkippedPersistent
-			stats.Failed += part.Failed
-			stats.mergeIssues(part.Issues, part.DroppedIssues)
+			if prepared != nil {
+				part, dlErr := m.downloadPreparedTweetMediaBatch(ctx, saveCtx, prepared, batchWorkers, emitActivity)
+				stats.mergeMediaOnly(part)
+				pageDelta.mergeMediaOnly(part)
+				if dlErr != nil {
+					return dlErr
+				}
+			}
+			eligible = eligible[:0]
+			return nil
+		}
+		var runErr error
+		for _, archived := range local {
+			if len(archived.Media) == 0 || target.collected[archived.ID] {
+				continue
+			}
+			eligible = append(eligible, archived)
+			if len(eligible) >= replayMediaBatchSize {
+				if err := flushEligible(); err != nil {
+					runErr = err
+					break
+				}
+			}
+		}
+		if runErr == nil {
+			runErr = flushEligible()
+		}
+		if runErr != nil {
+			_ = m.updateArchiveCheckpointProgress(saveCtx, job.ID, func(cp *archiveCheckpoint) {
+				cp.addUserStats(target.user.ID, pageDelta, false, false, false)
+			})
+			return stats, hadMedia, runErr
 		}
 		if len(local) > 0 {
 			state.AfterID = local[len(local)-1].ID
@@ -1030,6 +1047,7 @@ func (m *Manager) replayArchivedTweetMediaSplit(ctx, saveCtx context.Context, jo
 		stateCopy := state
 		if err := m.updateArchiveCheckpointProgress(saveCtx, job.ID, func(cp *archiveCheckpoint) {
 			cp.setReplay(target.user.ID, &stateCopy)
+			cp.addUserStats(target.user.ID, pageDelta, false, false, false)
 		}); err != nil {
 			return stats, hadMedia, err
 		}

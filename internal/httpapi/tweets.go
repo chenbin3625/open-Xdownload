@@ -14,30 +14,16 @@ import (
 )
 
 func parseTweetDateRange(fromRaw, toRaw string) (string, string, error) {
-	var fromDate, toDate time.Time
-	if raw := strings.TrimSpace(fromRaw); raw != "" {
-		date, err := time.Parse("2006-01-02", raw)
-		if err != nil {
-			return "", "", storage.ErrValidation("无效的日期")
-		}
-		fromDate = date
-	}
-	if raw := strings.TrimSpace(toRaw); raw != "" {
-		date, err := time.Parse("2006-01-02", raw)
-		if err != nil {
-			return "", "", storage.ErrValidation("无效的日期")
-		}
-		toDate = date
-	}
-	if !fromDate.IsZero() && !toDate.IsZero() && fromDate.After(toDate) {
-		return "", "", storage.ErrValidation("开始日期不能晚于结束日期")
+	fromDate, toDate, err := parseDateRange(fromRaw, toRaw)
+	if err != nil {
+		return "", "", err
 	}
 	var fromOut, toOut string
 	if !fromDate.IsZero() {
 		fromOut = fromDate.Format(time.RFC3339)
 	}
 	if !toDate.IsZero() {
-		toOut = toDate.AddDate(0, 0, 1).Format(time.RFC3339)
+		toOut = toDate.Format(time.RFC3339)
 	}
 	return fromOut, toOut, nil
 }
@@ -115,10 +101,7 @@ func parseTweetFilterFromRequest(r *http.Request) (storage.TweetFilter, error) {
 		}
 		filter.JobID = jobID
 	}
-	if rawStarred := q.Get("starred"); rawStarred != "" {
-		v := rawStarred == "1" || rawStarred == "true"
-		filter.Starred = &v
-	}
+	filter.Starred = parseOptionalBoolQuery(q.Get("starred"))
 	return filter, nil
 }
 
@@ -144,12 +127,7 @@ func (s *Server) listTweets(w http.ResponseWriter, r *http.Request) {
 	}
 	page, err := s.store.ListTweets(r.Context(), filter)
 	if err != nil {
-		var uf *storage.UserFacingError
-		if errors.As(err, &uf) {
-			writeError(w, uf.Status, err)
-			return
-		}
-		writeError(w, 500, err)
+		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
 	s.enrichTweetsDownloads(r, page.Items)
@@ -284,7 +262,11 @@ func (s *Server) retryTweetMedia(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 500, err)
 		return
 	}
-	s.manager.Notify()
-	s.publish(s.withMeta(r.Context(), jobs.Event{Type: "job.created", JobID: job.ID, Payload: job}))
+	if s.manager != nil {
+		s.manager.Notify()
+	}
+	if s.eventBus != nil && s.eventBus.HasSubscribers() {
+		s.publish(s.withMeta(r.Context(), jobs.Event{Type: "job.created", JobID: job.ID, Payload: job}))
+	}
 	writeJSON(w, 201, job)
 }

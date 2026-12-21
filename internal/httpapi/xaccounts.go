@@ -214,7 +214,7 @@ func (s *Server) createXAccount(w http.ResponseWriter, r *http.Request) {
 		// 旧接口：直接提交代理地址。映射到代理列表（复用或新建 API 用途代理）。
 		bound, resolveErr := s.store.ResolveOrCreateAPIProxy(r.Context(), req.Proxy, "")
 		if resolveErr != nil {
-			writeStorageError(w, resolveErr)
+			writeError(w, http.StatusInternalServerError, resolveErr)
 			return
 		}
 		account.ProxyID = bound.ID

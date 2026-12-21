@@ -94,7 +94,11 @@ func proxyHostLabel(rawURL string) string {
 	if err != nil || u.Host == "" {
 		return "代理"
 	}
-	return u.Host
+	label := u.Host
+	if runes := []rune(label); len(runes) > MaxProxyNameLength {
+		label = string(runes[:MaxProxyNameLength])
+	}
+	return label
 }
 
 func normalizeProxyName(name, rawURL string) string {
@@ -324,7 +328,12 @@ func syncProxyFromLegacyURL(exec migrationExecutor, oldURL, newURL string, now t
 		return nil
 	}
 	if newURL == "" {
-		_, err := exec.Exec(`UPDATE proxies SET is_default = 0, updated_at = ? WHERE is_default = 1`, now)
+		if _, err := exec.Exec(`UPDATE proxies SET is_default = 0, updated_at = ? WHERE is_default = 1`, now); err != nil {
+			return err
+		}
+		// 取消全局默认代理后，未绑定账号切回直连，清除旧的代理超限/停用锁。
+		query, args := unlockProxyQuotaAccountsSQL(0, true)
+		_, err := exec.Exec(query, args...)
 		return err
 	}
 	if err := validateProxyURL(newURL); err != nil {
@@ -336,7 +345,12 @@ func syncProxyFromLegacyURL(exec migrationExecutor, oldURL, newURL string, now t
 		if _, err := exec.Exec(`UPDATE proxies SET is_default = 0, updated_at = ? WHERE is_default = 1 AND id <> ?`, now, existing.ID); err != nil {
 			return err
 		}
-		_, err := exec.Exec(`UPDATE proxies SET is_default = 1, api = 1, media = 1, enabled = 1, updated_at = ? WHERE id = ?`, now, existing.ID)
+		if _, err := exec.Exec(`UPDATE proxies SET is_default = 1, api = 1, media = 1, enabled = 1, updated_at = ? WHERE id = ?`, now, existing.ID); err != nil {
+			return err
+		}
+		// 复用已有代理并重新启用/设为默认时，清除绑定账号和未绑定账号的旧锁。
+		query, args := unlockProxyQuotaAccountsSQL(existing.ID, true)
+		_, err := exec.Exec(query, args...)
 		return err
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
@@ -351,28 +365,50 @@ func syncProxyFromLegacyURL(exec migrationExecutor, oldURL, newURL string, now t
 		if _, err := exec.Exec(`UPDATE x_accounts SET proxy = ?, updated_at = ? WHERE proxy_id = ?`, newURL, now, current.ID); err != nil {
 			return err
 		}
-		// 地址变更后旧的超限锁不再适用。
-		return unlockProxyQuotaAccounts(exec, current.ID)
+		// 地址变更后旧的超限/停用锁不再适用（含使用默认代理的未绑定账号）。
+		query, args := unlockProxyQuotaAccountsSQL(current.ID, true)
+		_, err := exec.Exec(query, args...)
+		return err
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
 		return err
 	}
-	_, err = exec.Exec(`
+	if _, err := exec.Exec(`
 INSERT INTO proxies (name, url, api, media, is_default, enabled, traffic_limit_bytes, reset_day, period_start, used_bytes, created_at, updated_at)
 VALUES (?, ?, 1, 1, 1, 1, 0, 1, ?, 0, ?, ?)`,
-		proxyHostLabel(newURL), newURL, ProxyPeriodStart(1, now), now, now)
+		proxyHostLabel(newURL), newURL, ProxyPeriodStart(1, now), now, now); err != nil {
+		return err
+	}
+	query, args := unlockProxyQuotaAccountsSQL(0, true)
+	_, err = exec.Exec(query, args...)
 	return err
 }
 
+func unlockProxyQuotaAccountsSQL(proxyID int64, includeUnbound bool) (string, []any) {
+	if includeUnbound {
+		if proxyID == 0 {
+			return `DELETE FROM x_account_locks WHERE reason IN (?, ?) AND account_id IN (SELECT id FROM x_accounts WHERE proxy_id = 0)`,
+				[]any{ProxyQuotaLockReason, ProxyDisabledLockReason}
+		}
+		return `DELETE FROM x_account_locks WHERE reason IN (?, ?) AND account_id IN (SELECT id FROM x_accounts WHERE proxy_id IN (?, 0))`,
+			[]any{ProxyQuotaLockReason, ProxyDisabledLockReason, proxyID}
+	}
+	return `DELETE FROM x_account_locks WHERE reason IN (?, ?) AND account_id IN (SELECT id FROM x_accounts WHERE proxy_id = ?)`,
+		[]any{ProxyQuotaLockReason, ProxyDisabledLockReason, proxyID}
+}
+
 // unlockProxyQuotaAccounts 清除绑定到 proxyID 的账号上由流量超限或代理停用写入的锁。
-func unlockProxyQuotaAccounts(exec migrationExecutor, proxyID int64) error {
-	_, err := exec.Exec(`DELETE FROM x_account_locks WHERE reason IN (?, ?) AND account_id IN (SELECT id FROM x_accounts WHERE proxy_id = ?)`, ProxyQuotaLockReason, ProxyDisabledLockReason, proxyID)
+// includeUnbound 为 true 时一并清除未绑定账号（proxy_id = 0，跟随全局默认代理）的同类锁。
+func unlockProxyQuotaAccounts(ctx context.Context, exec sqlx.ExecerContext, proxyID int64, includeUnbound bool) error {
+	query, args := unlockProxyQuotaAccountsSQL(proxyID, includeUnbound)
+	_, err := exec.ExecContext(ctx, query, args...)
 	return err
 }
 
 // invalidateStoredConfigCache 清空 GetStoredConfig 的缓存，供代理表变更后刷新兼容镜像。
 func (s *Store) invalidateStoredConfigCache() {
 	s.configMu.Lock()
+	s.configGen.Add(1)
 	s.cachedStored = nil
 	s.cachedStoredAt = time.Time{}
 	s.configMu.Unlock()
@@ -442,6 +478,11 @@ RETURNING *`,
 			return Proxy{}, ErrValidation("该代理地址已存在")
 		}
 		return Proxy{}, err
+	}
+	if created.IsDefault {
+		if err := unlockProxyQuotaAccounts(ctx, tx, 0, true); err != nil {
+			return Proxy{}, err
+		}
 	}
 	if err := syncLegacyProxyMirror(tx); err != nil {
 		return Proxy{}, err
@@ -553,8 +594,16 @@ RETURNING *`,
 			return Proxy{}, err
 		}
 	}
-	if err := unlockProxyQuotaAccounts(tx, id); err != nil {
-		return Proxy{}, err
+	defaultChanged := next.IsDefault != current.IsDefault || (next.IsDefault && next.API != current.API)
+	proxyUsable := next.Enabled && (urlChanged || next.TrafficLimitBytes == 0 || next.UsedBytes < next.TrafficLimitBytes)
+	if proxyUsable {
+		if err := unlockProxyQuotaAccounts(ctx, tx, id, next.IsDefault || defaultChanged); err != nil {
+			return Proxy{}, err
+		}
+	} else if defaultChanged {
+		if err := unlockProxyQuotaAccounts(ctx, tx, 0, true); err != nil {
+			return Proxy{}, err
+		}
 	}
 	if err := syncLegacyProxyMirror(tx); err != nil {
 		return Proxy{}, err
@@ -573,12 +622,14 @@ func (s *Store) DeleteProxy(ctx context.Context, id int64) error {
 		return err
 	}
 	defer tx.Rollback() // Commit 后为 no-op
-	var exists int
-	if err := tx.GetContext(ctx, &exists, `SELECT COUNT(*) FROM proxies WHERE id = ?`, id); err != nil {
-		return err
+	var current struct {
+		IsDefault bool `db:"is_default"`
 	}
-	if exists == 0 {
-		return ErrNotFound("代理不存在", sql.ErrNoRows)
+	if err := tx.GetContext(ctx, &current, `SELECT is_default FROM proxies WHERE id = ?`, id); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrNotFound("代理不存在", sql.ErrNoRows)
+		}
+		return err
 	}
 	var bound int
 	if err := tx.GetContext(ctx, &bound, `SELECT COUNT(*) FROM x_accounts WHERE proxy_id = ?`, id); err != nil {
@@ -589,6 +640,11 @@ func (s *Store) DeleteProxy(ctx context.Context, id int64) error {
 	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM proxies WHERE id = ?`, id); err != nil {
 		return err
+	}
+	if current.IsDefault {
+		if err := unlockProxyQuotaAccounts(ctx, tx, 0, true); err != nil {
+			return err
+		}
 	}
 	if err := syncLegacyProxyMirror(tx); err != nil {
 		return err
@@ -611,19 +667,27 @@ UPDATE proxies SET
   used_bytes = CASE WHEN period_start = ? THEN used_bytes + ? ELSE ? END,
   period_start = ?,
   updated_at = ?
-WHERE id = ?`, periodStart, delta, delta, periodStart, now.UTC(), id)
+WHERE id = ? AND period_start <= ?`, periodStart, delta, delta, periodStart, now.UTC(), id, periodStart)
 	return err
 }
 
 // ResetProxyUsage 进入新计费周期：已用流量清零并记录新的周期起始日。
 func (s *Store) ResetProxyUsage(ctx context.Context, id int64, periodStart string, now time.Time) error {
-	_, err := s.db.ExecContext(ctx, `UPDATE proxies SET used_bytes = 0, period_start = ?, updated_at = ? WHERE id = ?`, periodStart, now.UTC(), id)
+	_, err := s.db.ExecContext(ctx, `UPDATE proxies SET used_bytes = 0, period_start = ?, updated_at = ? WHERE id = ? AND period_start < ?`, periodStart, now.UTC(), id, periodStart)
 	return err
 }
 
 // UnlockProxyQuotaAccounts 清除绑定到 proxyID 的账号上的「代理流量已达上限」/「代理已停用」锁。
+// 若该代理是全局默认代理，同时解锁未绑定代理（proxy_id = 0）的账号。
 func (s *Store) UnlockProxyQuotaAccounts(ctx context.Context, proxyID int64) error {
-	_, err := s.db.ExecContext(ctx, `DELETE FROM x_account_locks WHERE reason IN (?, ?) AND account_id IN (SELECT id FROM x_accounts WHERE proxy_id = ?)`, ProxyQuotaLockReason, ProxyDisabledLockReason, proxyID)
+	_, err := s.db.ExecContext(ctx, `
+DELETE FROM x_account_locks
+WHERE reason IN (?, ?)
+  AND account_id IN (
+    SELECT id FROM x_accounts
+    WHERE proxy_id = ?
+       OR (proxy_id = 0 AND EXISTS (SELECT 1 FROM proxies WHERE id = ? AND is_default = 1))
+  )`, ProxyQuotaLockReason, ProxyDisabledLockReason, proxyID, proxyID)
 	return err
 }
 
@@ -648,13 +712,9 @@ func (s *Store) ResolveOrCreateAPIProxy(ctx context.Context, submitted, stored s
 	if !created {
 		return proxy, nil
 	}
-	if err := syncLegacyProxyMirror(tx); err != nil {
-		return Proxy{}, err
-	}
 	if err := tx.Commit(); err != nil {
 		return Proxy{}, err
 	}
-	s.invalidateStoredConfigCache()
 	return proxy, nil
 }
 
@@ -662,25 +722,46 @@ func (s *Store) ResolveOrCreateAPIProxy(ctx context.Context, submitted, stored s
 // stored 是当前账号绑定代理的真实地址。返回的 created 表示本次是否新建了代理记录。
 func resolveOrCreateAPIProxyTx(ctx context.Context, tx *sqlx.Tx, submitted, stored string) (Proxy, bool, error) {
 	submitted = strings.TrimSpace(submitted)
+	stored = strings.TrimSpace(stored)
 	restored := config.RestoreURLUserinfo(submitted, stored)
 	if err := validateProxyURL(restored); err != nil {
 		return Proxy{}, false, err
 	}
-	var proxies []Proxy
-	if err := tx.SelectContext(ctx, &proxies, `SELECT * FROM proxies ORDER BY id ASC`); err != nil {
+	var exact Proxy
+	err := tx.GetContext(ctx, &exact, `SELECT * FROM proxies WHERE url = ?`, restored)
+	if err == nil {
+		if !exact.API {
+			return Proxy{}, false, ErrValidation("该代理未启用「API 获取」用途，请在「设置 → 代理管理」中勾选后再绑定")
+		}
+		return exact, false, nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
 		return Proxy{}, false, err
 	}
-	for _, p := range proxies {
-		if p.URL == restored || (submitted != "" && config.RedactURLUserinfo(p.URL) == submitted) {
-			if !p.API {
+	if stored == "" && strings.Contains(submitted, config.SecretPlaceholder) {
+		var proxies []Proxy
+		if err := tx.SelectContext(ctx, &proxies, `SELECT * FROM proxies ORDER BY id ASC`); err != nil {
+			return Proxy{}, false, err
+		}
+		var matched *Proxy
+		for i := range proxies {
+			if config.RedactURLUserinfo(proxies[i].URL) == submitted {
+				if matched != nil {
+					return Proxy{}, false, ErrValidation("脱敏代理地址匹配到多个代理，请直接选择代理或填写完整地址")
+				}
+				matched = &proxies[i]
+			}
+		}
+		if matched != nil {
+			if !matched.API {
 				return Proxy{}, false, ErrValidation("该代理未启用「API 获取」用途，请在「设置 → 代理管理」中勾选后再绑定")
 			}
-			return p, false, nil
+			return *matched, false, nil
 		}
 	}
 	now := time.Now().UTC()
 	created := Proxy{}
-	err := tx.GetContext(ctx, &created, `
+	err = tx.GetContext(ctx, &created, `
 INSERT INTO proxies (name, url, api, media, is_default, enabled, traffic_limit_bytes, reset_day, period_start, used_bytes, created_at, updated_at)
 VALUES (?, ?, 1, 0, 0, 1, 0, 1, ?, 0, ?, ?)
 RETURNING *`,

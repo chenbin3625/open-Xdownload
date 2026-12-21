@@ -69,6 +69,27 @@ func TakeTraffic() map[string]Traffic {
 	return result
 }
 
+// PruneProxies 删除不再处于 activeURLs 集合中的代理流量计数器与缓存 Transport（关闭空闲连接）。
+func PruneProxies(activeURLs []string) {
+	active := make(map[string]struct{}, len(activeURLs))
+	for _, raw := range activeURLs {
+		if trimmed := strings.TrimSpace(raw); trimmed != "" {
+			active[trimmed] = struct{}{}
+		}
+	}
+	trafficCounters.Range(func(key, _ any) bool {
+		raw, ok := key.(string)
+		if !ok {
+			return true
+		}
+		if _, keep := active[raw]; !keep {
+			trafficCounters.Delete(key)
+		}
+		return true
+	})
+	pruneTransports(active)
+}
+
 // meteredConn 把经代理连接上收发的字节数计入 trafficCounter。计数发生在拨号层：
 // http.Transport 的 DialContext 拨的是代理地址，HTTP 代理的 CONNECT 隧道与 SOCKS5
 // 流量都经过这条连接，统计到的就是实际经过代理的字节（含 TLS 开销）。

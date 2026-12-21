@@ -31,6 +31,8 @@ var GraphQLQueryIDs = struct {
 	Likes                  string
 	TweetDetail            string
 	SearchTimeline         string
+	UserTweets             string
+	TweetResultByRestId    string
 }{
 	UserMedia:              "MOLbHrtk8Ovu7DUNOLcXiA",
 	UserByRestId:           "CO4_gU4G_MRREoqfiTh6Hg",
@@ -43,6 +45,8 @@ var GraphQLQueryIDs = struct {
 	Likes:                  "IohM3gxQHfvWePH5E3KuNA",
 	TweetDetail:            "nBS-WpgA6ZG0CyNHD517JQ",
 	SearchTimeline:         "flaR-PUMshxFWZWPNpq4zA",
+	UserTweets:             "jiF1DduqwzFSPmvRffg82g",
+	TweetResultByRestId:    "m6saLeawhcvnYmZi1Zzgmw",
 }
 
 // GraphQLPath 由 queryId + operation 构造 GraphQL 端点路径。
@@ -117,37 +121,60 @@ func UserMediaValues(userID, cursor string) url.Values {
 	return values
 }
 
-// ListMembersValues 构造 ListMembers 分页的查询参数（cursor 由调用方补入）。
-func ListMembersValues(listID, cursor string) url.Values {
-	values := url.Values{}
-	values.Set("variables", EncodeVariables(map[string]any{
+// ListMembersVariables 构造 ListMembers 分页的 variables map。
+func ListMembersVariables(listID, cursor string) map[string]any {
+	return map[string]any{
 		"listId":                   listID,
 		"count":                    200,
 		"withSafetyModeUserFields": true,
 		"cursor":                   cursor,
-	}))
+	}
+}
+
+// ListMembersValues 构造 ListMembers 分页的查询参数（cursor 由调用方补入）。
+func ListMembersValues(listID, cursor string) url.Values {
+	values := url.Values{}
+	values.Set("variables", EncodeVariables(ListMembersVariables(listID, cursor)))
 	values.Set("features", TimelineFeatures)
 	return values
+}
+
+// FollowingVariables 构造 Following 分页的 variables map。
+func FollowingVariables(userID, cursor string) map[string]any {
+	return map[string]any{
+		"userId":                 userID,
+		"count":                  200,
+		"includePromotedContent": false,
+		"cursor":                 cursor,
+	}
 }
 
 // FollowingValues 构造 Following 分页的查询参数（cursor 由调用方补入）。
 func FollowingValues(userID, cursor string) url.Values {
 	values := url.Values{}
-	values.Set("variables", EncodeVariables(map[string]any{
-		"userId":                 userID,
-		"count":                  200,
-		"includePromotedContent": false,
-		"cursor":                 cursor,
-	}))
+	values.Set("variables", EncodeVariables(FollowingVariables(userID, cursor)))
 	values.Set("features", TimelineFeatures)
 	return values
 }
 
+const viewerLoggedInRelayKey = "__relay_internal__pv__xclientsfeaturesappviewerisloggedinrelayprovider"
+
+var defaultTweetRelayVars = map[string]bool{
+	"__relay_internal__pv__xclientsfeaturestranslationgroktranslatedpostenabledrelayprovider":  true,
+	"__relay_internal__pv__replydownvoteenabledrelayprovider":                                  false,
+	"__relay_internal__pv__postctafetchenabledrelayprovider":                                   true,
+	"__relay_internal__pv__xclientsfeaturestweetcomponentsgrokanalyzepostrelayprovider":        true,
+	"__relay_internal__pv__xclientsfeaturestranslationnoteautotranslationenabledrelayprovider": true,
+	"__relay_internal__pv__liveeventpostcontextenabledrelayprovider":                           true,
+	"__relay_internal__pv__sportspostcontextenabledrelayprovider":                              true,
+}
+
 // TweetVariables 返回 TweetResultByRestId 的 __relay_internal__pv__ 变量集合。
 func TweetVariables(loggedIn bool) map[string]any {
-	variables := map[string]any{}
-	for key, value := range map[string]bool{"xclientsfeaturesappviewerisloggedinrelayprovider": loggedIn, "xclientsfeaturestranslationgroktranslatedpostenabledrelayprovider": true, "replydownvoteenabledrelayprovider": false, "postctafetchenabledrelayprovider": true, "xclientsfeaturestweetcomponentsgrokanalyzepostrelayprovider": true, "xclientsfeaturestranslationnoteautotranslationenabledrelayprovider": true, "liveeventpostcontextenabledrelayprovider": true, "sportspostcontextenabledrelayprovider": true} {
-		variables["__relay_internal__pv__"+key] = value
+	variables := make(map[string]any, len(defaultTweetRelayVars)+3)
+	variables[viewerLoggedInRelayKey] = loggedIn
+	for key, value := range defaultTweetRelayVars {
+		variables[key] = value
 	}
 	return variables
 }
@@ -157,7 +184,7 @@ func TweetVariables(loggedIn bool) map[string]any {
 func TweetResultPath() string {
 	queryID := strings.TrimSpace(os.Getenv("OPEN_XDOWNLOAD_TWEET_RESULT_QUERY_ID"))
 	if queryID == "" {
-		queryID = "m6saLeawhcvnYmZi1Zzgmw"
+		queryID = GraphQLQueryIDs.TweetResultByRestId
 	}
 	return GraphQLPath(queryID, "TweetResultByRestId")
 }
@@ -167,7 +194,7 @@ func TweetResultPath() string {
 func UserTweetsPath() string {
 	queryID := strings.TrimSpace(os.Getenv("OPEN_XDOWNLOAD_USER_TWEETS_QUERY_ID"))
 	if queryID == "" {
-		queryID = "jiF1DduqwzFSPmvRffg82g"
+		queryID = GraphQLQueryIDs.UserTweets
 	}
 	// X 已不再接受裸 /graphql/ 前缀（一律 401），必须与其他接口一样走 /i/api/graphql/。
 	return GraphQLPath(queryID, "UserTweets")

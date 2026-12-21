@@ -27,6 +27,9 @@ type ArchiveFilter struct {
 	// SkipFollowingOverlap 在关注归档中跳过已有单用户归档任务的用户。
 	// 默认关闭，保持旧任务行为。
 	SkipFollowingOverlap bool `json:"skipFollowingOverlap,omitempty"`
+
+	sinceTime      time.Time
+	untilExclusive time.Time
 }
 
 // IsEmpty 报告过滤规则是否未启用任何条件。
@@ -102,6 +105,10 @@ func (f *ArchiveFilter) NormalizeAndValidate() (*ArchiveFilter, error) {
 	}
 	if !sinceTime.IsZero() && !untilTime.IsZero() && sinceTime.After(untilTime) {
 		return nil, fmt.Errorf("开始日期不能晚于结束日期")
+	}
+	out.sinceTime = sinceTime
+	if !untilTime.IsZero() {
+		out.untilExclusive = untilTime.AddDate(0, 0, 1)
 	}
 	if out.IsEmpty() {
 		return nil, nil
@@ -198,17 +205,23 @@ func (f *ArchiveFilter) AllowsPublishedAt(publishedAt time.Time) bool {
 	}
 	utc := publishedAt.UTC()
 	if f.SinceDate != "" {
-		if since, err := time.Parse("2006-01-02", f.SinceDate); err == nil {
-			if utc.Before(since) {
-				return false
-			}
+		since := f.sinceTime
+		if since.IsZero() {
+			since, _ = time.Parse("2006-01-02", f.SinceDate)
+		}
+		if !since.IsZero() && utc.Before(since) {
+			return false
 		}
 	}
 	if f.UntilDate != "" {
-		if until, err := time.Parse("2006-01-02", f.UntilDate); err == nil {
-			if !utc.Before(until.AddDate(0, 0, 1)) {
-				return false
+		untilExclusive := f.untilExclusive
+		if untilExclusive.IsZero() {
+			if until, err := time.Parse("2006-01-02", f.UntilDate); err == nil {
+				untilExclusive = until.AddDate(0, 0, 1)
 			}
+		}
+		if !untilExclusive.IsZero() && !utc.Before(untilExclusive) {
+			return false
 		}
 	}
 	return true

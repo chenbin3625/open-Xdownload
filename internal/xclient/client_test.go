@@ -1013,7 +1013,7 @@ func TestForbiddenNonWAFFailsWithShortCooldown(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusForbidden)
-		_, _ = w.Write([]byte(`{"errors":[{"code":32,"message":"Could not authenticate you"}]}`))
+		_, _ = w.Write([]byte(`{"errors":[{"message":"Forbidden"}]}`))
 	}))
 	defer server.Close()
 	client := newHeaderTestClient(server)

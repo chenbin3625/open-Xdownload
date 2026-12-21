@@ -29,15 +29,15 @@ func (p *splitProxyPool) AvailableMediaProxyCount() int                { return 
 
 func TestMediaQueueConcurrencyFollowsAvailableMediaProxies(t *testing.T) {
 	manager := NewManager(nil, nil, nil)
-	if got := manager.mediaQueueConcurrency(config.AppConfig{}); got != 1 {
+	if got := manager.mediaQueueConcurrency(); got != 1 {
 		t.Fatalf("default concurrency = %d, want 1", got)
 	}
 	manager.SetProxyPool(&splitProxyPool{count: 0})
-	if got := manager.mediaQueueConcurrency(config.AppConfig{}); got != 1 {
+	if got := manager.mediaQueueConcurrency(); got != 1 {
 		t.Fatalf("no available proxy concurrency = %d, want 1", got)
 	}
 	manager.SetProxyPool(&splitProxyPool{count: 3})
-	if got := manager.mediaQueueConcurrency(config.AppConfig{}); got != 3 {
+	if got := manager.mediaQueueConcurrency(); got != 3 {
 		t.Fatalf("available proxy concurrency = %d, want 3", got)
 	}
 }

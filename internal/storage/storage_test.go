@@ -2,6 +2,7 @@ package storage
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"os"
@@ -1673,4 +1674,234 @@ func TestCollectOrphanLibraryFilesStopsWhenCanceled(t *testing.T) {
 	if _, err := collectOrphanLibraryFiles(canceled, root, map[string]struct{}{}, nil); !errors.Is(err, context.Canceled) {
 		t.Fatalf("err = %v, want context.Canceled", err)
 	}
+}
+
+func TestWave1StorageCoreFixes(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("in-memory open works without creating file", func(t *testing.T) {
+		mem, err := Open(":memory:")
+		if err != nil {
+			t.Fatalf("Open(:memory:): %v", err)
+		}
+		defer mem.Close()
+		if mem.dbPath != "" {
+			t.Fatalf("memory dbPath = %q, want empty", mem.dbPath)
+		}
+		if _, err := mem.CreateJob(ctx, JobKindUser, "alice", "alice"); err != nil {
+			t.Fatalf("create job in memory: %v", err)
+		}
+	})
+
+	t.Run("config filter clone and job hydration and history_cleared cancel/fts", func(t *testing.T) {
+		store, err := Open(filepath.Join(t.TempDir(), "custom.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer store.Close()
+
+		filter := &config.ArchiveFilter{MediaTypes: []string{"photo"}, ExcludeRetweets: true}
+		if _, err := store.UpdateConfig(ctx, config.AppConfig{DownloadDir: t.TempDir(), ArchiveFilter: filter}); err != nil {
+			t.Fatal(err)
+		}
+		cfg1, err := store.GetStoredConfig(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg1.ArchiveFilter.MediaTypes[0] = "video"
+		cfg2, err := store.GetStoredConfig(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(cfg2.ArchiveFilter.MediaTypes) != 1 || cfg2.ArchiveFilter.MediaTypes[0] != "photo" {
+			t.Fatalf("cached ArchiveFilter mutated: %+v", cfg2.ArchiveFilter)
+		}
+
+		jobs, err := store.CreateJobs(ctx, []JobDraft{{
+			Kind: JobKindUser, Input: "alice", Title: "HydrateMe", Filter: filter,
+		}})
+		if err != nil || len(jobs) != 1 {
+			t.Fatalf("CreateJobs: %+v err=%v", jobs, err)
+		}
+		job := jobs[0]
+		requeued, err := store.RequeueJobAt(ctx, job.ID, time.Now().UTC().Add(-time.Second), "retry")
+		if err != nil || requeued == nil || requeued.Filter == nil || !requeued.Filter.ExcludeRetweets {
+			t.Fatalf("RequeueJobAt filter not hydrated: %+v err=%v", requeued, err)
+		}
+		claimed, err := store.ClaimPendingJobs(ctx, 1)
+		if err != nil || len(claimed) != 1 {
+			t.Fatalf("ClaimPendingJobs: %+v err=%v", claimed, err)
+		}
+		updated, err := store.UpdateJobAndGet(ctx, Job{ID: job.ID, Status: JobDownloading, Title: "HydrateMe", Progress: 0.5, Message: "working"})
+		if err != nil || updated == nil || updated.Filter == nil || !updated.Filter.ExcludeRetweets {
+			t.Fatalf("UpdateJobAndGet filter not hydrated: %+v err=%v", updated, err)
+		}
+		interrupted, err := store.RequeueInterruptedJobs(ctx)
+		if err != nil || len(interrupted) != 1 || interrupted[0].Filter == nil || !interrupted[0].Filter.ExcludeRetweets {
+			t.Fatalf("RequeueInterruptedJobs filter not hydrated: %+v err=%v", interrupted, err)
+		}
+		canceled, err := store.CancelJob(ctx, job.ID)
+		if err != nil || canceled.Status != JobCanceled || canceled.Filter == nil || !canceled.Filter.ExcludeRetweets {
+			t.Fatalf("CancelJob filter not hydrated: %+v err=%v", canceled, err)
+		}
+		var hits []int64
+		if err := store.reader().SelectContext(ctx, &hits, `SELECT rowid FROM jobs_fts WHERE `+jobSearchMatchSQL, "hydrateme"); err != nil || len(hits) != 1 {
+			t.Fatalf("expected job indexed before history_cleared, got %v err=%v", hits, err)
+		}
+		if _, err := store.db.ExecContext(ctx, `UPDATE jobs SET history_cleared = 1 WHERE id = ?`, job.ID); err != nil {
+			t.Fatal(err)
+		}
+		hits = nil
+		if err := store.reader().SelectContext(ctx, &hits, `SELECT rowid FROM jobs_fts WHERE `+jobSearchMatchSQL, "hydrateme"); err != nil || len(hits) != 0 {
+			t.Fatalf("expected cleared job removed from jobs_fts, got %v err=%v", hits, err)
+		}
+		clearedJob, err := store.CreateJob(ctx, JobKindUser, "bob", "bob")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.db.ExecContext(ctx, `UPDATE jobs SET history_cleared = 1 WHERE id = ?`, clearedJob.ID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.CancelJob(ctx, clearedJob.ID); !errors.Is(err, sql.ErrNoRows) {
+			t.Fatalf("CancelJob on history_cleared=1 should return ErrNoRows, got %v", err)
+		}
+		var clearedStatus JobStatus
+		if err := store.db.Get(&clearedStatus, `SELECT status FROM jobs WHERE id = ?`, clearedJob.ID); err != nil || clearedStatus != JobPending {
+			t.Fatalf("history_cleared job status changed to %q err=%v", clearedStatus, err)
+		}
+
+		// Monotonic AdvanceUserEntityLastSeenTweet
+		if _, err := store.UpsertUser(ctx, User{ID: "u1", ScreenName: "alice", Name: "Alice"}); err != nil {
+			t.Fatal(err)
+		}
+		entity, err := store.EnsureUserEntity(ctx, "u1", t.TempDir(), "alice")
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, id := range []string{"9", "10", "9", "2", "100", "99"} {
+			if err := store.AdvanceUserEntityLastSeenTweet(ctx, entity.ID, id); err != nil {
+				t.Fatal(err)
+			}
+		}
+		gotEntity, err := store.GetUserEntity(ctx, entity.ID)
+		if err != nil || gotEntity.LastSeenTweetID != "100" {
+			t.Fatalf("LastSeenTweetID = %q, want 100, err=%v", gotEntity.LastSeenTweetID, err)
+		}
+
+		// GetStorageStats uses real dbPath (custom.db) and CreateOnlineBackup uses dedicated connection
+		stats, err := store.GetStorageStats(ctx)
+		if err != nil || stats.DatabaseBytes <= 0 {
+			t.Fatalf("GetStorageStats DatabaseBytes = %d, err=%v", stats.DatabaseBytes, err)
+		}
+		backupPath := filepath.Join(t.TempDir(), "backup.db")
+		if err := store.CreateOnlineBackup(ctx, backupPath); err != nil {
+			t.Fatalf("CreateOnlineBackup: %v", err)
+		}
+		backup, err := Open(backupPath)
+		if err != nil {
+			t.Fatalf("Open backup: %v", err)
+		}
+		defer backup.Close()
+		var backupUsers int
+		if err := backup.db.Get(&backupUsers, `SELECT COUNT(*) FROM users`); err != nil || backupUsers != 1 {
+			t.Fatalf("backup users = %d, err=%v", backupUsers, err)
+		}
+
+		// UpdateWebhook maps missing ID to ErrNotFound and preserves secret placeholder
+		if _, err := store.UpdateWebhook(ctx, 9999, Webhook{Name: "x", URL: "https://example.com/hook"}); err == nil {
+			t.Fatal("expected ErrNotFound for missing webhook")
+		} else {
+			var uf *UserFacingError
+			if !errors.As(err, &uf) || uf.Status != 404 {
+				t.Fatalf("expected 404 UserFacingError, got %v", err)
+			}
+		}
+		wh, err := store.CreateWebhook(ctx, Webhook{Name: "hook", URL: "https://example.com/hook", Secret: "s3cr3t"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		updatedWH, err := store.UpdateWebhook(ctx, wh.ID, Webhook{Name: "hook2", URL: "https://example.com/hook", Secret: config.SecretPlaceholder})
+		if err != nil || updatedWH.Secret != "s3cr3t" || updatedWH.Name != "hook2" {
+			t.Fatalf("UpdateWebhook = %+v err=%v", updatedWH, err)
+		}
+	})
+
+	t.Run("orphan scan skips hidden dirs, symlinks, assets; delete removes poster and skips empty invalidation", func(t *testing.T) {
+		root := t.TempDir()
+		store, err := Open(filepath.Join(t.TempDir(), "lib.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer store.Close()
+		if _, err := store.UpdateConfig(ctx, config.AppConfig{DownloadDir: root}); err != nil {
+			t.Fatal(err)
+		}
+		doc := config.DefaultStorage(root)
+		savedDoc, err := store.SaveStorageDocument(ctx, doc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		assetRel := "asset_dir/owned.jpg"
+		assetPath := filepath.Join(root, filepath.FromSlash(assetRel))
+		if err := os.MkdirAll(filepath.Dir(assetPath), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(assetPath, []byte("asset"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		target := savedDoc.Targets[0]
+		if _, err := store.db.ExecContext(ctx, `INSERT INTO assets(id, policy_version, target_id, target_version, object_key, kind, content_hash, content_type, size, created_at) VALUES ('a1', ?, ?, ?, ?, 'image', 'h1', 'image/jpeg', 5, ?)`,
+			savedDoc.Version, target.ID, target.Version, assetRel, formatSortableTime(time.Now().UTC())); err != nil {
+			t.Fatal(err)
+		}
+		hiddenDir := filepath.Join(root, ".cache")
+		if err := os.MkdirAll(hiddenDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(hiddenDir, "hidden.jpg"), []byte("h"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		outside := filepath.Join(t.TempDir(), "outside.jpg")
+		if err := os.WriteFile(outside, []byte("o"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outside, filepath.Join(root, "sym.jpg")); err != nil {
+			t.Fatal(err)
+		}
+		vidPath := filepath.Join(root, "orphan.mp4")
+		if err := os.WriteFile(vidPath, []byte("v"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(vidPath+".json", []byte("{}"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(vidPath+videoPosterSuffix, []byte("p"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		page, err := store.ListLibraryDownloadsPage(ctx, LibraryPageOptions{Page: 1, PageSize: 20})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(page.Items) != 1 || page.Items[0].FilePath != vidPath {
+			t.Fatalf("orphan scan returned %+v, want only %s", page.Items, vidPath)
+		}
+		// Empty DeleteLibraryItems must not invalidate libraryCacheGen.
+		genBefore := store.libraryCacheGen.Load()
+		if _, err := store.DeleteLibraryItems(ctx, nil, nil, true); err != nil {
+			t.Fatal(err)
+		}
+		if store.libraryCacheGen.Load() != genBefore {
+			t.Fatal("empty DeleteLibraryItems invalidated library cache")
+		}
+		res, err := store.DeleteLibraryItems(ctx, nil, []string{vidPath}, true)
+		if err != nil || res.DeletedFiles != 1 {
+			t.Fatalf("DeleteLibraryItems orphan = %+v err=%v", res, err)
+		}
+		for _, gone := range []string{vidPath, vidPath + ".json", vidPath + videoPosterSuffix} {
+			if _, err := os.Stat(gone); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("expected %s deleted, stat err=%v", gone, err)
+			}
+		}
+	})
 }

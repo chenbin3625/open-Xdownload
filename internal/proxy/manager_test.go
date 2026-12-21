@@ -55,7 +55,7 @@ func TestSelectMediaOrderingFailoverAndErrors(t *testing.T) {
 	store := openProxyStore(t)
 	ctx := context.Background()
 	m := NewManager(store)
-	now := time.Date(2026, 12, 16, 8, 0, 0, 0, time.UTC)
+	now := time.Now().UTC()
 	m.now = func() time.Time { return now }
 
 	// 没有任何代理：直连。
@@ -153,7 +153,7 @@ func TestSelectMediaRoundRobinLoadBalancing(t *testing.T) {
 	store := openProxyStore(t)
 	ctx := context.Background()
 	m := NewManager(store)
-	now := time.Date(2026, 12, 16, 8, 0, 0, 0, time.UTC)
+	now := time.Now().UTC()
 	m.now = func() time.Time { return now }
 
 	p1 := createTestProxy(t, store, storage.Proxy{Name: "节点1", URL: "http://127.0.0.1:18001", Media: true})
@@ -198,7 +198,7 @@ func TestSelectAPIUsesOnlyDefaultWithAPIPurpose(t *testing.T) {
 	store := openProxyStore(t)
 	ctx := context.Background()
 	m := NewManager(store)
-	now := time.Date(2026, 12, 16, 8, 0, 0, 0, time.UTC)
+	now := time.Now().UTC()
 	m.now = func() time.Time { return now }
 
 	if url, err := m.Select(PurposeAPI); err != nil || url != "" {
@@ -282,7 +282,7 @@ func TestGateMeteringFlushAndPeriodRollover(t *testing.T) {
 	store := openProxyStore(t)
 	ctx := context.Background()
 	m := NewManager(store)
-	now := time.Date(2026, 12, 16, 8, 0, 0, 0, time.UTC)
+	now := time.Now().UTC()
 	m.now = func() time.Time { return now }
 
 	// 本地 HTTP 服务器充当代理：返回固定响应，客户端经它发出的字节计入代理流量。
@@ -371,13 +371,14 @@ func TestGateMeteringFlushAndPeriodRollover(t *testing.T) {
 		t.Fatalf("lock should remain before reset: %+v", locks)
 	}
 
-	now = time.Date(2026, 12, 20, 0, 0, 0, 0, time.UTC)
+	now = nextReset
+	wantPeriod := nextReset.Format("2006-01-02")
 	if err := m.Flush(ctx); err != nil {
 		t.Fatalf("flush after reset: %v", err)
 	}
 	stored, _ = store.GetProxy(ctx, p.ID)
-	if stored.UsedBytes != 0 || stored.PeriodStart != "2026-12-20" {
-		t.Fatalf("after rollover = used %d period %q", stored.UsedBytes, stored.PeriodStart)
+	if stored.UsedBytes != 0 || stored.PeriodStart != wantPeriod {
+		t.Fatalf("after rollover = used %d period %q, want 0 and %q", stored.UsedBytes, stored.PeriodStart, wantPeriod)
 	}
 	locks, err = store.ListXAccountLocks(ctx, now)
 	if err != nil {
@@ -423,7 +424,7 @@ func TestSelectExcludingSkipsFailedProxies(t *testing.T) {
 	store := openProxyStore(t)
 	ctx := context.Background()
 	m := NewManager(store)
-	now := time.Date(2026, 12, 16, 8, 0, 0, 0, time.UTC)
+	now := time.Now().UTC()
 	m.now = func() time.Time { return now }
 
 	p1 := createTestProxy(t, store, storage.Proxy{Name: "节点1", URL: "http://127.0.0.1:18101", Media: true})
@@ -466,7 +467,7 @@ func TestAvailableMediaProxyCount(t *testing.T) {
 	store := openProxyStore(t)
 	ctx := context.Background()
 	m := NewManager(store)
-	now := time.Date(2026, 12, 16, 8, 0, 0, 0, time.UTC)
+	now := time.Now().UTC()
 	m.now = func() time.Time { return now }
 	if got := m.AvailableMediaProxyCount(); got != 0 {
 		t.Fatalf("no proxies count = %d, want 0", got)
@@ -493,4 +494,64 @@ func TestAvailableMediaProxyCount(t *testing.T) {
 		t.Fatalf("count after quota = %d, want 1", got)
 	}
 	_ = mediaB
+}
+
+func TestSelectExcludingPurposeAndRolloverDoesNotBillOldPending(t *testing.T) {
+	t.Setenv("OPEN_XDOWNLOAD_PROXY_URL", "")
+	store := openProxyStore(t)
+	ctx := context.Background()
+	m := NewManager(store)
+	now := time.Now().UTC()
+	m.now = func() time.Time { return now }
+
+	p := createTestProxy(t, store, storage.Proxy{Name: "API默认", URL: "http://127.0.0.1:18201", API: true, Media: true, IsDefault: true, ResetDay: 20})
+	if err := m.Refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	// SelectExcluding honors exclude on PurposeAPI.
+	_, err := m.SelectExcluding(PurposeAPI, map[string]struct{}{p.URL: {}})
+	var noAvail *NoAvailableProxyError
+	if !errors.As(err, &noAvail) || noAvail.Purpose != PurposeAPI || !noAvail.ExcludedOnly {
+		t.Fatalf("API excluded error = %#v, want PurposeAPI ExcludedOnly", err)
+	}
+	if !strings.Contains(err.Error(), "已尝试失败") {
+		t.Fatalf("API excluded message = %q", err.Error())
+	}
+
+	// PurposeMediaDownload keeps its purpose and renders media label.
+	_, err = m.SelectExcluding(PurposeMediaDownload, map[string]struct{}{p.URL: {}})
+	noAvail = nil
+	if !errors.As(err, &noAvail) || noAvail.Purpose != PurposeMediaDownload || !noAvail.ExcludedOnly {
+		t.Fatalf("MediaDownload excluded error = %#v, want PurposeMediaDownload ExcludedOnly", err)
+	}
+	if !strings.Contains(err.Error(), "媒体下载") || !strings.Contains(err.Error(), "已尝试失败") {
+		t.Fatalf("MediaDownload excluded message = %q", err.Error())
+	}
+
+	// Seed old-period bytes and pending delta, then roll over: pending must NOT be billed into new period.
+	oldPeriod := storage.ProxyPeriodStart(20, now)
+	if err := store.AddProxyUsage(ctx, p.ID, oldPeriod, 100, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+	m.mu.Lock()
+	m.pending[p.ID] = 500
+	m.mu.Unlock()
+
+	nextReset := storage.NextProxyResetAt(20, now)
+	wantPeriod := nextReset.Format("2006-01-02")
+	now = nextReset
+	if err := m.Flush(ctx); err != nil {
+		t.Fatalf("Flush rollover: %v", err)
+	}
+	stored, err := store.GetProxy(ctx, p.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored.PeriodStart != wantPeriod || stored.UsedBytes != 0 {
+		t.Fatalf("rolled proxy = period %q used %d, want %q and 0", stored.PeriodStart, stored.UsedBytes, wantPeriod)
+	}
 }

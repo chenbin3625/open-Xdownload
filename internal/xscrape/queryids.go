@@ -1,6 +1,7 @@
 package xscrape
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"net/http"
@@ -50,8 +51,13 @@ var builtinQueryIDs = map[string]string{
 	"Likes":                  xapi.GraphQLQueryIDs.Likes,
 	"TweetDetail":            xapi.GraphQLQueryIDs.TweetDetail,
 	"SearchTimeline":         xapi.GraphQLQueryIDs.SearchTimeline,
-	"UserTweets":             "jiF1DduqwzFSPmvRffg82g",
-	"TweetResultByRestId":    "m6saLeawhcvnYmZi1Zzgmw",
+	"UserTweets":             xapi.GraphQLQueryIDs.UserTweets,
+	"TweetResultByRestId":    xapi.GraphQLQueryIDs.TweetResultByRestId,
+}
+
+type queryDiscoveryCall struct {
+	done      chan struct{}
+	succeeded bool
 }
 
 // queryIDTable 保存自动发现的 queryId。读路径只加锁查表；发现是后台/单飞任务。
@@ -61,9 +67,7 @@ type queryIDTable struct {
 	fetchedAt     time.Time
 	nextRefreshAt time.Time
 	last404At     time.Time
-	discovering   bool
-	lastSucceeded bool
-	done          chan struct{}
+	inflight      *queryDiscoveryCall
 }
 
 func queryIDRefreshCooldown(ids map[string]string, err error) time.Duration {
@@ -107,7 +111,7 @@ func (t *queryIDTable) ensureFresh(ctx context.Context, e *Engine, proxy string)
 	}
 	t.mu.Lock()
 	now := e.now()
-	if t.discovering {
+	if t.inflight != nil {
 		t.mu.Unlock()
 		return
 	}
@@ -119,45 +123,11 @@ func (t *queryIDTable) ensureFresh(ctx context.Context, e *Engine, proxy string)
 		t.mu.Unlock()
 		return
 	}
-	t.discovering = true
-	t.lastSucceeded = false
-	done := make(chan struct{})
-	t.done = done
+	call := &queryDiscoveryCall{done: make(chan struct{})}
+	t.inflight = call
 	t.mu.Unlock()
 
-	// 后台发现由多个并发请求及 refreshFor404 等待者共享：与发起方取消解耦，
-	// 避免单个调用取消中断共享发现或阻止冷却时间戳更新。
-	discoveryCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), queryDiscoveryTimeout)
-	go func() {
-		defer cancel()
-		var ids map[string]string
-		var err error
-		defer func() {
-			t.merge(ids)
-			finishedAt := e.now()
-			effectiveErr := err
-			if effectiveErr == nil && discoveryCtx.Err() != nil {
-				effectiveErr = discoveryCtx.Err()
-			}
-			cooldown := queryIDRefreshCooldown(ids, effectiveErr)
-			t.mu.Lock()
-			t.discovering = false
-			t.fetchedAt = finishedAt
-			t.nextRefreshAt = finishedAt.Add(cooldown)
-			t.lastSucceeded = effectiveErr == nil && len(ids) > 0
-			t.done = nil
-			close(done)
-			t.mu.Unlock()
-		}()
-		ids, err = discoverQueryIDs(discoveryCtx, e, proxy)
-		if err != nil {
-			if discoveryCtx.Err() == nil {
-				e.logs.printf("queryids", time.Hour, "xscrape: 自动发现 queryId 失败，继续使用内置表: %v", err)
-			}
-		} else if len(ids) == 0 {
-			e.logs.printf("queryids", time.Hour, "xscrape: 首页/脚本中未发现 queryId，继续使用内置表")
-		}
-	}()
+	t.startDiscovery(ctx, e, proxy, call, true)
 }
 
 // refreshFor404 在 GraphQL 返回 404 后同步重新发现（单飞、最多每 10 分钟一次）。
@@ -167,15 +137,11 @@ func (t *queryIDTable) refreshFor404(ctx context.Context, e *Engine, proxy strin
 		return false
 	}
 	t.mu.Lock()
-	if t.discovering {
-		done := t.done
+	if call := t.inflight; call != nil {
 		t.mu.Unlock()
 		select {
-		case <-done:
-			t.mu.Lock()
-			ok := t.lastSucceeded
-			t.mu.Unlock()
-			return ok
+		case <-call.done:
+			return call.succeeded
 		case <-ctx.Done():
 			return false
 		}
@@ -184,23 +150,34 @@ func (t *queryIDTable) refreshFor404(ctx context.Context, e *Engine, proxy strin
 		t.mu.Unlock()
 		return false
 	}
-	t.discovering = true
 	t.last404At = e.now()
-	t.lastSucceeded = false
-	done := make(chan struct{})
-	t.done = done
+	call := &queryDiscoveryCall{done: make(chan struct{})}
+	t.inflight = call
 	t.mu.Unlock()
 
 	e.assets.clear()
+	t.startDiscovery(ctx, e, proxy, call, false)
 
-	// 发现过程会抓首页和最多 24 个脚本；使用与 leader 取消解耦的超时上下文，
-	// 避免 leader 取消中断等待者或污染冷却时间戳。
+	select {
+	case <-call.done:
+		return call.succeeded
+	case <-ctx.Done():
+		return false
+	}
+}
+
+// startDiscovery 启动与发起方取消解耦的单飞发现任务，并在 close(call.done) 前写入结果。
+func (t *queryIDTable) startDiscovery(ctx context.Context, e *Engine, proxy string, call *queryDiscoveryCall, logResult bool) {
 	discoveryCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), queryDiscoveryTimeout)
 	go func() {
 		defer cancel()
 		var ids map[string]string
 		var err error
 		defer func() {
+			if r := recover(); r != nil {
+				err = fmt.Errorf("panic: %v", r)
+				e.logs.printf("queryids", time.Hour, "xscrape: 自动发现 queryId 异常: %v", r)
+			}
 			t.merge(ids)
 			finishedAt := e.now()
 			effectiveErr := err
@@ -208,27 +185,28 @@ func (t *queryIDTable) refreshFor404(ctx context.Context, e *Engine, proxy strin
 				effectiveErr = discoveryCtx.Err()
 			}
 			cooldown := queryIDRefreshCooldown(ids, effectiveErr)
+			succeeded := effectiveErr == nil && len(ids) > 0
 			t.mu.Lock()
-			t.discovering = false
 			t.fetchedAt = finishedAt
 			t.nextRefreshAt = finishedAt.Add(cooldown)
-			t.lastSucceeded = effectiveErr == nil && len(ids) > 0
-			t.done = nil
-			close(done)
+			if t.inflight == call {
+				t.inflight = nil
+			}
+			call.succeeded = succeeded
+			close(call.done)
 			t.mu.Unlock()
 		}()
 		ids, err = discoverQueryIDs(discoveryCtx, e, proxy)
+		if logResult {
+			if err != nil {
+				if discoveryCtx.Err() == nil {
+					e.logs.printf("queryids", time.Hour, "xscrape: 自动发现 queryId 失败，继续使用内置表: %v", err)
+				}
+			} else if len(ids) == 0 {
+				e.logs.printf("queryids", time.Hour, "xscrape: 首页/脚本中未发现 queryId，继续使用内置表")
+			}
+		}
 	}()
-
-	select {
-	case <-done:
-		t.mu.Lock()
-		ok := t.lastSucceeded
-		t.mu.Unlock()
-		return ok
-	case <-ctx.Done():
-		return false
-	}
 }
 
 func (t *queryIDTable) merge(ids map[string]string) {
@@ -318,9 +296,11 @@ func discoverQueryIDs(ctx context.Context, e *Engine, proxy string) (map[string]
 	defer cancel()
 
 	var (
-		mu      sync.Mutex
-		nextIdx atomic.Int64
-		wg      sync.WaitGroup
+		mu           sync.Mutex
+		nextIdx      atomic.Int64
+		fetchedOK    atomic.Int64
+		lastFetchErr error
+		wg           sync.WaitGroup
 	)
 	workers := min(discoveryConcurrency, len(scripts))
 	wg.Add(workers)
@@ -337,8 +317,12 @@ func discoverQueryIDs(ctx context.Context, e *Engine, proxy string) (map[string]
 				}
 				body, err := fetchScript(fetchCtx, client, scripts[index])
 				if err != nil {
+					mu.Lock()
+					lastFetchErr = err
+					mu.Unlock()
 					continue
 				}
+				fetchedOK.Add(1)
 				local := map[string]string{}
 				scanQueryIDs(body, local)
 				if len(local) == 0 {
@@ -360,6 +344,9 @@ func discoverQueryIDs(ctx context.Context, e *Engine, proxy string) (map[string]
 	wg.Wait()
 	if err := ctx.Err(); err != nil {
 		return ids, err
+	}
+	if len(ids) == 0 && fetchedOK.Load() == 0 && lastFetchErr != nil {
+		return ids, lastFetchErr
 	}
 	return ids, nil
 }
@@ -424,7 +411,7 @@ func allowedScriptURL(parsed, baseURL *url.URL) bool {
 	if parsed == nil || parsed.User != nil {
 		return false
 	}
-	if baseURL != nil && sameOrigin(parsed, baseURL) {
+	if baseURL != nil && xapi.SameOrigin(parsed, baseURL) {
 		return true
 	}
 	if !strings.EqualFold(parsed.Scheme, "https") {
@@ -457,6 +444,9 @@ func fetchScript(ctx context.Context, client *http.Client, scriptURL string) ([]
 // 两者相隔几个字段，取距离最近的已知 operation；operations 与 queries 均按偏移升序，
 // 用双指针在线性时间内找到每个 queryId 左右最近的候选。
 func scanQueryIDs(data []byte, ids map[string]string) {
+	if !bytes.Contains(data, []byte("operationName")) || !bytes.Contains(data, []byte("queryId")) {
+		return
+	}
 	operations := operationPattern.FindAllSubmatchIndex(data, -1)
 	if len(operations) == 0 {
 		return

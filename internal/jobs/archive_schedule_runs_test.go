@@ -29,7 +29,7 @@ func TestCompleteArchiveRecordsScheduleRunStats(t *testing.T) {
 		t.Fatalf("create jobs = %+v, %v", jobs, err)
 	}
 	manager := NewManager(store, nil, nil)
-	manager.completeArchive(ctx, jobs[0], archiveStats{Tweets: 4, Downloaded: 2}, 0)
+	manager.completeArchive(ctx, jobs[0], archiveStats{Tweets: 4, Downloaded: 2})
 
 	page, err := store.ListArchiveScheduleRuns(ctx, schedule.ID, 1, 10)
 	if err != nil {

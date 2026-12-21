@@ -3,7 +3,9 @@ package httpapi
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -11,6 +13,7 @@ import (
 	"time"
 
 	"github.com/chenbin3625/open-Xdownload/internal/config"
+	"github.com/chenbin3625/open-Xdownload/internal/jobs"
 	"github.com/chenbin3625/open-Xdownload/internal/storage"
 )
 
@@ -44,6 +47,10 @@ func (s *Server) downloadBackup(w http.ResponseWriter, r *http.Request) {
 	defer os.Remove(tmpPath)
 
 	if err := s.store.CreateOnlineBackup(r.Context(), tmpPath); err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	if err := os.Chmod(tmpPath, 0o600); err != nil {
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
@@ -98,7 +105,11 @@ func (s *Server) exportConfigBundle(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
-	proxies, _ := s.store.ListProxies(r.Context())
+	proxies, err := s.store.ListProxies(r.Context())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
 	exportProxies := make([]configExportProxy, 0, len(proxies))
 	for _, p := range proxies {
 		exportProxies = append(exportProxies, configExportProxy{
@@ -153,7 +164,7 @@ func (s *Server) importConfigBundle(w http.ResponseWriter, r *http.Request) {
 	}
 	if len(fields) > 0 {
 		if _, err := s.store.UpdateConfigPatch(r.Context(), fields); err != nil {
-			writeStorageError(w, err)
+			writeError(w, http.StatusInternalServerError, err)
 			return
 		}
 	}
@@ -162,7 +173,7 @@ func (s *Server) importConfigBundle(w http.ResponseWriter, r *http.Request) {
 		var proxyErr error
 		createdProxies, updatedProxies, skippedProxies, proxyErr = s.importProxies(r.Context(), bundle.Proxies)
 		if proxyErr != nil {
-			writeStorageError(w, proxyErr)
+			writeError(w, http.StatusInternalServerError, proxyErr)
 			return
 		}
 		if createdProxies+updatedProxies > 0 {
@@ -170,20 +181,35 @@ func (s *Server) importConfigBundle(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	createdSchedules := 0
-	for _, sc := range bundle.Schedules {
+	var scheduleErrors []string
+	for i, sc := range bundle.Schedules {
 		sc.ID = 0
-		if _, err := s.store.CreateArchiveSchedule(r.Context(), sc); err == nil {
-			createdSchedules++
+		created, err := s.store.CreateArchiveSchedule(r.Context(), sc)
+		if err != nil {
+			log.Printf("importConfigBundle: create schedule %d (%q): %v", i, sc.Name, err)
+			var uf *storage.UserFacingError
+			if errors.As(err, &uf) {
+				scheduleErrors = append(scheduleErrors, fmt.Sprintf("计划 #%d: %s", i+1, uf.Message))
+			} else {
+				scheduleErrors = append(scheduleErrors, fmt.Sprintf("计划 #%d: 创建失败", i+1))
+			}
+			continue
 		}
+		createdSchedules++
+		s.publish(jobs.Event{Type: "archive_schedule.created", Payload: created})
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
+	resp := map[string]any{
 		"ok":               true,
 		"createdSchedules": createdSchedules,
 		"createdProxies":   createdProxies,
 		"updatedProxies":   updatedProxies,
 		"skippedProxies":   skippedProxies,
 		"backupDir":        filepath.Base(s.store.DataDir()),
-	})
+	}
+	if len(scheduleErrors) > 0 {
+		resp["scheduleErrors"] = scheduleErrors
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 // importProxies 把配置导出里的代理合并进当前代理列表：按脱敏地址匹配已有代理并更新

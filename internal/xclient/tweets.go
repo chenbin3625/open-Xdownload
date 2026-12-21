@@ -14,6 +14,7 @@ import (
 // NewSourceFromAccounts 退化为 guestSource 时才会走到这里；正常账号池路径使用
 // Pool.FetchTweet。cfg 只提供全局代理，不读取已废弃的 Cookie 字段。
 func fetchGuestTweet(ctx context.Context, cfg config.AppConfig, opts Options, id string, options parser.ParseOptions) (parser.TweetData, error) {
+	opts.AccountStore = nil
 	client, err := newAccountClient(Account{}, cfg.ProxyURL, opts)
 	if err != nil {
 		return parser.TweetData{}, err

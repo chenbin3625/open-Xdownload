@@ -305,7 +305,7 @@ func TestAssetCacheDeduplicatesDiscoveryAndEmptyDiscoveryBacksOff(t *testing.T) 
 	deadline := time.Now().Add(2 * time.Second)
 	for {
 		table.mu.Lock()
-		done := !table.discovering && !table.nextRefreshAt.IsZero()
+		done := table.inflight == nil && !table.nextRefreshAt.IsZero()
 		nextAt := table.nextRefreshAt
 		table.mu.Unlock()
 		if done {

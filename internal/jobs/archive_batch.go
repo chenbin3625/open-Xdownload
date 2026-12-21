@@ -16,11 +16,17 @@ func shouldSkipArchiveUser(user xapi.User, hasPrimary bool) bool {
 
 // selectArchiveBatchWithPrimary 按“最久未做全文归档”优先挑选最多 limit 个用户。
 // 没有 tweet_sync 行的用户视为从未归档，排在最前；时间相同保持入参顺序。
+// limit <= 0 表示不限制数量，仍执行去重、跳过筛选与排序（空输入直接返回 nil）。
 func selectArchiveBatchWithPrimary(users []xapi.User, syncedAt map[string]time.Time, limit int, hasPrimary bool) []xapi.User {
-	if limit <= 0 || len(users) == 0 {
-		return users
+	if len(users) == 0 {
+		return nil
 	}
-	candidates := make([]xapi.User, 0, len(users))
+	type rankedUser struct {
+		user     xapi.User
+		syncedAt time.Time
+		missing  bool
+	}
+	ranked := make([]rankedUser, 0, len(users))
 	seen := make(map[string]struct{}, len(users))
 	for _, user := range users {
 		if user.ID == "" || shouldSkipArchiveUser(user, hasPrimary) {
@@ -30,23 +36,28 @@ func selectArchiveBatchWithPrimary(users []xapi.User, syncedAt map[string]time.T
 			continue
 		}
 		seen[user.ID] = struct{}{}
-		candidates = append(candidates, user)
+		ts, ok := syncedAt[user.ID]
+		ranked = append(ranked, rankedUser{
+			user:     user,
+			syncedAt: ts,
+			missing:  !ok || ts.IsZero(),
+		})
 	}
-	sort.SliceStable(candidates, func(i, j int) bool {
-		left, leftOK := syncedAt[candidates[i].ID]
-		right, rightOK := syncedAt[candidates[j].ID]
-		leftMissing := !leftOK || left.IsZero()
-		rightMissing := !rightOK || right.IsZero()
-		if leftMissing != rightMissing {
-			return leftMissing
+	sort.SliceStable(ranked, func(i, j int) bool {
+		if ranked[i].missing != ranked[j].missing {
+			return ranked[i].missing
 		}
-		if leftMissing {
+		if ranked[i].missing {
 			return false
 		}
-		return left.Before(right)
+		return ranked[i].syncedAt.Before(ranked[j].syncedAt)
 	})
-	if len(candidates) > limit {
-		candidates = candidates[:limit]
+	if limit > 0 && len(ranked) > limit {
+		ranked = ranked[:limit]
 	}
-	return candidates
+	out := make([]xapi.User, len(ranked))
+	for i, item := range ranked {
+		out[i] = item.user
+	}
+	return out
 }

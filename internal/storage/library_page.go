@@ -157,8 +157,9 @@ type librarySnapshot struct {
 	storageByKind    map[string]KindStat
 	duplicateBytes   map[string]int64 // 仅重复路径保存历史最大值，供增量快照超过上限时统计。
 	sortMu           sync.Mutex
-	sortedIdx        map[string][]int // 按非默认排序延迟缓存的下标序列
-	orphans          []DownloadRecord // 无下载记录的磁盘媒体文件，按 CreatedAt 降序
+	sortedIdx        map[string][]int            // 按非默认排序延迟缓存的下标序列
+	sortedOrphans    map[string][]DownloadRecord // 按非默认排序延迟缓存的孤儿记录
+	orphans          []DownloadRecord            // 无下载记录的磁盘媒体文件，按 CreatedAt 降序
 	prefixes         []libraryEntityPrefix
 	prefixIndex      map[string]int // 实体前缀 -> prefixes 下标（取 id 最小者）
 	users            []LibraryUserOption
@@ -185,6 +186,26 @@ func (snap *librarySnapshot) sortedIndices(order string) []int {
 	}
 	snap.sortedIdx[order] = idx
 	return idx
+}
+
+func (snap *librarySnapshot) sortedOrphanRecords(order string) []DownloadRecord {
+	if order == "published_desc" || len(snap.orphans) <= 1 {
+		return snap.orphans
+	}
+	snap.sortMu.Lock()
+	defer snap.sortMu.Unlock()
+	if cached, ok := snap.sortedOrphans[order]; ok {
+		return cached
+	}
+	sorted := append([]DownloadRecord(nil), snap.orphans...)
+	sort.SliceStable(sorted, func(i, j int) bool {
+		return libraryEntryLess(sorted[i], sorted[j], order)
+	})
+	if snap.sortedOrphans == nil {
+		snap.sortedOrphans = make(map[string][]DownloadRecord, 3)
+	}
+	snap.sortedOrphans[order] = sorted
+	return sorted
 }
 
 func isLibraryFilterEmpty(filter LibraryFilter) bool {
@@ -244,7 +265,6 @@ func (s *Store) ListLibraryDownloadsPage(ctx context.Context, opts LibraryPageOp
 			page = totalPages
 		}
 		offset := (page - 1) * pageSize
-		need := min(offset+pageSize, total)
 		var merged []DownloadRecord
 		if len(snap.orphans) == 0 {
 			if order == "published_desc" {
@@ -263,31 +283,25 @@ func (s *Store) ListLibraryDownloadsPage(ctx context.Context, opts LibraryPageOp
 				}
 			}
 		} else {
-			orphans := snap.orphans
-			if order != "published_desc" {
-				orphans = append([]DownloadRecord(nil), snap.orphans...)
-				sort.SliceStable(orphans, func(i, j int) bool { return libraryEntryLess(orphans[i], orphans[j], order) })
-			}
-			var dbSource []DownloadRecord
+			orphans := snap.sortedOrphanRecords(order)
+			dbStart := max(0, offset-len(orphans))
+			dbLimit := pageSize + min(offset, len(orphans))
+			var dbWindow []DownloadRecord
 			if order == "published_desc" {
-				dbSource = snap.entries
+				if dbStart < len(snap.entries) {
+					dbWindow = snap.entries[dbStart:min(len(snap.entries), dbStart+dbLimit)]
+				}
 			} else {
 				idx := snap.sortedIndices(order)
-				limit := min(need, len(idx))
-				dbSource = make([]DownloadRecord, limit)
-				for k := 0; k < limit; k++ {
-					dbSource[k] = snap.entries[idx[k]]
+				if dbStart < len(idx) {
+					end := min(len(idx), dbStart+dbLimit)
+					dbWindow = make([]DownloadRecord, end-dbStart)
+					for k := dbStart; k < end; k++ {
+						dbWindow[k-dbStart] = snap.entries[idx[k]]
+					}
 				}
 			}
-			merged = mergeLibraryEntries(dbSource, orphans, need, order)
-			if offset < len(merged) {
-				merged = merged[offset:]
-			} else {
-				merged = nil
-			}
-			if len(merged) > pageSize {
-				merged = merged[:pageSize]
-			}
+			merged = mergeLibraryWindowPage(dbWindow, dbStart, orphans, offset, pageSize, order)
 		}
 		pageRes := buildLibraryPageResponse(snap, merged, page, pageSize, total, totalPages, false, opts.OmitUsers)
 		return pageRes, nil
@@ -324,7 +338,6 @@ func (s *Store) ListLibraryDownloadsPage(ctx context.Context, opts LibraryPageOp
 		page = totalPages
 	}
 	offset := (page - 1) * pageSize
-	need := min(offset+pageSize, total)
 
 	var merged []DownloadRecord
 	if len(orphans) == 0 {
@@ -333,15 +346,13 @@ func (s *Store) ListLibraryDownloadsPage(ctx context.Context, opts LibraryPageOp
 			merged = dbItems[offset:end]
 		}
 	} else {
-		merged = mergeLibraryEntries(dbItems, orphans, need, order)
-		if offset < len(merged) {
-			merged = merged[offset:]
-		} else {
-			merged = nil
+		dbStart := max(0, offset-len(orphans))
+		dbLimit := pageSize + min(offset, len(orphans))
+		var dbWindow []DownloadRecord
+		if dbStart < len(dbItems) {
+			dbWindow = dbItems[dbStart:min(len(dbItems), dbStart+dbLimit)]
 		}
-		if len(merged) > pageSize {
-			merged = merged[:pageSize]
-		}
+		merged = mergeLibraryWindowPage(dbWindow, dbStart, orphans, offset, pageSize, order)
 	}
 	pageRes := buildLibraryPageResponse(snap, merged, page, pageSize, total, totalPages, false, opts.OmitUsers)
 	return pageRes, nil
@@ -454,14 +465,15 @@ func (s *Store) listLibraryDownloadsPageSQL(ctx context.Context, snap *librarySn
 	}
 
 	legacyTS := s.hasLegacyDownloadCreatedAt(ctx)
-	whereClause, args := buildLibraryEntriesWhereSQL(filter, legacyTS)
+	hasPrefixes := len(snap.prefixIndex) > 0
+	whereClause, args := buildLibraryEntriesWhereSQL(filter, legacyTS, hasPrefixes)
 	legacyOrder := legacyTS || ((order == "published_desc" || order == "published_asc") && s.hasLegacyTweetPublishedAt(ctx))
 	orderBy := libraryEntriesOrderBySQL(order, legacyOrder)
 	baseCTE := libraryEntriesCTESQL(legacyTS)
 
 	hasSubMillisBounds := legacyTS && ((!filter.From.IsZero() && filter.From.Nanosecond()%1_000_000 != 0) ||
 		(!filter.To.IsZero() && filter.To.Nanosecond()%1_000_000 != 0))
-	needsGoFilter := filter.User != libraryKindAll || (filter.Search != "" && !isASCIIString(filter.Search)) || hasSubMillisBounds
+	needsGoFilter := (filter.User != libraryKindAll && hasPrefixes) || (filter.Search != "" && !isASCIIString(filter.Search)) || hasSubMillisBounds
 	if !needsGoFilter {
 		// 计数和分页共用已筛选的排序键，下载详情只在选定分页窗口后读取。
 		// 先用精确总数钳制页码，有匹配的 DB 条目时，分页窗口至少包含一条。
@@ -636,7 +648,7 @@ func matchesLibraryUserAndSearch(item DownloadRecord, filter LibraryFilter, lowe
 	}
 }
 
-func buildLibraryEntriesWhereSQL(filter LibraryFilter, legacyTS bool) (string, []any) {
+func buildLibraryEntriesWhereSQL(filter LibraryFilter, legacyTS bool, hasPrefixes bool) (string, []any) {
 	conds := []string{}
 	args := []any{}
 	if exts, ok := libraryKindExts(filter.Kind); ok && len(exts) > 0 {
@@ -664,7 +676,11 @@ func buildLibraryEntriesWhereSQL(filter LibraryFilter, legacyTS bool) (string, [
 		conds = append(conds, `user_screen_name = ''`)
 	default:
 		lowerUser := strings.ToLower(strings.TrimPrefix(filter.User, "@"))
-		conds = append(conds, `(lower(user_screen_name) = ? OR user_screen_name = '')`)
+		if hasPrefixes {
+			conds = append(conds, `(lower(user_screen_name) = ? OR user_screen_name = '')`)
+		} else {
+			conds = append(conds, `lower(user_screen_name) = ?`)
+		}
 		args = append(args, lowerUser)
 	}
 	if legacyTS {
@@ -831,16 +847,21 @@ func libraryEntriesCTESQL(legacyTS bool) string {
 	if legacyTS {
 		rowOrder = `COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ', created_at), created_at) DESC, created_at DESC, id DESC`
 	}
-	// 只对下载 ID 排名，避免把 URL、哈希和推文信息复制到窗口排序中。
+	// 拆分为空路径与非空路径两个分支：空路径无需窗口排序，非空路径按
+	// file_path + (created_at DESC, id DESC) 直接利用 idx_downloads_file_path_created。
 	// 同一路径先取最新记录，再应用关键词等筛选，防止命中被覆盖的旧记录。
-	// 空路径以整数 ID 分组，与非空文本路径分开。
 	return `
 WITH winners AS (
+	SELECT id, 1 AS rn
+	FROM downloads
+	WHERE file_path = ''
+	UNION ALL
 	SELECT id, ROW_NUMBER() OVER (
-		PARTITION BY CASE WHEN file_path = '' THEN id ELSE file_path END
+		PARTITION BY file_path
 		ORDER BY ` + rowOrder + `
 	) AS rn
 	FROM downloads
+	WHERE file_path <> ''
 ), ranked AS (
 	SELECT d.id, d.job_id, d.tweet_id, d.media_url, d.preview_url, d.file_path, d.bytes,
 		d.created_at, d.media_key, d.content_hash, d.starred,
@@ -1098,7 +1119,7 @@ func (s *Store) librarySnapshot(ctx context.Context) (*librarySnapshot, error) {
 		if flight.err != nil {
 			return nil, flight.err
 		}
-		if flight.startGen >= needGen {
+		if flight.snap != nil && flight.snap.gen >= needGen {
 			return flight.snap, nil
 		}
 		// 共享到的构建在本次读取要求之前就已开始，可能看不到期间已提交的写入；
@@ -1180,14 +1201,14 @@ func (s *Store) rebuildLibrarySnapshot(ctx context.Context) (*librarySnapshot, e
 	return snap, nil
 }
 
-func (s *Store) peekLibrarySnapshotState(gen uint64) (*librarySnapshot, bool) {
+func (s *Store) peekLibrarySnapshotState(minGen uint64) (*librarySnapshot, bool) {
 	if s.libraryStale.Load() {
 		return nil, false
 	}
 	s.librarySnapMu.RLock()
 	defer s.librarySnapMu.RUnlock()
 	snap := s.librarySnap
-	if snap == nil || snap.gen != gen {
+	if snap == nil || snap.gen < minGen {
 		return nil, false
 	}
 	return snap, time.Since(snap.at) >= libraryDownloadsCacheTTL
@@ -1464,6 +1485,8 @@ ORDER BY ue.id`); err != nil {
 	var orphanFiles []orphanDiskFile
 	var orphansCached bool
 	var known map[string]struct{}
+	var orphanKeys map[string]struct{}
+	var singleVariant map[string]string
 	var pathVariants map[string][]string
 	if cfg.StorageType == config.StorageLocal && strings.TrimSpace(cfg.DownloadDir) != "" {
 		root, err = filepath.Abs(cfg.DownloadDir)
@@ -1473,15 +1496,31 @@ ORDER BY ue.id`); err != nil {
 		orphanFiles, orphansCached = s.cachedOrphanDiskFiles(root)
 		if !orphansCached {
 			known = make(map[string]struct{}, entryCount)
-			pathVariants = make(map[string][]string, entryCount)
+			singleVariant = make(map[string]string, entryCount)
 		} else if len(orphanFiles) > 0 {
 			// 缓存命中时只收集可能与候选孤儿指向同一文件的路径。
 			known = make(map[string]struct{}, len(orphanFiles))
-			pathVariants = make(map[string][]string, len(orphanFiles))
+			orphanKeys = make(map[string]struct{}, len(orphanFiles))
+			singleVariant = make(map[string]string, len(orphanFiles))
 			for _, file := range orphanFiles {
-				pathVariants[libraryMatchPath(file.filePath)] = nil
+				orphanKeys[libraryMatchPath(file.filePath)] = struct{}{}
 			}
 		}
+	}
+	recordPathVariant := func(key, cleaned string) {
+		first, hasFirst := singleVariant[key]
+		if !hasFirst {
+			singleVariant[key] = cleaned
+			return
+		}
+		if variants, hasMulti := pathVariants[key]; hasMulti {
+			pathVariants[key] = append(variants, cleaned)
+			return
+		}
+		if pathVariants == nil {
+			pathVariants = make(map[string][]string)
+		}
+		pathVariants[key] = []string{first, cleaned}
 	}
 	processMeta := func(filePath string, bytes int64, createdAt time.Time, userScreen, userName string) (string, string) {
 		if known != nil && filePath != "" {
@@ -1489,8 +1528,11 @@ ORDER BY ue.id`); err != nil {
 				cleaned := filepath.Clean(abs)
 				if _, exists := known[cleaned]; !exists {
 					key := libraryMatchPath(cleaned)
-					if variants, candidate := pathVariants[key]; candidate || !orphansCached {
-						pathVariants[key] = append(variants, cleaned)
+					if !orphansCached {
+						recordPathVariant(key, cleaned)
+						known[cleaned] = struct{}{}
+					} else if _, candidate := orphanKeys[key]; candidate {
+						recordPathVariant(key, cleaned)
 						known[cleaned] = struct{}{}
 					}
 				}
@@ -1554,7 +1596,7 @@ ORDER BY ue.id`); err != nil {
 			return nil, err
 		}
 		if !orphansCached {
-			orphanFiles, err = s.scanOrphanDiskFiles(ctx, root, known, pathVariants, gen)
+			orphanFiles, err = s.scanOrphanDiskFiles(ctx, root, known, singleVariant, pathVariants, gen)
 			if err != nil {
 				return nil, err
 			}
@@ -1566,19 +1608,9 @@ ORDER BY ue.id`); err != nil {
 			if _, recorded := known[f.filePath]; recorded {
 				continue
 			}
-			if variants := pathVariants[libraryMatchPath(f.filePath)]; len(variants) > 0 {
-				if info, statErr := os.Stat(f.filePath); statErr == nil {
-					same := false
-					for _, recorded := range variants {
-						if recordedInfo, err := os.Stat(recorded); err == nil && os.SameFile(info, recordedInfo) {
-							same = true
-							break
-						}
-					}
-					if same {
-						continue
-					}
-				}
+			key := libraryMatchPath(f.filePath)
+			if matchesSameRecordedFile(f.filePath, key, singleVariant, pathVariants) {
+				continue
 			}
 			item := DownloadRecord{
 				FilePath:  f.filePath,
@@ -1701,13 +1733,113 @@ func compactPublishedOrder(entries []compactLibraryEntry, previous, changed []in
 	return append(order, changed...)
 }
 
-func (s *Store) scanOrphanDiskFiles(ctx context.Context, root string, known map[string]struct{}, pathVariants map[string][]string, gen uint64) ([]orphanDiskFile, error) {
+func matchesSameRecordedFile(filePath, key string, singleVariant map[string]string, pathVariants map[string][]string) bool {
+	variants, hasMulti := pathVariants[key]
+	var single string
+	var hasSingle bool
+	if !hasMulti {
+		single, hasSingle = singleVariant[key]
+		if !hasSingle {
+			return false
+		}
+	}
+	info, statErr := os.Stat(filePath)
+	if statErr != nil {
+		return false
+	}
+	if hasMulti {
+		for _, recorded := range variants {
+			if recordedInfo, err := os.Stat(recorded); err == nil && os.SameFile(info, recordedInfo) {
+				return true
+			}
+		}
+		return false
+	}
+	if recordedInfo, err := os.Stat(single); err == nil && os.SameFile(info, recordedInfo) {
+		return true
+	}
+	return false
+}
+
+func (s *Store) loadAssetKnownPaths(ctx context.Context, root string) map[string]struct{} {
+	documents, err := s.loadStorageDocuments(ctx, s.reader())
+	if err != nil || len(documents) == 0 {
+		return nil
+	}
+	type targetKey struct {
+		id      string
+		version int64
+	}
+	rootsByTarget := make(map[targetKey][]string)
+	for _, doc := range documents {
+		for _, target := range doc.Targets {
+			if target.Type == "s3" || strings.TrimSpace(target.Root) == "" {
+				continue
+			}
+			absRoot, absErr := filepath.Abs(target.Root)
+			if absErr != nil {
+				continue
+			}
+			cleanRoot := filepath.Clean(absRoot)
+			tk := targetKey{id: target.ID, version: target.Version}
+			roots := []string{cleanRoot}
+			if resolved, resolveErr := filepath.EvalSymlinks(cleanRoot); resolveErr == nil {
+				if cleanResolved := filepath.Clean(resolved); cleanResolved != cleanRoot {
+					roots = append(roots, cleanResolved)
+				}
+			}
+			rootsByTarget[tk] = append(rootsByTarget[tk], roots...)
+		}
+	}
+	if len(rootsByTarget) == 0 {
+		return nil
+	}
+	type assetRow struct {
+		TargetID      string `db:"target_id"`
+		TargetVersion int64  `db:"target_version"`
+		ObjectKey     string `db:"object_key"`
+	}
+	rows := []assetRow{}
+	if err := s.reader().SelectContext(ctx, &rows, `SELECT target_id, target_version, object_key FROM assets WHERE object_key <> ''`); err != nil {
+		return nil
+	}
+	if len(rows) == 0 {
+		return nil
+	}
+	assetKnown := make(map[string]struct{}, len(rows))
+	for _, row := range rows {
+		roots, ok := rootsByTarget[targetKey{id: row.TargetID, version: row.TargetVersion}]
+		if !ok {
+			continue
+		}
+		rel := filepath.FromSlash(row.ObjectKey)
+		for _, targetRoot := range roots {
+			candidate := filepath.Clean(filepath.Join(targetRoot, rel))
+			if relToRoot, relErr := filepath.Rel(root, candidate); relErr == nil && filepath.IsLocal(relToRoot) {
+				assetKnown[candidate] = struct{}{}
+			}
+		}
+	}
+	return assetKnown
+}
+
+func (s *Store) scanOrphanDiskFiles(ctx context.Context, root string, known map[string]struct{}, singleVariant map[string]string, pathVariants map[string][]string, gen uint64) ([]orphanDiskFile, error) {
+	assetKnown := s.loadAssetKnownPaths(ctx, root)
 	files := []orphanDiskFile{}
 	walkErr := filepath.WalkDir(root, func(path string, entry os.DirEntry, walkErr error) error {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return ctxErr
 		}
-		if walkErr != nil || entry.IsDir() {
+		if walkErr != nil {
+			return nil
+		}
+		if entry.IsDir() {
+			if path != root && strings.HasPrefix(entry.Name(), ".") {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if entry.Type()&os.ModeSymlink != 0 {
 			return nil
 		}
 		if !IsLibraryMediaPath(path) {
@@ -1717,13 +1849,26 @@ func (s *Store) scanOrphanDiskFiles(ctx context.Context, root string, known map[
 		if _, recorded := known[cleaned]; recorded {
 			return nil
 		}
-		info, infoErr := entry.Info()
-		if infoErr != nil {
+		if _, recorded := assetKnown[cleaned]; recorded {
 			return nil
 		}
-		for _, recorded := range pathVariants[libraryMatchPath(cleaned)] {
-			if recordedInfo, err := os.Stat(recorded); err == nil && os.SameFile(info, recordedInfo) {
-				return nil
+		info, infoErr := entry.Info()
+		if infoErr != nil || !info.Mode().IsRegular() {
+			return nil
+		}
+		key := libraryMatchPath(cleaned)
+		if singleVariant != nil || pathVariants != nil {
+			variants, hasMulti := pathVariants[key]
+			if hasMulti {
+				for _, recorded := range variants {
+					if recordedInfo, err := os.Stat(recorded); err == nil && os.SameFile(info, recordedInfo) {
+						return nil
+					}
+				}
+			} else if single, hasSingle := singleVariant[key]; hasSingle {
+				if recordedInfo, err := os.Stat(single); err == nil && os.SameFile(info, recordedInfo) {
+					return nil
+				}
 			}
 		}
 		files = append(files, orphanDiskFile{

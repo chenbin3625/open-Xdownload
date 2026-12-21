@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math/rand"
 	"net/http"
 	"net/url"
 	"strings"
@@ -17,16 +16,16 @@ import (
 	"github.com/chenbin3625/open-Xdownload/internal/parser"
 	"github.com/chenbin3625/open-Xdownload/internal/storage"
 	"github.com/chenbin3625/open-Xdownload/internal/xapi"
-	"github.com/tidwall/gjson"
 )
 
 const requestMaxAttempts = 3
 
 var errRequestBudgetExhausted = errors.New("请求重试预算耗尽")
 
-// requestTotalBudget 是一次“逻辑请求”跨 Cookie 重试的总耗时上限。次数预算见
-// newRequestBudget：所有 Cookie 合计最多 requestMaxAttempts 次尝试。
-const requestTotalBudget = 5 * time.Minute
+// requestTotalBudget 是一次“逻辑请求”跨 Cookie 重试的总耗时上限（对齐 maxPoolSelectWait，
+// 且 Pool.Select 的冷却等待不计入此预算）。次数预算见 newRequestBudget：仅在实际网络
+// 瞬时失败时扣减。
+const requestTotalBudget = 16 * time.Minute
 
 type requestBudget struct {
 	mu        sync.Mutex
@@ -42,17 +41,33 @@ func newRequestBudget(attempts int, timeout time.Duration) *requestBudget {
 	return &requestBudget{remaining: attempts, deadline: time.Now().Add(timeout), perClient: requestMaxAttempts}
 }
 
-func (b *requestBudget) acquire() bool {
+func (b *requestBudget) allow() bool {
 	if b == nil {
 		return true
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if b.remaining <= 0 || time.Now().After(b.deadline) {
-		return false
+	return b.remaining > 0 && !time.Now().After(b.deadline)
+}
+
+func (b *requestBudget) consume() {
+	if b == nil {
+		return
 	}
-	b.remaining--
-	return true
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.remaining > 0 {
+		b.remaining--
+	}
+}
+
+func (b *requestBudget) extend(d time.Duration) {
+	if b == nil || d <= 0 {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.deadline = b.deadline.Add(d)
 }
 
 type requestBudgetKey struct{}
@@ -66,14 +81,14 @@ func requestBudgetFrom(ctx context.Context) *requestBudget {
 	return budget
 }
 
-func (c *Client) rateLimitedError(path string, cause error) *RateLimitedError {
+func (c *Client) rateLimitedError(path string, poolExhausted bool, cause error) *RateLimitedError {
 	retryAt := time.Now().Add(time.Minute)
 	if c != nil && c.limiter != nil {
 		if reset, ok := c.limiter.blockedReset(path); ok && reset.After(time.Now()) {
 			retryAt = reset
 		}
 	}
-	return &RateLimitedError{Path: path, RetryAt: retryAt, Cause: cause}
+	return &RateLimitedError{Path: path, RetryAt: retryAt, PoolExhausted: poolExhausted, Cause: cause}
 }
 
 // clientDisableCooldown 是认证失败（登录校验确认 401、账号锁定）后客户端被禁用的时长。
@@ -94,11 +109,14 @@ const wafBackoffDuration = 60 * time.Second
 const homeCheckPath = "/i/api/1.1/account/multi/list.json"
 
 type Client struct {
-	http         *http.Client
-	baseURL      string
-	retryBackoff func(attempt int) time.Duration
-	authToken    string
-	csrfToken    string
+	http          *http.Client
+	baseURL       string
+	parsedBaseURL *url.URL
+	proxyURL      string
+	retryBackoff  func(attempt int) time.Duration
+	authToken     string
+	csrfToken     string
+	viewerKey     string
 
 	accountID    int64
 	accountStore *storage.Store
@@ -109,6 +127,7 @@ type Client struct {
 	limiter      *rateLimiter
 	requests     *accountRequestLimit
 	screen       string
+	selfUserID   string
 	mu           sync.Mutex
 	// disabledUntil 非零且晚于当前时间时客户端不可用。禁用带冷却期而不是永久：403 也可能
 	// 来自 WAF 等瞬时拦截，Pool 按配置长期缓存，永久禁用会让主 Cookie 直到重启都不可用。
@@ -131,39 +150,12 @@ type Pool struct {
 
 // sameOrigin checks the scheme, hostname and effective port before forwarding credentials.
 func sameOrigin(a, b *url.URL) bool {
-	if a == nil || b == nil || !strings.EqualFold(a.Scheme, b.Scheme) || !strings.EqualFold(a.Hostname(), b.Hostname()) {
-		return false
-	}
-	port := func(u *url.URL) string {
-		if p := u.Port(); p != "" {
-			return p
-		}
-		if strings.EqualFold(u.Scheme, "https") {
-			return "443"
-		}
-		if strings.EqualFold(u.Scheme, "http") {
-			return "80"
-		}
-		return ""
-	}
-	return port(a) == port(b)
+	return xapi.SameOrigin(a, b)
 }
 
 // checkRedirect 在跟随重定向前校验目标：拒绝 HTTPS 降级、跨源与超过 10 次跳转。
-// 标准库会在跨域重定向时剥离 Cookie/Authorization，但 X-Csrf-Token 是自定义头，
-// 会被原样带到重定向目标——ct0 因此可能泄漏给第三方主机；同时拒绝跨域跳转也避免
-// 被重定向到内网地址。独立成函数便于测试直接驱动 CheckRedirect。
 func checkRedirect(req *http.Request, via []*http.Request) error {
-	if len(via) >= 10 {
-		return fmt.Errorf("重定向次数过多")
-	}
-	if len(via) > 0 && via[0].URL.Scheme == "https" && req.URL.Scheme == "http" {
-		return fmt.Errorf("拒绝 HTTPS 降级重定向: %s", req.URL)
-	}
-	if len(via) > 0 && !sameOrigin(req.URL, via[0].URL) {
-		return fmt.Errorf("拒绝跨域重定向: %s", req.URL.Host)
-	}
-	return nil
+	return xapi.CheckRedirect(req, via)
 }
 
 // newHTTPClient 构造 X API 使用的 http.Client（90s 总超时 + 重定向防护）。
@@ -264,9 +256,9 @@ func (p *Pool) Select(ctx context.Context, path string) (*Client, error) {
 			block := blocks[client.accountID]
 			pacing := false
 			if path != "" && client.limiter != nil {
-				if reset, ok := client.limiter.blockedReset(path); ok && reset.After(block.Until) {
+				if reset, ok, isPacing := client.limiter.blockState(path); ok && reset.After(block.Until) {
 					block.Until = reset
-					pacing = blocks[client.accountID].Until.IsZero() && client.limiter.pacingOnly(path)
+					pacing = blocks[client.accountID].Until.IsZero() && isPacing
 				}
 			}
 			if !block.Until.IsZero() {
@@ -332,12 +324,16 @@ func (p *Pool) Select(ctx context.Context, path string) (*Client, error) {
 			return nil, &RateLimitedError{Path: path, RetryAt: retryAt, Cause: ErrAllClientsRateLimited, PoolExhausted: true}
 		}
 		waited += stepWait
+		waitStart := time.Now()
 		timer := time.NewTimer(stepWait)
 		select {
 		case <-ctx.Done():
 			timer.Stop()
 			return nil, ctx.Err()
 		case <-timer.C:
+			if budget := requestBudgetFrom(ctx); budget != nil {
+				budget.extend(time.Since(waitStart))
+			}
 		}
 	}
 }
@@ -367,6 +363,9 @@ func (p *Pool) RecheckDisabledClients(ctx context.Context) bool {
 	}
 	available := false
 	for _, client := range p.clients {
+		if ctx.Err() != nil {
+			break
+		}
 		if client.isDisabled() {
 			if _, err := client.GetSelfScreenName(ctx); err != nil {
 				client.recordError(err)
@@ -401,11 +400,14 @@ func (p *Pool) CheckAll(ctx context.Context) PoolDiagnostics {
 
 func (c *Client) GetSelfScreenName(ctx context.Context) (string, error) {
 	// 冷却中直接返回，不再继续撞校验端点；区分 WAF 挑战与 429 限流冷却。
-	if c.limiter != nil && c.limiter.wouldBlock(homeCheckPath) {
-		if c.limiter.isWAFBlocked() {
-			return "", fmt.Errorf("%w: 登录校验短退避冷却中", ErrWAFChallenge)
+	// 正常 3s 主动匀速（pacing）不当成限流失败，交给 beginRequest 原地等待。
+	if c.limiter != nil {
+		if _, blocked, pacing := c.limiter.blockState(homeCheckPath); blocked && !pacing {
+			if c.limiter.isWAFBlocked() {
+				return "", fmt.Errorf("%w: 登录校验短退避冷却中", ErrWAFChallenge)
+			}
+			return "", c.rateLimitedError(homeCheckPath, true, errors.New("X 登录校验被限流冷却中"))
 		}
-		return "", c.rateLimitedError(homeCheckPath, errors.New("X 登录校验被限流冷却中"))
 	}
 	endpoint := c.requestBaseURL() + homeCheckPath
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
@@ -456,8 +458,8 @@ func (c *Client) GetSelfScreenName(ctx context.Context) (string, error) {
 		if c.limiter != nil {
 			c.limiter.markRateLimited(homeCheckPath, response.Header)
 		}
-		httpx.SlowXRequests()
-		return "", c.rateLimitedError(homeCheckPath, cause)
+		httpx.SlowXRequestsForScope(c.proxyURL)
+		return "", c.rateLimitedError(homeCheckPath, true, cause)
 	}
 	if code == 353 {
 		err := errors.New("ct0 与 auth_token 不匹配（code 353）")
@@ -476,7 +478,7 @@ func (c *Client) GetSelfScreenName(ctx context.Context) (string, error) {
 				if c.limiter != nil {
 					c.limiter.markWAFCooldown(homeCheckPath, wafBackoffDuration)
 				}
-				httpx.SlowXRequests()
+				httpx.SlowXRequestsForScope(c.proxyURL)
 				return "", fmt.Errorf("%w: HTTP 403", ErrWAFChallenge)
 			}
 			err := fmt.Errorf("X 登录校验失败: HTTP %d", response.StatusCode)
@@ -487,7 +489,7 @@ func (c *Client) GetSelfScreenName(ctx context.Context) (string, error) {
 			if c.limiter != nil {
 				c.limiter.markWAFCooldown(homeCheckPath, wafBackoffDuration)
 			}
-			httpx.SlowXRequests()
+			httpx.SlowXRequestsForScope(c.proxyURL)
 			return "", fmt.Errorf("%w: HTTP %d", ErrWAFChallenge, response.StatusCode)
 		}
 		return "", fmt.Errorf("X 登录校验失败: HTTP %d", response.StatusCode)
@@ -501,107 +503,50 @@ func (c *Client) GetSelfScreenName(ctx context.Context) (string, error) {
 		return "", err
 	}
 
-	users := gjson.GetBytes(payload, "users")
-	if !users.IsArray() {
-		if looksLikeWAFChallenge(response.Header.Get("Content-Type"), payload) {
+	userID, result := xapi.InterpretProbeUsers(payload, c.twidUserID())
+	if result.Err != nil {
+		if errors.Is(result.Err, xapi.ErrProbeMissingUsers) && looksLikeWAFChallenge(response.Header.Get("Content-Type"), payload) {
 			if c.limiter != nil {
 				c.limiter.markWAFCooldown(homeCheckPath, wafBackoffDuration)
 			}
-			httpx.SlowXRequests()
+			httpx.SlowXRequestsForScope(c.proxyURL)
 			err := fmt.Errorf("%w: 登录校验返回挑战页", ErrWAFChallenge)
 			c.recordError(err)
 			return "", err
 		}
-		// HTTP 200 但结构变化，不能证明 Cookie 失效：只记录错误供诊断，不禁用。
-		err := errors.New("X 登录校验响应中没有 users 列表")
-		c.recordError(err)
-		return "", err
-	}
-	twid := c.twidUserID()
-	var chosen gjson.Result
-	found := false
-	for _, user := range users.Array() {
-		if !user.Get("is_auth_valid").Bool() {
-			continue
+		if result.Unauthorized {
+			c.disable(result.Err)
+		} else {
+			c.recordError(result.Err)
 		}
-		if !found {
-			chosen = user
-			found = true
-		}
-		if twid != "" && user.Get("user_id").String() == twid {
-			chosen = user
-			break
-		}
-	}
-	if !found {
-		err := errors.New("X 登录校验响应中没有 is_auth_valid 为 true 的账号")
-		c.recordError(err)
-		return "", err
-	}
-	if chosen.Get("is_suspended").Bool() {
-		err := errors.New("账号已被封禁")
-		c.disable(err)
-		return "", err
-	}
-	screenName := strings.TrimSpace(chosen.Get("screen_name").String())
-	if screenName == "" {
-		err := errors.New("X 登录校验响应中没有 screen_name")
-		c.recordError(err)
-		return "", err
+		return "", result.Err
 	}
 	c.mu.Lock()
-	c.screen = screenName
+	c.screen = result.ScreenName
+	if userID != "" {
+		c.selfUserID = userID
+	}
 	c.homeVerifiedAt = time.Now()
 	c.mu.Unlock()
 	c.enable()
 	if c.limiter != nil {
 		c.limiter.succeeded(homeCheckPath)
 	}
-	return screenName, nil
+	return result.ScreenName, nil
 }
 
-// probeErrorCode 从响应体提取第一个 API 错误码，兼容 errors 数组和 403 顶层 {"code":353,...}。
+func (c *Client) cachedSelfUserID() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.selfUserID
+}
+
 func probeErrorCode(payload []byte) (int, string) {
-	if len(payload) == 0 {
-		return 0, ""
-	}
-	root := gjson.ParseBytes(payload)
-	if value := root.Get("code"); value.Exists() {
-		return int(value.Int()), strings.TrimSpace(root.Get("message").String())
-	}
-	errs := root.Get("errors")
-	if errs.IsArray() {
-		for _, entry := range errs.Array() {
-			if value := entry.Get("code"); value.Exists() {
-				return int(value.Int()), strings.TrimSpace(entry.Get("message").String())
-			}
-		}
-		return 0, ""
-	}
-	if value := errs.Get("code"); value.Exists() {
-		return int(value.Int()), strings.TrimSpace(errs.Get("message").String())
-	}
-	return 0, ""
+	return xapi.ProbeErrorCode(payload)
 }
 
 func probeRejection(code int, message string, status int) error {
-	switch code {
-	case apiErrAccountLocked:
-		return fmt.Errorf("账号已锁定（code %d）", code)
-	case 64:
-		return errors.New("账号已被封禁")
-	case 89:
-		return fmt.Errorf("Cookie 已失效（code %d）", code)
-	case 215:
-		return fmt.Errorf("Cookie 无效（code %d）", code)
-	}
-	if code > 0 {
-		if message != "" {
-			return fmt.Errorf("X 拒绝了该账号（code %d: %s）", code, message)
-		}
-		return fmt.Errorf("X 拒绝了该账号（code %d）", code)
-	}
-	return fmt.Errorf("X 登录校验失败: HTTP %d", status)
+	return xapi.ProbeRejection(code, message, status)
 }
 
 func (c *Client) twidUserID() string {
@@ -609,26 +554,7 @@ func (c *Client) twidUserID() string {
 		if cookie == nil || cookie.Name != "twid" {
 			continue
 		}
-		raw := strings.TrimSpace(cookie.Value)
-		if raw == "" {
-			return ""
-		}
-		if decoded, err := url.QueryUnescape(raw); err == nil {
-			raw = decoded
-		}
-		if index := strings.Index(raw, "u="); index >= 0 {
-			raw = raw[index+2:]
-		}
-		raw = strings.TrimSpace(raw)
-		if raw == "" {
-			return ""
-		}
-		for _, r := range raw {
-			if r < '0' || r > '9' {
-				return ""
-			}
-		}
-		return raw
+		return xapi.ParseTwidValue(cookie.Value)
 	}
 	return ""
 }
@@ -733,34 +659,6 @@ func lookupFetcher(requester timelineRequester) xapi.LookupFetcher {
 	}
 }
 
-func (p *Pool) GetUserMedia(ctx context.Context, user User) ([]parser.TweetData, error) {
-	tweets, _, err := p.GetUserMediaWithOptionsStats(ctx, user, parser.ParseOptions{})
-	return tweets, err
-}
-
-func (p *Pool) GetUserMediaWithOptions(ctx context.Context, user User, options parser.ParseOptions) ([]parser.TweetData, error) {
-	tweets, _, err := p.GetUserMediaWithOptionsStats(ctx, user, options)
-	return tweets, err
-}
-
-// GetUserMediaWithOptionsStats 与 GetUserMediaWithOptions 行为一致，额外返回本轮抓取
-// 统计。单条推文解析失败时会记录日志并跳过（不返回错误），避免一条坏数据让整个用户
-// 的时间线归档永久失败；调用方可用 stats.LastSeenTweetID 推进增量游标越过被跳过条目。
-func (p *Pool) GetUserMediaWithOptionsStats(ctx context.Context, user User, options parser.ParseOptions) ([]parser.TweetData, MediaFetchStats, error) {
-	if userMediaNeedsPrimaryClient(user) {
-		client := p.Primary()
-		if client == nil {
-			return nil, MediaFetchStats{}, errors.New("没有可用 X 客户端")
-		}
-		return getUserTimelineWithStats(ctx, client, user, options)
-	}
-	return p.getUserTimeline(ctx, user, options)
-}
-
-func (p *Pool) getUserTimeline(ctx context.Context, user User, options parser.ParseOptions) ([]parser.TweetData, MediaFetchStats, error) {
-	return getUserTimelineWithStats(ctx, p, user, options)
-}
-
 func userMediaNeedsPrimaryClient(user User) bool {
 	return xapi.UserMediaNeedsPrimaryClient(user)
 }
@@ -860,9 +758,9 @@ func (p *Pool) FollowUser(ctx context.Context, user User) error {
 		if errors.Is(err, context.Canceled) {
 			return err
 		}
-		// 凭证失效/账号锁定/限流/WAF/代理拨号超时都交给下一个 client 重试；只有非此类的
+		// 凭证失效/账号锁定/限流/WAF/代理不可用/代理拨号超时都交给下一个 client 重试；只有非此类的
 		// 确定性业务错误（如用户不存在/参数错误）才直接返回，换 Cookie 也不会改变结果。
-		if errors.Is(err, ErrClientDisabled) || isYieldableError(err) || isPermanentClientError(err) || isFailoverNetworkError(ctx, err) {
+		if errors.Is(err, ErrClientDisabled) || isYieldableError(err) || isPermanentClientError(err) || isProxyUnavailableError(err) || isFailoverNetworkError(ctx, err) {
 			continue
 		}
 		return err
@@ -929,6 +827,10 @@ func excludedClients(ctx context.Context) map[*Client]bool {
 	return excluded
 }
 
+func isProxyUnavailableError(err error) bool {
+	return errors.Is(err, httpx.ErrProxyDisabled) || errors.Is(err, httpx.ErrProxyQuotaExceeded)
+}
+
 func isFailoverNetworkError(ctx context.Context, err error) bool {
 	if err == nil || ctx.Err() != nil {
 		return false
@@ -956,16 +858,16 @@ func (p *Pool) graphQLWithClient(ctx context.Context, path string, values url.Va
 	for client := range excludedClients(ctx) {
 		excluded[client] = true
 	}
-	failures, handoffs := 0, 0
-	// 为备用账号保留尝试机会，同时限制所有 Cookie 的总请求次数。
+	failures, handoffs, confirmedAuth401s := 0, 0, 0
+	// 为备用账号保留尝试机会，同时限制所有 Cookie 的总瞬时失败重试次数。
 	if requestBudgetFrom(ctx) == nil {
 		perClient := max(1, requestMaxAttempts-len(p.clients)+1)
 		totalAttempts := max(requestMaxAttempts, len(p.clients)*perClient)
-		budget := newRequestBudget(totalAttempts, requestTotalBudget)
+		budget := newRequestBudget(totalAttempts, max(requestTotalBudget, maxPoolSelectWait+time.Minute))
 		budget.perClient = perClient
 		ctx = withRequestBudget(ctx, budget)
 	}
-	// 限流交还不计入失败次数，但总数有界：限流复位后若仍反复 429，最终按失败处理。
+	// 限流交还不计入失败次数，也不消耗瞬时失败重试预算，但总数有界。
 	maxHandoffs := max(1, len(p.clients)) * requestMaxAttempts
 	for failures < max(1, len(p.clients)) {
 		if err := ctx.Err(); err != nil {
@@ -1012,14 +914,23 @@ func (p *Pool) graphQLWithClient(ctx context.Context, path string, values url.Va
 		if isYieldableError(err) {
 			var limited *RateLimitedError
 			if ((client.limiter != nil && client.limiter.wouldBlock(path)) ||
-				(client.accountStore != nil && errors.As(err, &limited))) && handoffs < maxHandoffs {
+				(client.accountStore != nil && client.accountID > 0 && errors.As(err, &limited))) && handoffs < maxHandoffs {
 				handoffs++
 				continue
 			}
 			return nil, nil, err
 		}
 		var dialTimeout *proxyDialTimeoutError
-		if IsUnauthorized(err) || errors.As(err, &dialTimeout) {
+		if IsUnauthorized(err) {
+			if !client.isDisabled() {
+				confirmedAuth401s++
+				if confirmedAuth401s >= 2 {
+					return nil, nil, err
+				}
+			}
+			excluded[client] = true
+			ctx = withExcludedClients(ctx, excluded)
+		} else if errors.As(err, &dialTimeout) || isProxyUnavailableError(err) {
 			excluded[client] = true
 			ctx = withExcludedClients(ctx, excluded)
 		} else if !client.isDisabled() && !isTransientError(err) && !isFailoverNetworkError(ctx, err) {
@@ -1046,8 +957,8 @@ func (c *Client) do(ctx context.Context, method string, path string, query url.V
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		// 跨 Cookie 共享的重试预算：耗尽后不再发起请求，把最后一次错误上抛。
-		if budget := requestBudgetFrom(ctx); budget != nil && !budget.acquire() {
+		// 跨 Cookie 共享的瞬时失败重试预算：耗尽后不再发起请求，把最后一次错误上抛。
+		if budget := requestBudgetFrom(ctx); budget != nil && !budget.allow() {
 			if lastErr == nil {
 				lastErr = errRequestBudgetExhausted
 			}
@@ -1074,10 +985,15 @@ func (c *Client) do(ctx context.Context, method string, path string, query url.V
 			}
 			return nil, err
 		}
-		// 限流（429/API-88）、本地限流忙碌、WAF 挑战都不在本客户端重试：
-		// 要么等 Pool 换 Cookie，要么由调用方短退避。
-		if isYieldableError(err) {
+		// 限流（429/API-88）、本地限流忙碌、WAF 挑战与代理不可用都不在本客户端重试，
+		// 也不消耗瞬时网络失败重试预算。
+		if isYieldableError(err) || isProxyUnavailableError(err) {
 			return nil, err
+		}
+		if isTransientError(err) {
+			if budget := requestBudgetFrom(ctx); budget != nil {
+				budget.consume()
+			}
 		}
 		// 代理拨号超时在 Pool 模式下立即交还换号，避免在黑洞代理上连撞多次超时。
 		var dialTimeout *proxyDialTimeoutError
@@ -1098,13 +1014,45 @@ func (c *Client) do(ctx context.Context, method string, path string, query url.V
 	return nil, lastErr
 }
 
+func (c *Client) persistRateLimitLock(ctx context.Context, queue string, header http.Header, limited *RateLimitedError, record429 bool) {
+	if c.accountStore == nil || c.accountID <= 0 {
+		return
+	}
+	now := time.Now()
+	reset, _ := parseRateLimitReset(header.Get("X-Rate-Limit-Reset"), now)
+	if ra := parseRetryAfter(header); ra > 0 {
+		reset = maxTime(reset, now.Add(ra))
+	}
+	limited.RetryAt = maxTime(limited.RetryAt, reset)
+	feedbackCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	var recordErr error
+	if record429 {
+		recordErr = c.accountStore.RecordXAccount429(feedbackCtx, c.accountID, queue, now, limited.RetryAt)
+	} else {
+		recordErr = c.accountStore.LockXAccount(feedbackCtx, c.accountID, queue, limited.RetryAt, "rate limit")
+	}
+	block, blockErr := c.accountStore.XAccountRequestBlock(feedbackCtx, c.accountID, queue, now)
+	limited.RetryAt = maxTime(limited.RetryAt, block.Until)
+	limited.DailyBudget = block.Daily
+	limited.Cause = errors.Join(limited.Cause, recordErr, blockErr)
+}
+
 func (c *Client) doOnce(ctx context.Context, method string, path string, query url.Values, form url.Values) ([]byte, error) {
 	if c.isDisabled() {
 		return nil, ErrClientDisabled
 	}
-	endpoint, err := url.Parse(c.requestBaseURL())
-	if err != nil {
-		return nil, err
+	var endpoint *url.URL
+	base := c.requestBaseURL()
+	if c.parsedBaseURL != nil && c.parsedBaseURL.String() == base {
+		copied := *c.parsedBaseURL
+		endpoint = &copied
+	} else {
+		var err error
+		endpoint, err = url.Parse(base)
+		if err != nil {
+			return nil, err
+		}
 	}
 	endpoint = endpoint.JoinPath(path)
 	if query != nil {
@@ -1131,10 +1079,15 @@ func (c *Client) doOnce(ctx context.Context, method string, path string, query u
 	if form != nil {
 		request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	}
+	// 先校验代理状态，避免在停用或超额代理上阻塞限流器或消耗账号每日预算。
+	if err := httpx.CheckProxy(c.proxyURL); err != nil {
+		return nil, err
+	}
 	queue := xapi.RequestQueue(path)
-	if c.accountStore != nil {
+	if c.accountStore != nil && c.accountID > 0 {
 		block, err := c.accountStore.XAccountRequestBlock(ctx, c.accountID, queue, time.Now())
 		if errors.Is(err, storage.ErrXAccountUnavailable) {
+			c.disable(err)
 			return nil, ErrClientDisabled
 		}
 		if err != nil {
@@ -1149,13 +1102,14 @@ func (c *Client) doOnce(ctx context.Context, method string, path string, query u
 		return nil, err
 	}
 	defer release()
-	if c.accountStore != nil {
+	if c.accountStore != nil && c.accountID > 0 {
 		block, err := c.accountStore.ReserveXAccountRequest(ctx, c.accountID, c.authToken, queue, time.Now())
 		if err != nil || !block.Until.IsZero() {
 			if c.limiter != nil {
 				c.limiter.refund(path)
 			}
 			if errors.Is(err, storage.ErrXAccountUnavailable) {
+				c.disable(err)
 				return nil, ErrClientDisabled
 			}
 			if err != nil {
@@ -1171,6 +1125,10 @@ func (c *Client) doOnce(ctx context.Context, method string, path string, query u
 		// 避免失败请求永久消耗本地速率预算。
 		if c.limiter != nil {
 			c.limiter.refund(path)
+			var dialTimeout *proxyDialTimeoutError
+			if errors.As(err, &dialTimeout) {
+				c.limiter.markCooldown(30 * time.Second)
+			}
 		}
 		return nil, err
 	}
@@ -1183,49 +1141,53 @@ func (c *Client) doOnce(ctx context.Context, method string, path string, query u
 		if c.limiter != nil {
 			c.limiter.markRateLimited(path, response.Header)
 		}
-		httpx.SlowXRequests()
-		limited = c.rateLimitedError(path, nil)
-		if c.accountStore != nil {
-			now := time.Now()
-			reset, _ := parseRateLimitReset(response.Header.Get("X-Rate-Limit-Reset"), now)
-			reset = maxTime(reset, now.Add(parseRetryAfter(response.Header)))
-			limited.RetryAt = maxTime(limited.RetryAt, reset)
-			feedbackCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-			defer cancel()
-			recordErr := c.accountStore.RecordXAccount429(feedbackCtx, c.accountID, queue, now, limited.RetryAt)
-			block, blockErr := c.accountStore.XAccountRequestBlock(feedbackCtx, c.accountID, queue, now)
-			limited.RetryAt = maxTime(limited.RetryAt, block.Until)
-			limited.DailyBudget = block.Daily
-			limited.Cause = errors.Join(recordErr, blockErr)
-		}
-	}
-	const maxResponseBytes = 32 << 20
-	payload, err := io.ReadAll(io.LimitReader(response.Body, maxResponseBytes+1))
-	if limited != nil {
-		limited.Cause = errors.Join(&HTTPError{StatusCode: response.StatusCode, Payload: limitedErrorPayload(payload)}, limited.Cause)
-		return nil, limited
-	}
-	if err != nil {
-		return nil, err
-	}
-	if len(payload) > maxResponseBytes {
-		return nil, httpx.ErrBodyTooLarge
+		httpx.SlowXRequestsForScope(c.proxyURL)
+		limited = c.rateLimitedError(path, !yieldsOnRateLimit(ctx), nil)
+		c.persistRateLimitLock(ctx, queue, response.Header, limited, true)
 	}
 	if response.StatusCode >= 400 {
+		payload, _ := io.ReadAll(io.LimitReader(response.Body, xapi.MaxErrorPayloadBytes+1))
+		_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 64<<10))
+		if limited != nil {
+			limited.Cause = errors.Join(&HTTPError{StatusCode: response.StatusCode, Payload: limitedErrorPayload(payload)}, limited.Cause)
+			return nil, limited
+		}
 		httpErr := &HTTPError{StatusCode: response.StatusCode, Payload: limitedErrorPayload(payload)}
-		switch response.StatusCode {
-		case http.StatusForbidden:
+		if response.StatusCode == http.StatusForbidden {
 			// 403 需要读 body 区分 WAF/挑战页与真正的鉴权失败：挑战页不能 disable。
 			if looksLikeWAFChallenge(response.Header.Get("Content-Type"), payload) {
 				httpErr.WAFChallenge = true
 				if c.limiter != nil {
 					c.limiter.markWAFCooldown(path, wafBackoffDuration)
 				}
-				httpx.SlowXRequests()
+				httpx.SlowXRequestsForScope(c.proxyURL)
 				return nil, fmt.Errorf("%w: %w", ErrWAFChallenge, httpErr)
 			}
 		}
+		if response.StatusCode != http.StatusUnauthorized {
+			code, _ := xapi.ProbeErrorCode(payload)
+			switch code {
+			case apiErrRateLimit:
+				if c.limiter != nil {
+					c.limiter.markRateLimited(path, response.Header)
+				}
+				httpx.SlowXRequestsForScope(c.proxyURL)
+				limited = c.rateLimitedError(path, !yieldsOnRateLimit(ctx), &APIError{Code: code, Raw: httpErr.Payload})
+				c.persistRateLimitLock(ctx, queue, response.Header, limited, false)
+				return nil, limited
+			case 32, 64, 89, 215, apiErrAccountLocked, 353:
+				return nil, &APIError{Code: code, Raw: httpErr.Payload}
+			}
+		}
 		return nil, httpErr
+	}
+	const maxResponseBytes = 32 << 20
+	payload, err := io.ReadAll(io.LimitReader(response.Body, maxResponseBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(payload) > maxResponseBytes {
+		return nil, httpx.ErrBodyTooLarge
 	}
 	if apiErr := apiError(payload); apiErr != nil {
 		var parsed *APIError
@@ -1233,15 +1195,17 @@ func (c *Client) doOnce(ctx context.Context, method string, path string, query u
 			if c.limiter != nil {
 				c.limiter.markRateLimited(path, response.Header)
 			}
-			httpx.SlowXRequests()
-			return nil, c.rateLimitedError(path, apiErr)
+			httpx.SlowXRequestsForScope(c.proxyURL)
+			limited = c.rateLimitedError(path, !yieldsOnRateLimit(ctx), apiErr)
+			c.persistRateLimitLock(ctx, queue, response.Header, limited, false)
+			return nil, limited
 		}
 		return nil, apiErr
 	}
 	if c.limiter != nil {
 		c.limiter.succeeded(path)
 	}
-	if c.accountStore != nil && response.StatusCode == http.StatusOK {
+	if c.accountStore != nil && c.accountID > 0 && response.StatusCode == http.StatusOK {
 		_ = c.accountStore.IncrementXAccountStat(ctx, c.accountID, queue, time.Now())
 	}
 	return payload, nil
@@ -1262,13 +1226,7 @@ func (c *Client) requestRetryDelay(attempt int) time.Duration {
 }
 
 func requestRetryDelay(attempt int) time.Duration {
-	if attempt < 0 {
-		attempt = 0
-	}
-	attempt = min(attempt, 3)
-	base := 750 * time.Millisecond * time.Duration(1<<attempt)
-	// 全抖动（0..base/2）：多任务/多实例同时重试时避免同步脉冲；最坏 1.5×base。
-	return base + time.Duration(rand.Int63n(int64(base/2)+1))
+	return xapi.RequestRetryDelay(attempt)
 }
 
 func (c *Client) setCookieHeaders(request *http.Request) {

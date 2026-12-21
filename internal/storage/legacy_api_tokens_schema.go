@@ -14,7 +14,6 @@ CREATE TABLE IF NOT EXISTS api_tokens (
   expires_at DATETIME,
   created_at DATETIME NOT NULL
 );
-CREATE INDEX IF NOT EXISTS idx_api_tokens_hash ON api_tokens(token_hash);
 `)
 	return err
 }

@@ -29,13 +29,19 @@ func (p *Pool) WalkLikes(ctx context.Context, user xapi.User, options xapi.Tweet
 	if user.ID == "" {
 		user.ID = primary.twidUserID()
 		if user.ID == "" {
+			user.ID = primary.cachedSelfUserID()
+		}
+		if user.ID == "" {
 			name, err := primary.GetSelfScreenName(ctx)
 			if err != nil {
 				return err
 			}
-			user, err = primary.GetUserByScreenName(ctx, name)
-			if err != nil {
-				return err
+			user.ID = primary.cachedSelfUserID()
+			if user.ID == "" {
+				user, err = primary.GetUserByScreenName(ctx, name)
+				if err != nil {
+					return err
+				}
 			}
 			if user.ID == "" {
 				return errors.New("无法确定 X 主账号用户 ID")
@@ -62,7 +68,9 @@ func (s *guestSource) WalkLikes(context.Context, xapi.User, xapi.TweetTimelineOp
 }
 
 func (s *guestSource) FetchTweetThread(ctx context.Context, tweetID string, includeReplies bool, options parser.ParseOptions) ([]parser.TweetData, error) {
-	client, err := newAccountClient(Account{}, s.cfg.ProxyURL, s.opts)
+	opts := s.opts
+	opts.AccountStore = nil
+	client, err := newAccountClient(Account{}, s.cfg.ProxyURL, opts)
 	if err != nil {
 		return nil, err
 	}

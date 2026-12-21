@@ -45,9 +45,10 @@ const (
 // 初始化失败时会进入短暂退避，避免每次请求同步阻塞等待超时。
 // 并发调用 Generate 时只会有一个 goroutine 执行初始化。
 type Generator struct {
-	client    *http.Client
-	baseURL   string
-	userAgent string
+	client     *http.Client
+	baseURL    string
+	parsedBase *url.URL
+	userAgent  string
 
 	now      func() time.Time
 	randByte func() byte
@@ -67,9 +68,10 @@ type keys struct {
 }
 
 type initCall struct {
-	done chan struct{}
-	keys *keys
-	err  error
+	done   chan struct{}
+	keys   *keys
+	err    error
+	cancel context.CancelFunc
 }
 
 type options struct {
@@ -99,11 +101,13 @@ func newWithOptions(client *http.Client, baseURL, userAgent string, opts options
 	if randByte == nil {
 		randByte = defaultRandByte
 	}
+	parsedBase, _ := url.Parse(baseURL)
 	g := &Generator{
-		baseURL:   baseURL,
-		userAgent: userAgent,
-		now:       now,
-		randByte:  randByte,
+		baseURL:    baseURL,
+		parsedBase: parsedBase,
+		userAgent:  userAgent,
+		now:        now,
+		randByte:   randByte,
 	}
 	if client == nil {
 		g.client = &http.Client{
@@ -118,17 +122,21 @@ func newWithOptions(client *http.Client, baseURL, userAgent string, opts options
 	return g
 }
 
-// Invalidate 清空缓存与失败退避，下次 Generate 会重新抓取并计算。
+// Invalidate 清空缓存与失败退避，取消进行中的抓取，下次 Generate 会重新抓取并计算。
 func (g *Generator) Invalidate() {
 	g.mu.Lock()
+	old := g.init
 	g.cached = nil
 	g.fetchedAt = time.Time{}
 	g.failedAt = time.Time{}
 	g.lastErr = nil
 	g.version++
-	// 若已有抓取正在进行，让它自然结束，但结果不再写入缓存。
+	// 若已有抓取正在进行，取消它且结果不再写入缓存。
 	g.init = nil
 	g.mu.Unlock()
+	if old != nil && old.cancel != nil {
+		old.cancel()
+	}
 }
 
 // Generate 为指定的 HTTP 方法和 URL path 生成 x-client-transaction-id。
@@ -147,8 +155,16 @@ func (g *Generator) Generate(ctx context.Context, method, path string) (string, 
 		byte(ts >> 24),
 	}
 
-	payload := asciiUpper(method) + "!" + path + "!" + strconv.FormatInt(ts, 10) + keyword + k.animationKey
-	sum := sha256.Sum256([]byte(payload))
+	upperMethod := asciiUpper(method)
+	hashBuf := make([]byte, 0, len(upperMethod)+1+len(path)+1+12+len(keyword)+len(k.animationKey))
+	hashBuf = append(hashBuf, upperMethod...)
+	hashBuf = append(hashBuf, '!')
+	hashBuf = append(hashBuf, path...)
+	hashBuf = append(hashBuf, '!')
+	hashBuf = strconv.AppendInt(hashBuf, ts, 10)
+	hashBuf = append(hashBuf, keyword...)
+	hashBuf = append(hashBuf, k.animationKey...)
+	sum := sha256.Sum256(hashBuf)
 
 	random := g.randByte()
 	out := make([]byte, 0, 1+len(k.verification)+4+16+1)
@@ -164,7 +180,7 @@ func (g *Generator) Generate(ctx context.Context, method, path string) (string, 
 	}
 	out = append(out, additionalRandomNumber^random)
 
-	return strings.TrimRight(base64.StdEncoding.EncodeToString(out), "="), nil
+	return base64.RawStdEncoding.EncodeToString(out), nil
 }
 
 func (g *Generator) keys(ctx context.Context) (*keys, error) {
@@ -193,27 +209,49 @@ func (g *Generator) keys(ctx context.Context) (*keys, error) {
 			return nil, err
 		}
 	}
+	if stale != nil {
+		var call *initCall
+		var fetchCtx context.Context
+		var cancel context.CancelFunc
+		var version uint64
+		if g.init == nil {
+			fetchCtx, cancel = context.WithTimeout(context.WithoutCancel(ctx), fetchTimeout)
+			call = &initCall{done: make(chan struct{}), cancel: cancel}
+			g.init = call
+			version = g.version
+		}
+		g.mu.Unlock()
+		if call != nil {
+			g.startInit(fetchCtx, cancel, call, version)
+		}
+		return stale, nil
+	}
 	if c := g.init; c != nil {
 		g.mu.Unlock()
 		select {
 		case <-c.done:
-			if c.err != nil && stale != nil {
-				return stale, nil
-			}
 			return c.keys, c.err
 		case <-ctx.Done():
-			if stale != nil && ctx.Err() == context.DeadlineExceeded {
-				return stale, nil
-			}
 			return nil, ctx.Err()
 		}
 	}
-	call := &initCall{done: make(chan struct{})}
+	fetchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), fetchTimeout)
+	call := &initCall{done: make(chan struct{}), cancel: cancel}
 	g.init = call
 	version := g.version
 	g.mu.Unlock()
 
-	fetchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), fetchTimeout)
+	g.startInit(fetchCtx, cancel, call, version)
+
+	select {
+	case <-call.done:
+		return call.keys, call.err
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func (g *Generator) startInit(fetchCtx context.Context, cancel context.CancelFunc, call *initCall, version uint64) {
 	go func() {
 		defer cancel()
 		var k *keys
@@ -243,19 +281,6 @@ func (g *Generator) keys(ctx context.Context) (*keys, error) {
 		}()
 		k, err = g.fetch(fetchCtx)
 	}()
-
-	select {
-	case <-call.done:
-		if call.err != nil && stale != nil {
-			return stale, nil
-		}
-		return call.keys, call.err
-	case <-ctx.Done():
-		if stale != nil && ctx.Err() == context.DeadlineExceeded {
-			return stale, nil
-		}
-		return nil, ctx.Err()
-	}
 }
 
 func (g *Generator) fetch(ctx context.Context) (*keys, error) {
@@ -272,11 +297,7 @@ func (g *Generator) fetch(ctx context.Context) (*keys, error) {
 	if err != nil {
 		return nil, err
 	}
-	signingJS, err := g.loadSigningJS(ctx, page)
-	if err != nil {
-		return nil, err
-	}
-	indices, err := parseKeyByteIndices(signingJS)
+	indices, err := g.loadSigningJS(ctx, page, len(verification))
 	if err != nil {
 		return nil, err
 	}
@@ -287,8 +308,8 @@ func (g *Generator) fetch(ctx context.Context) (*keys, error) {
 	return &keys{verification: verification, animationKey: animationKey}, nil
 }
 
-func (g *Generator) loadSigningJS(ctx context.Context, page []byte) ([]byte, error) {
-	scripts := extractScriptURLs(string(page))
+func (g *Generator) loadSigningJS(ctx context.Context, page []byte, verificationLen int) ([]int, error) {
+	scripts := extractScriptURLs(page)
 	if len(scripts) == 0 {
 		return nil, fmt.Errorf("首页未找到任何 JS 脚本")
 	}
@@ -306,10 +327,22 @@ func (g *Generator) loadSigningJS(ctx context.Context, page []byte) ([]byte, err
 			seeds = append(seeds, u)
 		}
 	}
-	return g.crawlForIndices(ctx, seeds)
+	return g.crawlForIndices(ctx, seeds, verificationLen)
 }
 
-func (g *Generator) crawlForIndices(ctx context.Context, seeds []string) ([]byte, error) {
+func validKeyByteIndices(indices []int, verificationLen int) bool {
+	if len(indices) < 2 {
+		return false
+	}
+	for _, idx := range indices {
+		if idx < 0 || idx >= verificationLen {
+			return false
+		}
+	}
+	return true
+}
+
+func (g *Generator) crawlForIndices(ctx context.Context, seeds []string, verificationLen int) ([]int, error) {
 	type item struct {
 		url   string
 		depth int
@@ -320,11 +353,16 @@ func (g *Generator) crawlForIndices(ctx context.Context, seeds []string) ([]byte
 		err  error
 	}
 
+	seen := make(map[string]struct{}, len(seeds))
+	var priorityQueue []item
 	queue := make([]item, 0, len(seeds))
 	for _, u := range seeds {
+		if _, ok := seen[u]; ok {
+			continue
+		}
+		seen[u] = struct{}{}
 		queue = append(queue, item{url: u})
 	}
-	seen := make(map[string]bool)
 	tried := 0
 	var lastErr error
 
@@ -341,18 +379,38 @@ func (g *Generator) crawlForIndices(ctx context.Context, seeds []string) ([]byte
 		}
 	}
 
+	popNext := func() (item, bool) {
+		if len(priorityQueue) > 0 {
+			it := priorityQueue[0]
+			priorityQueue[0] = item{}
+			priorityQueue = priorityQueue[1:]
+			if len(priorityQueue) == 0 {
+				priorityQueue = priorityQueue[:0]
+			}
+			return it, true
+		}
+		if len(queue) > 0 {
+			it := queue[0]
+			queue[0] = item{}
+			queue = queue[1:]
+			if len(queue) == 0 {
+				queue = queue[:0]
+			}
+			return it, true
+		}
+		return item{}, false
+	}
+
 	for {
 		if err := ctx.Err(); err != nil {
 			drain()
 			return nil, err
 		}
-		for inFlight < crawlConcurrency && tried < maxCrawlChunks && len(queue) > 0 {
-			it := queue[0]
-			queue = queue[1:]
-			if seen[it.url] {
-				continue
+		for inFlight < crawlConcurrency && tried < maxCrawlChunks {
+			it, ok := popNext()
+			if !ok {
+				break
 			}
-			seen[it.url] = true
 			tried++
 			inFlight++
 			go func(target item) {
@@ -373,33 +431,24 @@ func (g *Generator) crawlForIndices(ctx context.Context, seeds []string) ([]byte
 				lastErr = res.err
 				continue
 			}
-			if matchesKeyByteIndices(res.body) {
+			if indices, err := parseKeyByteIndices(res.body); err == nil && validKeyByteIndices(indices, verificationLen) {
 				drain()
-				return res.body, nil
+				return indices, nil
 			}
 			if res.it.depth >= maxCrawlDepth {
 				continue
 			}
 			priority, normal := chunkReferences(res.body, res.it.url)
-			if len(priority) > 0 {
-				next := make([]item, 0, len(priority)+len(queue)+len(normal))
-				for _, u := range priority {
-					if !seen[u] {
-						next = append(next, item{url: u, depth: res.it.depth + 1})
-					}
+			for _, u := range priority {
+				if _, ok := seen[u]; !ok {
+					seen[u] = struct{}{}
+					priorityQueue = append(priorityQueue, item{url: u, depth: res.it.depth + 1})
 				}
-				next = append(next, queue...)
-				for _, u := range normal {
-					if !seen[u] {
-						next = append(next, item{url: u, depth: res.it.depth + 1})
-					}
-				}
-				queue = next
-			} else {
-				for _, u := range normal {
-					if !seen[u] {
-						queue = append(queue, item{url: u, depth: res.it.depth + 1})
-					}
+			}
+			for _, u := range normal {
+				if _, ok := seen[u]; !ok {
+					seen[u] = struct{}{}
+					queue = append(queue, item{url: u, depth: res.it.depth + 1})
 				}
 			}
 		}
@@ -459,8 +508,7 @@ func (g *Generator) allowedURL(parsed *url.URL) bool {
 	if parsed == nil || parsed.User != nil {
 		return false
 	}
-	base, err := url.Parse(g.baseURL)
-	if err == nil && sameOrigin(parsed, base) {
+	if g.parsedBase != nil && sameOrigin(parsed, g.parsedBase) {
 		return true
 	}
 	if !strings.EqualFold(parsed.Scheme, "https") || urlPort(parsed) != "443" {
@@ -471,8 +519,7 @@ func (g *Generator) allowedURL(parsed *url.URL) bool {
 
 func (g *Generator) allowedHost(host string) bool {
 	host = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
-	base, err := url.Parse(g.baseURL)
-	if err == nil && strings.EqualFold(host, strings.TrimSuffix(base.Hostname(), ".")) {
+	if g.parsedBase != nil && strings.EqualFold(host, strings.TrimSuffix(g.parsedBase.Hostname(), ".")) {
 		return true
 	}
 	return host == "x.com" || host == "www.x.com" || host == "abs.twimg.com" || host == "pbs.twimg.com"
@@ -507,6 +554,16 @@ func defaultRandByte() byte {
 }
 
 func asciiUpper(s string) string {
+	needsUpper := false
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 'a' && s[i] <= 'z' {
+			needsUpper = true
+			break
+		}
+	}
+	if !needsUpper {
+		return s
+	}
 	b := []byte(s)
 	for i, c := range b {
 		if c >= 'a' && c <= 'z' {

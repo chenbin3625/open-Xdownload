@@ -11,7 +11,7 @@ import (
 func (s *Server) getCleanupOptions(w http.ResponseWriter, r *http.Request) {
 	options, err := s.store.GetCleanupOptions(r.Context())
 	if err != nil {
-		writeStorageError(w, err)
+		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, options)
@@ -25,7 +25,7 @@ func (s *Server) previewStorageCleanup(w http.ResponseWriter, r *http.Request) {
 	}
 	preview, err := s.store.PreviewStorageCleanup(r.Context(), req)
 	if err != nil {
-		writeStorageError(w, err)
+		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, preview)
@@ -62,9 +62,11 @@ func (s *Server) executeStorageCleanup(w http.ResponseWriter, r *http.Request) {
 	defer release()
 	result, err := s.store.ExecuteStorageCleanup(r.Context(), req)
 	if err != nil {
-		writeStorageError(w, err)
+		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
-	s.publish(s.withMeta(r.Context(), jobs.Event{Type: "storage.cleaned", Payload: result}))
+	if s.eventBus != nil && s.eventBus.HasSubscribers() {
+		s.publish(s.withMeta(r.Context(), jobs.Event{Type: "storage.cleaned", Payload: result}))
+	}
 	writeJSON(w, http.StatusOK, result)
 }

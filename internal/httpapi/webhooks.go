@@ -1,11 +1,65 @@
 package httpapi
 
 import (
+	"context"
+	"errors"
 	"net/http"
+	"net/url"
+	"regexp"
+	"strings"
+	"unicode"
 
 	"github.com/chenbin3625/open-Xdownload/internal/notify"
 	"github.com/chenbin3625/open-Xdownload/internal/storage"
 )
+
+var (
+	webhookHTTPStatusPrefixRe = regexp.MustCompile(`^HTTP\s+(\d{3})\b`)
+	webhookURLRe              = regexp.MustCompile(`[a-zA-Z][a-zA-Z0-9+.-]*://[^\s"'<>]+`)
+	webhookSecretParamRe      = regexp.MustCompile(`(?i)\b(token|key|secret|password|sig|sign|authorization|bearer)([=:\s]+)[^\s&"',;]+`)
+)
+
+func sanitizeWebhookTestError(err error) string {
+	if err == nil {
+		return "连接失败"
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return "请求超时"
+	}
+	var netErr interface{ Timeout() bool }
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return "请求超时"
+	}
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) && urlErr.Err != nil {
+		err = urlErr.Err
+	}
+	msg := strings.TrimSpace(err.Error())
+	if matches := webhookHTTPStatusPrefixRe.FindStringSubmatch(msg); len(matches) == 2 {
+		return "上游返回 HTTP " + matches[1]
+	}
+	msg = webhookURLRe.ReplaceAllString(msg, "<url>")
+	msg = webhookSecretParamRe.ReplaceAllString(msg, "$1$2<redacted>")
+	var b strings.Builder
+	b.Grow(min(len(msg), 120))
+	runes := 0
+	for _, r := range msg {
+		if unicode.IsControl(r) {
+			b.WriteByte(' ')
+		} else {
+			b.WriteRune(r)
+		}
+		runes++
+		if runes >= 120 {
+			break
+		}
+	}
+	cleaned := strings.TrimSpace(b.String())
+	if cleaned == "" {
+		return "连接失败"
+	}
+	return cleaned
+}
 
 // SetNotifier 注入外部通知派发器（供测试发送及账号检测失败告警使用）。
 func (s *Server) SetNotifier(dispatcher *notify.Dispatcher) {
@@ -33,7 +87,7 @@ func (s *Server) createWebhook(w http.ResponseWriter, r *http.Request) {
 	}
 	created, err := s.store.CreateWebhook(r.Context(), req)
 	if err != nil {
-		writeStorageError(w, err)
+		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
 	writeJSON(w, http.StatusCreated, created.Redacted())
@@ -52,7 +106,7 @@ func (s *Server) updateWebhook(w http.ResponseWriter, r *http.Request) {
 	}
 	updated, err := s.store.UpdateWebhook(r.Context(), id, req)
 	if err != nil {
-		writeStorageError(w, err)
+		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, updated.Redacted())
@@ -65,7 +119,7 @@ func (s *Server) deleteWebhook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.store.DeleteWebhook(r.Context(), id); err != nil {
-		writeStorageError(w, err)
+		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
@@ -79,7 +133,7 @@ func (s *Server) testWebhook(w http.ResponseWriter, r *http.Request) {
 	}
 	wh, err := s.store.GetWebhook(r.Context(), id)
 	if err != nil {
-		writeStorageError(w, err)
+		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
 	dispatcher := s.notifier
@@ -88,9 +142,17 @@ func (s *Server) testWebhook(w http.ResponseWriter, r *http.Request) {
 		defer dispatcher.Close()
 	}
 	if err := dispatcher.SendTest(r.Context(), wh); err != nil {
-		writeError(w, http.StatusBadGateway, storage.ErrValidation("测试推送失败: "+err.Error()))
+		writeError(w, http.StatusBadGateway, &storage.UserFacingError{
+			Status:  http.StatusBadGateway,
+			Message: "测试推送失败: " + sanitizeWebhookTestError(err),
+			Cause:   err,
+		})
 		return
 	}
-	updated, _ := s.store.GetWebhook(r.Context(), id)
+	updated, err := s.store.GetWebhook(r.Context(), id)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "webhook": updated.Redacted()})
 }

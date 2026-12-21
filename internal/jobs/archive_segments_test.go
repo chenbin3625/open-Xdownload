@@ -80,7 +80,7 @@ func TestArchiveUsersSegmentsAtUserBoundary(t *testing.T) {
 	if _, ok, err := store.LoadJobCheckpoint(ctx, job.ID); err != nil || !ok {
 		t.Fatalf("checkpoint lost before terminal save: ok=%v err=%v", ok, err)
 	}
-	manager.completeArchive(ctx, job, last, 0)
+	manager.completeArchive(ctx, job, last)
 	if _, ok, err := store.LoadJobCheckpoint(ctx, job.ID); err != nil || ok {
 		t.Fatalf("checkpoint not cleared after completion: ok=%v err=%v", ok, err)
 	}
@@ -112,7 +112,7 @@ func TestArchiveUsersResumesFromCommittedCheckpoint(t *testing.T) {
 		{ID: "u1", ScreenName: "a", Name: "A"},
 		{ID: "u2", ScreenName: "b", Name: "B"},
 	}
-	tasks, _, _, err := manager.archiveUserTasksWithPrimary(ctx, cfg, users, false)
+	tasks, _, _, err := manager.archiveUserTasksWithPrimary(ctx, users, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -168,7 +168,7 @@ func TestListResumeUsesCheckpointWithoutFetchingMembers(t *testing.T) {
 	}
 	manager := NewManager(store, parser.NewService(), NewEventBus())
 	users := []xclient.User{{ID: "u1", ScreenName: "alice", Name: "Alice"}}
-	tasks, _, _, err := manager.archiveUserTasksWithPrimary(ctx, cfg, users, false)
+	tasks, _, _, err := manager.archiveUserTasksWithPrimary(ctx, users, false)
 	if err != nil {
 		t.Fatal(err)
 	}

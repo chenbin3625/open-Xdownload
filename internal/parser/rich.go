@@ -101,8 +101,14 @@ func parseTweetPoll(card gjson.Result) *TweetPoll {
 	if !card.Exists() {
 		return nil
 	}
+	return parseTweetPollWithBindings(card, cardBindings(card))
+}
+
+func parseTweetPollWithBindings(card gjson.Result, bindings map[string]string) *TweetPoll {
+	if !card.Exists() {
+		return nil
+	}
 	name := strings.ToLower(firstString(card.Get("legacy.name"), card.Get("name")))
-	bindings := cardBindings(card)
 	if !strings.Contains(name, "poll") && bindings["choice1_label"] == "" {
 		return nil
 	}
@@ -157,8 +163,8 @@ func parseTweetMetrics(result, legacy gjson.Result) *TweetMetrics {
 
 func parseSyndicationMetrics(result gjson.Result) *TweetMetrics {
 	likes := result.Get("favorite_count").Int()
-	retweets := firstInt(result.Get("retweet_count"), result.Get("conversation_count"))
-	replies := result.Get("reply_count").Int()
+	retweets := result.Get("retweet_count").Int()
+	replies := firstInt(result.Get("reply_count"), result.Get("conversation_count"))
 	if likes <= 0 && retweets <= 0 && replies <= 0 {
 		return nil
 	}

@@ -2,22 +2,24 @@ package xclient
 
 import (
 	"context"
-	"errors"
 	"net/http"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/chenbin3625/open-Xdownload/internal/xapi"
 )
 
 // maxRateLimitWait caps externally supplied Retry-After / X-Rate-Limit-Reset
 // headers so a malformed or millisecond timestamp cannot lock a client for years.
-const maxRateLimitWait = 24 * time.Hour
+const maxRateLimitWait = xapi.MaxRateLimitWait
 
 type rateLimitState struct {
 	remaining   int
 	limit       int
 	reset       time.Time
+	retryUntil  time.Time
 	ready       bool
 	nextRequest time.Time
 	failures    int
@@ -48,6 +50,9 @@ func (rl *rateLimiter) prune() {
 	}
 	cutoff := now.Add(-5 * time.Minute)
 	for path, state := range rl.limits {
+		if state.retryUntil.After(cutoff) {
+			continue
+		}
 		if state.ready && state.reset.Before(cutoff) {
 			delete(rl.limits, path)
 		}
@@ -108,27 +113,37 @@ func (rl *rateLimiter) readyReasonLocked(path string, now time.Time) (time.Time,
 		readyAt = rl.accountUntil.Add(5 * time.Second)
 	}
 	state, ok := rl.limits[path]
-	if ok && state.ready {
-		if state.remaining <= max(1, state.limit/50) {
-			if reset := state.reset.Add(5 * time.Second); reset.After(readyAt) {
-				readyAt = reset
+	if ok {
+		if !state.retryUntil.IsZero() && state.retryUntil.After(readyAt) {
+			readyAt = state.retryUntil
+			pacing = false
+		}
+		if state.ready {
+			if state.remaining <= max(1, state.limit/50) {
+				if reset := state.reset.Add(5 * time.Second); reset.After(readyAt) {
+					readyAt = reset
+					pacing = false
+				}
+			} else if now.Before(state.reset) && state.nextRequest.After(readyAt) {
+				readyAt = state.nextRequest
+				// 账号仍在冷却时不能把等待归因为匀速。
+				pacing = !rl.accountUntil.Add(5*time.Second).After(now) && !state.retryUntil.After(now)
 			}
-		} else if now.Before(state.reset) && state.nextRequest.After(readyAt) {
-			readyAt = state.nextRequest
-			// 账号仍在冷却时不能把等待归因为匀速。
-			pacing = !rl.accountUntil.Add(5 * time.Second).After(now)
 		}
 	}
 	return readyAt, pacing
 }
 
-// pacingOnly 报告 path 当前是否只因主动匀速而暂时不可用。
-func (rl *rateLimiter) pacingOnly(path string) bool {
+// blockState 在单次加锁内同时返回 path 的最早可恢复时间、是否受阻以及是否仅因主动匀速受阻。
+func (rl *rateLimiter) blockState(path string) (time.Time, bool, bool) {
 	rl.mu.Lock()
 	defer rl.mu.Unlock()
 	now := time.Now()
 	readyAt, pacing := rl.readyReasonLocked(path, now)
-	return pacing && readyAt.After(now)
+	if !readyAt.After(now) {
+		return time.Time{}, false, false
+	}
+	return readyAt, true, pacing
 }
 
 func (rl *rateLimiter) after(path string, header http.Header) {
@@ -137,15 +152,12 @@ func (rl *rateLimiter) after(path string, header http.Header) {
 	remainingRaw := header.Get("X-Rate-Limit-Remaining")
 	resetRaw := header.Get("X-Rate-Limit-Reset")
 	if limitRaw == "" || remainingRaw == "" || resetRaw == "" {
-		// 无 X-Rate-Limit 头时（如 CDN/边缘层 429），若带 Retry-After，据此阻塞相应时长，
-		// 否则 before() 不会阻塞、do() 仅以固定退避重试，对活动 429 形成速射。
+		// 无 X-Rate-Limit 头时（如 CDN/边缘层 429），若带 Retry-After，用独立 retryUntil
+		// 阻塞相应时长，避免抹掉既有 remaining/reset 配额状态。
 		if ra := parseRetryAfter(header); ra > 0 {
 			rl.mu.Lock()
 			state := rl.limits[path]
-			state.remaining = 0
-			state.limit = max(1, state.limit)
-			state.reset = maxTime(state.reset, now.Add(ra))
-			state.ready = true
+			state.retryUntil = maxTime(state.retryUntil, now.Add(ra))
 			rl.limits[path] = state
 			rl.mu.Unlock()
 		}
@@ -221,24 +233,27 @@ func maxTime(a, b time.Time) time.Time {
 	return b
 }
 
+func (rl *rateLimiter) markCooldown(block time.Duration) {
+	if block <= 0 {
+		return
+	}
+	until := time.Now().Add(block)
+	rl.mu.Lock()
+	defer rl.mu.Unlock()
+	rl.accountUntil = maxTime(rl.accountUntil, until)
+}
+
 func (rl *rateLimiter) markWAFCooldown(path string, block time.Duration) {
 	if block <= 0 {
 		block = time.Minute
 	}
-	now := time.Now()
-	until := now.Add(block)
+	until := time.Now().Add(block)
 	rl.mu.Lock()
 	defer rl.mu.Unlock()
+	// 仅设置账号级与 WAF 短退避，不再清零 endpoint 的 remaining 或推后 reset，
+	// 避免 60s WAF 挑战演变成 15 分钟锁死。
 	rl.accountUntil = maxTime(rl.accountUntil, until)
 	rl.wafUntil = maxTime(rl.wafUntil, until)
-	state := rl.limits[path]
-	if state.limit <= 0 {
-		state.limit = 1
-	}
-	state.remaining = 0
-	state.reset = maxTime(state.reset, until)
-	state.ready = true
-	rl.limits[path] = state
 }
 
 func (rl *rateLimiter) isWAFBlocked() bool {
@@ -296,57 +311,13 @@ func (rl *rateLimiter) refund(path string) {
 // parseRateLimitReset 解析 X-Rate-Limit-Reset（秒级或毫秒级 Unix 时间戳），
 // 并将复位时间封顶在 now+maxRateLimitWait，防止异常大值或毫秒时间戳锁死客户端。
 func parseRateLimitReset(raw string, now time.Time) (time.Time, bool) {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		return time.Time{}, false
-	}
-	maxReset := now.Add(maxRateLimitWait)
-	resetUnix, err := strconv.ParseInt(raw, 10, 64)
-	if err != nil {
-		if errors.Is(err, strconv.ErrRange) && !strings.HasPrefix(raw, "-") {
-			return maxReset, true
-		}
-		return time.Time{}, false
-	}
-	if resetUnix <= 0 {
-		return time.Time{}, false
-	}
-	var reset time.Time
-	if resetUnix > 1_000_000_000_000 {
-		reset = time.UnixMilli(resetUnix)
-	} else {
-		reset = time.Unix(resetUnix, 0)
-	}
-	if reset.After(maxReset) {
-		return maxReset, true
-	}
-	return reset, true
+	return xapi.ParseRateLimitResetStrict(http.Header{"X-Rate-Limit-Reset": {raw}}, now)
 }
 
 // parseRetryAfter 解析 Retry-After 响应头（秒数或 HTTP-date），无法解析返回 0。
 // 保留服务器冷却期限，但封顶在 maxRateLimitWait（24 小时），避免异常头值锁死账号数百年。
 func parseRetryAfter(header http.Header) time.Duration {
-	raw := strings.TrimSpace(header.Get("Retry-After"))
-	if raw == "" {
-		return 0
-	}
-	if secs, err := strconv.ParseUint(raw, 10, 64); err == nil {
-		if secs > uint64(maxRateLimitWait/time.Second) {
-			return maxRateLimitWait
-		}
-		return time.Duration(secs) * time.Second
-	} else if errors.Is(err, strconv.ErrRange) {
-		return maxRateLimitWait
-	}
-	if t, err := http.ParseTime(raw); err == nil {
-		if d := time.Until(t); d > 0 {
-			if d > maxRateLimitWait {
-				return maxRateLimitWait
-			}
-			return d
-		}
-	}
-	return 0
+	return xapi.ParseRetryAfter(header)
 }
 
 func (rl *rateLimiter) wouldBlock(path string) bool {

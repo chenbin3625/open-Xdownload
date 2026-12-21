@@ -17,6 +17,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -34,7 +35,7 @@ func ValidateProxyURL(raw string) error {
 	}
 	parsed, err := url.Parse(raw)
 	if err != nil {
-		return fmt.Errorf("代理地址无效: %w", err)
+		return errors.New("代理地址无效")
 	}
 	scheme := strings.ToLower(parsed.Scheme)
 	switch scheme {
@@ -308,11 +309,11 @@ const maxProxyTransports = 64
 
 type transportEntry struct {
 	transport *http.Transport
-	lastUsed  time.Time
+	lastUsed  atomic.Int64
 }
 
 var (
-	transportsMu sync.Mutex
+	transportsMu sync.RWMutex
 	transports   = map[string]*transportEntry{}
 )
 
@@ -331,11 +332,20 @@ func Transport(proxyURL string) (*http.Transport, error) {
 	if err := ValidateProxyURL(proxyURL); err != nil {
 		return nil, err
 	}
-	key := "\x00" + proxyURL
+	nowNano := time.Now().UnixNano()
+	transportsMu.RLock()
+	if entry, ok := transports[proxyURL]; ok {
+		entry.lastUsed.Store(nowNano)
+		transport := entry.transport
+		transportsMu.RUnlock()
+		return transport, nil
+	}
+	transportsMu.RUnlock()
+
 	transportsMu.Lock()
 	defer transportsMu.Unlock()
-	if entry, ok := transports[key]; ok {
-		entry.lastUsed = time.Now()
+	if entry, ok := transports[proxyURL]; ok {
+		entry.lastUsed.Store(nowNano)
 		return entry.transport, nil
 	}
 	transport := &http.Transport{
@@ -351,7 +361,7 @@ func Transport(proxyURL string) (*http.Transport, error) {
 	if proxyURL != "" {
 		parsed, err := url.Parse(proxyURL)
 		if err != nil {
-			return nil, err
+			return nil, errors.New("代理地址无效")
 		}
 		transport.Proxy = http.ProxyURL(parsed)
 		// 经代理的连接统一走带闸门与流量计数的拨号函数；Clone 会保留 DialContext，
@@ -360,20 +370,46 @@ func Transport(proxyURL string) (*http.Transport, error) {
 	}
 	if len(transports) >= maxProxyTransports {
 		var oldestKey string
-		var oldestTime time.Time
+		var oldestNano int64
+		first := true
 		for k, entry := range transports {
-			if oldestKey == "" || entry.lastUsed.Before(oldestTime) {
+			if k == "" {
+				continue
+			}
+			ts := entry.lastUsed.Load()
+			if first || ts < oldestNano {
 				oldestKey = k
-				oldestTime = entry.lastUsed
+				oldestNano = ts
+				first = false
 			}
 		}
-		if oldestKey != "" {
+		if !first {
 			transports[oldestKey].transport.CloseIdleConnections()
 			delete(transports, oldestKey)
 		}
 	}
-	transports[key] = &transportEntry{transport: transport, lastUsed: time.Now()}
+	entry := &transportEntry{transport: transport}
+	entry.lastUsed.Store(nowNano)
+	transports[proxyURL] = entry
 	return transport, nil
+}
+
+func pruneTransports(active map[string]struct{}) {
+	var stale []*http.Transport
+	transportsMu.Lock()
+	for k, entry := range transports {
+		if k == "" {
+			continue
+		}
+		if _, ok := active[k]; !ok {
+			stale = append(stale, entry.transport)
+			delete(transports, k)
+		}
+	}
+	transportsMu.Unlock()
+	for _, tr := range stale {
+		tr.CloseIdleConnections()
+	}
 }
 
 // Client 返回一个复用 Transport 的 http.Client，携带指定超时与（可选的）代理配置。
@@ -414,6 +450,9 @@ func (t guardedRoundTripper) RoundTrip(request *http.Request) (*http.Response, e
 	}
 	return base.RoundTrip(request)
 }
+
+// Unwrap 返回被包装的 RoundTripper，便于调用方或测试访问底层 Transport。
+func (t guardedRoundTripper) Unwrap() http.RoundTripper { return t.base }
 
 func blockedLiteralOrNonCanonicalHost(host string) bool {
 	trimmed := strings.TrimSpace(host)

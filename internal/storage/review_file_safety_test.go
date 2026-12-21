@@ -32,6 +32,97 @@ func writeFileSafetyFile(t *testing.T, path string, data string) {
 	}
 }
 
+func TestCloneStorageDocumentDeepCopiesSeparateFolderAndBatchHide(t *testing.T) {
+	ctx := t.Context()
+	s, root := openFileSafetyStore(t)
+
+	// cloneStorageDocument deep-copies SeparateFolder pointers.
+	defFlag := true
+	ruleFlag := false
+	src := config.StorageDocument{
+		Default: config.AssetRule{SeparateFolder: &defFlag},
+		Rules:   map[config.AssetKind]config.AssetRule{config.AssetImage: {SeparateFolder: &ruleFlag}},
+	}
+	cloned := cloneStorageDocument(src)
+	*src.Default.SeparateFolder = false
+	r := src.Rules[config.AssetImage]
+	*r.SeparateFolder = true
+	if cloned.Default.SeparateFolder == nil || !*cloned.Default.SeparateFolder {
+		t.Fatalf("cloned default SeparateFolder mutated: %+v", cloned.Default.SeparateFolder)
+	}
+	if cloned.Rules[config.AssetImage].SeparateFolder == nil || *cloned.Rules[config.AssetImage].SeparateFolder {
+		t.Fatalf("cloned rule SeparateFolder mutated: %+v", cloned.Rules[config.AssetImage].SeparateFolder)
+	}
+
+	// deleteTweetsTx cleans up media_context and tweet_relations.related_id.
+	job, err := s.CreateArchiveJob(ctx, JobDraft{Kind: JobKindUser, Input: "alice", ArchiveMode: ArchiveBoth})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tw1 := parser.TweetData{ID: "901", Text: "parent", Author: parser.Author{ID: "u1", ScreenName: "alice"}, CreatedAt: time.Now()}
+	tw2 := parser.TweetData{ID: "902", Text: "target", Author: parser.Author{ID: "u1", ScreenName: "alice"}, CreatedAt: time.Now(),
+		Media: []parser.Media{{ID: "m902", Type: parser.MediaPhoto, URL: "https://pbs.twimg.com/media/m902.jpg"}}}
+	if err := s.ArchiveTweet(ctx, job.ID, tw1, "not_requested"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ArchiveTweet(ctx, job.ID, tw2, "not_requested"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.RememberMediaContext(ctx, tw2); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.ExecContext(ctx, `INSERT OR IGNORE INTO tweet_relations(tweet_id, related_id, relation) VALUES ('901', '902', 'reply')`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.DeleteTweets(ctx, []string{"902"}, false); err != nil {
+		t.Fatal(err)
+	}
+	var ctxCount, relCount int
+	if err := s.reader().GetContext(ctx, &ctxCount, `SELECT COUNT(*) FROM media_context WHERE tweet_id = '902'`); err != nil || ctxCount != 0 {
+		t.Fatalf("media_context not cleaned: %d err=%v", ctxCount, err)
+	}
+	if err := s.reader().GetContext(ctx, &relCount, `SELECT COUNT(*) FROM tweet_relations WHERE related_id = '902'`); err != nil || relCount != 0 {
+		t.Fatalf("tweet_relations.related_id not cleaned: %d err=%v", relCount, err)
+	}
+
+	// Batch DeleteDownloads(..., false) hides unreferenced absolute paths, skips shared/asset/relative paths.
+	unshared := filepath.Join(root, "hide-me.jpg")
+	shared := filepath.Join(root, "keep-visible.jpg")
+	d1, err := s.CreateDownload(ctx, DownloadRecord{JobID: job.ID, TweetID: "901", MediaURL: "https://pbs.twimg.com/media/h1.jpg", FilePath: unshared, Bytes: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	d2, err := s.CreateDownload(ctx, DownloadRecord{JobID: job.ID, TweetID: "901", MediaURL: "https://pbs.twimg.com/media/h2.jpg", FilePath: shared, Bytes: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.CreateDownload(ctx, DownloadRecord{JobID: job.ID, TweetID: "901", MediaURL: "https://pbs.twimg.com/media/h3.jpg", FilePath: shared, Bytes: 1}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.DeleteDownloads(ctx, []int64{d1.ID, d2.ID}, false); err != nil {
+		t.Fatal(err)
+	}
+	var hidden []string
+	if err := s.reader().SelectContext(ctx, &hidden, `SELECT file_path FROM library_hidden_files`); err != nil {
+		t.Fatal(err)
+	}
+	if len(hidden) != 1 || hidden[0] != unshared {
+		t.Fatalf("library_hidden_files = %v, want [%s]", hidden, unshared)
+	}
+
+	// removeDeletedDownloadFiles deletes sidecars even when primary file is already missing.
+	gone := filepath.Join(root, "already-gone.mp4")
+	writeFileSafetyFile(t, gone+".json", "{}")
+	writeFileSafetyFile(t, gone+videoPosterSuffix, "poster")
+	delRes := DeleteResult{}
+	s.removeDeletedDownloadFiles(ctx, []string{gone}, &delRes)
+	for _, side := range []string{gone + ".json", gone + videoPosterSuffix} {
+		if _, err := os.Stat(side); !os.IsNotExist(err) {
+			t.Fatalf("sidecar %s should be removed when primary missing, err=%v", side, err)
+		}
+	}
+}
+
 // 两条下载记录通过 download_assets 共享同一资产文件；删除其中一条不能删掉物理文件。
 func TestDeleteDownloadsKeepsAssetSharedViaLinks(t *testing.T) {
 	ctx := t.Context()

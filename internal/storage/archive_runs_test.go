@@ -159,3 +159,50 @@ func TestMigrationFromV18AddsArchiveRuns(t *testing.T) {
 		t.Fatalf("page = %+v, %v", page, err)
 	}
 }
+
+func TestArchiveRunsSummaryDisjointAndErrorLifecycle(t *testing.T) {
+	ctx := t.Context()
+	store, err := Open(filepath.Join(t.TempDir(), "runs-fixes.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	job, err := store.CreateJob(ctx, JobKindFollowing, "owner", "following")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Partial user (completed with cumulative failed > 0 stays partial) + stale error cleared on clean completed.
+	for _, update := range []ArchiveRunUpdate{
+		{JobID: job.ID, UserID: "u1", ScreenName: "one", Pipeline: "media", Status: ArchiveRunRunning, Failed: 1, Error: "temp err"},
+		{JobID: job.ID, UserID: "u1", ScreenName: "one", Pipeline: "media", Status: ArchiveRunCompleted, Media: 2},
+		{JobID: job.ID, UserID: "u2", ScreenName: "two", Pipeline: "media", Status: ArchiveRunRunning, Error: "transient"},
+		{JobID: job.ID, UserID: "u2", ScreenName: "two", Pipeline: "media", Status: ArchiveRunCompleted, Media: 1},
+		{JobID: job.ID, UserID: "u3", ScreenName: "three", Pipeline: "media", Status: ArchiveRunSuspended},
+	} {
+		if err := store.RecordArchiveRun(ctx, update); err != nil {
+			t.Fatal(err)
+		}
+	}
+	page, err := store.ListArchiveRuns(ctx, job.ID, 1, 20, ArchiveRunFilter{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := page.Summary
+	if s.Users != 3 || s.Completed != 1 || s.Failed != 2 || s.Running != 0 || s.Skipped != 0 {
+		t.Fatalf("disjoint summary = %+v, want users=3 completed=1 failed=2", s)
+	}
+	failedPage, err := store.ListArchiveRuns(ctx, job.ID, 1, 20, ArchiveRunFilter{Show: "failed"})
+	if err != nil || failedPage.Total != s.Failed {
+		t.Fatalf("show=failed total=%d summary.Failed=%d err=%v", failedPage.Total, s.Failed, err)
+	}
+	byID := map[string]ArchiveUserRun{}
+	for _, item := range page.Items {
+		byID[item.UserID] = item
+	}
+	if byID["u1"].Status != ArchiveRunPartial {
+		t.Fatalf("u1 status = %q, want partial", byID["u1"].Status)
+	}
+	if byID["u2"].Status != ArchiveRunCompleted || byID["u2"].Error != "" {
+		t.Fatalf("u2 stale error not cleared: %+v", byID["u2"])
+	}
+}

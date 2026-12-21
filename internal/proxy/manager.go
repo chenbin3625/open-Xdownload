@@ -35,18 +35,22 @@ var ErrNoAvailableProxy = errors.New("没有可用的代理")
 
 // NoAvailableProxyError 是 ErrNoAvailableProxy 的详细错误，带最早重置时间。
 type NoAvailableProxyError struct {
-	Purpose     Purpose
-	NextResetAt time.Time // 全部超限时的最早重置时间；零值表示没有可重置的代理
+	Purpose      Purpose
+	NextResetAt  time.Time // 全部超限时的最早重置时间；零值表示没有可重置的代理
+	ExcludedOnly bool      // 为 true 表示候选代理仅因调用方排除集合而被跳过
 }
 
 func (e *NoAvailableProxyError) Error() string {
 	label := "API 获取"
-	if e.Purpose == PurposeMedia {
+	if e.Purpose == PurposeMedia || e.Purpose == PurposeMediaDownload {
 		label = "媒体下载"
 	}
 	if !e.NextResetAt.IsZero() {
 		return fmt.Sprintf("没有可用的%s代理：所有代理均已停用或达到流量上限（最早将于 %s 重置），请前往「设置 → 代理管理」调整上限或添加代理",
 			label, e.NextResetAt.Local().Format("2006-01-02 15:04"))
+	}
+	if e.ExcludedOnly {
+		return fmt.Sprintf("没有可用的%s代理：其余候选代理均已尝试失败，请稍后重试或检查代理状态", label)
 	}
 	return fmt.Sprintf("没有可用的%s代理：所有代理均已停用，请前往「设置 → 代理管理」启用或添加代理", label)
 }
@@ -98,6 +102,7 @@ type Manager struct {
 	flushInterval time.Duration
 
 	mu                  sync.RWMutex
+	flushMu             sync.Mutex      // 串行化 SQLite Flush，不阻塞读锁与选路
 	proxies             []storage.Proxy // 按 id 升序
 	byURL               map[string]int  // URL -> proxies 下标
 	byID                map[int64]int   // id -> proxies 下标
@@ -111,6 +116,7 @@ type Manager struct {
 	stopCh    chan struct{}
 	doneCh    chan struct{}
 	started   bool
+	closed    bool
 }
 
 // NewManager 创建管理器；不读取数据库，调用 Start 或 Refresh 才加载代理列表。
@@ -129,26 +135,38 @@ func NewManager(store *storage.Store) *Manager {
 // Start 加载代理列表、安装拨号闸门并启动周期落库协程。重复调用无副作用。
 func (m *Manager) Start(ctx context.Context) {
 	m.startOnce.Do(func() {
+		m.mu.RLock()
+		closed := m.closed
+		m.mu.RUnlock()
+		if closed {
+			return
+		}
 		if err := m.Refresh(ctx); err != nil {
 			log.Printf("[proxy] 加载代理列表失败: %v", err)
 		}
-		httpx.SetProxyGate(m.checkProxy)
+		m.mu.Lock()
+		if m.closed {
+			m.mu.Unlock()
+			return
+		}
 		m.stopCh = make(chan struct{})
 		m.doneCh = make(chan struct{})
-		m.mu.Lock()
 		m.started = true
 		interval := m.flushInterval
+		stopCh := m.stopCh
+		doneCh := m.doneCh
 		m.mu.Unlock()
+		httpx.SetProxyGate(m.checkProxy)
 		if interval <= 0 {
 			interval = defaultFlushInterval
 		}
 		go func() {
-			defer close(m.doneCh)
+			defer close(doneCh)
 			ticker := time.NewTicker(interval)
 			defer ticker.Stop()
 			for {
 				select {
-				case <-m.stopCh:
+				case <-stopCh:
 					return
 				case <-ticker.C:
 					flushCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -165,14 +183,17 @@ func (m *Manager) Start(ctx context.Context) {
 // Close 停止落库协程、移除闸门并做最后一次落库。
 func (m *Manager) Close() {
 	m.closeOnce.Do(func() {
-		m.mu.RLock()
+		m.mu.Lock()
+		m.closed = true
 		started := m.started
-		m.mu.RUnlock()
+		stopCh := m.stopCh
+		doneCh := m.doneCh
+		m.mu.Unlock()
 		if !started {
 			return
 		}
-		close(m.stopCh)
-		<-m.doneCh
+		close(stopCh)
+		<-doneCh
 		httpx.SetProxyGate(nil)
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
@@ -189,16 +210,26 @@ func (m *Manager) Refresh(ctx context.Context) error {
 		return err
 	}
 	now := m.now()
+	activeURLs := make([]string, 0, len(proxies))
 	m.mu.Lock()
-	defer m.mu.Unlock()
+	oldByID := make(map[int64]storage.Proxy, len(m.proxies))
+	for _, prev := range m.proxies {
+		oldByID[prev.ID] = prev
+	}
 	m.proxies = proxies
 	m.byURL = make(map[string]int, len(proxies))
 	m.byID = make(map[int64]int, len(proxies))
 	live := make(map[int64]struct{}, len(proxies))
-	for i, p := range proxies {
-		m.byURL[strings.TrimSpace(p.URL)] = i
+	for i := range m.proxies {
+		p := &m.proxies[i]
+		if prev, ok := oldByID[p.ID]; ok && prev.PeriodStart == p.PeriodStart && prev.UsedBytes > p.UsedBytes {
+			p.UsedBytes = prev.UsedBytes
+		}
+		trimmedURL := strings.TrimSpace(p.URL)
+		m.byURL[trimmedURL] = i
 		m.byID[p.ID] = i
 		live[p.ID] = struct{}{}
+		activeURLs = append(activeURLs, trimmedURL)
 	}
 	for id := range m.pending {
 		if _, ok := live[id]; !ok {
@@ -210,13 +241,15 @@ func (m *Manager) Refresh(ctx context.Context) error {
 			delete(m.blocked, id)
 		}
 	}
-	for _, p := range proxies {
+	for _, p := range m.proxies {
 		// 首次见到该代理时记录当前可用性，便于之后恢复（周期重置/调高上限）时解锁账号；
 		// 已记录的保持不动，避免刷新与周期滚动交错时漏掉解锁。
 		if _, seen := m.blocked[p.ID]; !seen {
 			m.blocked[p.ID] = !p.Enabled || m.overLimitLocked(p, now)
 		}
 	}
+	m.mu.Unlock()
+	httpx.PruneProxies(activeURLs)
 	return nil
 }
 
@@ -238,7 +271,7 @@ func (m *Manager) Select(purpose Purpose) (string, error) {
 func (m *Manager) SelectExcluding(purpose Purpose, exclude map[string]struct{}) (string, error) {
 	if env := config.ProxyURLFromEnv(); env != "" {
 		if _, skipped := exclude[strings.TrimSpace(env)]; skipped {
-			return "", &NoAvailableProxyError{Purpose: PurposeMedia}
+			return "", &NoAvailableProxyError{Purpose: purpose, ExcludedOnly: true}
 		}
 		return env, nil
 	}
@@ -246,7 +279,7 @@ func (m *Manager) SelectExcluding(purpose Purpose, exclude map[string]struct{}) 
 	if purpose == PurposeAPI {
 		m.mu.RLock()
 		defer m.mu.RUnlock()
-		return m.selectAPILocked(now)
+		return m.selectAPILocked(now, exclude)
 	}
 	if purpose != PurposeMedia && purpose != PurposeMediaDownload {
 		return "", nil
@@ -258,6 +291,8 @@ func (m *Manager) SelectExcluding(purpose Purpose, exclude map[string]struct{}) 
 		lastID = &m.mediaDownloadLastID
 	}
 	hasPurpose := false
+	sawExcluded := false
+	sawDisabled := false
 	var first *storage.Proxy
 	var earliestReset time.Time
 	for i := range m.proxies {
@@ -267,9 +302,11 @@ func (m *Manager) SelectExcluding(purpose Purpose, exclude map[string]struct{}) 
 		}
 		hasPurpose = true
 		if _, skipped := exclude[strings.TrimSpace(p.URL)]; skipped {
+			sawExcluded = true
 			continue
 		}
 		if !p.Enabled {
+			sawDisabled = true
 			continue
 		}
 		if m.overLimitLocked(*p, now) {
@@ -293,17 +330,24 @@ func (m *Manager) SelectExcluding(purpose Purpose, exclude map[string]struct{}) 
 	if !hasPurpose {
 		return "", nil
 	}
-	return "", &NoAvailableProxyError{Purpose: PurposeMedia, NextResetAt: earliestReset}
+	return "", &NoAvailableProxyError{
+		Purpose:      purpose,
+		NextResetAt:  earliestReset,
+		ExcludedOnly: sawExcluded && !sawDisabled && earliestReset.IsZero(),
+	}
 }
 
 // selectAPILocked 返回未绑定账号/通用 API 请求使用的全局出口（见 Select）。
-func (m *Manager) selectAPILocked(now time.Time) (string, error) {
+func (m *Manager) selectAPILocked(now time.Time, exclude map[string]struct{}) (string, error) {
 	for _, p := range m.proxies {
 		if !p.IsDefault {
 			continue
 		}
 		if !p.API {
 			return "", nil
+		}
+		if _, skipped := exclude[strings.TrimSpace(p.URL)]; skipped {
+			return "", &NoAvailableProxyError{Purpose: PurposeAPI, ExcludedOnly: true}
 		}
 		if !p.Enabled {
 			return "", &UnavailableError{ProxyID: p.ID, ProxyName: p.Name, Reason: "已停用"}
@@ -371,47 +415,144 @@ func (m *Manager) OverLimit(p storage.Proxy) bool {
 
 // Flush 把 httpx 中累计的流量增量归属到对应代理，处理周期滚动，并落库到 proxies 表；
 // 代理恢复可用（周期重置或上限调高）时清除绑定账号上的超限锁。
+// SQLite 写入在 m.mu 外执行，避免长时间持锁阻塞选路与拨号闸门。
 func (m *Manager) Flush(ctx context.Context) error {
-	deltas := httpx.TakeTraffic()
+	m.flushMu.Lock()
+	defer m.flushMu.Unlock()
+
+	type flushPlan struct {
+		id         int64
+		oldPeriod  string
+		period     string
+		initPeriod bool
+		rollover   bool
+		delta      int64
+		resetOK    bool
+		addOK      bool
+	}
+
 	now := m.now()
 	m.mu.Lock()
-	defer m.mu.Unlock()
+	deltas := httpx.TakeTraffic()
 	for rawURL, traffic := range deltas {
 		if idx, ok := m.byURL[strings.TrimSpace(rawURL)]; ok {
 			m.pending[m.proxies[idx].ID] += traffic.Total()
 		}
 	}
-	var firstErr error
+	plan := make([]flushPlan, len(m.proxies))
 	for i := range m.proxies {
 		p := &m.proxies[i]
 		period := storage.ProxyPeriodStart(p.ResetDay, now)
-		if p.PeriodStart != period {
-			if err := m.store.ResetProxyUsage(ctx, p.ID, period, now); err != nil {
-				if firstErr == nil {
-					firstErr = err
-				}
-				continue
-			}
-			p.PeriodStart = period
-			p.UsedBytes = 0
+		plan[i] = flushPlan{
+			id:         p.ID,
+			oldPeriod:  p.PeriodStart,
+			period:     period,
+			initPeriod: p.PeriodStart == "",
+			rollover:   p.PeriodStart != "" && p.PeriodStart < period,
+			delta:      m.pending[p.ID],
 		}
-		if delta := m.pending[p.ID]; delta > 0 {
-			if err := m.store.AddProxyUsage(ctx, p.ID, period, delta, now); err != nil {
+	}
+	m.mu.Unlock()
+
+	var firstErr error
+	for i := range plan {
+		item := &plan[i]
+		if item.rollover {
+			if err := m.store.ResetProxyUsage(ctx, item.id, item.period, now); err != nil {
 				if firstErr == nil {
 					firstErr = err
 				}
 				continue
 			}
-			p.UsedBytes += delta
-			m.pending[p.ID] = 0
+			item.resetOK = true
+			// 跨周期时丢弃旧周期残留 pending，不计入新周期。
+			continue
+		}
+		if item.initPeriod {
+			if err := m.store.ResetProxyUsage(ctx, item.id, item.period, now); err != nil {
+				if firstErr == nil {
+					firstErr = err
+				}
+				continue
+			}
+			item.resetOK = true
+		}
+		if item.delta > 0 {
+			if err := m.store.AddProxyUsage(ctx, item.id, item.period, item.delta, now); err != nil {
+				if firstErr == nil {
+					firstErr = err
+				}
+				continue
+			}
+			item.addOK = true
+		}
+	}
+
+	var toUnlock []int64
+	m.mu.Lock()
+	for i := range plan {
+		item := &plan[i]
+		idx, ok := m.byID[item.id]
+		if !ok {
+			continue
+		}
+		p := &m.proxies[idx]
+		if item.rollover && item.resetOK {
+			if p.PeriodStart == item.oldPeriod {
+				p.PeriodStart = item.period
+				p.UsedBytes = 0
+			}
+			if rem := m.pending[item.id] - item.delta; rem > 0 {
+				m.pending[item.id] = rem
+			} else {
+				delete(m.pending, item.id)
+			}
+		} else {
+			if item.initPeriod && item.resetOK && p.PeriodStart == "" {
+				p.PeriodStart = item.period
+				p.UsedBytes = 0
+			}
+			if item.addOK && item.delta > 0 {
+				if rem := m.pending[item.id] - item.delta; rem > 0 {
+					m.pending[item.id] = rem
+				} else {
+					delete(m.pending, item.id)
+				}
+				if p.PeriodStart == item.period {
+					p.UsedBytes += item.delta
+				}
+			}
 		}
 		blocked := !p.Enabled || m.overLimitLocked(*p, now)
 		if !blocked && m.blocked[p.ID] {
-			if err := m.store.UnlockProxyQuotaAccounts(ctx, p.ID); err != nil && firstErr == nil {
-				firstErr = err
-			}
+			toUnlock = append(toUnlock, p.ID)
+		} else {
+			m.blocked[p.ID] = blocked
 		}
-		m.blocked[p.ID] = blocked
+	}
+	m.mu.Unlock()
+
+	if len(toUnlock) > 0 {
+		unlocked := make([]int64, 0, len(toUnlock))
+		for _, id := range toUnlock {
+			if err := m.store.UnlockProxyQuotaAccounts(ctx, id); err != nil {
+				if firstErr == nil {
+					firstErr = err
+				}
+				continue
+			}
+			unlocked = append(unlocked, id)
+		}
+		if len(unlocked) > 0 {
+			m.mu.Lock()
+			for _, id := range unlocked {
+				if idx, ok := m.byID[id]; ok {
+					p := &m.proxies[idx]
+					m.blocked[id] = !p.Enabled || m.overLimitLocked(*p, now)
+				}
+			}
+			m.mu.Unlock()
+		}
 	}
 	return firstErr
 }

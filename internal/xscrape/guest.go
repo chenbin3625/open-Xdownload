@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -24,7 +23,7 @@ const (
 	// rateLimitFallback 是响应未带 x-rate-limit-reset 时的默认锁定时长。
 	rateLimitFallback = time.Minute
 	// maxRateLimitWait 限制异常或畸形限流头导致超长锁定。
-	maxRateLimitWait = 24 * time.Hour
+	maxRateLimitWait = xapi.MaxRateLimitWait
 )
 
 type guestTokenCall struct {
@@ -137,7 +136,7 @@ func (e *Engine) fetchGuestToken(ctx context.Context, proxy string) (string, tim
 }
 
 // guestRequester 让 xapi 的纯解析/分页函数在无 active 账号时以 guest 身份请求。
-// 只有 FetchTweet 会使用它；其他需要账号视角的接口直接返回"没有可用 X Cookie"。
+// 只有 FetchTweet 和 FetchTweetThread 会使用它；其他需要账号视角的接口直接返回"没有可用 X Cookie"。
 type guestRequester struct {
 	source *source
 }
@@ -158,7 +157,7 @@ func (s *source) guestGraphQL(ctx context.Context, path string, values url.Value
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		reply, err := s.doGuestRequest(ctx, path, values, token)
+		reply, rewritten, err := s.doGuestRequest(ctx, path, values, token)
 		if err != nil {
 			if transient < 2 && xapi.IsTransientError(err) {
 				transient++
@@ -170,6 +169,9 @@ func (s *source) guestGraphQL(ctx context.Context, path string, values url.Value
 			return nil, err
 		}
 		switch {
+		case reply.status == http.StatusForbidden && xapi.LooksLikeWAFChallenge(reply.contentType(), reply.payload):
+			s.engine.slowXRequestsForProxy(s.proxy)
+			return nil, fmt.Errorf("%w: %w", xapi.ErrWAFChallenge, guestHTTPError(reply))
 		case reply.status == http.StatusUnauthorized || reply.status == http.StatusForbidden:
 			if refreshed {
 				return nil, guestHTTPError(reply)
@@ -188,14 +190,14 @@ func (s *source) guestGraphQL(ctx context.Context, path string, values url.Value
 			}
 			retried404 = true
 			tidInvalidated := s.engine.invalidateTransactionIDs()
-			refreshed := s.engine.queryIDs.refreshFor404(ctx, s.engine, s.proxy)
-			if tidInvalidated || refreshed {
+			qidRefreshed := s.engine.queryIDs.refreshFor404(ctx, s.engine, s.proxy)
+			if tidInvalidated || qidRefreshed || s.engine.queryIDs.rewrite(path) != rewritten {
 				continue
 			}
 			return nil, fmt.Errorf("%w: %w", xapi.ErrQueryIDStale, guestHTTPError(reply))
 		case reply.status == http.StatusTooManyRequests:
 			s.engine.slowXRequestsForProxy(s.proxy)
-			return nil, &xapi.RateLimitedError{Path: queueForPath(path), RetryAt: rateLimitReset(reply.header, s.engine.now()), Cause: guestHTTPError(reply)}
+			return nil, &xapi.RateLimitedError{Path: xapi.RequestQueue(path), RetryAt: rateLimitReset(reply.header, s.engine.now()), Cause: guestHTTPError(reply)}
 		case reply.status >= 500 || reply.status == http.StatusRequestTimeout || reply.status == 425:
 			if transient < 2 {
 				transient++
@@ -212,7 +214,7 @@ func (s *source) guestGraphQL(ctx context.Context, path string, values url.Value
 			var parsed *xapi.APIError
 			if errors.As(apiErr, &parsed) && parsed.Code == xapi.APIErrRateLimit {
 				s.engine.slowXRequestsForProxy(s.proxy)
-				return nil, &xapi.RateLimitedError{Path: queueForPath(path), RetryAt: rateLimitReset(reply.header, s.engine.now()), Cause: apiErr}
+				return nil, &xapi.RateLimitedError{Path: xapi.RequestQueue(path), RetryAt: rateLimitReset(reply.header, s.engine.now()), Cause: apiErr}
 			}
 			if transient < 2 && xapi.IsTransientError(apiErr) {
 				transient++
@@ -227,23 +229,23 @@ func (s *source) guestGraphQL(ctx context.Context, path string, values url.Value
 	}
 }
 
-func (s *source) doGuestRequest(ctx context.Context, path string, values url.Values, token string) (*response, error) {
+func (s *source) doGuestRequest(ctx context.Context, path string, values url.Values, token string) (*response, string, error) {
 	if !s.engine.opts.DisablePacing {
 		if _, _, ok := splitGraphQLPath(path); ok {
 			s.engine.queryIDs.ensureFresh(ctx, s.engine, s.proxy)
 		}
 	}
 	if err := httpx.CheckProxy(s.proxy); err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	transport, err := s.engine.transport(s.proxy)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	rewritten := s.engine.queryIDs.rewrite(path)
 	endpoint, err := url.Parse(s.engine.baseURL)
 	if err != nil {
-		return nil, err
+		return nil, rewritten, err
 	}
 	endpoint = endpoint.JoinPath(rewritten)
 	if values != nil {
@@ -251,7 +253,7 @@ func (s *source) doGuestRequest(ctx context.Context, path string, values url.Val
 	}
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint.String(), nil)
 	if err != nil {
-		return nil, err
+		return nil, rewritten, err
 	}
 	request.Header.Set("Authorization", "Bearer "+xapi.GuestBearer())
 	request.Header.Set("X-Guest-Token", token)
@@ -262,13 +264,13 @@ func (s *source) doGuestRequest(ctx context.Context, path string, values url.Val
 	s.engine.applyTransactionID(ctx, request, s.engine.generatorFor(s.proxy), http.MethodGet, rewritten)
 
 	if err := s.engine.paceProcess(ctx, s.proxy); err != nil {
-		return nil, err
+		return nil, rewritten, err
 	}
 	reply := doRequest(newHTTPClient(transport), request)
 	if reply.err != nil {
-		return nil, reply.err
+		return nil, rewritten, reply.err
 	}
-	return reply, nil
+	return reply, rewritten, nil
 }
 
 func guestHTTPError(reply *response) error {
@@ -280,44 +282,19 @@ func guestHTTPError(reply *response) error {
 }
 
 // rateLimitReset 解析 x-rate-limit-reset（unix 秒或毫秒）与 Retry-After，缺失时用默认值，并限制最长 24 小时。
+// 保留对过去 X-Rate-Limit-Reset 的忽略、基于调用方 now 的 HTTP-date 比较，以及取二者较晚值的语义。
 func rateLimitReset(header http.Header, now time.Time) time.Time {
 	now = now.UTC()
 	maxReset := now.Add(maxRateLimitWait)
 	var resetAt time.Time
 	if header != nil {
-		if raw := strings.TrimSpace(header.Get("X-Rate-Limit-Reset")); raw != "" {
-			if unix, err := strconv.ParseInt(raw, 10, 64); err == nil && unix > 0 {
-				if unix > 1_000_000_000_000 {
-					if unix >= maxReset.UnixMilli() {
-						return maxReset
-					}
-					if reset := time.UnixMilli(unix).UTC(); reset.After(now) {
-						resetAt = reset
-					}
-				} else {
-					if unix >= maxReset.Unix() {
-						return maxReset
-					}
-					if reset := time.Unix(unix, 0).UTC(); reset.After(now) {
-						resetAt = reset
-					}
-				}
-			} else if errors.Is(err, strconv.ErrRange) && !strings.HasPrefix(raw, "-") {
+		if parsed, ok := xapi.ParseRateLimitResetStrict(header, now); ok && parsed.After(now) {
+			resetAt = parsed.UTC()
+			if resetAt.Equal(maxReset) {
 				return maxReset
 			}
 		}
 		if raw := strings.TrimSpace(header.Get("Retry-After")); raw != "" {
-			if seconds, err := strconv.ParseInt(raw, 10, 64); err == nil && seconds > 0 {
-				maxSeconds := int64(maxRateLimitWait / time.Second)
-				if seconds > maxSeconds {
-					seconds = maxSeconds
-				}
-				if retryAt := now.Add(time.Duration(seconds) * time.Second); retryAt.After(resetAt) {
-					return retryAt
-				}
-			} else if errors.Is(err, strconv.ErrRange) && !strings.HasPrefix(raw, "-") {
-				return maxReset
-			}
 			if at, err := http.ParseTime(raw); err == nil {
 				at = at.UTC()
 				if at.After(now) && at.After(resetAt) {
@@ -325,6 +302,10 @@ func rateLimitReset(header http.Header, now time.Time) time.Time {
 						return maxReset
 					}
 					return at
+				}
+			} else if d := xapi.ParseRetryAfter(header); d > 0 {
+				if retryAt := now.Add(d); retryAt.After(resetAt) {
+					return retryAt
 				}
 			}
 		}

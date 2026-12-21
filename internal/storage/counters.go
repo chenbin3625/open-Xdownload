@@ -89,16 +89,6 @@ INSERT OR IGNORE INTO dashboard_counters (id) VALUES (1);
 `); err != nil {
 		return err
 	}
-	// 兼容旧库：dashboard_counters 可能已经存在但缺少 with_errors 列。
-	var hasWithErrors int
-	if err := s.db.Get(&hasWithErrors, `SELECT COUNT(*) FROM pragma_table_info('dashboard_counters') WHERE name = 'with_errors'`); err != nil {
-		return err
-	}
-	if hasWithErrors == 0 {
-		if _, err := s.db.Exec(`ALTER TABLE dashboard_counters ADD COLUMN with_errors INTEGER NOT NULL DEFAULT 0`); err != nil {
-			return err
-		}
-	}
 	// DROP + CREATE 必须原子：触发器每次 Open 都重建（以便同步定义变更），多个进程
 	// 同时启动时若交错执行，会有一方撞上 "trigger already exists" 而启动失败。
 	tx, err := s.db.Beginx()
@@ -106,6 +96,16 @@ INSERT OR IGNORE INTO dashboard_counters (id) VALUES (1);
 		return err
 	}
 	defer tx.Rollback() // Commit 后为 no-op
+	// 兼容旧库：dashboard_counters 可能已经存在但缺少 with_errors 列。
+	var hasWithErrors int
+	if err := tx.Get(&hasWithErrors, `SELECT COUNT(*) FROM pragma_table_info('dashboard_counters') WHERE name = 'with_errors'`); err != nil {
+		return err
+	}
+	if hasWithErrors == 0 {
+		if _, err := tx.Exec(`ALTER TABLE dashboard_counters ADD COLUMN with_errors INTEGER NOT NULL DEFAULT 0`); err != nil {
+			return err
+		}
+	}
 	if _, err := tx.Exec(`
 DROP TRIGGER IF EXISTS trg_jobs_ai;
 DROP TRIGGER IF EXISTS trg_jobs_au;
@@ -123,7 +123,7 @@ DROP TRIGGER IF EXISTS trg_failed_tweets_ad;
 	}
 	// 每次 Open 都对账一次，而不是只跑一次的 runMigrationOnce：触发器每次启动都重建，
 	// 而 DashboardMeta 只读物化行，一旦计数器被外部改动/在触发器缺失期间发生过写入，
-	// 偏差会永久留下且没有任何自愈路径。对账只是 5 个 COUNT(*)，只在启动时执行。
+	// 偏差会永久留下且没有任何自愈路径。对账只是 1 次 jobs 扫描与 1 次 failed_tweets COUNT(*)。
 	return s.RecountDashboardCounters(context.Background())
 }
 
@@ -133,12 +133,21 @@ DROP TRIGGER IF EXISTS trg_failed_tweets_ad;
 func (s *Store) RecountDashboardCounters(ctx context.Context) error {
 	_, err := s.db.ExecContext(ctx, fmt.Sprintf(`
 UPDATE dashboard_counters SET
-	total = (SELECT COUNT(*) FROM jobs WHERE history_cleared = 0),
-	active = (SELECT COUNT(*) FROM jobs WHERE history_cleared = 0 AND status IN (%s)),
-	completed = (SELECT COUNT(*) FROM jobs WHERE history_cleared = 0 AND status IN (%s)),
-	failed = (SELECT COUNT(*) FROM jobs WHERE history_cleared = 0 AND status IN (%s)),
-	with_errors = (SELECT COUNT(*) FROM jobs WHERE history_cleared = 0 AND status IN (%s)),
+	total = j.total,
+	active = j.active,
+	completed = j.completed,
+	failed = j.failed,
+	with_errors = j.with_errors,
 	failed_tweet_count = (SELECT COUNT(*) FROM failed_tweets)
+FROM (
+	SELECT
+		COUNT(*) AS total,
+		COALESCE(SUM(CASE WHEN status IN (%s) THEN 1 ELSE 0 END), 0) AS active,
+		COALESCE(SUM(CASE WHEN status IN (%s) THEN 1 ELSE 0 END), 0) AS completed,
+		COALESCE(SUM(CASE WHEN status IN (%s) THEN 1 ELSE 0 END), 0) AS failed,
+		COALESCE(SUM(CASE WHEN status IN (%s) THEN 1 ELSE 0 END), 0) AS with_errors
+	FROM jobs WHERE history_cleared = 0
+) j
 WHERE id = 1`, activeJobStatusesSQL, jobStatusesSQL([]JobStatus{JobCompleted}), jobStatusesSQL([]JobStatus{JobFailed}), jobStatusesSQL([]JobStatus{JobCompletedWithErrors})))
 	return err
 }

@@ -57,14 +57,16 @@ type Store struct {
 	db     *sqlx.DB
 	readDB *sqlx.DB
 
-	// dataDir 是 SQLite 数据库文件所在目录；fallbackDownloadDir 是旧库 download_dir
-	// 不可用（文件系统根/家目录）时的安全降级目录（<dataDir>/downloads）。
+	// dataDir 是 SQLite 数据库文件所在目录；dbPath 是数据库文件绝对路径（内存库为空）；
+	// fallbackDownloadDir 是旧库 download_dir 不可用（文件系统根/家目录）时的安全降级目录（<dataDir>/downloads）。
 	dataDir             string
+	dbPath              string
 	fallbackDownloadDir string
 	unsafeDirMu         sync.Mutex
 	lastUnsafeDir       string
 
 	configMu        sync.RWMutex
+	configGen       atomic.Uint64
 	cachedStored    *config.AppConfig
 	cachedStoredAt  time.Time
 	lastValidEnvDir string
@@ -76,10 +78,11 @@ type Store struct {
 
 	// libraryCache avoids repeating the relatively expensive user-path joins and
 	// download-directory walk whenever the gallery is revisited or refreshed.
-	libraryCacheMu  sync.RWMutex
-	libraryBuildMu  sync.Mutex
-	libraryFlightMu sync.Mutex
-	libraryFlight   *librarySnapshotFlight
+	libraryCacheMu      sync.RWMutex
+	libraryBuildMu      sync.Mutex
+	libraryUsersBuildMu sync.Mutex
+	libraryFlightMu     sync.Mutex
+	libraryFlight       *librarySnapshotFlight
 	// libraryBuildHook 仅供同包测试注入构建阻塞点，生产代码保持 nil。
 	libraryBuildHook      func()
 	libraryCacheAt        time.Time
@@ -308,7 +311,7 @@ func (s *Store) hasLegacyDownloadCreatedAt(ctx context.Context) bool {
 const sqliteOpenOptions = "?_txlock=immediate&_texttotime=1&_pragma=busy_timeout(10000)&_pragma=foreign_keys(1)&_pragma=synchronous(NORMAL)&_pragma=temp_store(MEMORY)&_pragma=cache_size(-32000)&_pragma=mmap_size(536870912)&_pragma=analysis_limit(400)"
 
 // sqliteReadOpenOptions 供独立只读连接池使用：启用 _query_only=1 在引擎层禁止任何写入。
-const sqliteReadOpenOptions = "?_texttotime=1&_pragma=busy_timeout(10000)&_pragma=temp_store(MEMORY)&_pragma=cache_size(-32000)&_pragma=mmap_size(536870912)&_query_only=1"
+const sqliteReadOpenOptions = "?_texttotime=1&_pragma=busy_timeout(10000)&_pragma=temp_store(MEMORY)&_pragma=cache_size(-16000)&_pragma=mmap_size(536870912)&_query_only=1"
 
 // IsSQLiteBusyError 判断错误是否为 SQLite 锁冲突（SQLITE_BUSY=5 / SQLITE_LOCKED=6，含扩展错误码）。
 func IsSQLiteBusyError(err error) bool {
@@ -404,17 +407,25 @@ func Open(path string) (*Store, error) {
 		_ = db.Close()
 		return nil, err
 	}
-	if err := ensureWALMode(db); err != nil {
-		_ = db.Close()
-		return nil, err
+	isMemory := isMemorySQLitePath(path)
+	if !isMemory {
+		if err := ensureWALMode(db); err != nil {
+			_ = db.Close()
+			return nil, err
+		}
 	}
 	absPath, err := filepath.Abs(path)
 	if err != nil {
 		absPath = path
 	}
+	dbPath := ""
+	if !isMemory {
+		dbPath = absPath
+	}
 	store := &Store{
 		db:                  db,
 		dataDir:             filepath.Dir(absPath),
+		dbPath:              dbPath,
 		fallbackDownloadDir: filepath.Join(filepath.Dir(absPath), "downloads"),
 	}
 	if err := store.migrate(); err != nil {
@@ -494,6 +505,7 @@ func (s *Store) repairDownloadDir(ctx context.Context) error {
 		return err
 	}
 	s.configMu.Lock()
+	s.configGen.Add(1)
 	s.cachedStored = nil
 	s.cachedStoredAt = time.Time{}
 	s.configMu.Unlock()
@@ -565,7 +577,8 @@ func ensureWALMode(db *sqlx.DB) error {
 }
 
 func (s *Store) migrate() error {
-	if err := s.checkSchemaVersion(); err != nil {
+	currentVersion, err := s.checkSchemaVersion()
+	if err != nil {
 		return err
 	}
 	schema := `
@@ -622,7 +635,6 @@ CREATE TABLE IF NOT EXISTS jobs (
 	deferred_seconds INTEGER NOT NULL DEFAULT 0
 );
 
-CREATE INDEX IF NOT EXISTS idx_jobs_status_created_at ON jobs (status, created_at);
 CREATE INDEX IF NOT EXISTS idx_jobs_created_at_id ON jobs (created_at DESC, id DESC);
 
 -- 查询失败时可能只有用户名或数字 ID；标记独立于任务历史和登录账号池。
@@ -727,8 +739,6 @@ CREATE INDEX IF NOT EXISTS idx_downloads_created_at
 		updated_at DATETIME NOT NULL
 	);
 
-	CREATE INDEX IF NOT EXISTS idx_users_screen_name ON users (screen_name);
-
 	CREATE TABLE IF NOT EXISTS twitter_lists (
 		id TEXT PRIMARY KEY,
 		name TEXT NOT NULL,
@@ -770,8 +780,6 @@ CREATE INDEX IF NOT EXISTS idx_downloads_created_at
 		FOREIGN KEY(list_entity_id) REFERENCES list_entities(id) ON DELETE CASCADE
 	);
 
-	CREATE INDEX IF NOT EXISTS idx_user_links_user_id ON user_links (user_id);
-
 	CREATE TABLE IF NOT EXISTS failed_tweets (
 		id INTEGER PRIMARY KEY AUTOINCREMENT,
 		job_id INTEGER NOT NULL,
@@ -799,47 +807,57 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
 	if err := s.migrateDedup(); err != nil {
 		return err
 	}
-	if err := s.addMissingColumns(); err != nil {
+	if currentVersion < schemaVersion {
+		if err := s.addMissingColumns(); err != nil {
+			return err
+		}
+	}
+	var appliedNames []string
+	if err := s.db.Select(&appliedNames, `SELECT name FROM schema_migrations`); err != nil {
 		return err
+	}
+	applied := make(map[string]bool, len(appliedNames))
+	for _, name := range appliedNames {
+		applied[name] = true
 	}
 	// 一次性数据迁移：首次成功执行后记录到 schema_migrations，后续启动直接跳过，
 	// 避免每次冷启动都对 downloads 全表扫描/分组。新写入的 media_url 已在入口规范化，
 	// 不会再产生需要清理的重复，故这些迁移确为一次性。
-	if err := s.runMigrationOnce("normalize_downloads_media_url", s.normalizeDownloadsMediaURL); err != nil {
+	if err := s.runMigrationOnceWithSet(applied, "normalize_downloads_media_url", s.normalizeDownloadsMediaURL); err != nil {
 		return err
 	}
-	if err := s.runMigrationOnce("deduplicate_downloads", s.deduplicateDownloads); err != nil {
+	if err := s.runMigrationOnceWithSet(applied, "deduplicate_downloads", s.deduplicateDownloads); err != nil {
 		return err
 	}
-	if err := s.runMigrationOnce("deduplicate_downloads_media_url_only", s.deduplicateDownloadsMediaURLOnly); err != nil {
+	if err := s.runMigrationOnceWithSet(applied, "deduplicate_downloads_media_url_only", s.deduplicateDownloadsMediaURLOnly); err != nil {
 		return err
 	}
-	if err := s.runMigrationOnce("backfill_download_preview_urls", s.backfillDownloadPreviewURLs); err != nil {
+	if err := s.runMigrationOnceWithSet(applied, "backfill_download_preview_urls", s.backfillDownloadPreviewURLs); err != nil {
 		return err
 	}
-	if err := s.runMigrationOnce("rederive_download_preview_urls", s.rederiveDownloadPreviewURLs); err != nil {
+	if err := s.runMigrationOnceWithSet(applied, "rederive_download_preview_urls", s.rederiveDownloadPreviewURLs); err != nil {
 		return err
 	}
-	if err := s.runMigrationOnce("backfill_downloads_media_key", s.backfillDownloadsMediaKey); err != nil {
+	if err := s.runMigrationOnceWithSet(applied, "backfill_downloads_media_key", s.backfillDownloadsMediaKey); err != nil {
 		return err
 	}
-	if err := s.runMigrationOnce("rekey_downloads_media_formats", s.rekeyDownloadsMediaFormats); err != nil {
+	if err := s.runMigrationOnceWithSet(applied, "rekey_downloads_media_formats", s.rekeyDownloadsMediaFormats); err != nil {
 		return err
 	}
 	// 视频身份改为只按媒体 ID 识别后，历史记录的 media_key 需按新规则重算一次，
 	// 否则旧库里已下载的视频遇到同一视频的其他变体 URL 时查不到副本而重复下载。
-	if err := s.runMigrationOnce("rekey_downloads_video_media_id", s.rekeyDownloadsMediaFormats); err != nil {
+	if err := s.runMigrationOnceWithSet(applied, "rekey_downloads_video_media_id", s.rekeyDownloadsMediaFormats); err != nil {
 		return err
 	}
-	if err := s.runMigrationOnce("drop_smb_webdav_config_columns", s.dropSMBWebDAVConfigColumns); err != nil {
+	if err := s.runMigrationOnceWithSet(applied, "drop_smb_webdav_config_columns", s.dropSMBWebDAVConfigColumns); err != nil {
 		return err
 	}
-	if err := s.runMigrationOnce("drop_unique_users_screen_name", s.dropUniqueUsersScreenName); err != nil {
+	if err := s.runMigrationOnceWithSet(applied, "drop_unique_users_screen_name", s.dropUniqueUsersScreenName); err != nil {
 		return err
 	}
 	// user_previous_names 只被触发器写入、全仓库没有任何读取方（死表），删除以停止
 	// 无意义写入；触发器必须先于表删除。
-	if err := s.runMigrationOnce("drop_user_previous_names", s.dropUserPreviousNames); err != nil {
+	if err := s.runMigrationOnceWithSet(applied, "drop_user_previous_names", s.dropUserPreviousNames); err != nil {
 		return err
 	}
 	// 历史迁移都是"只增量"的，但 v5 给 archive_schedules/download_roots 加了列、并删除了
@@ -859,27 +877,27 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
 	// 归档用户的实体目录改为跟随媒体存储规则（默认 <root>/image/<handle>、
 	// <root>/video/<handle>），旧库里的 <root>/users 行需要改写到新目录并保留游标。
 	// 必须在 migrateAssets() 之后执行，确保 pre-v7 升级时 storage_versions 表已存在。
-	if err := s.runMigrationOnce("user_entities_kind_dirs", s.migrateUserEntitiesToKindDirs); err != nil {
+	if err := s.runMigrationOnceWithSet(applied, "user_entities_kind_dirs", s.migrateUserEntitiesToKindDirs); err != nil {
 		return err
 	}
 	if err := s.migrateXAccounts(); err != nil {
 		return err
 	}
-	if err := s.runMigrationOnce("x_account_daily_limits", migrateXAccountDailyLimits); err != nil {
+	if err := s.runMigrationOnceWithSet(applied, "x_account_daily_limits", migrateXAccountDailyLimits); err != nil {
 		return err
 	}
-	if err := s.runMigrationOnce("normalize_x_account_last_used", s.normalizeXAccountLastUsed); err != nil {
+	if err := s.runMigrationOnceWithSet(applied, "normalize_x_account_last_used", s.normalizeXAccountLastUsed); err != nil {
 		return err
 	}
 	// 旧 app_config Cookie 列一次性导入账号池；旧列保留到下一个版本再删。
-	if err := s.runMigrationOnce("migrate_cookies_to_x_accounts", s.migrateCookiesToXAccounts); err != nil {
+	if err := s.runMigrationOnceWithSet(applied, "migrate_cookies_to_x_accounts", s.migrateCookiesToXAccounts); err != nil {
 		return err
 	}
 	// v19：代理列表与账号代理绑定；随后把旧全局代理 / 账号手填代理导入代理列表。
 	if err := s.migrateProxies(); err != nil {
 		return err
 	}
-	if err := s.runMigrationOnce("migrate_proxies_from_legacy", s.migrateProxiesFromLegacy); err != nil {
+	if err := s.runMigrationOnceWithSet(applied, "migrate_proxies_from_legacy", s.migrateProxiesFromLegacy); err != nil {
 		return err
 	}
 	if err := s.migrateAPITokens(); err != nil {
@@ -900,22 +918,31 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
 	if err := s.migrateArchiveScheduleRuns(); err != nil {
 		return err
 	}
-	if err := s.runMigrationOnce("backfill_archive_schedule_runs", s.backfillArchiveScheduleRuns); err != nil {
+	if err := s.runMigrationOnceWithSet(applied, "backfill_archive_schedule_runs", s.backfillArchiveScheduleRuns); err != nil {
 		return err
 	}
-	if err := s.runMigrationOnce("backfill_tweets_fts", s.backfillTweetsFTS); err != nil {
+	if err := s.runMigrationOnceWithSet(applied, "backfill_tweets_fts", s.backfillTweetsFTS); err != nil {
 		return err
 	}
-	if err := s.runMigrationOnce("rebuild_tweets_fts_trigram_rowid", s.rebuildTweetsFTSTrigramRowid); err != nil {
+	if err := s.runMigrationOnceWithSet(applied, "rebuild_tweets_fts_trigram_rowid", s.rebuildTweetsFTSTrigramRowid); err != nil {
 		return err
 	}
-	if err := s.runMigrationOnce("normalize_sortable_timestamps", s.normalizeSortableTimestamps); err != nil {
+	if err := s.runMigrationOnceWithSet(applied, "normalize_sortable_timestamps", s.normalizeSortableTimestamps); err != nil {
 		return err
 	}
-	if err := s.runMigrationOnce("backfill_tweets_is_root", backfillTweetsIsRoot); err != nil {
+	if err := s.runMigrationOnceWithSet(applied, "normalize_aux_sortable_timestamps", s.normalizeAuxSortableTimestamps); err != nil {
 		return err
 	}
-	if err := s.runMigrationOnce("index_job_search", indexJobSearch); err != nil {
+	if err := s.runMigrationOnceWithSet(applied, "backfill_tweets_is_root", backfillTweetsIsRoot); err != nil {
+		return err
+	}
+	if err := s.runMigrationOnceWithSet(applied, "index_job_search", indexJobSearch); err != nil {
+		return err
+	}
+	if err := s.runMigrationOnceWithSet(applied, "rebuild_jobs_fts_history_cleared", rebuildJobsFTSHistoryCleared); err != nil {
+		return err
+	}
+	if err := s.runMigrationOnceWithSet(applied, "rebuild_perf_indexes_v28", rebuildPerfIndexesV28); err != nil {
 		return err
 	}
 	return s.setSchemaVersion()
@@ -924,16 +951,16 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
 // checkSchemaVersion 拒绝打开由更新版本写入的库。降级运行时旧二进制的结构体缺少新列，
 // 约 20 处 SELECT * 会在扫描时失败，因此在迁移之前就明确拒绝，而不是让它带着不完整的
 // 认知去改写结构。user_version 为 0 的旧库视为首次升级，正常向前迁移。
-func (s *Store) checkSchemaVersion() error {
+func (s *Store) checkSchemaVersion() (int, error) {
 	var version int
 	if err := s.db.Get(&version, `PRAGMA user_version`); err != nil {
-		return err
+		return 0, err
 	}
 	if version > schemaVersion {
-		return fmt.Errorf("%w：库为 v%d，当前程序只支持到 v%d。请升级到对应版本的程序，或从升级前的备份恢复该库",
+		return 0, fmt.Errorf("%w：库为 v%d，当前程序只支持到 v%d。请升级到对应版本的程序，或从升级前的备份恢复该库",
 			ErrSchemaTooNew, version, schemaVersion)
 	}
-	return nil
+	return version, nil
 }
 
 // setSchemaVersion 在迁移全部成功后写入版本号。PRAGMA 不支持绑定参数，故用常量拼接。
@@ -959,6 +986,17 @@ type migrationExecutor interface {
 // 数据变更和 schema_migrations 记录会一起回滚，避免下次启动误以为迁移已完成。
 // 已应用的迁移先用一条无锁 SELECT 快速跳过：否则每次启动都要为 10+ 个迁移各开一个
 // BEGIN IMMEDIATE 写事务（_txlock=immediate），与其它实例的启动/写入无谓竞争。
+func (s *Store) runMigrationOnceWithSet(applied map[string]bool, name string, fn func(migrationExecutor) error) error {
+	if applied[name] {
+		return nil
+	}
+	if err := s.runMigrationOnce(name, fn); err != nil {
+		return err
+	}
+	applied[name] = true
+	return nil
+}
+
 func (s *Store) runMigrationOnce(name string, fn func(migrationExecutor) error) error {
 	var applied int
 	if err := s.db.Get(&applied, `SELECT COUNT(*) FROM schema_migrations WHERE name = ?`, name); err != nil {
@@ -971,23 +1009,20 @@ func (s *Store) runMigrationOnce(name string, fn func(migrationExecutor) error) 
 	if err != nil {
 		return err
 	}
-	rollback := func(err error) error {
-		_ = tx.Rollback()
-		return err
-	}
+	defer tx.Rollback()
 	// 事务内二次确认：上面的无锁检查与这里之间可能有其它实例完成了同一迁移。
 	var count int
 	if err := tx.Get(&count, `SELECT COUNT(*) FROM schema_migrations WHERE name = ?`, name); err != nil {
-		return rollback(err)
+		return err
 	}
 	if count > 0 {
 		return tx.Commit()
 	}
 	if err := fn(tx); err != nil {
-		return rollback(err)
+		return err
 	}
-	if _, err := tx.Exec(`INSERT INTO schema_migrations (name, applied_at) VALUES (?, ?)`, name, time.Now().UTC()); err != nil {
-		return rollback(err)
+	if _, err := tx.Exec(`INSERT INTO schema_migrations (name, applied_at) VALUES (?, ?)`, name, formatSortableTime(time.Now().UTC())); err != nil {
+		return err
 	}
 	return tx.Commit()
 }
@@ -1030,6 +1065,30 @@ UPDATE media_dedup_groups SET status='pending',keep_path='' WHERE status='planne
 		{"downloads", "starred", `ALTER TABLE downloads ADD COLUMN starred BOOLEAN NOT NULL DEFAULT 0`},
 		// 归档库按用户分组展示时用来显示头像；旧库的历史用户为空，由前端回退成首字母。
 		{"users", "avatar_url", `ALTER TABLE users ADD COLUMN avatar_url TEXT NOT NULL DEFAULT ''`},
+		// user_entities：增量归档早停游标（可配置开关）
+		{"user_entities", "last_seen_tweet_id", `ALTER TABLE user_entities ADD COLUMN last_seen_tweet_id TEXT NOT NULL DEFAULT ''`},
+		// user_entities：定时任务每 7 天全量扫描一次的基线（v9）。
+		{"user_entities", "last_full_scan_at", `ALTER TABLE user_entities ADD COLUMN last_full_scan_at DATETIME`},
+		{"downloads", "preview_url", `ALTER TABLE downloads ADD COLUMN preview_url TEXT NOT NULL DEFAULT ''`},
+		// downloads：媒体身份键（同一媒体内容的稳定键），用于跨推文/跨目录去重与复用。
+		{"downloads", "media_key", `ALTER TABLE downloads ADD COLUMN media_key TEXT NOT NULL DEFAULT ''`},
+		{"downloads", "content_hash", `ALTER TABLE downloads ADD COLUMN content_hash TEXT NOT NULL DEFAULT ''`},
+		// failed_tweets：指数退避重试（P1-8）
+		{"failed_tweets", "retry_count", `ALTER TABLE failed_tweets ADD COLUMN retry_count INTEGER NOT NULL DEFAULT 0`},
+		{"failed_tweets", "next_retry_at", `ALTER TABLE failed_tweets ADD COLUMN next_retry_at DATETIME`},
+		// archive_schedules：计划领取的整数乐观锁（v5）。
+		{"archive_schedules", "claim_version", `ALTER TABLE archive_schedules ADD COLUMN claim_version INTEGER NOT NULL DEFAULT 0`},
+		// download_roots：最近登记/使用时间，供 PruneDownloadRoots 排序（v5）。
+		{"download_roots", "last_seen_at", `ALTER TABLE download_roots ADD COLUMN last_seen_at DATETIME`},
+		// jobs：排队公平性与限流冷却（v8）。
+		{"jobs", "enqueued_at", `ALTER TABLE jobs ADD COLUMN enqueued_at DATETIME`},
+		{"jobs", "available_at", `ALTER TABLE jobs ADD COLUMN available_at DATETIME`},
+		{"jobs", "source", `ALTER TABLE jobs ADD COLUMN source TEXT NOT NULL DEFAULT 'manual'`},
+		// jobs：整数排序/冷却键（v8）。避免依赖 SQLite 对 RFC3339Nano 的解析。
+		{"jobs", "enqueue_ns", `ALTER TABLE jobs ADD COLUMN enqueue_ns INTEGER NOT NULL DEFAULT 0`},
+		{"jobs", "available_ns", `ALTER TABLE jobs ADD COLUMN available_ns INTEGER NOT NULL DEFAULT 0`},
+		// jobs：限流累计推迟时长（v9）。
+		{"jobs", "deferred_seconds", `ALTER TABLE jobs ADD COLUMN deferred_seconds INTEGER NOT NULL DEFAULT 0`},
 	}
 	for _, column := range columns {
 		var exists int
@@ -1042,151 +1101,6 @@ UPDATE media_dedup_groups SET status='pending',keep_path='' WHERE status='planne
 			if _, err := tx.Exec(column.statement); err != nil {
 				return err
 			}
-		}
-	}
-	// user_entities：增量归档早停游标（可配置开关）
-	var hasLastSeen int
-	if err := tx.Get(&hasLastSeen, `SELECT COUNT(*) FROM pragma_table_info('user_entities') WHERE name = 'last_seen_tweet_id'`); err != nil {
-		return err
-	}
-	if hasLastSeen == 0 {
-		if _, err := tx.Exec(`ALTER TABLE user_entities ADD COLUMN last_seen_tweet_id TEXT NOT NULL DEFAULT ''`); err != nil {
-			return err
-		}
-	}
-	// user_entities：定时任务每 7 天全量扫描一次的基线（v9）。
-	var hasLastFullScan int
-	if err := tx.Get(&hasLastFullScan, `SELECT COUNT(*) FROM pragma_table_info('user_entities') WHERE name = 'last_full_scan_at'`); err != nil {
-		return err
-	}
-	if hasLastFullScan == 0 {
-		if _, err := tx.Exec(`ALTER TABLE user_entities ADD COLUMN last_full_scan_at DATETIME`); err != nil {
-			return err
-		}
-	}
-	var hasPreviewURL int
-	if err := tx.Get(&hasPreviewURL, `SELECT COUNT(*) FROM pragma_table_info('downloads') WHERE name = 'preview_url'`); err != nil {
-		return err
-	}
-	if hasPreviewURL == 0 {
-		if _, err := tx.Exec(`ALTER TABLE downloads ADD COLUMN preview_url TEXT NOT NULL DEFAULT ''`); err != nil {
-			return err
-		}
-	}
-	// downloads：媒体身份键（同一媒体内容的稳定键），用于跨推文/跨目录去重与复用。
-	var hasMediaKey int
-	if err := tx.Get(&hasMediaKey, `SELECT COUNT(*) FROM pragma_table_info('downloads') WHERE name = 'media_key'`); err != nil {
-		return err
-	}
-	if hasMediaKey == 0 {
-		if _, err := tx.Exec(`ALTER TABLE downloads ADD COLUMN media_key TEXT NOT NULL DEFAULT ''`); err != nil {
-			return err
-		}
-	}
-	var hasContentHash int
-	if err := tx.Get(&hasContentHash, `SELECT COUNT(*) FROM pragma_table_info('downloads') WHERE name = 'content_hash'`); err != nil {
-		return err
-	}
-	if hasContentHash == 0 {
-		if _, err := tx.Exec(`ALTER TABLE downloads ADD COLUMN content_hash TEXT NOT NULL DEFAULT ''`); err != nil {
-			return err
-		}
-	}
-	// failed_tweets：指数退避重试（P1-8）
-	var hasRetryCount int
-	if err := tx.Get(&hasRetryCount, `SELECT COUNT(*) FROM pragma_table_info('failed_tweets') WHERE name = 'retry_count'`); err != nil {
-		return err
-	}
-	if hasRetryCount == 0 {
-		if _, err := tx.Exec(`ALTER TABLE failed_tweets ADD COLUMN retry_count INTEGER NOT NULL DEFAULT 0`); err != nil {
-			return err
-		}
-	}
-	var hasNextRetryAt int
-	if err := tx.Get(&hasNextRetryAt, `SELECT COUNT(*) FROM pragma_table_info('failed_tweets') WHERE name = 'next_retry_at'`); err != nil {
-		return err
-	}
-	if hasNextRetryAt == 0 {
-		if _, err := tx.Exec(`ALTER TABLE failed_tweets ADD COLUMN next_retry_at DATETIME`); err != nil {
-			return err
-		}
-	}
-	// archive_schedules：计划领取的整数乐观锁（v5）。
-	var hasClaimVersion int
-	if err := tx.Get(&hasClaimVersion, `SELECT COUNT(*) FROM pragma_table_info('archive_schedules') WHERE name = 'claim_version'`); err != nil {
-		return err
-	}
-	if hasClaimVersion == 0 {
-		if _, err := tx.Exec(`ALTER TABLE archive_schedules ADD COLUMN claim_version INTEGER NOT NULL DEFAULT 0`); err != nil {
-			return err
-		}
-	}
-	// download_roots：最近登记/使用时间，供 PruneDownloadRoots 排序（v5）。
-	var hasRootSeenAt int
-	if err := tx.Get(&hasRootSeenAt, `SELECT COUNT(*) FROM pragma_table_info('download_roots') WHERE name = 'last_seen_at'`); err != nil {
-		return err
-	}
-	if hasRootSeenAt == 0 {
-		if _, err := tx.Exec(`ALTER TABLE download_roots ADD COLUMN last_seen_at DATETIME`); err != nil {
-			return err
-		}
-	}
-	// jobs：排队公平性与限流冷却（v8）。历史行没有入队时间，用 created_at 回填，
-	// 使升级后的旧排队任务不会因 NULL 排到最前/最后。
-	var hasEnqueuedAt int
-	if err := tx.Get(&hasEnqueuedAt, `SELECT COUNT(*) FROM pragma_table_info('jobs') WHERE name = 'enqueued_at'`); err != nil {
-		return err
-	}
-	if hasEnqueuedAt == 0 {
-		if _, err := tx.Exec(`ALTER TABLE jobs ADD COLUMN enqueued_at DATETIME`); err != nil {
-			return err
-		}
-	}
-	var hasAvailableAt int
-	if err := tx.Get(&hasAvailableAt, `SELECT COUNT(*) FROM pragma_table_info('jobs') WHERE name = 'available_at'`); err != nil {
-		return err
-	}
-	if hasAvailableAt == 0 {
-		if _, err := tx.Exec(`ALTER TABLE jobs ADD COLUMN available_at DATETIME`); err != nil {
-			return err
-		}
-	}
-	var hasJobSource int
-	if err := tx.Get(&hasJobSource, `SELECT COUNT(*) FROM pragma_table_info('jobs') WHERE name = 'source'`); err != nil {
-		return err
-	}
-	if hasJobSource == 0 {
-		if _, err := tx.Exec(`ALTER TABLE jobs ADD COLUMN source TEXT NOT NULL DEFAULT 'manual'`); err != nil {
-			return err
-		}
-	}
-	// jobs：整数排序/冷却键（v8）。避免依赖 SQLite 对 RFC3339Nano 的解析。
-	var hasEnqueueNS int
-	if err := tx.Get(&hasEnqueueNS, `SELECT COUNT(*) FROM pragma_table_info('jobs') WHERE name = 'enqueue_ns'`); err != nil {
-		return err
-	}
-	if hasEnqueueNS == 0 {
-		if _, err := tx.Exec(`ALTER TABLE jobs ADD COLUMN enqueue_ns INTEGER NOT NULL DEFAULT 0`); err != nil {
-			return err
-		}
-	}
-	var hasAvailableNS int
-	if err := tx.Get(&hasAvailableNS, `SELECT COUNT(*) FROM pragma_table_info('jobs') WHERE name = 'available_ns'`); err != nil {
-		return err
-	}
-	if hasAvailableNS == 0 {
-		if _, err := tx.Exec(`ALTER TABLE jobs ADD COLUMN available_ns INTEGER NOT NULL DEFAULT 0`); err != nil {
-			return err
-		}
-	}
-	// jobs：限流累计推迟时长（v9）。
-	var hasDeferredSeconds int
-	if err := tx.Get(&hasDeferredSeconds, `SELECT COUNT(*) FROM pragma_table_info('jobs') WHERE name = 'deferred_seconds'`); err != nil {
-		return err
-	}
-	if hasDeferredSeconds == 0 {
-		if _, err := tx.Exec(`ALTER TABLE jobs ADD COLUMN deferred_seconds INTEGER NOT NULL DEFAULT 0`); err != nil {
-			return err
 		}
 	}
 	// 幂等回填：若上次在 ALTER 与回填之间崩溃，这里仍会补上。
@@ -1670,6 +1584,8 @@ func (s *Store) addMissingIndexes() error {
 	ON jobs (kind, status);
 	CREATE INDEX IF NOT EXISTS idx_jobs_kind_input_id
 	ON jobs (kind, input, id DESC);
+	CREATE INDEX IF NOT EXISTS idx_jobs_kind_created_at_id
+	ON jobs (kind, created_at DESC, id DESC);
 	CREATE INDEX IF NOT EXISTS idx_jobs_status_created_at_id
 	ON jobs (status, created_at DESC, id DESC);
 	CREATE UNIQUE INDEX IF NOT EXISTS idx_downloads_tweet_media_unique
@@ -1679,13 +1595,17 @@ func (s *Store) addMissingIndexes() error {
 	ON downloads (media_url)
 	WHERE tweet_id = '' AND media_url <> '';
 	CREATE INDEX IF NOT EXISTS idx_downloads_job_created_at
-	ON downloads (job_id, created_at DESC);
+	ON downloads (job_id, created_at DESC, id DESC);
 	CREATE INDEX IF NOT EXISTS idx_downloads_media_key
 	ON downloads (media_key);
-	CREATE INDEX IF NOT EXISTS idx_downloads_content_hash
-	ON downloads (content_hash);
+	CREATE INDEX IF NOT EXISTS idx_downloads_media_key_path
+	ON downloads (media_key, file_path)
+	WHERE media_key <> '' AND file_path <> '';
+	CREATE INDEX IF NOT EXISTS idx_downloads_file_path_created
+	ON downloads (file_path, created_at DESC, id DESC)
+	WHERE file_path <> '';
 	CREATE INDEX IF NOT EXISTS idx_failed_media_job_created_at
-	ON failed_media (job_id, created_at DESC);
+	ON failed_media (job_id, created_at DESC, id DESC);
 	CREATE INDEX IF NOT EXISTS idx_failed_tweets_updated_at
 	ON failed_tweets (updated_at);
 	-- 自动重试（AutoRetryFailed 默认开启）的到期判断每 2s 触发一次，没有索引就是全表扫描。
@@ -1719,6 +1639,105 @@ func (s *Store) addMissingIndexes() error {
 	WHERE content_hash <> '' AND file_path <> '';
 	`)
 	return err
+}
+
+func rebuildPerfIndexesV28(exec migrationExecutor) error {
+	_, err := exec.Exec(`
+	DROP INDEX IF EXISTS idx_jobs_status_created_at;
+	DROP INDEX IF EXISTS idx_user_links_user_id;
+	DROP INDEX IF EXISTS idx_avatar_cache_user_id;
+	DROP INDEX IF EXISTS idx_api_tokens_hash;
+	DROP INDEX IF EXISTS idx_downloads_content_hash;
+	DROP INDEX IF EXISTS idx_downloads_job_created_at;
+	CREATE INDEX idx_downloads_job_created_at ON downloads (job_id, created_at DESC, id DESC);
+	DROP INDEX IF EXISTS idx_failed_media_job_created_at;
+	CREATE INDEX idx_failed_media_job_created_at ON failed_media (job_id, created_at DESC, id DESC);
+	DROP INDEX IF EXISTS idx_tweets_starred;
+	CREATE INDEX idx_tweets_starred ON tweets (starred, published_at DESC, id DESC);
+	DROP INDEX IF EXISTS idx_tweets_author;
+	CREATE INDEX idx_tweets_author ON tweets (author_id, published_at DESC, id DESC);
+	CREATE INDEX IF NOT EXISTS idx_jobs_kind_created_at_id ON jobs (kind, created_at DESC, id DESC);
+	CREATE INDEX IF NOT EXISTS idx_downloads_media_key_path ON downloads (media_key, file_path) WHERE media_key <> '' AND file_path <> '';
+	CREATE INDEX IF NOT EXISTS idx_downloads_file_path_created ON downloads (file_path, created_at DESC, id DESC) WHERE file_path <> '';
+	CREATE INDEX IF NOT EXISTS idx_tweet_jobs_pending ON tweet_jobs (job_id, tweet_id) WHERE media_status = 'pending';
+	`)
+	return err
+}
+
+// normalizeAuxSortableTimestamps 将辅助表（archive_schedules / jobs / failed_tweets /
+// failed_media / unavailable_media）中的历史时间戳统一改写为定宽 UTC sortableTimestampLayout。
+func (s *Store) normalizeAuxSortableTimestamps(exec migrationExecutor) error {
+	type tsBatchRow struct {
+		Key int64  `db:"row_key"`
+		V0  string `db:"v0"`
+		V1  string `db:"v1"`
+		V2  string `db:"v2"`
+		V3  string `db:"v3"`
+	}
+	type tableSpec struct {
+		table   string
+		keyCol  string
+		columns []string
+	}
+	specs := []tableSpec{
+		{"archive_schedules", "id", []string{"last_run_at", "next_run_at", "created_at", "updated_at"}},
+		{"jobs", "id", []string{"created_at", "updated_at", "enqueued_at", "available_at"}},
+		{"failed_tweets", "id", []string{"next_retry_at", "created_at", "updated_at"}},
+		{"failed_media", "id", []string{"created_at"}},
+		{"unavailable_media", "rowid", []string{"created_at", "updated_at"}},
+	}
+	for _, spec := range specs {
+		nonSortableConds := make([]string, len(spec.columns))
+		selectExprs := make([]string, 4)
+		for i := 0; i < 4; i++ {
+			if i < len(spec.columns) {
+				col := spec.columns[i]
+				nonSortableConds[i] = fmt.Sprintf(`(%[1]s IS NOT NULL AND %[1]s <> '' AND (length(%[1]s) <> 30 OR substr(%[1]s, 11, 1) <> 'T' OR substr(%[1]s, 30, 1) <> 'Z'))`, col)
+				selectExprs[i] = fmt.Sprintf(`COALESCE('' || %s, '') AS v%d`, col, i)
+			} else {
+				selectExprs[i] = fmt.Sprintf(`'' AS v%d`, i)
+			}
+		}
+		whereNonSortable := strings.Join(nonSortableConds, " OR ")
+		query := fmt.Sprintf(`SELECT %s AS row_key, %s FROM %s WHERE %s > ? AND (%s) ORDER BY %s LIMIT 500`,
+			spec.keyCol, strings.Join(selectExprs, ", "), spec.table, spec.keyCol, whereNonSortable, spec.keyCol)
+		var lastKey int64
+		for {
+			var rows []tsBatchRow
+			if err := exec.Select(&rows, query, lastKey); err != nil {
+				return err
+			}
+			if len(rows) == 0 {
+				break
+			}
+			for _, row := range rows {
+				vals := [4]string{row.V0, row.V1, row.V2, row.V3}
+				var sets []string
+				var args []any
+				for i, col := range spec.columns {
+					raw := vals[i]
+					if raw == "" || isSortableTimestamp(raw) {
+						continue
+					}
+					if parsed, ok := parseStoredTimestamp(raw); ok {
+						norm := formatSortableTime(parsed)
+						if norm != raw {
+							sets = append(sets, col+" = ?")
+							args = append(args, norm)
+						}
+					}
+				}
+				if len(sets) > 0 {
+					args = append(args, row.Key)
+					if _, err := exec.Exec(fmt.Sprintf(`UPDATE %s SET %s WHERE %s = ?`, spec.table, strings.Join(sets, ", "), spec.keyCol), args...); err != nil {
+						return err
+					}
+				}
+			}
+			lastKey = rows[len(rows)-1].Key
+		}
+	}
+	return nil
 }
 
 func (s *Store) EnsureConfig(ctx context.Context) error {
@@ -1775,37 +1794,54 @@ SELECT download_dir, max_concurrency, proxy_url, auth_token, csrf_token,
 	archive_filter_json, write_metadata_sidecar, offline_thumbnails
 FROM app_config WHERE id = 1`
 
+func cloneArchiveFilter(src *config.ArchiveFilter) *config.ArchiveFilter {
+	if src == nil {
+		return nil
+	}
+	dst := *src
+	if src.MediaTypes != nil {
+		dst.MediaTypes = append([]string(nil), src.MediaTypes...)
+	}
+	return &dst
+}
+
+func cloneAppConfig(cfg config.AppConfig) config.AppConfig {
+	cfg.ArchiveFilter = cloneArchiveFilter(cfg.ArchiveFilter)
+	if cfg.EnvOverridden != nil {
+		cfg.EnvOverridden = append([]string(nil), cfg.EnvOverridden...)
+	}
+	return cfg
+}
+
 // GetStoredConfig 返回数据库中的配置，不套用环境变量。供占位符合并与 UpdateConfig 写库使用。
 // 若库内 download_dir 不可信（文件系统根/家目录），返回值会降级为安全兜底目录（并 warning），
 // 保证调用方拿到的永远是可用于媒体库沙箱的路径；Open 会把该兜底值持久化。
 func (s *Store) GetStoredConfig(ctx context.Context) (config.AppConfig, error) {
 	s.configMu.RLock()
 	if s.cachedStored != nil && time.Since(s.cachedStoredAt) < storedConfigCacheTTL {
-		cfg := *s.cachedStored
+		cfg := cloneAppConfig(*s.cachedStored)
 		s.configMu.RUnlock()
 		return cfg, nil
 	}
 	s.configMu.RUnlock()
 
-	s.configMu.Lock()
-	defer s.configMu.Unlock()
-	if s.cachedStored != nil && time.Since(s.cachedStoredAt) < storedConfigCacheTTL {
-		return *s.cachedStored, nil
-	}
+	gen := s.configGen.Load()
 	cfg := config.AppConfig{}
 	err := s.reader().GetContext(ctx, &cfg, storedConfigQuery)
 	if errors.Is(err, sql.ErrNoRows) {
 		cfg = s.guardStoredDownloadDir(config.Default())
-		s.cachedStored = &cfg
-		s.cachedStoredAt = time.Now()
-		return cfg, nil
-	}
-	if err != nil {
+	} else if err != nil {
 		return config.AppConfig{}, err
+	} else {
+		cfg = s.guardStoredDownloadDir(cfg.Normalized())
 	}
-	cfg = s.guardStoredDownloadDir(cfg.Normalized())
-	s.cachedStored = &cfg
-	s.cachedStoredAt = time.Now()
+	s.configMu.Lock()
+	if s.configGen.Load() == gen {
+		cached := cloneAppConfig(cfg)
+		s.cachedStored = &cached
+		s.cachedStoredAt = time.Now()
+	}
+	s.configMu.Unlock()
 	return cfg, nil
 }
 
@@ -1864,15 +1900,9 @@ func (s *Store) UpdateConfigPatch(ctx context.Context, fields map[string]json.Ra
 }
 
 func (s *Store) updateConfig(ctx context.Context, cfg config.AppConfig, fields map[string]json.RawMessage) (config.AppConfig, error) {
-	s.configMu.Lock()
-	locked := true
-	defer func() {
-		if locked {
-			s.configMu.Unlock()
-		}
-	}()
 	// 单连接 + 事务：把"读取当前值 → 合并占位符/还原 URL 凭据 → 写回"封装在一个事务里，
 	// 避免两个并发 PUT /api/config 各自读到旧值再先后写回，导致其中一方的新凭据被静默覆盖。
+	// 不再跨事务与文件系统校验持有 s.configMu，避免阻塞并发读配置。
 	tx, err := s.db.BeginTxx(ctx, nil)
 	if err != nil {
 		return config.AppConfig{}, err
@@ -2000,9 +2030,10 @@ ON CONFLICT(path) DO UPDATE SET last_seen_at = excluded.last_seen_at`, clean, ti
 	if err := tx.Commit(); err != nil {
 		return config.AppConfig{}, err
 	}
-	s.cachedStored = &cfg
-	s.cachedStoredAt = time.Now()
-	locked = false
+	s.configMu.Lock()
+	s.configGen.Add(1)
+	s.cachedStored = nil
+	s.cachedStoredAt = time.Time{}
 	s.configMu.Unlock()
 	s.invalidateDownloadRootsCache()
 	s.invalidateLibraryDownloadsCache()
@@ -2011,7 +2042,7 @@ ON CONFLICT(path) DO UPDATE SET last_seen_at = excluded.last_seen_at`, clean, ti
 	if _, err := s.PruneDownloadRoots(ctx, rootsToKeep); err != nil {
 		log.Printf("storage: prune download roots: %v", err)
 	}
-	return cfg, nil
+	return cloneAppConfig(cfg), nil
 }
 
 // DownloadRoots returns roots registered by successful configuration changes.
@@ -2105,6 +2136,7 @@ func (s *Store) seedDownloadRoots(ctx context.Context) error {
 			}
 		}
 	}
+	validRoots := make([]string, 0, len(roots))
 	for _, root := range roots {
 		if strings.TrimSpace(root) == "" {
 			continue
@@ -2119,17 +2151,34 @@ func (s *Store) seedDownloadRoots(ctx context.Context) error {
 			continue
 		}
 		clean := filepath.Clean(abs)
-		if _, err := s.db.ExecContext(ctx, `
-INSERT INTO download_roots(path, last_seen_at) VALUES (?, ?)
-ON CONFLICT(path) DO UPDATE SET last_seen_at = excluded.last_seen_at`, clean, time.Now().UTC()); err != nil {
+		validRoots = append(validRoots, clean)
+		keep = append(keep, clean)
+	}
+	if len(validRoots) > 0 {
+		tx, err := s.db.BeginTxx(ctx, nil)
+		if err != nil {
 			return err
 		}
-		keep = append(keep, clean)
+		defer tx.Rollback()
+		now := time.Now().UTC()
+		for _, clean := range validRoots {
+			if _, err := tx.ExecContext(ctx, `
+INSERT INTO download_roots(path, last_seen_at) VALUES (?, ?)
+ON CONFLICT(path) DO UPDATE SET last_seen_at = excluded.last_seen_at`, clean, now); err != nil {
+				return err
+			}
+		}
+		if err := tx.Commit(); err != nil {
+			return err
+		}
 	}
 	s.invalidateDownloadRootsCache()
 	// Pre-v4 databases did not register historical roots. Recover only the
 	// immediate parents of existing, regular, recorded media files, once. This
 	// never promotes a filesystem/home root or follows a file symlink.
+	// Cap retries across startups so permanently missing pre-v4 files do not
+	// re-scan the entire downloads table on every boot forever.
+	const maxLegacyRootRecoveryAttempts = 5
 	var recovered int
 	if err := s.db.GetContext(ctx, &recovered, `SELECT COUNT(*) FROM schema_migrations WHERE name='recover_recorded_download_roots'`); err != nil {
 		return err
@@ -2143,24 +2192,34 @@ ON CONFLICT(path) DO UPDATE SET last_seen_at = excluded.last_seen_at`, clean, ti
 		if err := s.db.SelectContext(ctx, &paths, `SELECT DISTINCT file_path FROM downloads WHERE file_path<>''`); err != nil {
 			return err
 		}
+		knownRootSet := make(map[string]struct{}, len(knownRoots))
 		seenDirs := make(map[string]struct{}, len(knownRoots))
 		for _, root := range knownRoots {
-			seenDirs[filepath.Clean(root)] = struct{}{}
+			cleaned := filepath.Clean(root)
+			knownRootSet[cleaned] = struct{}{}
+			seenDirs[cleaned] = struct{}{}
+		}
+		isCovered := func(filePath string) bool {
+			dir := filepath.Dir(filepath.Clean(filePath))
+			for {
+				if _, ok := knownRootSet[dir]; ok {
+					return true
+				}
+				parent := filepath.Dir(dir)
+				if parent == dir {
+					return false
+				}
+				dir = parent
+			}
 		}
 		var missingPaths []string
+		var newRoots []string
 		unresolved := false
 		for _, filePath := range paths {
 			if !filepath.IsAbs(filePath) || !IsLibraryMediaPath(filePath) {
 				continue
 			}
-			covered := false
-			for _, root := range knownRoots {
-				if relative, err := filepath.Rel(root, filePath); err == nil && filepath.IsLocal(relative) {
-					covered = true
-					break
-				}
-			}
-			if covered {
+			if isCovered(filePath) {
 				continue
 			}
 			root := filepath.Dir(filepath.Clean(filePath))
@@ -2187,10 +2246,24 @@ ON CONFLICT(path) DO UPDATE SET last_seen_at = excluded.last_seen_at`, clean, ti
 			if err := validateTrustedDownloadRoot(root); err != nil {
 				continue
 			}
-			if _, err := s.db.ExecContext(ctx, `INSERT INTO download_roots(path,last_seen_at) VALUES(?,?) ON CONFLICT(path) DO NOTHING`, root, time.Now().UTC()); err != nil {
+			newRoots = append(newRoots, root)
+			knownRootSet[root] = struct{}{}
+		}
+		if len(newRoots) > 0 {
+			tx, err := s.db.BeginTxx(ctx, nil)
+			if err != nil {
 				return err
 			}
-			knownRoots = append(knownRoots, root)
+			defer tx.Rollback()
+			now := time.Now().UTC()
+			for _, root := range newRoots {
+				if _, err := tx.ExecContext(ctx, `INSERT INTO download_roots(path,last_seen_at) VALUES(?,?) ON CONFLICT(path) DO NOTHING`, root, now); err != nil {
+					return err
+				}
+			}
+			if err := tx.Commit(); err != nil {
+				return err
+			}
 		}
 		if !unresolved {
 			for _, filePath := range missingPaths {
@@ -2198,21 +2271,38 @@ ON CONFLICT(path) DO UPDATE SET last_seen_at = excluded.last_seen_at`, clean, ti
 				if _, seen := seenDirs[root]; seen {
 					continue
 				}
-				covered := false
-				for _, known := range knownRoots {
-					if relative, err := filepath.Rel(known, filePath); err == nil && filepath.IsLocal(relative) {
-						covered = true
-						break
-					}
-				}
-				if !covered {
+				if !isCovered(filePath) {
 					unresolved = true
 					break
 				}
 			}
 		}
-		if !unresolved {
-			if _, err := s.db.ExecContext(ctx, `INSERT INTO schema_migrations(name,applied_at) VALUES('recover_recorded_download_roots',?) ON CONFLICT(name) DO NOTHING`, time.Now().UTC()); err != nil {
+		finalize := !unresolved
+		if unresolved {
+			var attempts int
+			if err := s.db.GetContext(ctx, &attempts, `SELECT COUNT(*) FROM schema_migrations WHERE name LIKE 'recover_recorded_download_roots_attempt_%'`); err != nil {
+				return err
+			}
+			nextAttempt := attempts + 1
+			if nextAttempt >= maxLegacyRootRecoveryAttempts {
+				finalize = true
+			} else if _, err := s.db.ExecContext(ctx, `INSERT INTO schema_migrations(name,applied_at) VALUES(?,?) ON CONFLICT(name) DO NOTHING`, fmt.Sprintf("recover_recorded_download_roots_attempt_%d", nextAttempt), formatSortableTime(time.Now().UTC())); err != nil {
+				return err
+			}
+		}
+		if finalize {
+			tx, err := s.db.BeginTxx(ctx, nil)
+			if err != nil {
+				return err
+			}
+			defer tx.Rollback()
+			if _, err := tx.ExecContext(ctx, `DELETE FROM schema_migrations WHERE name LIKE 'recover_recorded_download_roots_attempt_%'`); err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(ctx, `INSERT INTO schema_migrations(name,applied_at) VALUES('recover_recorded_download_roots',?) ON CONFLICT(name) DO NOTHING`, formatSortableTime(time.Now().UTC())); err != nil {
+				return err
+			}
+			if err := tx.Commit(); err != nil {
 				return err
 			}
 		}
@@ -2227,16 +2317,32 @@ ON CONFLICT(path) DO UPDATE SET last_seen_at = excluded.last_seen_at`, clean, ti
 // 未被文件引用的根数量限制在 MaxDownloadRoots。keep 和下载记录仍引用的根永远保留；其余按 last_seen_at 降序，
 // 同时间按路径长度降序（更长/更具体的根优先）。返回删除行数。
 func (s *Store) PruneDownloadRoots(ctx context.Context, keep []string) (int, error) {
+	type rootRow struct {
+		Path     string       `db:"path"`
+		LastSeen sql.NullTime `db:"last_seen_at"`
+	}
+	// 在开启写事务之前完成 validateTrustedDownloadRoot 文件系统检查，避免持写锁执行 symlink syscall。
+	preRows := []rootRow{}
+	if err := s.reader().SelectContext(ctx, &preRows, `SELECT path, last_seen_at FROM download_roots`); err != nil {
+		return 0, err
+	}
+	trustedCache := make(map[string]bool, len(preRows))
+	for _, row := range preRows {
+		clean := filepath.Clean(row.Path)
+		if abs, err := filepath.Abs(row.Path); err == nil {
+			clean = filepath.Clean(abs)
+		}
+		if _, checked := trustedCache[clean]; !checked {
+			trustedCache[clean] = validateTrustedDownloadRoot(clean) == nil
+		}
+	}
+
 	tx, err := s.db.BeginTxx(ctx, nil)
 	if err != nil {
 		return 0, err
 	}
 	defer tx.Rollback()
 
-	type rootRow struct {
-		Path     string       `db:"path"`
-		LastSeen sql.NullTime `db:"last_seen_at"`
-	}
 	rows := []rootRow{}
 	if err := tx.SelectContext(ctx, &rows, `SELECT path, last_seen_at FROM download_roots`); err != nil {
 		return 0, err
@@ -2300,7 +2406,12 @@ WHERE version = (SELECT MAX(version) FROM storage_versions)
 		if abs, err := filepath.Abs(row.Path); err == nil {
 			clean = filepath.Clean(abs)
 		}
-		if rootErr := validateTrustedDownloadRoot(clean); rootErr != nil {
+		trusted, checked := trustedCache[clean]
+		if !checked {
+			trusted = validateTrustedDownloadRoot(clean) == nil
+			trustedCache[clean] = trusted
+		}
+		if !trusted {
 			remove = append(remove, row.Path)
 			continue
 		}
@@ -2431,6 +2542,35 @@ LIMIT ? OFFSET ?`, limit, offset)
 	return hydrateJobs(jobs), err
 }
 
+func jobSearchTriggersSQL() string {
+	insert := `INSERT INTO jobs_fts(rowid, search_text)
+SELECT id, hex(lower(title)) || ' ' || hex(lower(input)) || ' ' ||
+       hex(lower(message)) || ' ' || hex(lower(error)) || ' ' || hex(CAST(id AS TEXT))
+FROM jobs WHERE history_cleared = 0 AND status NOT IN (` + activeJobStatusesSQL + `)`
+	return `
+CREATE TRIGGER jobs_fts_insert AFTER INSERT ON jobs
+WHEN new.history_cleared = 0 AND new.status NOT IN (` + activeJobStatusesSQL + `)
+BEGIN
+    ` + insert + ` AND id = new.id;
+END;
+CREATE TRIGGER jobs_fts_delete AFTER DELETE ON jobs
+WHEN old.history_cleared = 0 AND old.status NOT IN (` + activeJobStatusesSQL + `)
+BEGIN
+    DELETE FROM jobs_fts WHERE rowid = old.id;
+END;
+CREATE TRIGGER jobs_fts_update AFTER UPDATE OF status, history_cleared, id, title, input, message, error ON jobs
+WHEN ((old.history_cleared = 0 AND old.status NOT IN (` + activeJobStatusesSQL + `)) <> (new.history_cleared = 0 AND new.status NOT IN (` + activeJobStatusesSQL + `)))
+    OR (new.history_cleared = 0 AND new.status NOT IN (` + activeJobStatusesSQL + `) AND (
+        old.id IS NOT new.id OR old.title IS NOT new.title OR old.input IS NOT new.input OR
+        old.message IS NOT new.message OR old.error IS NOT new.error
+    ))
+BEGIN
+    DELETE FROM jobs_fts WHERE rowid = old.id AND old.history_cleared = 0 AND old.status NOT IN (` + activeJobStatusesSQL + `);
+    ` + insert + ` AND id = new.id;
+END;
+`
+}
+
 func indexJobSearch(exec migrationExecutor) error {
 	// 对原始字节做十六进制编码，保留 NUL 和非 UTF-8 字节附近的子串。
 	// lower 与原 instr 使用同一个 SQLite 大小写规则，各字段用空格隔开。
@@ -2440,29 +2580,18 @@ SELECT id, hex(lower(title)) || ' ' || hex(lower(input)) || ' ' ||
 FROM jobs WHERE history_cleared = 0 AND status NOT IN (` + activeJobStatusesSQL + `)`
 	// 活动任务的消息随进度频繁改变，搜索时通过状态索引读取这些行。
 	_, err := exec.Exec(`
-CREATE VIRTUAL TABLE jobs_fts USING fts5(search_text, content='', contentless_delete=1, tokenize='trigram case_sensitive 1');
-CREATE TRIGGER jobs_fts_insert AFTER INSERT ON jobs
-WHEN new.status NOT IN (` + activeJobStatusesSQL + `)
-BEGIN
-    ` + insert + ` AND id = new.id;
-END;
-CREATE TRIGGER jobs_fts_delete AFTER DELETE ON jobs
-WHEN old.status NOT IN (` + activeJobStatusesSQL + `)
-BEGIN
-    DELETE FROM jobs_fts WHERE rowid = old.id;
-END;
-CREATE TRIGGER jobs_fts_update AFTER UPDATE OF status, id, title, input, message, error ON jobs
-WHEN (old.status <> new.status AND
-        (old.status IN (` + activeJobStatusesSQL + `)) <> (new.status IN (` + activeJobStatusesSQL + `)))
-    OR (new.status NOT IN (` + activeJobStatusesSQL + `) AND (
-        old.id IS NOT new.id OR old.title IS NOT new.title OR old.input IS NOT new.input OR
-        old.message IS NOT new.message OR old.error IS NOT new.error
-    ))
-BEGIN
-    DELETE FROM jobs_fts WHERE rowid = old.id AND old.status NOT IN (` + activeJobStatusesSQL + `);
-    ` + insert + ` AND id = new.id;
-END;
-` + insert + `;`)
+CREATE VIRTUAL TABLE jobs_fts USING fts5(search_text, content='', contentless_delete=1, tokenize='trigram case_sensitive 1');` +
+		jobSearchTriggersSQL() + insert + `;`)
+	return err
+}
+
+func rebuildJobsFTSHistoryCleared(exec migrationExecutor) error {
+	_, err := exec.Exec(`
+DROP TRIGGER IF EXISTS jobs_fts_insert;
+DROP TRIGGER IF EXISTS jobs_fts_update;
+DROP TRIGGER IF EXISTS jobs_fts_delete;` +
+		jobSearchTriggersSQL() + `
+DELETE FROM jobs_fts WHERE rowid IN (SELECT id FROM jobs WHERE history_cleared = 1);`)
 	return err
 }
 
@@ -2487,19 +2616,28 @@ func (s *Store) ListJobsPageFiltered(ctx context.Context, limit int, page int, f
 	keyword := strings.TrimSpace(filter.Keyword)
 	from := "jobs"
 	var fromArgs []any
-	if utf8.RuneCountInString(keyword) >= 3 {
-		// 长词用前缀查索引，完整子串由 jobListWhere 复核。
-		prefix := keyword[:min(len(keyword), 64)]
-		var broadMatch bool
-		// 高频词直接走原查询，避免分页为大量候选执行主键查询及排序。
-		if err := s.reader().GetContext(ctx, &broadMatch, `SELECT EXISTS(
-			SELECT 1 FROM jobs_fts WHERE `+jobSearchMatchSQL+` LIMIT 1 OFFSET 4096
-		)`, prefix); err != nil {
-			return JobListPage{}, err
+	if len(keyword) >= 2 {
+		// hex 编码后 2 字节即 4 个十六进制字符，可命中 trigram；截断时保持 UTF-8 rune 边界 ≤ 64 字节。
+		prefix := keyword
+		if len(prefix) > 64 {
+			n := 64
+			for n > 0 && !utf8.RuneStart(prefix[n]) {
+				n--
+			}
+			prefix = prefix[:n]
 		}
-		if !broadMatch {
-			from = jobSearchFromSQL
-			fromArgs = []any{prefix}
+		if len(prefix) >= 2 {
+			var broadMatch bool
+			// 高频词直接走原查询，避免分页为大量候选执行主键查询及排序。
+			if err := s.reader().GetContext(ctx, &broadMatch, `SELECT EXISTS(
+				SELECT 1 FROM jobs_fts WHERE `+jobSearchMatchSQL+` LIMIT 1 OFFSET 4096
+			)`, prefix); err != nil {
+				return JobListPage{}, err
+			}
+			if !broadMatch {
+				from = jobSearchFromSQL
+				fromArgs = []any{prefix}
+			}
 		}
 	}
 	result := JobListPage{Items: []Job{}, Page: page, PageSize: limit, Counts: JobListCounts{}}
@@ -2619,7 +2757,7 @@ func (s *Store) ClaimPendingJobs(ctx context.Context, limit int) ([]Job, error) 
 		SELECT id FROM jobs
 		WHERE status = ?
 		  AND (history_cleared = 0 OR (history_cleared = 1 AND source = ? AND kind = ?))
-		  AND (available_ns = 0 OR available_ns <= ?)
+		  AND available_ns <= ?
 		ORDER BY
 			-- 整数纳秒保留完整精度；各来源附加固定“迟到量”形成加权轮转：
 			-- manual 立即参与，schedule/auto_retry/maintenance 依次靠后，但等待
@@ -2636,7 +2774,7 @@ func (s *Store) ClaimPendingJobs(ctx context.Context, limit int) ([]Job, error) 
 			id ASC
 		LIMIT ?
 	)
-	RETURNING *`, JobResolving, 0.1, "正在解析", now, JobPending, JobSourceMediaLibrary, JobKindMediaURL, now.UnixNano(), limit)
+	RETURNING *`, JobResolving, 0.1, "正在解析", formatSortableTime(now), JobPending, JobSourceMediaLibrary, JobKindMediaURL, now.UnixNano(), limit)
 	if err != nil {
 		return nil, err
 	}
@@ -2705,7 +2843,7 @@ UPDATE jobs SET
 	status = ?, title = ?, progress = ?, message = ?, error = ?, target_status = ?, updated_at = ?
 WHERE id = ? AND (history_cleared = 0 OR (history_cleared = 1 AND source = ? AND kind = ?))
   AND (status NOT IN (`+terminalStatusesSQL+`) OR status = ?)
-RETURNING *`, job.Status, job.Title, job.Progress, job.Message, job.Error, job.TargetStatus, time.Now().UTC(), job.ID, JobSourceMediaLibrary, JobKindMediaURL, job.Status)
+RETURNING *`, job.Status, job.Title, job.Progress, job.Message, job.Error, job.TargetStatus, formatSortableTime(time.Now().UTC()), job.ID, JobSourceMediaLibrary, JobKindMediaURL, job.Status)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return nil, err
 	}
@@ -2726,7 +2864,8 @@ RETURNING *`, job.Status, job.Title, job.Progress, job.Message, job.Error, job.T
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
-	return &updated, nil
+	hydrated := hydrateJob(updated)
+	return &hydrated, nil
 }
 
 func (s *Store) CancelJob(ctx context.Context, id int64) (Job, error) {
@@ -2740,9 +2879,9 @@ func (s *Store) CancelJob(ctx context.Context, id int64) (Job, error) {
 	job := Job{}
 	err = tx.GetContext(ctx, &job, `
 UPDATE jobs SET status = ?, message = ?, progress = 1, error = '', available_at = NULL, available_ns = 0, updated_at = ?
-	WHERE id = ? AND status IN (`+activeJobStatusesSQL+`)
+	WHERE id = ? AND history_cleared = 0 AND status IN (`+activeJobStatusesSQL+`)
 	RETURNING *`,
-		JobCanceled, "已取消", time.Now().UTC(), id)
+		JobCanceled, "已取消", formatSortableTime(time.Now().UTC()), id)
 	if err == nil {
 		if err := s.syncArchiveScheduleRunJobTx(ctx, tx, &job, false, 0, 0); err != nil {
 			return Job{}, err
@@ -2750,7 +2889,7 @@ UPDATE jobs SET status = ?, message = ?, progress = 1, error = '', available_at 
 		if err := tx.Commit(); err != nil {
 			return Job{}, err
 		}
-		return job, nil
+		return hydrateJob(job), nil
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
 		return Job{}, err
@@ -2783,7 +2922,7 @@ func (s *Store) DeleteJob(ctx context.Context, id int64) error {
 	if err := tx.GetContext(ctx, &status, `SELECT status FROM jobs WHERE id = ? AND history_cleared = 0`, id); err != nil {
 		return err
 	}
-	if !isTerminalJobStatus(status) {
+	if !IsTerminalJobStatus(status) {
 		return ErrJobActive
 	}
 	// 若其他任务仍有下载记录引用同一 asset_id，则把 media_assets.job_id 转移过去，
@@ -2832,15 +2971,6 @@ WHERE job_id = ? AND EXISTS (
 	return nil
 }
 
-func isTerminalJobStatus(status JobStatus) bool {
-	switch status {
-	case JobCompleted, JobCompletedWithErrors, JobFailed, JobCanceled:
-		return true
-	default:
-		return false
-	}
-}
-
 // RetryJob 为已结束的任务创建一个同目标的新任务。检查与插入放在同一个写事务里：先读后
 // 写时，双击"重试"或两个标签页同时点会各自看到终态、各插入一条，同一目标被重复归档。
 // 同一目标已有排队/运行中的任务时同样拒绝。
@@ -2871,11 +3001,12 @@ SELECT COUNT(*) FROM jobs WHERE kind = ? AND input = ? AND status IN (`+activeJo
 		return Job{}, err
 	}
 	now := time.Now().UTC()
+	nowTS := formatSortableTime(now)
 	retried := Job{}
 	if err := tx.GetContext(ctx, &retried, `
 INSERT INTO jobs (kind, status, input, title, progress, message, created_at, updated_at, enqueued_at, enqueue_ns, source, archive_mode, backfill, batch_size, filter_json)
 VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-RETURNING *`, job.Kind, JobPending, job.Input, job.Title, "排队中", now, now, now, now.UnixNano(), JobSourceManual,
+RETURNING *`, job.Kind, JobPending, job.Input, job.Title, "排队中", nowTS, nowTS, nowTS, now.UnixNano(), JobSourceManual,
 		job.ArchiveMode, job.Backfill, job.BatchSize, job.FilterJSON); err != nil {
 		return Job{}, err
 	}
@@ -2887,6 +3018,7 @@ RETURNING *`, job.Kind, JobPending, job.Input, job.Title, "排队中", now, now,
 
 func (s *Store) RequeueInterruptedJobs(ctx context.Context) ([]Job, error) {
 	now := time.Now().UTC()
+	nowTS := formatSortableTime(now)
 	// 中断恢复重新入队：刷新 enqueued_at 让它们与启动后新建任务公平竞争；
 	// 清空 available_at 立即恢复执行。
 	rows, err := s.db.QueryxContext(ctx, `
@@ -2902,7 +3034,7 @@ func (s *Store) RequeueInterruptedJobs(ctx context.Context) ([]Job, error) {
 		updated_at = ?
 	WHERE status IN (`+interruptedStatusesSQL+`)
 	RETURNING *`,
-		JobPending, "上次运行中断，等待恢复", now, now.UnixNano(), now)
+		JobPending, "上次运行中断，等待恢复", nowTS, now.UnixNano(), nowTS)
 	if err != nil {
 		return nil, err
 	}
@@ -2916,7 +3048,7 @@ func (s *Store) RequeueInterruptedJobs(ctx context.Context) ([]Job, error) {
 		}
 		jobs = append(jobs, job)
 	}
-	return jobs, rows.Err()
+	return hydrateJobs(jobs), rows.Err()
 }
 
 // RequeueJobAt 把仍在活动中的任务重新置为 pending，并在 availableAt 之前不再领取。
@@ -2928,13 +3060,6 @@ func (s *Store) RequeueInterruptedJobs(ctx context.Context) ([]Job, error) {
 // 用户取消（canceled）或已终态的任务不会被复活，此时返回 (nil, nil)。
 func (s *Store) RequeueJobAt(ctx context.Context, id int64, availableAt time.Time, message string) (*Job, error) {
 	return s.requeueJobAt(ctx, id, availableAt, message, 0, 0, false, 0)
-}
-
-// RequeueJobAfterProgress 与 RequeueJobAt 相同，但任务在本次执行中已有进展：
-// 清零限流与锁冲突的累计推迟。推迟上限用来拦截“一直等不到进展”的任务，
-// 大关注列表这类长任务在多次限流之间持续推进时不应被累计时长判死。
-func (s *Store) RequeueJobAfterProgress(ctx context.Context, id int64, availableAt time.Time, message string) (*Job, error) {
-	return s.requeueJobAt(ctx, id, availableAt, message, 0, 0, true, 0)
 }
 
 // RequeueJobSegment 是分段让出的重排：resetDefer 语义同 RequeueJobAfterProgress；
@@ -2960,11 +3085,12 @@ func (s *Store) RequeueJobForSQLiteBusy(ctx context.Context, id int64, available
 
 func (s *Store) requeueJobAt(ctx context.Context, id int64, availableAt time.Time, message string, deferSeconds, busySeconds int64, resetDefer bool, yieldDelay time.Duration) (*Job, error) {
 	now := time.Now().UTC()
+	nowTS := formatSortableTime(now)
 	var availableAtArg any
 	var availableNS int64
 	if !availableAt.IsZero() {
 		utc := availableAt.UTC()
-		availableAtArg = utc
+		availableAtArg = formatSortableTime(utc)
 		availableNS = utc.UnixNano()
 	}
 	job := Job{}
@@ -2981,14 +3107,15 @@ UPDATE jobs SET
 	sqlite_busy_seconds = CASE WHEN ? THEN 0 ELSE sqlite_busy_seconds END + ?,
 	updated_at = ?
 WHERE id = ? AND status IN (`+activeJobStatusesSQL+`)
-RETURNING *`, JobPending, message, availableAtArg, availableNS, now, now.Add(yieldDelay).UnixNano(), resetDefer, max(0, deferSeconds), resetDefer, max(0, busySeconds), now, id)
+RETURNING *`, JobPending, message, availableAtArg, availableNS, nowTS, now.Add(yieldDelay).UnixNano(), resetDefer, max(0, deferSeconds), resetDefer, max(0, busySeconds), nowTS, id)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
 	if err != nil {
 		return nil, err
 	}
-	return &job, nil
+	hydrated := hydrateJob(job)
+	return &hydrated, nil
 }
 
 func (s *Store) CreateJobs(ctx context.Context, drafts []JobDraft) ([]Job, error) {
@@ -3083,7 +3210,8 @@ SELECT kind, input FROM jobs WHERE status IN (`+activeJobStatusesSQL+`)`); err !
 	query.WriteString(`
 INSERT INTO jobs (kind, status, input, title, progress, message, created_at, updated_at, enqueued_at, enqueue_ns, source, archive_mode, backfill, batch_size, filter_json, target_status, history_cleared)
 VALUES `)
-	args := make([]any, 0, len(drafts)*12)
+	args := make([]any, 0, len(drafts)*16)
+	nowTS := formatSortableTime(now)
 	for index, draft := range drafts {
 		if index > 0 {
 			query.WriteString(",")
@@ -3099,7 +3227,7 @@ VALUES `)
 			return nil, ErrValidation(err.Error())
 		}
 		query.WriteString("(?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
-		args = append(args, draft.Kind, JobPending, draft.Input, draft.Title, message, now, now, now, now.UnixNano(), draft.Source.Normalized(), draft.ArchiveMode.Normalized(), draft.Backfill, draft.BatchSize, filterJSON, draft.TargetStatus, draft.HistoryCleared)
+		args = append(args, draft.Kind, JobPending, draft.Input, draft.Title, message, nowTS, nowTS, nowTS, now.UnixNano(), draft.Source.Normalized(), draft.ArchiveMode.Normalized(), draft.Backfill, draft.BatchSize, filterJSON, draft.TargetStatus, draft.HistoryCleared)
 	}
 	query.WriteString(" RETURNING *")
 
@@ -3121,13 +3249,14 @@ func (s *Store) CreateArchiveSchedule(ctx context.Context, schedule ArchiveSched
 	if err != nil {
 		return ArchiveSchedule{}, ErrValidation(err.Error())
 	}
+	nowTS := formatSortableTime(now)
 	err = s.db.GetContext(ctx, &schedule, `
 INSERT INTO archive_schedules (
 	name, enabled, interval_minutes, cron_expr, timezone, items_json, next_run_at, last_job_ids, created_at, updated_at
 	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 RETURNING *`,
 		schedule.Name, schedule.Enabled, schedule.IntervalMinutes, schedule.CronExpr, schedule.Timezone, schedule.ItemsJSON,
-		schedule.NextRunAt, "[]", now, now)
+		formatSortableTime(schedule.NextRunAt), "[]", nowTS, nowTS)
 	if err != nil {
 		return ArchiveSchedule{}, err
 	}
@@ -3190,7 +3319,7 @@ UPDATE archive_schedules SET
 WHERE id = ?
 RETURNING *`,
 		schedule.Name, schedule.Enabled, schedule.IntervalMinutes, schedule.CronExpr, schedule.Timezone, schedule.ItemsJSON,
-		nextRunAt, claimVersion, now, schedule.ID); err != nil {
+		formatSortableTime(nextRunAt), claimVersion, formatSortableTime(now), schedule.ID); err != nil {
 		return ArchiveSchedule{}, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -3229,13 +3358,44 @@ func (s *Store) ListDueArchiveSchedules(ctx context.Context, now time.Time, limi
 	if limit <= 0 || limit > 50 {
 		limit = 10
 	}
+	nowUTC := now.UTC()
+	var hasLegacy bool
+	if err := s.reader().GetContext(ctx, &hasLegacy, `
+SELECT EXISTS(
+	SELECT 1 FROM archive_schedules
+	WHERE enabled = 1
+	  AND (length(next_run_at) <> 30 OR substr(next_run_at, 11, 1) <> 'T' OR substr(next_run_at, 30, 1) <> 'Z')
+)`); err != nil {
+		return nil, err
+	}
 	items := []ArchiveSchedule{}
-	if err := s.reader().SelectContext(ctx, &items, `
+	if !hasLegacy {
+		if err := s.reader().SelectContext(ctx, &items, `
 SELECT * FROM archive_schedules
 WHERE enabled = 1 AND next_run_at <= ?
 ORDER BY next_run_at ASC, id ASC
-LIMIT ?`, now.UTC(), limit); err != nil {
+LIMIT ?`, formatSortableTime(nowUTC), limit); err != nil {
+			return nil, err
+		}
+		return hydrateArchiveSchedules(items)
+	}
+	all := []ArchiveSchedule{}
+	if err := s.reader().SelectContext(ctx, &all, `SELECT * FROM archive_schedules WHERE enabled = 1`); err != nil {
 		return nil, err
+	}
+	for _, item := range all {
+		if !item.NextRunAt.After(nowUTC) {
+			items = append(items, item)
+		}
+	}
+	sort.Slice(items, func(i, j int) bool {
+		if !items[i].NextRunAt.Equal(items[j].NextRunAt) {
+			return items[i].NextRunAt.Before(items[j].NextRunAt)
+		}
+		return items[i].ID < items[j].ID
+	})
+	if len(items) > limit {
+		items = items[:limit]
 	}
 	return hydrateArchiveSchedules(items)
 }
@@ -3375,7 +3535,7 @@ func (s *Store) RescheduleArchiveSchedule(ctx context.Context, id int64, nextRun
 	// 旧快照无法再领取（例如自动重试退避把计划推后 10 分钟时，不能按旧快照立即触发）。
 	err := s.db.GetContext(ctx, &schedule, `
 UPDATE archive_schedules SET next_run_at = ?, claim_version = claim_version + 1, updated_at = ? WHERE id = ?
-RETURNING *`, nextRunAt.UTC(), time.Now().UTC(), id)
+RETURNING *`, formatSortableTime(nextRunAt.UTC()), formatSortableTime(time.Now().UTC()), id)
 	if err != nil {
 		return ArchiveSchedule{}, err
 	}
@@ -3452,18 +3612,6 @@ func (s *Store) claimArchiveScheduleJobs(ctx context.Context, snapshot ArchiveSc
 	if err != nil {
 		return nil, err
 	}
-	// 事务开头已取写锁（_txlock=immediate），SELECT 与 UPDATE 之间不会有并发写入。
-	if _, err := tx.ExecContext(ctx, `
-UPDATE archive_schedules SET
-	last_run_at = ?,
-	next_run_at = ?,
-	claim_version = claim_version + 1,
-	updated_at = ?
-WHERE id = ?`,
-		runAt, nextRunAt, runAt, schedule.ID); err != nil {
-		return nil, err
-	}
-
 	// 到期自动触发属于后台来源；用户点“立即运行”走 CreateJobsForArchiveSchedule
 	// （requireEnabled=false），按手动任务优先响应。
 	source := JobSourceManual
@@ -3478,7 +3626,9 @@ WHERE id = ?`,
 	if err != nil {
 		return nil, err
 	}
-	if len(jobs) > 0 {
+	hasJobs := len(jobs) > 0
+	lastJobIDsStr := ""
+	if hasJobs {
 		jobIDs := make([]int64, 0, len(jobs))
 		for _, job := range jobs {
 			jobIDs = append(jobIDs, job.ID)
@@ -3487,11 +3637,22 @@ WHERE id = ?`,
 		if err != nil {
 			return nil, err
 		}
-		if _, err = tx.ExecContext(ctx, `
-UPDATE archive_schedules SET last_job_ids = ?, updated_at = ? WHERE id = ?`,
-			string(lastJobIDs), runAt, schedule.ID); err != nil {
-			return nil, err
-		}
+		lastJobIDsStr = string(lastJobIDs)
+	}
+	// 事务开头已取写锁（_txlock=immediate），合并为单条 UPDATE 原子推进版本与 last_job_ids。
+	runAtTS := formatSortableTime(runAt)
+	if _, err := tx.ExecContext(ctx, `
+UPDATE archive_schedules SET
+	last_run_at = ?,
+	next_run_at = ?,
+	claim_version = claim_version + 1,
+	last_job_ids = CASE WHEN ? THEN ? ELSE last_job_ids END,
+	updated_at = ?
+WHERE id = ?`,
+		runAtTS, formatSortableTime(nextRunAt), hasJobs, lastJobIDsStr, runAtTS, schedule.ID); err != nil {
+		return nil, err
+	}
+	if hasJobs {
 		trigger := "manual"
 		if source == JobSourceSchedule {
 			trigger = "schedule"
@@ -3673,26 +3834,71 @@ ORDER BY COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ', d.created_at), d.created_at) DE
 		return nil, false, err
 	}
 	// 孤儿扫描只遍历当前下载根，根外的历史路径不可能命中；使用 [prefix, upper)
-	// 范围谓词直接命中 idx_downloads_file_path，避免 LIKE 通配符与全表扫描。
+	// 范围谓词直接命中 idx_downloads_file_path_created，避免 LIKE 通配符与全表扫描。
 	prefix, upper := pathPrefixRange(root)
 	var recordedPaths []string
 	if err := s.reader().SelectContext(ctx, &recordedPaths, `SELECT file_path FROM downloads WHERE file_path >= ? AND file_path < ?`, prefix, upper); err != nil {
 		return nil, false, err
 	}
-	known, err := s.hiddenLibraryPaths(ctx, root)
+	hiddenPaths, err := s.hiddenLibraryPaths(ctx, root)
 	if err != nil {
 		return nil, false, err
 	}
+	orphanFiles, orphansCached := s.cachedOrphanDiskFiles(root)
+	known := make(map[string]struct{}, len(recordedPaths))
+	singleVariant := make(map[string]string, len(recordedPaths))
+	var pathVariants map[string][]string
+	var orphanKeys map[string]struct{}
+	if orphansCached && len(orphanFiles) > 0 {
+		orphanKeys = make(map[string]struct{}, len(orphanFiles))
+		for _, f := range orphanFiles {
+			orphanKeys[libraryMatchPath(f.filePath)] = struct{}{}
+		}
+	}
 	for _, recordedPath := range recordedPaths {
-		if path, err := filepath.Abs(recordedPath); err == nil {
-			known[filepath.Clean(path)] = struct{}{}
+		if abs, absErr := filepath.Abs(recordedPath); absErr == nil {
+			cleaned := filepath.Clean(abs)
+			if _, exists := known[cleaned]; exists {
+				continue
+			}
+			known[cleaned] = struct{}{}
+			key := libraryMatchPath(cleaned)
+			if orphansCached {
+				if _, candidate := orphanKeys[key]; !candidate {
+					continue
+				}
+			}
+			if first, hasFirst := singleVariant[key]; !hasFirst {
+				singleVariant[key] = cleaned
+			} else if variants, hasMulti := pathVariants[key]; hasMulti {
+				pathVariants[key] = append(variants, cleaned)
+			} else {
+				if pathVariants == nil {
+					pathVariants = make(map[string][]string)
+				}
+				pathVariants[key] = []string{first, cleaned}
+			}
+		}
+	}
+	if !orphansCached {
+		orphanFiles, err = s.scanOrphanDiskFiles(ctx, root, known, singleVariant, pathVariants, generation)
+		if err != nil {
+			// 请求被取消：不完整的结果不能写进缓存。
+			return nil, false, err
 		}
 	}
 	beforeOrphans := len(items)
-	items, err = collectOrphanLibraryFiles(ctx, root, known, items)
-	if err != nil {
-		// 请求被取消：不完整的结果不能写进缓存。
-		return nil, false, err
+	for _, f := range orphanFiles {
+		if _, hidden := hiddenPaths[f.filePath]; hidden {
+			continue
+		}
+		if _, recorded := known[f.filePath]; recorded {
+			continue
+		}
+		if matchesSameRecordedFile(f.filePath, libraryMatchPath(f.filePath), singleVariant, pathVariants) {
+			continue
+		}
+		items = append(items, DownloadRecord{FilePath: f.filePath, Bytes: f.bytes, CreatedAt: f.modTime})
 	}
 	if len(items) > beforeOrphans {
 		if err := s.attributeLibraryUsers(ctx, items[beforeOrphans:]); err != nil {
@@ -3764,6 +3970,18 @@ func (s *Store) ListLibraryUsers(ctx context.Context) ([]LibraryUserSummary, err
 	}
 	s.libraryCacheMu.RUnlock()
 
+	s.libraryUsersBuildMu.Lock()
+	defer s.libraryUsersBuildMu.Unlock()
+
+	s.invalidateStaleLibraryDownloadsCache()
+	s.libraryCacheMu.RLock()
+	if s.libraryUsersCacheOK && s.libraryUsersCacheGen == s.libraryCacheGen.Load() && !s.libraryStale.Load() && time.Since(s.libraryUsersCacheAt) < libraryDownloadsCacheTTL {
+		cached := append([]LibraryUserSummary(nil), s.libraryUsersCache...)
+		s.libraryCacheMu.RUnlock()
+		return cached, nil
+	}
+	s.libraryCacheMu.RUnlock()
+
 	// 复用媒体库快照：它已经流式扫描过 downloads 并按 file_path 去重、按目录前缀补全
 	// 归属，并包含已归属到用户目录的磁盘孤儿文件。
 	snap, err := s.librarySnapshot(ctx)
@@ -3779,7 +3997,7 @@ func (s *Store) listLibraryUsersFromSnapshot(ctx context.Context, snap *libraryS
 	generation := snap.gen
 
 	users := []User{}
-	if err := s.reader().SelectContext(ctx, &users, `SELECT * FROM users ORDER BY updated_at ASC, id ASC`); err != nil {
+	if err := s.reader().SelectContext(ctx, &users, `SELECT id, screen_name, name, avatar_url FROM users ORDER BY updated_at ASC, id ASC`); err != nil {
 		return nil, err
 	}
 	byScreenName := make(map[string]User, len(users))
@@ -4244,18 +4462,20 @@ SELECT * FROM (
 			NULL AS tweet_id, media_url, NULL AS preview_url, NULL AS file_path, NULL AS bytes, error, created_at
 		FROM failed_media
 		WHERE job_id = ?
-		ORDER BY COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ', created_at), created_at) DESC, created_at DESC, id DESC
+		ORDER BY created_at DESC, id DESC
 		LIMIT ?
 	)
 	UNION ALL
-	SELECT 0 AS sort_order, 'job' AS record_kind, id, id AS job_id,
-		NULL AS tweet_id, NULL AS media_url, NULL AS preview_url, NULL AS file_path, NULL AS bytes,
-		NULL AS error, NULL AS created_at
-	FROM jobs
-	WHERE id = ?
+	SELECT * FROM (
+		SELECT 0 AS sort_order, 'job' AS record_kind, id, id AS job_id,
+			NULL AS tweet_id, NULL AS media_url, NULL AS preview_url, NULL AS file_path, NULL AS bytes,
+			NULL AS error, NULL AS created_at
+		FROM jobs
+		WHERE id = ?
+	)
 )
 WHERE EXISTS (SELECT 1 FROM jobs WHERE id = ? AND history_cleared = 0)
-ORDER BY sort_order, COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ', created_at), created_at) DESC, created_at DESC, id DESC`, jobID, MaxJobFilesPerKind+1, jobID, MaxJobFilesPerKind+1, jobID, jobID)
+ORDER BY sort_order, created_at DESC, id DESC`, jobID, MaxJobFilesPerKind+1, jobID, MaxJobFilesPerKind+1, jobID, jobID)
 	if err != nil {
 		return nil, nil, false, err
 	}
@@ -4389,19 +4609,12 @@ func (s *Store) FindDownloadsByMediaKeyPage(ctx context.Context, mediaKey string
 SELECT * FROM downloads
 WHERE id IN (
 	SELECT MIN(id) FROM downloads
-	WHERE media_key = ? AND file_path <> ''
+	WHERE media_key = ? AND media_key <> '' AND file_path <> ''
 	GROUP BY file_path
 )
 ORDER BY id ASC
 LIMIT ? OFFSET ?`, mediaKey, normalizedMediaCopyLimit(limit), offset)
 	return items, err
-}
-
-// FindDownloadsByContentHash 按内容哈希回查已归档的副本，用于下载后发现同样字节的文件
-// 已经存在时删掉本次多余的副本。与 FindDownloadsByMediaKey 同样按 file_path 归并，
-// 避免重复记录把仍在磁盘上的那份文件挤出 LIMIT。
-func (s *Store) FindDownloadsByContentHash(ctx context.Context, contentHash string, limit int) ([]DownloadRecord, error) {
-	return s.FindDownloadsByContentHashPage(ctx, contentHash, limit, 0)
 }
 
 func (s *Store) FindDownloadsByContentHashPage(ctx context.Context, contentHash string, limit int, offset int) ([]DownloadRecord, error) {
@@ -4417,7 +4630,7 @@ func (s *Store) FindDownloadsByContentHashPage(ctx context.Context, contentHash 
 SELECT * FROM downloads
 WHERE id IN (
 	SELECT MIN(id) FROM downloads
-	WHERE content_hash = ? AND file_path <> ''
+	WHERE content_hash = ? AND content_hash <> '' AND file_path <> ''
 	GROUP BY file_path
 )
 ORDER BY id ASC
@@ -4488,7 +4701,7 @@ func (s *Store) CreateFailedMedia(ctx context.Context, failed FailedMedia) (Fail
 	now := time.Now().UTC()
 	result, err := s.db.ExecContext(ctx, `
 INSERT INTO failed_media (job_id, media_url, error, created_at)
-VALUES (?, ?, ?, ?)`, failed.JobID, failed.MediaURL, failed.Error, now)
+VALUES (?, ?, ?, ?)`, failed.JobID, failed.MediaURL, failed.Error, formatSortableTime(now))
 	if err != nil {
 		return FailedMedia{}, err
 	}
@@ -4499,14 +4712,6 @@ VALUES (?, ?, ?, ?)`, failed.JobID, failed.MediaURL, failed.Error, now)
 	failed.ID = id
 	failed.CreatedAt = now
 	return failed, nil
-}
-
-// HasFailedMediaForURL 报告 failed_media 表中是否已有该 media_url 的记录。
-// 用于 unavailable_media 的两次确认逻辑：只有之前已经观察到过失败才标记为永久不可用。
-func (s *Store) HasFailedMediaForURL(ctx context.Context, mediaURL string) (bool, error) {
-	var exists bool
-	err := s.reader().GetContext(ctx, &exists, `SELECT EXISTS(SELECT 1 FROM failed_media WHERE media_url = ?)`, mediaURL)
-	return exists, err
 }
 
 // HasPermanentFailedMediaForURL 报告 failed_media 表中是否已有该 media_url 的永久性失败记录
@@ -4556,7 +4761,7 @@ func (s *Store) RecentAutomaticMediaRetryErrors(ctx context.Context, mediaURL st
 	err := s.reader().SelectContext(ctx, &messages, `
 SELECT f.error FROM failed_media f JOIN jobs j ON j.id = f.job_id
 WHERE f.media_url = ? AND f.created_at >= ? AND j.kind = ? AND j.input = ?
-ORDER BY f.id DESC LIMIT ?`, mediaURL, since.UTC(), JobKindFailedRetry, AutomaticFailedRetryInput, limit)
+ORDER BY f.id DESC LIMIT ?`, mediaURL, formatSortableTime(since.UTC()), JobKindFailedRetry, AutomaticFailedRetryInput, limit)
 	return messages, err
 }
 
@@ -4578,7 +4783,7 @@ func (s *Store) GetUnavailableMedia(ctx context.Context, mediaURL string) (*Unav
 }
 
 func (s *Store) UpsertUnavailableMedia(ctx context.Context, item UnavailableMedia) error {
-	now := time.Now().UTC()
+	nowTS := formatSortableTime(time.Now().UTC())
 	_, err := s.db.ExecContext(ctx, `
 INSERT INTO unavailable_media (media_url, tweet_id, error, created_at, updated_at)
 VALUES (?, ?, ?, ?, ?)
@@ -4586,7 +4791,7 @@ ON CONFLICT(media_url) DO UPDATE SET
 	tweet_id = CASE WHEN excluded.tweet_id <> '' THEN excluded.tweet_id ELSE unavailable_media.tweet_id END,
 	error = excluded.error,
 	updated_at = excluded.updated_at`,
-		item.MediaURL, item.TweetID, item.Error, now, now)
+		item.MediaURL, item.TweetID, item.Error, nowTS, nowTS)
 	return err
 }
 
@@ -4623,14 +4828,19 @@ func (s *Store) SuspendedMembers(ctx context.Context) (map[string]bool, map[stri
 }
 
 func (s *Store) UpsertUser(ctx context.Context, user User) (User, error) {
+	tx, err := s.db.BeginTxx(ctx, nil)
+	if err != nil {
+		return User{}, err
+	}
+	defer tx.Rollback()
 	var prev struct {
 		ScreenName string `db:"screen_name"`
 		Name       string `db:"name"`
 		AvatarURL  string `db:"avatar_url"`
 	}
-	prevErr := s.db.GetContext(ctx, &prev, `SELECT screen_name, name, avatar_url FROM users WHERE id = ?`, user.ID)
+	prevErr := tx.GetContext(ctx, &prev, `SELECT screen_name, name, avatar_url FROM users WHERE id = ?`, user.ID)
 	now := time.Now().UTC()
-	err := s.db.GetContext(ctx, &user, `
+	err = tx.GetContext(ctx, &user, `
 INSERT INTO users (id, screen_name, name, avatar_url, protected, friends_count, media_count, updated_at)
 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(id) DO UPDATE SET
@@ -4646,18 +4856,15 @@ RETURNING *`,
 	if err != nil {
 		return User{}, err
 	}
+	if err := tx.Commit(); err != nil {
+		return User{}, err
+	}
 	// 仅在新增用户或媒体库展示字段（screen_name / name / avatar_url）真正变化时才失效快照，
 	// 避免后台 following 轮询每个账号刷新计数时反复打穿媒体库缓存。
 	if prevErr != nil || prev.ScreenName != user.ScreenName || prev.Name != user.Name || prev.AvatarURL != user.AvatarURL {
 		s.markLibraryDownloadsCacheStale()
 	}
 	return user, nil
-}
-
-func (s *Store) GetUser(ctx context.Context, id string) (User, error) {
-	user := User{}
-	err := s.reader().GetContext(ctx, &user, `SELECT * FROM users WHERE id = ?`, id)
-	return user, err
 }
 
 func (s *Store) LocateUserEntity(ctx context.Context, userID string, parentDir string) (*UserEntity, error) {
@@ -4784,21 +4991,32 @@ func (s *Store) EnsureUserEntity(ctx context.Context, userID string, parentDir s
 	if err != nil {
 		return UserEntity{}, err
 	}
+	tx, err := s.db.BeginTxx(ctx, nil)
+	if err != nil {
+		return UserEntity{}, err
+	}
+	defer tx.Rollback()
 	var prevName string
-	prevErr := s.db.GetContext(ctx, &prevName, `SELECT name FROM user_entities WHERE user_id = ? AND parent_dir = ?`, userID, parentDir)
+	prevErr := tx.GetContext(ctx, &prevName, `SELECT name FROM user_entities WHERE user_id = ? AND parent_dir = ?`, userID, parentDir)
 	now := time.Now().UTC()
 	entity := UserEntity{}
-	err = s.db.GetContext(ctx, &entity, `
+	err = tx.GetContext(ctx, &entity, `
 INSERT INTO user_entities (user_id, name, parent_dir, updated_at)
 VALUES (?, ?, ?, ?)
 ON CONFLICT(user_id, parent_dir) DO UPDATE SET
 	name = excluded.name,
 	updated_at = excluded.updated_at
 RETURNING *`, userID, name, parentDir, now)
-	if err == nil && (prevErr != nil || prevName != entity.Name) {
+	if err != nil {
+		return UserEntity{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return UserEntity{}, err
+	}
+	if prevErr != nil || prevName != entity.Name {
 		s.markLibraryDownloadsCacheStale()
 	}
-	return entity, err
+	return entity, nil
 }
 
 func (s *Store) GetUserEntity(ctx context.Context, id int64) (UserEntity, error) {
@@ -4820,6 +5038,26 @@ func (s *Store) UpdateUserEntityLastSeenTweet(ctx context.Context, id int64, twe
 	_, err := s.db.ExecContext(ctx, `
 UPDATE user_entities SET last_seen_tweet_id = ?, updated_at = ? WHERE id = ?`,
 		tweetID, time.Now().UTC(), id)
+	return err
+}
+
+// AdvanceUserEntityLastSeenTweet 仅当 tweetID 按数值长度/字典序严格大于当前
+// last_seen_tweet_id 时才推进早停游标，避免并发或乱序写入回退游标。
+func (s *Store) AdvanceUserEntityLastSeenTweet(ctx context.Context, id int64, tweetID string) error {
+	tweetID = strings.TrimSpace(tweetID)
+	if tweetID == "" {
+		return nil
+	}
+	_, err := s.db.ExecContext(ctx, `
+UPDATE user_entities
+SET last_seen_tweet_id = ?, updated_at = ?
+WHERE id = ?
+  AND (
+    last_seen_tweet_id = ''
+    OR length(last_seen_tweet_id) < length(?)
+    OR (length(last_seen_tweet_id) = length(?) AND last_seen_tweet_id < ?)
+  )`,
+		tweetID, formatSortableTime(time.Now().UTC()), id, tweetID, tweetID, tweetID)
 	return err
 }
 
@@ -4847,12 +5085,6 @@ RETURNING *`,
 		return List{}, err
 	}
 	return list, nil
-}
-
-func (s *Store) GetList(ctx context.Context, id string) (List, error) {
-	list := List{}
-	err := s.reader().GetContext(ctx, &list, `SELECT * FROM twitter_lists WHERE id = ?`, id)
-	return list, err
 }
 
 func (s *Store) LocateListEntity(ctx context.Context, listID string, parentDir string) (*ListEntity, error) {
@@ -4888,12 +5120,6 @@ RETURNING *`, listID, name, parentDir, now)
 	return entity, err
 }
 
-func (s *Store) GetListEntity(ctx context.Context, id int64) (ListEntity, error) {
-	entity := ListEntity{}
-	err := s.reader().GetContext(ctx, &entity, `SELECT * FROM list_entities WHERE id = ?`, id)
-	return entity, err
-}
-
 func (s *Store) EnsureUserLink(ctx context.Context, userID string, listEntityID int64, name string) (UserLink, error) {
 	now := time.Now().UTC()
 	link := UserLink{}
@@ -4909,12 +5135,6 @@ RETURNING *`,
 		return UserLink{}, err
 	}
 	return link, nil
-}
-
-func (s *Store) GetUserLinks(ctx context.Context, userID string) ([]UserLink, error) {
-	items := []UserLink{}
-	err := s.reader().SelectContext(ctx, &items, `SELECT * FROM user_links WHERE user_id = ?`, userID)
-	return items, err
 }
 
 func (s *Store) GetUserLinkTargets(ctx context.Context, userID string) ([]UserLinkTarget, error) {
@@ -4971,7 +5191,7 @@ func (s *Store) EnsureRetryEntity(ctx context.Context, userID, screenName, name,
 }
 
 func (s *Store) CreateFailedTweet(ctx context.Context, failed FailedTweet) (FailedTweet, error) {
-	now := time.Now().UTC()
+	nowTS := formatSortableTime(time.Now().UTC())
 	err := s.db.GetContext(ctx, &failed, `
 INSERT INTO failed_tweets (job_id, entity_id, tweet_id, payload, error, created_at, updated_at)
 VALUES (?, ?, ?, ?, ?, ?, ?)
@@ -4981,7 +5201,7 @@ ON CONFLICT(entity_id, tweet_id) DO UPDATE SET
 	error = excluded.error,
 	updated_at = excluded.updated_at
 RETURNING *`,
-		failed.JobID, failed.EntityID, failed.TweetID, failed.Payload, failed.Error, now, now)
+		failed.JobID, failed.EntityID, failed.TweetID, failed.Payload, failed.Error, nowTS, nowTS)
 	return failed, err
 }
 
@@ -5013,7 +5233,7 @@ UPDATE failed_tweets SET
 	retry_count = retry_count + 1,
 	next_retry_at = ?,
 	updated_at = ?
-WHERE id = ?`, errMessage, now.Add(failedTweetRetryBackoff(retryCount)), now, id); err != nil {
+WHERE id = ?`, errMessage, formatSortableTime(now.Add(failedTweetRetryBackoff(retryCount))), formatSortableTime(now), id); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -5081,16 +5301,18 @@ SELECT * FROM jobs WHERE kind = ? AND input = ? AND history_cleared = 0 ORDER BY
 			return nil, err
 		}
 		inserted := Job{}
+		nowTS := formatSortableTime(now)
 		if err := tx.GetContext(ctx, &inserted, `
 INSERT INTO jobs(kind, status, input, title, progress, message, error, created_at, updated_at, enqueued_at, enqueue_ns, source)
 VALUES (?, ?, ?, '自动重试失败推文', 0, '排队中', '', ?, ?, ?, ?, ?)
-RETURNING *`, JobKindFailedRetry, JobPending, AutomaticFailedRetryInput, now, now, now, now.UnixNano(), JobSourceAutoRetry); err != nil {
+RETURNING *`, JobKindFailedRetry, JobPending, AutomaticFailedRetryInput, nowTS, nowTS, nowTS, now.UnixNano(), JobSourceAutoRetry); err != nil {
 			return nil, err
 		}
 		if err := tx.Commit(); err != nil {
 			return nil, err
 		}
-		return &inserted, nil
+		hydrated := hydrateJob(inserted)
+		return &hydrated, nil
 	}
 	if err != nil {
 		return nil, err
@@ -5114,11 +5336,12 @@ RETURNING *`, JobKindFailedRetry, JobPending, AutomaticFailedRetryInput, now, no
 	}
 	// 复用旧行时必须刷新 enqueued_at：否则本轮重试会凭原始 created_at 反复插到
 	// 新建手动任务前面（P0 的核心问题）。
+	nowTS := formatSortableTime(now)
 	if err := tx.GetContext(ctx, &reset, `
 UPDATE jobs SET status = ?, progress = 0, message = ?, error = '', available_at = NULL,
 	available_ns = 0, deferred_seconds = 0, sqlite_busy_seconds = 0, enqueued_at = ?, enqueue_ns = ?, source = ?, updated_at = ?
 WHERE id = ? AND status NOT IN (`+activeJobStatusesSQL+`)
-RETURNING *`, JobPending, "排队中", now, now.UnixNano(), JobSourceAutoRetry, now, current.ID); err != nil {
+RETURNING *`, JobPending, "排队中", nowTS, now.UnixNano(), JobSourceAutoRetry, nowTS, current.ID); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			// 事务是 immediate 的，正常不会发生；保守地当成"已被别人领取"。
 			return nil, tx.Commit()
@@ -5128,7 +5351,8 @@ RETURNING *`, JobPending, "排队中", now, now.UnixNano(), JobSourceAutoRetry, 
 	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
-	return &reset, nil
+	hydrated := hydrateJob(reset)
+	return &hydrated, nil
 }
 
 // PruneAutomaticRetryJobs 删除 updated_at 早于 olderThan 的自动重试任务行（只删该 input 的
@@ -5139,7 +5363,7 @@ DELETE FROM jobs
 WHERE kind = ? AND input = ? AND updated_at < ? AND history_cleared = 0 AND status NOT IN (`+activeJobStatusesSQL+`)
 AND NOT EXISTS (SELECT 1 FROM downloads WHERE downloads.job_id = jobs.id)
 AND NOT EXISTS (SELECT 1 FROM media_assets WHERE media_assets.job_id = jobs.id)`,
-		JobKindFailedRetry, AutomaticFailedRetryInput, olderThan.UTC())
+		JobKindFailedRetry, AutomaticFailedRetryInput, formatSortableTime(olderThan.UTC()))
 	if err != nil {
 		return 0, err
 	}
@@ -5156,11 +5380,11 @@ func (s *Store) ListFailedTweetsForRetry(ctx context.Context, limit int, force b
 	}
 	items := []FailedTweet{}
 	if force {
-		err := s.reader().SelectContext(ctx, &items, `SELECT * FROM failed_tweets ORDER BY COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ', updated_at), updated_at) ASC, updated_at ASC, id ASC LIMIT ?`, limit)
+		err := s.reader().SelectContext(ctx, &items, `SELECT * FROM failed_tweets ORDER BY updated_at ASC, id ASC LIMIT ?`, limit)
 		return items, err
 	}
-	now := time.Now().UTC()
-	err := s.reader().SelectContext(ctx, &items, `SELECT * FROM failed_tweets WHERE (next_retry_at IS NULL OR next_retry_at <= ?) ORDER BY COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ', updated_at), updated_at) ASC, updated_at ASC, id ASC LIMIT ?`, now, limit)
+	now := formatSortableTime(time.Now().UTC())
+	err := s.reader().SelectContext(ctx, &items, `SELECT * FROM failed_tweets WHERE (next_retry_at IS NULL OR next_retry_at <= ?) ORDER BY updated_at ASC, id ASC LIMIT ?`, now, limit)
 	return items, err
 }
 
@@ -5205,13 +5429,13 @@ SELECT
 FROM (
 	SELECT id, job_id, entity_id, tweet_id, error, created_at, updated_at
 	FROM failed_tweets
-	ORDER BY COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ', updated_at), updated_at) ASC, updated_at ASC, id ASC
+	ORDER BY updated_at ASC, id ASC
 	LIMIT ? OFFSET ?
 ) ft
 LEFT JOIN jobs j ON j.id = ft.job_id
 LEFT JOIN user_entities ue ON ue.id = ft.entity_id
 LEFT JOIN users u ON u.id = ue.user_id
-ORDER BY COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ', ft.updated_at), ft.updated_at) ASC, ft.updated_at ASC, ft.id ASC`, limit, offset)
+ORDER BY ft.updated_at ASC, ft.id ASC`, limit, offset)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -5253,7 +5477,12 @@ func (s *Store) DeleteFailedTweetsByTweetID(ctx context.Context, tweetID string)
 // 误判为永久失败写进去，就永远不会自愈。按 updated_at 老化意味着持续失败的媒体每次
 // 被记录都会续期，只有确实长时间没再出现的记录才会过期。
 func (s *Store) PruneFailedRecords(ctx context.Context, olderThan time.Time) (int, error) {
-	olderThan = olderThan.UTC()
+	olderThanTS := formatSortableTime(olderThan.UTC())
+	tx, err := s.db.BeginTxx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
 	var pruned int64
 	// 分语句执行：多语句 Exec 的 RowsAffected 只反映最后一条语句，要累计删除行数就必须
 	// 逐条执行（modernc 驱动本身会执行全部语句，迁移代码依赖这一点）。
@@ -5262,7 +5491,7 @@ func (s *Store) PruneFailedRecords(ctx context.Context, olderThan time.Time) (in
 		`DELETE FROM failed_media WHERE created_at < ?`,
 		`DELETE FROM unavailable_media WHERE updated_at < ?`,
 	} {
-		result, err := s.db.ExecContext(ctx, statement, olderThan)
+		result, err := tx.ExecContext(ctx, statement, olderThanTS)
 		if err != nil {
 			return int(pruned), err
 		}
@@ -5271,6 +5500,9 @@ func (s *Store) PruneFailedRecords(ctx context.Context, olderThan time.Time) (in
 			return int(pruned), err
 		}
 		pruned += affected
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
 	}
 	return int(pruned), nil
 }

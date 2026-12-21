@@ -478,3 +478,39 @@ func TestS3PutAssetSkipsPreFlightStatForSmallFiles(t *testing.T) {
 		t.Fatalf("If-None-Match = %q, want *", gotIfNoneMatch)
 	}
 }
+
+func TestStatAssetPrefixValidationAndCollisionExtensionGuard(t *testing.T) {
+	root := t.TempDir()
+	target := config.StorageTarget{ID: "local", Type: "local", Root: root}
+	size, ok, err := StatAsset(context.Background(), target, "image/alice/missing.jpg")
+	if err != nil || ok || size != 0 {
+		t.Fatalf("StatAsset missing = (%d, %v, %v), want (0, false, nil)", size, ok, err)
+	}
+	dir := filepath.Join(root, "image", "alice")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "ok.jpg"), []byte("12345"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	size, ok, err = StatAsset(context.Background(), target, "image/alice/ok.jpg")
+	if err != nil || !ok || size != 5 {
+		t.Fatalf("StatAsset existing = (%d, %v, %v), want (5, true, nil)", size, ok, err)
+	}
+
+	// Prefix traversal rejected in both TemplateUserDir and TemplatePath.
+	badRule := config.AssetRule{Prefix: "../escape", DirectoryTemplate: "{kind}/{username}", FilenameTemplate: "{tweet_id}.{ext}"}
+	if _, ok := TemplateUserDir(badRule, config.AssetImage, "alice"); ok {
+		t.Fatal("TemplateUserDir should reject invalid Prefix")
+	}
+	if _, err := TemplatePath(badRule, config.AssetImage, parser.TweetData{ID: "1"}, parser.Media{}, 0, "jpg"); err == nil {
+		t.Fatal("TemplatePath should reject invalid Prefix")
+	}
+
+	// Long dotted {text} with _{ext} must never exceed 255 bytes in collision candidates.
+	longDotted := "prefix." + strings.Repeat("a", 220) + "_jpg"
+	cand := assetCollisionCandidate("image/alice/"+longDotted, strings.Repeat("x", 64), 1)
+	if len(filepath.Base(cand)) > 255 {
+		t.Fatalf("collision candidate base len = %d (>255): %q", len(filepath.Base(cand)), cand)
+	}
+}

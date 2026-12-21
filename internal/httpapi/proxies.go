@@ -137,7 +137,7 @@ func (s *Server) createProxy(w http.ResponseWriter, r *http.Request) {
 	}
 	created, err := s.store.CreateProxy(r.Context(), p)
 	if err != nil {
-		writeStorageError(w, err)
+		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
 	s.afterProxyChange(r.Context())
@@ -155,11 +155,6 @@ func (s *Server) updateProxy(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err)
 		return
 	}
-	current, err := s.store.GetProxy(r.Context(), id)
-	if err != nil {
-		writeStorageError(w, err)
-		return
-	}
 	patch := storage.ProxyPatch{
 		Name:              req.Name,
 		API:               req.API,
@@ -175,13 +170,18 @@ func (s *Server) updateProxy(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, storage.ErrValidation("代理地址不能为空"))
 			return
 		}
+		current, err := s.store.GetProxy(r.Context(), id)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err)
+			return
+		}
 		// 编辑页回传的是脱敏地址：还原库内 userinfo，避免把 *** 写成新密码。
 		restored := config.RestoreURLUserinfo(submitted, current.URL)
 		patch.URL = &restored
 	}
 	updated, err := s.store.UpdateProxy(r.Context(), id, patch)
 	if err != nil {
-		writeStorageError(w, err)
+		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
 	s.afterProxyChange(r.Context())
@@ -195,7 +195,7 @@ func (s *Server) deleteProxy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.store.DeleteProxy(r.Context(), id); err != nil {
-		writeStorageError(w, err)
+		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
 	s.afterProxyChange(r.Context())

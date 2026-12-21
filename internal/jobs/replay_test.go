@@ -58,7 +58,7 @@ func TestBothArchiveResumesLocalMediaWithoutRepeatingTimeline(t *testing.T) {
 	if err != nil || stats.Failed != 101 || stats.Users != 1 || len(requests) != 1 {
 		t.Fatalf("local replay restarted or counted user twice: users=%d, failed=%d, %v, requests=%d", stats.Users, stats.Failed, err, len(requests))
 	}
-	manager.completeArchive(ctx, job, stats, 0)
+	manager.completeArchive(ctx, job, stats)
 	if _, ok, err := store.LoadJobCheckpoint(ctx, job.ID); err != nil || ok {
 		t.Fatalf("completed archive retained checkpoint: ok=%t, %v", ok, err)
 	}

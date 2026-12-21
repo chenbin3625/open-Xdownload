@@ -60,15 +60,13 @@ func parseWorkbenchPage(r *http.Request) (page int, pageSize int) {
 	return page, pageSize
 }
 
-func (s *Server) loadAppBootstrap(ctx context.Context, path string, page, pageSize int) (appBootstrap, bool) {
+func (s *Server) loadAppBootstrap(ctx context.Context, path string, page, pageSize int) appBootstrap {
 	payload := appBootstrap{}
-	loaded := false
 	if cfg, err := s.store.GetConfig(ctx); err != nil {
 		log.Printf("bootstrap config: %v", err)
 	} else {
 		redacted := cfg.Redacted()
 		payload.Config = &redacted
-		loaded = true
 	}
 	if includeWorkbenchBootstrap(path) {
 		if stats, failedTweetCount, err := s.store.DashboardMeta(ctx); err != nil {
@@ -76,7 +74,6 @@ func (s *Server) loadAppBootstrap(ctx context.Context, path string, page, pageSi
 		} else {
 			meta := dashboardMeta{Stats: stats, FailedTweetCount: failedTweetCount}
 			payload.Meta = &meta
-			loaded = true
 		}
 	}
 	if includeJobsBootstrap(path) {
@@ -94,7 +91,6 @@ func (s *Server) loadAppBootstrap(ctx context.Context, path string, page, pageSi
 				Counts:   jobPage.Counts,
 			}
 			payload.Jobs = &jobs
-			loaded = true
 		}
 	}
 	if includeSchedulesBootstrap(path) {
@@ -105,10 +101,9 @@ func (s *Server) loadAppBootstrap(ctx context.Context, path string, page, pageSi
 				schedules = []storage.ArchiveSchedule{}
 			}
 			payload.Schedules = &schedules
-			loaded = true
 		}
 	}
-	return payload, loaded
+	return payload
 }
 
 func injectBootstrapHTML(html []byte, payload any) []byte {
@@ -146,7 +141,7 @@ func (s *Server) InjectIndexHTML(r *http.Request, html []byte) []byte {
 		return html
 	}
 	page, pageSize := parseWorkbenchPage(r)
-	payload, _ := s.loadAppBootstrap(r.Context(), r.URL.Path, page, pageSize)
+	payload := s.loadAppBootstrap(r.Context(), r.URL.Path, page, pageSize)
 	payload.Session = &bootstrapSession{
 		Configured:    true,
 		Authenticated: true,

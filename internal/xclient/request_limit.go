@@ -121,7 +121,7 @@ func (c *Client) beginRequest(ctx context.Context, path string) (func(), error) 
 				}
 			}
 		}
-		if err := httpx.WaitXRequest(ctx); err != nil {
+		if err := httpx.WaitXRequestForScope(ctx, c.proxyURL); err != nil {
 			if c.limiter != nil {
 				c.limiter.refund(path)
 			}

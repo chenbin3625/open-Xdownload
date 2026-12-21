@@ -31,7 +31,7 @@ type PendingMedia struct {
 // 已存在对应 downloads 记录的媒体会被排除，避免与已下载列表重复。结果按任务上限
 // 截断，truncated 表示还有更多记录。
 func (s *Store) JobPendingMedia(ctx context.Context, jobID int64, limit int) ([]PendingMedia, bool, error) {
-	if limit <= 0 {
+	if limit <= 0 || limit > MaxJobFilesPerKind {
 		limit = MaxJobFilesPerKind
 	}
 	rows := []PendingMedia{}
@@ -58,6 +58,7 @@ WHERE tj.job_id = ?
 	AND NOT EXISTS (
 		SELECT 1 FROM downloads d
 		WHERE d.tweet_id = tm.tweet_id
+			AND d.tweet_id <> ''
 			AND d.media_key = archive_media_key(m.source_url)
 	)
 ORDER BY t.published_at DESC, tm.tweet_id DESC, tm.position, tm.media_id

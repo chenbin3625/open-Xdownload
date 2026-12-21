@@ -460,7 +460,14 @@ func TestProxyUsageRolloverAndQuotaUnlock(t *testing.T) {
 		t.Fatal(err)
 	}
 	period := ProxyPeriodStart(20, now) // 2026-11-20
+	if _, err := store.db.ExecContext(ctx, `UPDATE proxies SET period_start = ? WHERE id = ?`, period, p.ID); err != nil {
+		t.Fatal(err)
+	}
 	if err := store.AddProxyUsage(ctx, p.ID, period, 60, now); err != nil {
+		t.Fatal(err)
+	}
+	// Stale period usage update must be ignored.
+	if err := store.AddProxyUsage(ctx, p.ID, "2026-10-20", 999, now); err != nil {
 		t.Fatal(err)
 	}
 	got, _ := store.GetProxy(ctx, p.ID)
@@ -480,6 +487,14 @@ func TestProxyUsageRolloverAndQuotaUnlock(t *testing.T) {
 	if len(locks) != 0 {
 		t.Fatalf("quota lock should be removed: %+v", locks)
 	}
+	// Stale or equal period reset must be ignored.
+	if err := store.ResetProxyUsage(ctx, p.ID, period, now); err != nil {
+		t.Fatal(err)
+	}
+	got, _ = store.GetProxy(ctx, p.ID)
+	if got.UsedBytes != 60 {
+		t.Fatalf("equal-period reset should be ignored: %+v", got)
+	}
 	// 新周期重置用量。
 	nextPeriod := ProxyPeriodStart(20, time.Date(2026, 12, 20, 0, 0, 0, 0, time.UTC))
 	if err := store.ResetProxyUsage(ctx, p.ID, nextPeriod, time.Date(2026, 12, 20, 0, 0, 0, 0, time.UTC)); err != nil {
@@ -496,6 +511,112 @@ func TestProxyUsageRolloverAndQuotaUnlock(t *testing.T) {
 	got, _ = store.GetProxy(ctx, p.ID)
 	if got.UsedBytes != 30 || got.PeriodStart != "2027-01-20" {
 		t.Fatalf("rollover add = %+v", got)
+	}
+}
+
+func TestProxyLockLifecycleAndAccountSyncFixes(t *testing.T) {
+	store := openProxyTestStore(t)
+	ctx := context.Background()
+	future := time.Now().UTC().Add(24 * time.Hour)
+
+	// Unbound account follows the global default proxy.
+	unbound, err := store.CreateXAccount(ctx, XAccount{AuthToken: "unbound-tok", CSRFToken: "ct0"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	def := mustCreateProxy(t, store, Proxy{URL: "http://127.0.0.1:7100", API: true, IsDefault: true, Enabled: true, TrafficLimitBytes: 100})
+	bound, err := store.CreateXAccount(ctx, XAccount{AuthToken: "bound-tok", CSRFToken: "ct0", ProxyID: def.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Exhaust quota and lock both bound and unbound accounts.
+	if _, err := store.db.ExecContext(ctx, `UPDATE proxies SET used_bytes = 100 WHERE id = ?`, def.ID); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []int64{unbound.ID, bound.ID} {
+		if err := store.LockXAccount(ctx, id, "*", future, ProxyQuotaLockReason); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Renaming an exhausted proxy must NOT unlock accounts.
+	renamed := "renamed"
+	if _, err := store.UpdateProxy(ctx, def.ID, ProxyPatch{Name: &renamed}); err != nil {
+		t.Fatal(err)
+	}
+	locks, err := store.ListXAccountLocks(ctx, time.Now().UTC())
+	if err != nil || len(locks) != 2 {
+		t.Fatalf("locks after rename = %+v err=%v, want 2", locks, err)
+	}
+	// Rollover unlock on default proxy must unlock BOTH bound and unbound accounts.
+	if err := store.UnlockProxyQuotaAccounts(ctx, def.ID); err != nil {
+		t.Fatal(err)
+	}
+	locks, err = store.ListXAccountLocks(ctx, time.Now().UTC())
+	if err != nil || len(locks) != 0 {
+		t.Fatalf("locks after default unlock = %+v err=%v, want 0", locks, err)
+	}
+	// Creating a new default proxy unlocks unbound accounts.
+	if err := store.LockXAccount(ctx, unbound.ID, "*", future, ProxyDisabledLockReason); err != nil {
+		t.Fatal(err)
+	}
+	newDef := mustCreateProxy(t, store, Proxy{URL: "http://127.0.0.1:7101", API: true, IsDefault: true, Enabled: true})
+	locks, err = store.ListXAccountLocks(ctx, time.Now().UTC())
+	if err != nil || len(locks) != 0 {
+		t.Fatalf("locks after new default create = %+v err=%v, want 0", locks, err)
+	}
+	// Deleting a default proxy unlocks unbound accounts.
+	if err := store.LockXAccount(ctx, unbound.ID, "*", future, ProxyQuotaLockReason); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.DeleteProxy(ctx, newDef.ID); err != nil {
+		t.Fatal(err)
+	}
+	locks, err = store.ListXAccountLocks(ctx, time.Now().UTC())
+	if err != nil || len(locks) != 0 {
+		t.Fatalf("locks after default delete = %+v err=%v, want 0", locks, err)
+	}
+	// Ambiguous redacted match returns validation error.
+	mustCreateProxy(t, store, Proxy{URL: "http://u1:p1@ambig.local:8080", API: true, Enabled: true})
+	mustCreateProxy(t, store, Proxy{URL: "http://u2:p2@ambig.local:8080", API: true, Enabled: true})
+	if _, err := store.ResolveOrCreateAPIProxy(ctx, "http://"+config.SecretPlaceholder+"@ambig.local:8080", ""); err == nil || !strings.Contains(err.Error(), "多个") {
+		t.Fatalf("expected ambiguity validation error, got %v", err)
+	}
+	// proxyHostLabel clamps long hosts to MaxProxyNameLength.
+	longHost := strings.Repeat("a", MaxProxyNameLength+20) + ".example"
+	if got := proxyHostLabel("http://" + longHost + ":8080"); len([]rune(got)) != MaxProxyNameLength {
+		t.Fatalf("proxyHostLabel len = %d, want %d", len([]rune(got)), MaxProxyNameLength)
+	}
+	// UpdateXAccount with patch.Proxy syncs proxy_id, unlocks proxy locks, and auth_token change clears stats.
+	if err := store.LockXAccount(ctx, bound.ID, "*", future, ProxyQuotaLockReason); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.IncrementXAccountStat(ctx, bound.ID, "UserTweets", time.Now().UTC()); err != nil {
+		t.Fatal(err)
+	}
+	newProxyURL := "http://127.0.0.1:7199"
+	updated, err := store.UpdateXAccount(ctx, bound.ID, XAccountPatch{Proxy: &newProxyURL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if updated.ProxyID == 0 || updated.ProxyID == def.ID || updated.Proxy != newProxyURL {
+		t.Fatalf("updated proxy sync = %+v", updated)
+	}
+	locks, err = store.ListXAccountLocks(ctx, time.Now().UTC())
+	if err != nil || len(locks) != 0 {
+		t.Fatalf("locks after proxy change = %+v err=%v", locks, err)
+	}
+	blank := ""
+	updated, err = store.UpdateXAccount(ctx, bound.ID, XAccountPatch{Proxy: &blank})
+	if err != nil || updated.ProxyID != 0 || updated.Proxy != "" {
+		t.Fatalf("blank proxy update = %+v err=%v", updated, err)
+	}
+	newToken := "bound-tok-2"
+	if _, err := store.UpdateXAccount(ctx, bound.ID, XAccountPatch{AuthToken: &newToken}); err != nil {
+		t.Fatal(err)
+	}
+	stats, err := store.ListXAccountStats(ctx, time.Now().UTC().Format("2006-01-02"))
+	if err != nil || len(stats) != 0 {
+		t.Fatalf("stats after auth_token change = %+v err=%v, want empty", stats, err)
 	}
 }
 

@@ -59,6 +59,7 @@ var fatalAPIErrorCodes = map[int]struct{}{
 	89:  {}, // Invalid or expired token
 	215: {}, // Bad authentication data
 	326: {}, // Account locked
+	353: {}, // ct0 / CSRF cookie mismatch
 }
 
 // IsFatalAPIErrorCode 报告 API 错误码是否属于限流/账号锁定/凭证类致命错误。
@@ -73,7 +74,6 @@ func ParseAPIError(payload []byte) error {
 	if !errorsResult.Exists() {
 		return nil
 	}
-	raw := LimitedErrorPayload(payload)
 	// errors 不是数组（对象/字符串）时不能静默当成功：X 正常都是数组，出现异常形态
 	// 说明响应不符合预期，按未知 API 错误上报。
 	if !errorsResult.IsArray() {
@@ -81,16 +81,25 @@ func ParseAPIError(payload []byte) error {
 		if value := errorsResult.Get("code"); value.Exists() {
 			code = int(value.Int())
 		}
-		return &APIError{Code: code, Raw: raw}
+		return &APIError{Code: code, Raw: LimitedErrorPayload(payload)}
 	}
 	data := gjson.GetBytes(payload, "data")
 	hasData := hasUsableData(data)
+	var raw string
+	hasRaw := false
+	getRaw := func() string {
+		if !hasRaw {
+			raw = LimitedErrorPayload(payload)
+			hasRaw = true
+		}
+		return raw
+	}
 	for _, entry := range errorsResult.Array() {
 		code := -1
 		if value := entry.Get("code"); value.Exists() {
 			code = int(value.Int())
 		}
-		err := &APIError{Code: code, Raw: raw}
+		err := &APIError{Code: code}
 		// GraphQL 允许部分成功：data 可用时，针对个别子项的缺失/无 kind 的
 		// partial error 可以容忍（记日志后继续）。但限流/账号锁定/凭证类错误
 		// （fatalAPIErrorCodes）与瞬时错误必须上报，供 Pool 换 Cookie 或让任务中止。
@@ -98,36 +107,48 @@ func ParseAPIError(payload []byte) error {
 			log.Printf("xclient: 忽略可容忍的 GraphQL 部分错误 code=%d kind=%q: %s", code, entry.Get("kind").String(), entry.Get("message").String())
 			continue
 		}
+		err.Raw = getRaw()
 		return err
 	}
 	return nil
+}
+
+func hasEntries(r gjson.Result) bool {
+	found := false
+	r.ForEach(func(_, _ gjson.Result) bool {
+		found = true
+		return false
+	})
+	return found
 }
 
 func hasUsableData(data gjson.Result) bool {
 	if !data.IsObject() {
 		return false
 	}
-	for _, value := range data.Map() {
+	usable := false
+	data.ForEach(func(_, value gjson.Result) bool {
 		switch value.Type {
 		case gjson.Null:
-			continue
+			return true
 		case gjson.String:
 			if value.String() != "" {
-				return true
+				usable = true
+				return false
 			}
 		case gjson.JSON:
-			if value.IsObject() && len(value.Map()) == 0 {
-				continue
+			if (value.IsObject() || value.IsArray()) && !hasEntries(value) {
+				return true
 			}
-			if value.IsArray() && len(value.Array()) == 0 {
-				continue
-			}
-			return true
+			usable = true
+			return false
 		default:
-			return true
+			usable = true
+			return false
 		}
-	}
-	return false
+		return true
+	})
+	return usable
 }
 
 // isTolerablePartialError 判定 data 非空响应中的单条 GraphQL 错误能否忽略。
@@ -169,10 +190,14 @@ func LimitedErrorPayload(payload []byte) string {
 // 或正文包含常见挑战页标记（Cloudflare / HTML / challenge / security）。
 // 真实 GraphQL 403 通常是 JSON 错误体，不会命中；命中时不能把 Cookie 判死。
 func LooksLikeWAFChallenge(contentType string, payload []byte) bool {
-	if strings.Contains(strings.ToLower(contentType), "text/html") {
+	ct := strings.ToLower(contentType)
+	if strings.Contains(ct, "application/json") {
+		return false
+	}
+	if strings.Contains(ct, "text/html") {
 		return true
 	}
-	if len(payload) == 0 {
+	if len(payload) == 0 || gjson.ValidBytes(payload) {
 		return false
 	}
 	const maxScan = 8 << 10
@@ -335,6 +360,7 @@ func NormalizeAvatarURL(raw string) string {
 type timelineItem struct {
 	content gjson.Result
 	pinned  bool
+	direct  bool
 }
 
 func TimelineItems(payload []byte, instructionsPath string) ([]gjson.Result, string, error) {
@@ -375,6 +401,9 @@ func timelineModuleItemContent(item gjson.Result) (gjson.Result, bool) {
 			return content, true
 		}
 	}
+	if content := item.Get("content"); content.Exists() && content.Get("tweet_results.result").Exists() {
+		return content, true
+	}
 	return gjson.Result{}, false
 }
 
@@ -402,16 +431,21 @@ func timelineItems(payload []byte, instructionsPath string) ([]timelineItem, str
 		}
 		return nil, "", fmt.Errorf("无法解析 timeline instructions（%s）", instructionsPath)
 	}
+	return timelineItemsFromInstructions(instructions, instructionsPath)
+}
+
+func timelineItemsFromInstructions(instructions gjson.Result, instructionsPath string) ([]timelineItem, string, error) {
 	// instructions 必须是数组；X 若改成对象/null/字符串，.Array() 为空但 .Exists() 为真，
 	// 旧实现会把这当成"空时间线"静默成功——改为报错。
 	if !instructions.IsArray() {
 		return nil, "", fmt.Errorf("timeline instructions 不是数组（%s, type=%s）", instructionsPath, instructions.Type.String())
 	}
+	instArray := instructions.Array()
 	var allEntries []gjson.Result
 	// 累积所有 TimelineAddToModule 的条目，而不是只保留最后一个。
 	allModuleItems := []timelineItem{}
 	recognized := false
-	for _, instruction := range instructions.Array() {
+	for _, instruction := range instArray {
 		switch instructionKind(instruction) {
 		case "TimelineAddEntries":
 			recognized = true
@@ -430,19 +464,18 @@ func timelineItems(payload []byte, instructionsPath string) ([]timelineItem, str
 			if entry := instruction.Get("entry"); entry.Exists() {
 				content := entry.Get("content")
 				if itemContent, ok := timelineEntryItemContent(content); ok {
-					// 直接放入下方的 items（不通过 entries 数组，避免干扰 cursor 提取）。
-					allModuleItems = append(allModuleItems, timelineItem{content: gjson.Parse(`{"item":{"itemContent":` + itemContent.Raw + `}}`), pinned: true})
+					allModuleItems = append(allModuleItems, timelineItem{content: itemContent, pinned: true, direct: true})
 				}
 			}
 		case "TimelineReplaceEntry":
 			recognized = true
-			// 替换条目既可能携带媒体，也可能替换分页 Bottom cursor。
+			// 替换条目既可能携带媒体，也可能替换分页 Bottom cursor 或模块。
 			if entry := instruction.Get("entry"); entry.Exists() {
 				content := entry.Get("content")
-				if isTimelineCursorContent(content) {
+				if isTimelineCursorContent(content) || contentKind(content) == "TimelineTimelineModule" {
 					allEntries = append(allEntries, entry)
 				} else if itemContent, ok := timelineEntryItemContent(content); ok {
-					allModuleItems = append(allModuleItems, timelineItem{content: gjson.Parse(`{"item":{"itemContent":` + itemContent.Raw + `}}`)})
+					allModuleItems = append(allModuleItems, timelineItem{content: itemContent, direct: true})
 				}
 			}
 		case "TimelineTerminateTimeline", "TimelineClearCache",
@@ -454,7 +487,7 @@ func timelineItems(payload []byte, instructionsPath string) ([]timelineItem, str
 	// instructions 非空但没有任何已知类型：说明 X 改了 timeline 结构。此时若仍返回空结果，
 	// 上层会当成"该用户没有推文"静默成功（历史问题）；改为明确报错以便尽早发现接口变更。
 	// 空 instructions 数组按"确实没有内容"处理（返回空结果由调用方判断是否结束）。
-	if !recognized && len(instructions.Array()) > 0 {
+	if !recognized && len(instArray) > 0 {
 		return nil, "", fmt.Errorf("无法识别 timeline 结构（instructions 无已知类型，path=%s）", instructionsPath)
 	}
 	items := []timelineItem{}
@@ -477,6 +510,10 @@ func timelineItems(payload []byte, instructionsPath string) ([]timelineItem, str
 		}
 	}
 	for _, item := range allModuleItems {
+		if item.direct {
+			items = append(items, item)
+			continue
+		}
 		if itemContent, ok := timelineModuleItemContent(item.content); ok {
 			items = append(items, timelineItem{content: itemContent, pinned: item.pinned})
 		}

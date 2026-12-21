@@ -3,14 +3,12 @@ package xscrape
 import (
 	"context"
 	"errors"
-	"fmt"
 	"io"
 	"net/http"
-	"net/url"
-	"strings"
 	"time"
 
 	"github.com/chenbin3625/open-Xdownload/internal/httpx"
+	"github.com/chenbin3625/open-Xdownload/internal/xapi"
 )
 
 // requestTimeout 是单个 X 请求的总超时，与 legacy 一致。
@@ -27,42 +25,13 @@ var tidGenerateWaitTimeout = 10 * time.Second
 var errFetchGuestToken = errors.New("获取 X guest token 失败")
 
 func newHTTPClient(transport http.RoundTripper) *http.Client {
-	return &http.Client{Transport: transport, Timeout: requestTimeout, CheckRedirect: checkRedirect}
+	return &http.Client{Transport: transport, Timeout: requestTimeout, CheckRedirect: xapi.CheckRedirect}
 }
 
-// sameOrigin 比较 scheme、主机名和实际端口，判断两个 URL 是否同源。
-func sameOrigin(a, b *url.URL) bool {
-	if a == nil || b == nil || !strings.EqualFold(a.Scheme, b.Scheme) || !strings.EqualFold(a.Hostname(), b.Hostname()) {
-		return false
-	}
-	port := func(u *url.URL) string {
-		if p := u.Port(); p != "" {
-			return p
-		}
-		if strings.EqualFold(u.Scheme, "https") {
-			return "443"
-		}
-		if strings.EqualFold(u.Scheme, "http") {
-			return "80"
-		}
-		return ""
-	}
-	return port(a) == port(b)
-}
-
-// checkRedirect 与 legacy 相同：拒绝 HTTPS 降级、跨源重定向和超过 10 次跳转。
+// checkRedirect 复用 xapi.CheckRedirect：拒绝 HTTPS 降级、跨源重定向和超过 10 次跳转。
 // X-Csrf-Token 是自定义头，标准库不会在跨域重定向时剥离，必须在这里拦下。
 func checkRedirect(req *http.Request, via []*http.Request) error {
-	if len(via) >= 10 {
-		return errors.New("重定向次数过多")
-	}
-	if len(via) > 0 && via[0].URL.Scheme == "https" && req.URL.Scheme == "http" {
-		return fmt.Errorf("拒绝 HTTPS 降级重定向: %s", req.URL.Scheme)
-	}
-	if len(via) > 0 && !sameOrigin(req.URL, via[0].URL) {
-		return fmt.Errorf("拒绝跨域重定向: %s", req.URL.Host)
-	}
-	return nil
+	return xapi.CheckRedirect(req, via)
 }
 
 // response 是一次 HTTP 往返的结果。网络错误、超时与响应体超限通过 err 返回；

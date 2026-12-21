@@ -153,3 +153,37 @@ func TestDispatcherConcurrentDeliveryDoesNotStarveFastWebhooks(t *testing.T) {
 	}
 	disp.Close()
 }
+
+func TestSanitizeWebhookErrorAndRedirectDisabled(t *testing.T) {
+	ctx := context.Background()
+	disp := NewDispatcher(nil)
+	defer disp.Close()
+
+	client := disp.httpClient("")
+	if client.CheckRedirect == nil || client.CheckRedirect(nil, nil) != http.ErrUseLastResponse {
+		t.Fatalf("default notify client must disable redirects with http.ErrUseLastResponse")
+	}
+
+	// Trigger a real *url.Error containing Basic Auth, path token, and query secrets.
+	wh := storage.Webhook{
+		ID:   0,
+		Name: "Secret",
+		Kind: "dingtalk",
+		URL:  "http://user:superpass@127.0.0.1:1/bot123456:SECRET_TOKEN/send?access_token=dingsecret&foo=bar",
+	}
+	shortCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	err := disp.deliverOne(shortCtx, wh, Event{Type: "test", Title: "t", Message: "m"}, "")
+	if err == nil {
+		t.Fatal("expected delivery error")
+	}
+	msg := err.Error()
+	for _, secret := range []string{"user", "superpass", "SECRET_TOKEN", "dingsecret", "access_token"} {
+		if strings.Contains(msg, secret) {
+			t.Fatalf("sanitized webhook error leaked %q: %s", secret, msg)
+		}
+	}
+	if !strings.Contains(msg, "http://127.0.0.1:1") {
+		t.Fatalf("expected scheme://host preserved in error, got %s", msg)
+	}
+}

@@ -5,10 +5,11 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
-	"math/rand"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 
@@ -20,6 +21,9 @@ import (
 const (
 	// requestMaxAttempts 是单个账号上一次"逻辑请求"的瞬时错误重试次数（与 legacy 一致）。
 	requestMaxAttempts = 3
+	// maxTotalTransientAttempts 限制单次逻辑 GraphQL 请求跨多账号故障转移的总瞬时错误尝试次数，
+	// 避免 N 个账号出现 3*N 的 5xx/网络重试放大。
+	maxTotalTransientAttempts = 6
 	// maxRateLimitedRetriesPerAccount 限制同一账号在单次逻辑请求里因限流等待后重试的次数，
 	// 避免解锁后持续 429 时无限循环。
 	maxRateLimitedRetriesPerAccount = 2
@@ -51,18 +55,19 @@ func (s *source) GraphQL(ctx context.Context, path string, values url.Values) ([
 // 会在它之外再累积本次请求的非限流失败账号。限流账号通过持久化锁与独立计数跟踪，
 // 不塞进 failed，以免绕过非调度器上下文的解锁等待。
 func (s *source) graphQLWithAccount(ctx context.Context, path string, values url.Values, excluded map[int64]bool) ([]byte, storage.XAccount, error) {
-	queue := queueForPath(path)
+	queue := xapi.RequestQueue(path)
 	failed := map[int64]bool{}
-	dialLocked := map[int64]bool{}
+	proxyLocked := map[int64]bool{}
 	rateLimited := map[int64]int{}
 	validAccount401s := 0
+	transientBudget := maxTotalTransientAttempts
 	var lastErr error
 	var lastAccount storage.XAccount
 	for {
 		if err := ctx.Err(); err != nil {
 			return nil, storage.XAccount{}, err
 		}
-		skip := mergeExclusions(excluded, failed, dialLocked, rateLimited)
+		skip := mergeExclusions(excluded, failed, proxyLocked, rateLimited)
 		account, release, err := s.engine.nextAccount(ctx, queue, skip)
 		if err != nil {
 			if ctxErr := ctx.Err(); ctxErr != nil {
@@ -70,9 +75,9 @@ func (s *source) graphQLWithAccount(ctx context.Context, path string, values url
 			}
 			if lastErr != nil {
 				// 仅当所有未被调用方排除的健康活跃账号确实都在限流中（不含 500/401 等非限流
-				// 失败但仍活跃的账号；死代理冷却账号仅在存在至少一个真实限流账号时不阻塞池限流上报）
+				// 失败但仍活跃的账号；死代理/不可用代理冷却账号仅在存在至少一个真实限流账号时不阻塞池限流上报）
 				// 时，才上报 PoolExhausted=true。
-				if block, ok := s.engine.allHealthyAccountsRateLimited(ctx, queue, excluded, failed, dialLocked); ok {
+				if block, ok := s.engine.allHealthyAccountsRateLimited(ctx, queue, excluded, failed, proxyLocked); ok {
 					return nil, lastAccount, &xapi.RateLimitedError{Path: queue, RetryAt: block.Until, Cause: lastErr, PoolExhausted: true, DailyBudget: block.Daily}
 				}
 				return nil, lastAccount, lastErr
@@ -80,7 +85,7 @@ func (s *source) graphQLWithAccount(ctx context.Context, path string, values url
 			return nil, storage.XAccount{}, err
 		}
 		lastAccount = account
-		payload, err := s.executeAccountRequest(ctx, account, release, queue, http.MethodGet, path, values, nil, false)
+		payload, err := s.executeAccountRequest(ctx, account, release, queue, http.MethodGet, path, values, nil, false, &transientBudget)
 		if err == nil {
 			return payload, account, nil
 		}
@@ -95,8 +100,8 @@ func (s *source) graphQLWithAccount(ctx context.Context, path string, values url
 			if locked, lockErr := s.engine.accountLocked(ctx, account.ID, queue); lockErr != nil || !locked {
 				failed[account.ID] = true
 			}
-		} else if errors.As(err, &dialTimeout) {
-			dialLocked[account.ID] = true
+		} else if errors.As(err, &dialTimeout) || isProxyUnavailableError(err) {
+			proxyLocked[account.ID] = true
 		} else {
 			failed[account.ID] = true
 			// 若接口返回 401 但 confirmUnauthorized 已确认该账号 Cookie 有效，
@@ -106,6 +111,9 @@ func (s *source) graphQLWithAccount(ctx context.Context, path string, values url
 				if validAccount401s >= 2 {
 					return nil, account, err
 				}
+			}
+			if xapi.IsTransientError(err) && transientBudget <= 0 {
+				return nil, account, err
 			}
 		}
 		if !shouldSwitchAccount(ctx, err) {
@@ -267,7 +275,8 @@ func (e *Engine) nextAccount(ctx context.Context, queue string, excluded map[int
 				earliest = block
 			}
 		}
-		account, release, ok, err := e.reserveAccount(ctx, queue, pickExclusions, excluded)
+		accounts, accountsErr := e.store.ListXAccounts(ctx)
+		account, release, ok, err := e.reserveAccount(ctx, queue, pickExclusions, excluded, accounts, accountsErr == nil)
 		if err != nil {
 			return storage.XAccount{}, nil, err
 		}
@@ -311,9 +320,8 @@ func (e *Engine) nextAccount(ctx context.Context, queue string, excluded map[int
 			return current, release, nil
 		}
 
-		accounts, err := e.store.ListXAccounts(ctx)
-		if err != nil {
-			return storage.XAccount{}, nil, err
+		if accountsErr != nil {
+			return storage.XAccount{}, nil, accountsErr
 		}
 		active := 0
 		available := 0
@@ -372,10 +380,10 @@ func appendUnique(ids []int64, id int64) []int64 {
 }
 
 // reserveAccount 让并发的池化请求依次选号和尝试占槽。忙碌时由调用方在锁外等待。
-func (e *Engine) reserveAccount(ctx context.Context, queue string, excludeIDs []int64, excluded map[int64]bool) (storage.XAccount, func(), bool, error) {
+func (e *Engine) reserveAccount(ctx context.Context, queue string, excludeIDs []int64, excluded map[int64]bool, accounts []storage.XAccount, hasAccounts bool) (storage.XAccount, func(), bool, error) {
 	e.accountPickMu.Lock()
 	defer e.accountPickMu.Unlock()
-	account, ok, err := e.pickAccountWithPrimaryReserve(ctx, queue, excludeIDs, excluded, e.now())
+	account, ok, err := e.pickAccountWithPrimaryReserve(ctx, queue, excludeIDs, excluded, accounts, hasAccounts, e.now())
 	if err != nil || !ok {
 		return account, nil, ok, err
 	}
@@ -384,9 +392,9 @@ func (e *Engine) reserveAccount(ctx context.Context, queue string, excludeIDs []
 
 // pickAccountWithPrimaryReserve 在主账号当前 queue 剩余配额偏低时，优先从非主账号中选取，
 // 为私密用户和关注请求保留主账号配额；若所有非主账号均不可用，再回退到包含主账号的完整池。
-func (e *Engine) pickAccountWithPrimaryReserve(ctx context.Context, queue string, excludeIDs []int64, excluded map[int64]bool, now time.Time) (storage.XAccount, bool, error) {
+func (e *Engine) pickAccountWithPrimaryReserve(ctx context.Context, queue string, excludeIDs []int64, excluded map[int64]bool, accounts []storage.XAccount, hasAccounts bool, now time.Time) (storage.XAccount, bool, error) {
 	opts := storage.XAccountPickOptions{BusyIDs: e.slots.busyIDs()}
-	if accounts, err := e.store.ListXAccounts(ctx); err == nil {
+	if hasAccounts {
 		var primaryID int64
 		active := 0
 		for _, acc := range accounts {
@@ -398,7 +406,7 @@ func (e *Engine) pickAccountWithPrimaryReserve(ctx context.Context, queue string
 				primaryID = acc.ID
 			}
 		}
-		if primaryID != 0 && active > 1 && e.rateLimits.isLowQuota(primaryID, queue, now) {
+		if primaryID != 0 && active > 1 && !slices.Contains(excludeIDs, primaryID) && e.rateLimits.isLowQuota(primaryID, queue, now) {
 			withPrimaryExcluded := append(append([]int64(nil), excludeIDs...), primaryID)
 			opts.RotationWindow = accountRequestInterval * time.Duration(active-1)
 			account, ok, err := e.store.PickXAccount(ctx, queue, withPrimaryExcluded, now, opts)
@@ -431,10 +439,12 @@ func (e *Engine) activeAccountCount(ctx context.Context) (int, error) {
 }
 
 // executeAccountRequest 在已占用的执行槽上执行一次逻辑请求（含瞬时错误重试）。
-func (s *source) executeAccountRequest(ctx context.Context, account storage.XAccount, release func(), queue, method, path string, query, form url.Values, pinned bool) ([]byte, error) {
-	if release != nil {
-		defer release()
-	}
+func (s *source) executeAccountRequest(ctx context.Context, account storage.XAccount, release func(), queue, method, path string, query, form url.Values, pinned bool, transientBudget *int) ([]byte, error) {
+	defer func() {
+		if release != nil {
+			release()
+		}
+	}()
 	e := s.engine
 	metaProxy := e.metaProxyFor(account.Proxy)
 	if !e.opts.DisablePacing {
@@ -461,10 +471,16 @@ func (s *source) executeAccountRequest(ctx context.Context, account storage.XAcc
 
 	attempt := 0
 	retried404 := false
-	for {
-		if err := e.pace(ctx, slot, proxy); err != nil {
-			return nil, err
+	canRetryTransient := func() bool {
+		if transientBudget != nil {
+			*transientBudget--
+			if *transientBudget <= 0 {
+				return false
+			}
 		}
+		return attempt+1 < requestMaxAttempts
+	}
+	for {
 		rewritten := e.queryIDs.rewrite(path)
 		request, err := newAccountRequest(ctx, e.baseURL, method, rewritten, query, form, account, extra)
 		if err != nil {
@@ -473,6 +489,9 @@ func (s *source) executeAccountRequest(ctx context.Context, account storage.XAcc
 		// xtid 生成器优先绑定全局代理；未配置全局代理时复用已选中的账号代理并保持粘性，
 		// 避免多账号不同代理时每次请求重建生成器。
 		e.applyTransactionID(ctx, request, e.generatorFor(metaProxy), method, rewritten)
+		if err := e.pace(ctx, slot, proxy); err != nil {
+			return nil, err
+		}
 		block, err := e.store.ReserveXAccountRequest(ctx, account.ID, account.AuthToken, queue, e.now())
 		if errors.Is(err, storage.ErrXAccountUnavailable) {
 			return nil, xapi.ErrClientDisabled
@@ -488,6 +507,7 @@ func (s *source) executeAccountRequest(ctx context.Context, account storage.XAcc
 		if err == nil {
 			if raw.StatusCode == http.StatusTooManyRequests {
 				reply.status, reply.header = raw.StatusCode, raw.Header
+				reply.payload, _ = io.ReadAll(io.LimitReader(raw.Body, xapi.MaxErrorPayloadBytes))
 				_ = raw.Body.Close()
 				return nil, e.rateLimited(ctx, account.ID, queue, proxy, reply, pinned)
 			}
@@ -510,7 +530,7 @@ func (s *source) executeAccountRequest(ctx context.Context, account storage.XAcc
 			if errors.Is(reply.err, httpx.ErrBodyTooLarge) || !xapi.IsTransientError(reply.err) {
 				return nil, reply.err
 			}
-			if attempt+1 >= requestMaxAttempts {
+			if !canRetryTransient() {
 				return nil, reply.err
 			}
 			if err := e.retrySleep(ctx, attempt); err != nil {
@@ -525,15 +545,19 @@ func (s *source) executeAccountRequest(ctx context.Context, account storage.XAcc
 		// 非 200/401 的响应也可能带致命 API 错误码（X 有时用 400/403 包装 32/64/89/215/326）。
 		// 这些错误码说明账号本身不可用，必须停用而不是只做 403 冷却。
 		if reply.status != http.StatusOK && reply.status != http.StatusUnauthorized {
-			if code, _ := probeErrorCode(reply.payload); code != 0 {
+			if code, _ := xapi.ProbeErrorCode(reply.payload); code != 0 {
 				if code == xapi.APIErrRateLimit {
 					return nil, e.rateLimited(ctx, account.ID, queue, proxy, reply, pinned)
 				}
 				if isDeactivatingAPICode(code) {
+					e.recordRateLimit(ctx, account.ID, queue, reply.header)
 					e.deactivateAccount(ctx, account, code)
 					return nil, &xapi.APIError{Code: code, Raw: xapi.LimitedErrorPayload(reply.payload)}
 				}
 			}
+		}
+		if reply.status != http.StatusOK {
+			e.recordRateLimit(ctx, account.ID, queue, reply.header)
 		}
 
 		switch {
@@ -543,12 +567,13 @@ func (s *source) executeAccountRequest(ctx context.Context, account storage.XAcc
 				if errors.As(apiErr, &parsed) && parsed.Code == xapi.APIErrRateLimit {
 					return nil, e.rateLimited(ctx, account.ID, queue, proxy, reply, pinned)
 				}
+				e.recordRateLimit(ctx, account.ID, queue, reply.header)
 				if errors.As(apiErr, &parsed) && isDeactivatingAPICode(parsed.Code) {
 					e.deactivateAccount(ctx, account, parsed.Code)
 					return nil, apiErr
 				}
 				if xapi.IsTransientError(apiErr) {
-					if attempt+1 >= requestMaxAttempts {
+					if !canRetryTransient() {
 						return nil, apiErr
 					}
 					if err := e.retrySleep(ctx, attempt); err != nil {
@@ -578,22 +603,60 @@ func (s *source) executeAccountRequest(ctx context.Context, account storage.XAcc
 			return nil, httpErr
 
 		case reply.status == http.StatusNotFound:
-			e.recordRateLimit(ctx, account.ID, queue, reply.header)
 			if _, _, ok := splitGraphQLPath(path); !ok {
 				return nil, httpErr
 			}
 			if !retried404 {
 				tidInvalidated := e.invalidateTransactionIDs()
-				refreshed := e.queryIDs.refreshFor404(ctx, e, proxy)
+				wasHoldingSlot := release != nil
+				if release != nil {
+					release()
+					release = nil
+				}
+				refreshed := e.queryIDs.refreshFor404(ctx, e, metaProxy)
 				retried404 = true
 				if tidInvalidated || refreshed || e.queryIDs.rewrite(path) != rewritten {
+					if wasHoldingSlot {
+						_, reRelease, waited, acqErr := e.slots.acquire(ctx, account.ID)
+						if acqErr != nil {
+							return nil, acqErr
+						}
+						release = reRelease
+						if waited {
+							current, err := e.store.GetXAccount(ctx, account.ID)
+							if err != nil {
+								return nil, err
+							}
+							if !current.Active {
+								return nil, xapi.ErrClientDisabled
+							}
+							if block, err := e.store.XAccountRequestBlock(ctx, current.ID, queue, e.now()); err != nil {
+								return nil, err
+							} else if !block.Until.IsZero() {
+								return nil, &xapi.RateLimitedError{Path: queue, RetryAt: block.Until, PoolExhausted: pinned, DailyBudget: block.Daily}
+							}
+							account = current
+							extra, _ = account.ExtraCookieMap()
+							proxy = e.proxyFor(account.Proxy)
+							metaProxy = e.metaProxyFor(account.Proxy)
+							if err := httpx.CheckProxy(proxy); err != nil {
+								e.pauseAccountForProxy(ctx, account, err, pinned)
+								return nil, err
+							}
+							transport, err = e.transport(proxy)
+							if err != nil {
+								return nil, err
+							}
+							client = newHTTPClient(transport)
+						}
+					}
 					continue
 				}
 			}
 			return nil, fmt.Errorf("%w: %w", xapi.ErrQueryIDStale, httpErr)
 
 		case reply.status >= 500 || reply.status == http.StatusRequestTimeout || reply.status == 425:
-			if attempt+1 >= requestMaxAttempts {
+			if !canRetryTransient() {
 				return nil, httpErr
 			}
 			if err := e.retrySleep(ctx, attempt); err != nil {
@@ -686,7 +749,7 @@ func (e *Engine) rateLimited(ctx context.Context, accountID int64, queue, proxy 
 	}
 	// 仅在固定账号请求或同代理下已无其他未锁定可用账号时才对该代理出口降速，
 	// 避免多账号池中单个账号用满个人窗口就拖慢同代理上其余健康账号 15 分钟。
-	if poolExhausted || !e.hasOtherUnlockedAccountOnProxy(ctx, accountID, queue, proxy, now) {
+	if poolExhausted || !e.hasOtherUnlockedAccountOnProxy(feedbackCtx, accountID, queue, proxy, now) {
 		e.slowXRequestsForProxy(proxy)
 	}
 	return &xapi.RateLimitedError{
@@ -740,11 +803,15 @@ func (e *Engine) confirmUnauthorized(ctx context.Context, account storage.XAccou
 		if result.Err != nil {
 			message = result.Err.Error()
 		}
-		_ = e.store.DeactivateXAccount(ctx, account.ID, message)
-		e.probes.forget(account.ID)
-		e.notifyAccountDeactivated(account, message)
+		check := storage.XAccountCheck{Unauthorized: true, Err: message}
+		if _, applied, err := e.store.ApplyXAccountCheckIfUnchanged(ctx, account, check, e.now()); err == nil && applied {
+			e.probes.forget(account.ID)
+			e.notifyAccountDeactivated(account, message)
+		}
 	case result.Err == nil:
-		e.probes.mark(account.ID, e.now())
+		if current, err := e.store.GetXAccount(ctx, account.ID); err == nil && sameAccountCredentials(account, current) {
+			e.probes.mark(account.ID, e.now())
+		}
 	default:
 		reason := "401 无法确认"
 		if message := result.Err.Error(); message != "" {
@@ -755,12 +822,23 @@ func (e *Engine) confirmUnauthorized(ctx context.Context, account storage.XAccou
 	}
 }
 
+func sameAccountCredentials(a, b storage.XAccount) bool {
+	return a.AuthToken == b.AuthToken &&
+		a.CSRFToken == b.CSRFToken &&
+		a.ExtraCookies == b.ExtraCookies &&
+		a.Proxy == b.Proxy &&
+		a.ProxyID == b.ProxyID &&
+		a.UserAgent == b.UserAgent
+}
+
 // deactivateAccount 处理非 401 响应里的致命 API 错误码。
 func (e *Engine) deactivateAccount(ctx context.Context, account storage.XAccount, code int) {
 	msg := fatalAccountMessage(code)
-	_ = e.store.DeactivateXAccount(ctx, account.ID, msg)
-	e.probes.forget(account.ID)
-	e.notifyAccountDeactivated(account, msg)
+	check := storage.XAccountCheck{Unauthorized: true, Err: msg}
+	if _, applied, err := e.store.ApplyXAccountCheckIfUnchanged(ctx, account, check, e.now()); err == nil && applied {
+		e.probes.forget(account.ID)
+		e.notifyAccountDeactivated(account, msg)
+	}
 }
 
 // SetOnAccountDeactivated 注册账号被自动停用时的回调（供外部 Webhook 推送告警）。
@@ -798,25 +876,12 @@ func fatalAccountMessage(code int) string {
 	}
 }
 
-func queueForPath(path string) string {
-	return xapi.RequestQueue(path)
-}
-
-func requestRetryDelay(attempt int) time.Duration {
-	if attempt < 0 {
-		attempt = 0
-	}
-	attempt = min(attempt, 3)
-	base := 750 * time.Millisecond * time.Duration(1<<attempt)
-	return base + time.Duration(rand.Int63n(int64(base/2)+1))
-}
-
 // retrySleep 是瞬时错误重试前的退避；DisablePacing 时直接返回，便于测试。
 func (e *Engine) retrySleep(ctx context.Context, attempt int) error {
 	if e.opts.DisablePacing {
 		return ctx.Err()
 	}
-	return e.sleep(ctx, requestRetryDelay(attempt))
+	return e.sleep(ctx, xapi.RequestRetryDelay(attempt))
 }
 
 // slowXRequestsForProxy 在限流/挑战页后仅让对应代理出口的 X 请求慢下来，

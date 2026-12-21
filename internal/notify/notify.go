@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -37,15 +38,20 @@ type Dispatcher struct {
 	store  *storage.Store
 	client *http.Client
 	queue  chan Event
+	ctx    context.Context
+	cancel context.CancelFunc
 	mu     sync.Mutex
 	closed bool
 	wg     sync.WaitGroup
 }
 
 func NewDispatcher(store *storage.Store) *Dispatcher {
+	ctx, cancel := context.WithCancel(context.Background())
 	d := &Dispatcher{
-		store: store,
-		queue: make(chan Event, 128),
+		store:  store,
+		queue:  make(chan Event, 128),
+		ctx:    ctx,
+		cancel: cancel,
 	}
 	d.wg.Add(1)
 	go d.worker()
@@ -89,6 +95,13 @@ func (d *Dispatcher) Emit(ev Event) {
 	}
 }
 
+func (d *Dispatcher) baseContext() context.Context {
+	if d != nil && d.ctx != nil {
+		return d.ctx
+	}
+	return context.Background()
+}
+
 func (d *Dispatcher) Close() {
 	if d == nil {
 		return
@@ -98,14 +111,33 @@ func (d *Dispatcher) Close() {
 		d.closed = true
 		close(d.queue)
 	}
+	cancel := d.cancel
 	d.mu.Unlock()
-	d.wg.Wait()
+	done := make(chan struct{})
+	go func() {
+		d.wg.Wait()
+		close(done)
+	}()
+	timer := time.NewTimer(closeDrainTimeout)
+	defer timer.Stop()
+	select {
+	case <-done:
+		if cancel != nil {
+			cancel()
+		}
+	case <-timer.C:
+		if cancel != nil {
+			cancel()
+		}
+		<-done
+	}
 }
 
 const (
 	webhookDispatchConcurrency = 6
 	webhookLookupTimeout       = 5 * time.Second
 	webhookDeliveryTimeout     = 10 * time.Second
+	closeDrainTimeout          = 2 * time.Second
 )
 
 func (d *Dispatcher) worker() {
@@ -116,7 +148,11 @@ func (d *Dispatcher) worker() {
 }
 
 func (d *Dispatcher) dispatch(ev Event) {
-	lookupCtx, cancelLookup := context.WithTimeout(context.Background(), webhookLookupTimeout)
+	baseCtx := d.baseContext()
+	if baseCtx.Err() != nil {
+		return
+	}
+	lookupCtx, cancelLookup := context.WithTimeout(baseCtx, webhookLookupTimeout)
 	webhooks, err := d.store.ListWebhooks(lookupCtx)
 	if err != nil || len(webhooks) == 0 {
 		cancelLookup()
@@ -138,7 +174,7 @@ func (d *Dispatcher) dispatch(ev Event) {
 		return
 	}
 	if len(targets) == 1 {
-		deliverCtx, cancel := context.WithTimeout(context.Background(), webhookDeliveryTimeout)
+		deliverCtx, cancel := context.WithTimeout(baseCtx, webhookDeliveryTimeout)
 		_ = d.deliverOne(deliverCtx, targets[0], ev, proxyURL)
 		cancel()
 		return
@@ -152,7 +188,7 @@ func (d *Dispatcher) dispatch(ev Event) {
 		go func(target storage.Webhook) {
 			defer wg.Done()
 			defer func() { <-sem }()
-			deliverCtx, cancel := context.WithTimeout(context.Background(), webhookDeliveryTimeout)
+			deliverCtx, cancel := context.WithTimeout(baseCtx, webhookDeliveryTimeout)
 			defer cancel()
 			_ = d.deliverOne(deliverCtx, target, ev, proxyURL)
 		}(wh)
@@ -198,14 +234,46 @@ func (d *Dispatcher) httpClient(proxyURL string) *http.Client {
 	if custom != nil {
 		return custom
 	}
-	return httpx.Client(proxyURL, 10*time.Second)
+	client := httpx.Client(proxyURL, 10*time.Second)
+	client.CheckRedirect = func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
+	return client
+}
+
+func sanitizeWebhookError(err error) string {
+	if err == nil {
+		return ""
+	}
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) {
+		target := "<webhook>"
+		if parsed, parseErr := url.Parse(urlErr.URL); parseErr == nil && parsed.Scheme != "" && parsed.Host != "" {
+			target = parsed.Scheme + "://" + parsed.Host
+		}
+		inner := ""
+		if urlErr.Err != nil {
+			inner = urlErr.Err.Error()
+		}
+		if urlErr.Op != "" {
+			if inner != "" {
+				return fmt.Sprintf("%s %s: %s", urlErr.Op, target, inner)
+			}
+			return fmt.Sprintf("%s %s", urlErr.Op, target)
+		}
+		if inner != "" {
+			return fmt.Sprintf("%s: %s", target, inner)
+		}
+		return target
+	}
+	return err.Error()
 }
 
 func (d *Dispatcher) recordDelivery(wh storage.Webhook, status, errMsg string) {
 	if d.store == nil || wh.ID <= 0 {
 		return
 	}
-	saveCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	saveCtx, cancel := context.WithTimeout(d.baseContext(), 5*time.Second)
 	defer cancel()
 	_ = d.store.RecordWebhookDelivery(saveCtx, wh.ID, status, errMsg, time.Now().UTC())
 }
@@ -213,14 +281,16 @@ func (d *Dispatcher) recordDelivery(wh storage.Webhook, status, errMsg string) {
 func (d *Dispatcher) deliverOne(ctx context.Context, wh storage.Webhook, ev Event, proxyURL string) error {
 	req, err := buildWebhookRequest(ctx, wh, ev)
 	if err != nil {
-		d.recordDelivery(wh, "failed", err.Error())
-		return err
+		msg := sanitizeWebhookError(err)
+		d.recordDelivery(wh, "failed", msg)
+		return errors.New(msg)
 	}
 	client := d.httpClient(proxyURL)
 	resp, err := client.Do(req)
 	if err != nil {
-		d.recordDelivery(wh, "failed", err.Error())
-		return err
+		msg := sanitizeWebhookError(err)
+		d.recordDelivery(wh, "failed", msg)
+		return errors.New(msg)
 	}
 	defer resp.Body.Close()
 	bodyBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))

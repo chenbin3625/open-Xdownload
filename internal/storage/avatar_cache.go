@@ -29,7 +29,6 @@ CREATE TABLE IF NOT EXISTS avatar_cache (
   content_type TEXT NOT NULL DEFAULT 'image/jpeg',
   updated_at DATETIME NOT NULL
 );
-CREATE INDEX IF NOT EXISTS idx_avatar_cache_user_id ON avatar_cache(user_id);
 `)
 	return err
 }

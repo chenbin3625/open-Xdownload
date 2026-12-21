@@ -230,6 +230,17 @@ func WalkUserMediaPages(ctx context.Context, requester Requester, user User, opt
 	return stats, errors.New("媒体时间线超过安全页数上限，保留进度以供继续")
 }
 
+var userTweetsRelayVars = map[string]bool{
+	"__relay_internal__pv__xclientsfeaturesappviewerisloggedinrelayprovider":                   true,
+	"__relay_internal__pv__xclientsfeaturestranslationgroktranslatedpostenabledrelayprovider":  true,
+	"__relay_internal__pv__replydownvoteenabledrelayprovider":                                  false,
+	"__relay_internal__pv__postctafetchenabledrelayprovider":                                   false,
+	"__relay_internal__pv__xclientsfeaturestweetcomponentsgrokanalyzepostrelayprovider":        false,
+	"__relay_internal__pv__xclientsfeaturestranslationnoteautotranslationenabledrelayprovider": false,
+	"__relay_internal__pv__liveeventpostcontextenabledrelayprovider":                           false,
+	"__relay_internal__pv__sportspostcontextenabledrelayprovider":                              false,
+}
+
 // WalkUserTweets 逐页抓取全文时间线。全文有独立的 operation 和持久化页边界，
 // 不能复用 UserMedia 的水位线。
 func WalkUserTweets(ctx context.Context, requester Requester, user User, options TweetTimelineOptions, save func(TweetTimelinePage) error) error {
@@ -254,16 +265,13 @@ func WalkUserTweets(ctx context.Context, requester Requester, user User, options
 			case <-time.After(PaginationPageDelay):
 			}
 		}
-		variables := map[string]any{"screenName": user.ScreenName, "count": 100, "cursor": cursor, "sortByMostLiked": false}
-		for key, value := range map[string]bool{
-			"xclientsfeaturesappviewerisloggedinrelayprovider":                  true,
-			"xclientsfeaturestranslationgroktranslatedpostenabledrelayprovider": true,
-			"replydownvoteenabledrelayprovider":                                 false, "postctafetchenabledrelayprovider": false,
-			"xclientsfeaturestweetcomponentsgrokanalyzepostrelayprovider":        false,
-			"xclientsfeaturestranslationnoteautotranslationenabledrelayprovider": false,
-			"liveeventpostcontextenabledrelayprovider":                           false, "sportspostcontextenabledrelayprovider": false,
-		} {
-			variables["__relay_internal__pv__"+key] = value
+		variables := make(map[string]any, len(userTweetsRelayVars)+4)
+		variables["screenName"] = user.ScreenName
+		variables["count"] = 100
+		variables["cursor"] = cursor
+		variables["sortByMostLiked"] = false
+		for key, value := range userTweetsRelayVars {
+			variables[key] = value
 		}
 		payload, err := requester.GraphQL(ctx, endpoint, url.Values{"variables": {EncodeVariables(variables)}})
 		if err != nil {
@@ -393,7 +401,7 @@ func FullTimelineItems(payload []byte) ([]FullTimelineTweet, string, error) {
 			continue
 		}
 		if path == "data.user.result.timeline_v2.timeline.instructions" {
-			items, next, err := timelineItems(payload, path)
+			items, next, err := timelineItemsFromInstructions(instructions, path)
 			if err != nil {
 				return nil, "", err
 			}

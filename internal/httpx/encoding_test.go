@@ -30,13 +30,18 @@ func TestNegotiateEncoding(t *testing.T) {
 }
 
 func TestNegotiateEncodingIgnoresMalformedParams(t *testing.T) {
-	// q without a numeric value, or a value out of range, must not be treated
-	// as an exclusion — behave as if no parameter was given.
-	if got := NegotiateEncoding("br;q=, gzip", "br", "gzip"); got != "br" {
-		t.Fatalf("malformed q should be ignored, got %q", got)
+	// Invalid or out-of-range q values must evaluate to q=0 (not accepted).
+	if got := NegotiateEncoding("br;q=, gzip", "br", "gzip"); got != "gzip" {
+		t.Fatalf("malformed q should be rejected (q=0), got %q", got)
 	}
-	if got := NegotiateEncoding("gzip; q=2", "br", "gzip"); got != "gzip" {
-		t.Fatalf("out-of-range q should be ignored, got %q", got)
+	if got := NegotiateEncoding("gzip; q=2", "br", "gzip"); got != "" {
+		t.Fatalf("out-of-range q should be rejected (q=0), got %q", got)
+	}
+	if got := NegotiateEncoding("gzip; q=-0.5", "br", "gzip"); got != "" {
+		t.Fatalf("negative q should be rejected (q=0), got %q", got)
+	}
+	if got := NegotiateEncoding("gzip; q=Inf", "br", "gzip"); got != "" {
+		t.Fatalf("Inf q should be rejected (q=0), got %q", got)
 	}
 }
 
@@ -53,7 +58,7 @@ func TestNegotiateEncodingCaseInsensitiveSupportedAndNaNQuality(t *testing.T) {
 	if got := NegotiateEncoding("br, gzip", "BR", "GZIP"); got != "BR" {
 		t.Fatalf("got %q, want BR", got)
 	}
-	if got := NegotiateEncoding("br;q=NaN, gzip", "br", "gzip"); got != "br" {
-		t.Fatalf("q=NaN should be treated as malformed (default 1.0), got %q", got)
+	if got := NegotiateEncoding("br;q=NaN, gzip", "br", "gzip"); got != "gzip" {
+		t.Fatalf("q=NaN should be rejected (q=0), got %q", got)
 	}
 }

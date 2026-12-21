@@ -82,7 +82,7 @@ func (s *Store) tweetSummary(ctx context.Context) (int, []TweetMonth, error) {
 		Count int    `db:"count"`
 	}
 	var rows []monthRow
-	if err := s.reader().SelectContext(ctx, &rows, `SELECT hex(`+expr+`) AS month, COUNT(*) AS count FROM tweets t GROUP BY 1 ORDER BY 1 DESC`); err != nil {
+	if err := s.reader().SelectContext(ctx, &rows, `SELECT hex(month) AS month, count FROM (SELECT `+expr+` AS month, COUNT(*) AS count FROM tweets t GROUP BY 1) ORDER BY 1 DESC`); err != nil {
 		return 0, nil, err
 	}
 	total := 0
@@ -129,8 +129,8 @@ func (s *Store) ListTweetMonths(ctx context.Context, f TweetFilter) ([]TweetMont
 		Count int    `db:"count"`
 	}
 	var rows []monthRow
-	// 结果列用 hex() 取回：_texttotime 可能把形如 "2026-11" 的文本解析成 time.Time。
-	if err := s.reader().SelectContext(ctx, &rows, `SELECT hex(`+expr+`) AS month, COUNT(*) AS count FROM tweets t WHERE `+clause+` GROUP BY 1 ORDER BY 1 DESC`, args...); err != nil {
+	// 结果列在 GROUP BY 子查询外用 hex() 取回：既保持索引覆盖分组，又避免 _texttotime 把 "2026-11" 解析成 time.Time。
+	if err := s.reader().SelectContext(ctx, &rows, `SELECT hex(month) AS month, count FROM (SELECT `+expr+` AS month, COUNT(*) AS count FROM tweets t WHERE `+clause+` GROUP BY 1) ORDER BY 1 DESC`, args...); err != nil {
 		return nil, err
 	}
 	months := make([]TweetMonth, 0, len(rows))

@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -19,8 +20,12 @@ import (
 	"golang.org/x/crypto/bcrypt"
 )
 
-const sessionCookieName = "open_xdownload_session"
-const sessionCookieMaxAge = int(storage.SessionLifetime / time.Second)
+const (
+	sessionCookieName    = "open_xdownload_session"
+	sessionCookieMaxAge  = int(storage.SessionLifetime / time.Second)
+	sessionCacheTTL      = 30 * time.Second
+	maxSessionCacheItems = 1024
+)
 
 type authContextKey struct{}
 
@@ -118,6 +123,48 @@ func (s *Server) requestAccountMode(r *http.Request, touch bool) (*storage.Accou
 	return s.authenticateAccount(r, account, touch)
 }
 
+func (s *Server) isCachedSessionValid(tokenHash [sha256.Size]byte, now time.Time) bool {
+	s.sessionCacheMu.RLock()
+	expiresAt, ok := s.sessionCache[tokenHash]
+	s.sessionCacheMu.RUnlock()
+	return ok && now.Before(expiresAt)
+}
+
+func (s *Server) cacheValidSession(tokenHash [sha256.Size]byte, now time.Time) {
+	s.sessionCacheMu.Lock()
+	if s.sessionCache == nil {
+		s.sessionCache = make(map[[sha256.Size]byte]time.Time)
+	}
+	if len(s.sessionCache) >= maxSessionCacheItems {
+		for k, exp := range s.sessionCache {
+			if !now.Before(exp) {
+				delete(s.sessionCache, k)
+			}
+		}
+		if len(s.sessionCache) >= maxSessionCacheItems {
+			clear(s.sessionCache)
+		}
+	}
+	s.sessionCache[tokenHash] = now.Add(sessionCacheTTL)
+	s.sessionCacheMu.Unlock()
+}
+
+func (s *Server) invalidateSessionToken(token string) {
+	if token == "" {
+		return
+	}
+	tokenHash := sha256.Sum256([]byte(token))
+	s.sessionCacheMu.Lock()
+	delete(s.sessionCache, tokenHash)
+	s.sessionCacheMu.Unlock()
+}
+
+func (s *Server) invalidateSessionCache() {
+	s.sessionCacheMu.Lock()
+	clear(s.sessionCache)
+	s.sessionCacheMu.Unlock()
+}
+
 func (s *Server) authenticateAccount(r *http.Request, account *storage.Account, touch bool) (*storage.Account, error) {
 	token, _ := requestToken(r)
 	if account == nil || token == "" {
@@ -126,18 +173,24 @@ func (s *Server) authenticateAccount(r *http.Request, account *storage.Account, 
 	if !validSession(token, account.SessionKey) {
 		return nil, nil
 	}
+	now := time.Now()
+	tokenHash := sha256.Sum256([]byte(token))
+	if s.isCachedSessionValid(tokenHash, now) {
+		return account, nil
+	}
 	var (
 		active bool
 		err    error
 	)
 	if touch {
-		active, err = s.store.SessionValid(r.Context(), token, time.Now())
+		active, err = s.store.SessionValid(r.Context(), token, now)
 	} else {
-		active, err = s.store.SessionValidReadOnly(r.Context(), token, time.Now())
+		active, err = s.store.SessionValidReadOnly(r.Context(), token, now)
 	}
 	if err != nil || !active {
 		return nil, err
 	}
+	s.cacheValidSession(tokenHash, now)
 	return account, nil
 }
 
@@ -254,15 +307,6 @@ func (s *Server) setupAccount(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err)
 		return
 	}
-	s.authMu.Lock()
-	defer s.authMu.Unlock()
-	if account, err := s.getAccountCached(r.Context()); err != nil {
-		writeError(w, http.StatusInternalServerError, err)
-		return
-	} else if account != nil {
-		writeError(w, http.StatusConflict, errors.New("账号已创建，请登录"))
-		return
-	}
 	if !s.acquireBcryptSem(r.Context()) {
 		writeError(w, http.StatusRequestTimeout, r.Context().Err())
 		return
@@ -274,12 +318,31 @@ func (s *Server) setupAccount(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	account := storage.Account{Username: req.Username, PasswordHash: hash, SessionKey: randomSessionKey()}
+	s.authMu.Lock()
+	if existing, err := s.getAccountCached(r.Context()); err != nil {
+		s.authMu.Unlock()
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	} else if existing != nil {
+		s.authMu.Unlock()
+		writeError(w, http.StatusConflict, errors.New("账号已创建，请登录"))
+		return
+	}
 	if err := s.store.CreateAccount(r.Context(), account); err != nil {
+		s.authMu.Unlock()
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
 	s.invalidateAccountCache()
-	succeeded = s.respondLogin(w, r, account, http.StatusCreated)
+	s.invalidateSessionCache()
+	token, createErr := s.createLoginSession(r.Context(), account)
+	s.authMu.Unlock()
+	if createErr != nil {
+		writeError(w, http.StatusInternalServerError, createErr)
+		return
+	}
+	s.writeLoginResponse(w, r, account, token, http.StatusCreated)
+	succeeded = true
 }
 
 func (s *Server) login(w http.ResponseWriter, r *http.Request) {
@@ -331,23 +394,31 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnauthorized, errors.New("用户名或密码错误"))
 		return
 	}
-	succeeded = s.respondLogin(w, r, *current, http.StatusOK)
+	token, createErr := s.createLoginSession(r.Context(), *current)
 	s.authMu.RUnlock()
+	if createErr != nil {
+		writeError(w, http.StatusInternalServerError, createErr)
+		return
+	}
+	s.writeLoginResponse(w, r, *current, token, http.StatusOK)
+	succeeded = true
 }
 
-func (s *Server) respondLogin(w http.ResponseWriter, r *http.Request, account storage.Account, status int) bool {
+func (s *Server) createLoginSession(ctx context.Context, account storage.Account) (string, error) {
 	token := signSession(account.SessionKey)
-	if err := s.store.CreateSession(r.Context(), token, time.Now()); err != nil {
-		writeError(w, http.StatusInternalServerError, err)
-		return false
+	if err := s.store.CreateSession(ctx, token, time.Now()); err != nil {
+		return "", err
 	}
+	return token, nil
+}
+
+func (s *Server) writeLoginResponse(w http.ResponseWriter, r *http.Request, account storage.Account, token string, status int) {
 	setSessionCookie(w, r, token)
 	result := map[string]any{"username": account.Username}
 	if r.Header.Get("X-XDownload-Request") != "1" {
 		result["token"] = token
 	}
 	writeJSON(w, status, result)
-	return true
 }
 
 func (s *Server) logout(w http.ResponseWriter, r *http.Request) {
@@ -355,6 +426,7 @@ func (s *Server) logout(w http.ResponseWriter, r *http.Request) {
 	s.authMu.Lock()
 	err := s.store.DeleteSession(r.Context(), token)
 	if err == nil {
+		s.invalidateSessionToken(token)
 		close(s.authChanged)
 		s.authChanged = make(chan struct{})
 	}
@@ -411,6 +483,7 @@ func (s *Server) changePassword(w http.ResponseWriter, r *http.Request) {
 	err = s.store.UpdateAccountPassword(r.Context(), session.account.SessionKey, hash, randomSessionKey())
 	if err == nil {
 		s.invalidateAccountCache()
+		s.invalidateSessionCache()
 		close(s.authChanged)
 		s.authChanged = make(chan struct{})
 	}
@@ -424,8 +497,60 @@ func (s *Server) changePassword(w http.ResponseWriter, r *http.Request) {
 	succeeded = true
 }
 
-// dummyBcryptHash 用于用户名不匹配时跑一次假 hash，防止时序差异泄漏"用户名是否存在"。
-var dummyBcryptHash, _ = bcrypt.GenerateFromPassword([]byte("dummy-timing-defense"), bcrypt.DefaultCost)
+// dummyBcryptHash 是预计算的 bcrypt(cost=10) 常量哈希，用于用户名不匹配时跑一次假 hash，
+// 防止启动耗时并避免时序差异泄漏"用户名是否存在"。
+var dummyBcryptHash = []byte("$2a$10$sDOPwjWTZ9nQ/UgD4FdIJeux7xQKvw8X6OSYk1rmptDEmdzNLWHQC")
+
+type trustedProxiesConfig struct {
+	mu    sync.RWMutex
+	valid bool
+	set   bool
+	raw   string
+	cidrs []*net.IPNet
+	ips   []net.IP
+}
+
+var trustedProxiesCache trustedProxiesConfig
+
+func getTrustedProxies() (set bool, raw string, cidrs []*net.IPNet, ips []net.IP) {
+	envVal, envSet := os.LookupEnv("OPEN_XDOWNLOAD_TRUSTED_PROXIES")
+	trimmed := strings.TrimSpace(envVal)
+
+	trustedProxiesCache.mu.RLock()
+	if trustedProxiesCache.valid && trustedProxiesCache.set == envSet && trustedProxiesCache.raw == trimmed {
+		set, raw, cidrs, ips = trustedProxiesCache.set, trustedProxiesCache.raw, trustedProxiesCache.cidrs, trustedProxiesCache.ips
+		trustedProxiesCache.mu.RUnlock()
+		return
+	}
+	trustedProxiesCache.mu.RUnlock()
+
+	var parsedCIDRs []*net.IPNet
+	var parsedIPs []net.IP
+	if trimmed != "" {
+		for _, entry := range strings.Split(trimmed, ",") {
+			entry = strings.TrimSpace(entry)
+			if entry == "" {
+				continue
+			}
+			if _, cidr, err := net.ParseCIDR(entry); err == nil {
+				parsedCIDRs = append(parsedCIDRs, cidr)
+				continue
+			}
+			if trusted := net.ParseIP(strings.Trim(entry, "[]")); trusted != nil {
+				parsedIPs = append(parsedIPs, trusted)
+			}
+		}
+	}
+
+	trustedProxiesCache.mu.Lock()
+	trustedProxiesCache.valid = true
+	trustedProxiesCache.set = envSet
+	trustedProxiesCache.raw = trimmed
+	trustedProxiesCache.cidrs = parsedCIDRs
+	trustedProxiesCache.ips = parsedIPs
+	trustedProxiesCache.mu.Unlock()
+	return envSet, trimmed, parsedCIDRs, parsedIPs
+}
 
 func extractRemoteHost(remoteAddr string) string {
 	remote := strings.TrimSpace(remoteAddr)
@@ -443,25 +568,19 @@ func isTrustedLoginProxy(ip net.IP) bool {
 	if ip == nil {
 		return false
 	}
-	if ip.IsLoopback() {
-		return true
+	envSet, raw, cidrs, ips := getTrustedProxies()
+	if !envSet || raw == "" {
+		// Retain loopback proxy trust when OPEN_XDOWNLOAD_TRUSTED_PROXIES is unset
+		// for backwards compatibility with existing local reverse proxy setups/tests.
+		return ip.IsLoopback()
 	}
-	raw := strings.TrimSpace(os.Getenv("OPEN_XDOWNLOAD_TRUSTED_PROXIES"))
-	if raw == "" {
-		return false
+	for _, cidr := range cidrs {
+		if cidr.Contains(ip) {
+			return true
+		}
 	}
-	for _, entry := range strings.Split(raw, ",") {
-		entry = strings.TrimSpace(entry)
-		if entry == "" {
-			continue
-		}
-		if _, cidr, err := net.ParseCIDR(entry); err == nil {
-			if cidr.Contains(ip) {
-				return true
-			}
-			continue
-		}
-		if trusted := net.ParseIP(strings.Trim(entry, "[]")); trusted != nil && trusted.Equal(ip) {
+	for _, trusted := range ips {
+		if trusted.Equal(ip) {
 			return true
 		}
 	}
@@ -578,10 +697,13 @@ func (s *Server) checkLoginRate(w http.ResponseWriter, r *http.Request) bool {
 	key := loginClientKey(r)
 	now := time.Now()
 	cutoff := now.Add(-loginRateWindow)
-	for client, attempts := range s.loginAttempts {
-		if len(attempts) == 0 || !attempts[len(attempts)-1].After(cutoff) {
-			delete(s.loginAttempts, client)
+	if len(s.loginAttempts) >= maxLoginClients || now.Sub(s.loginLastCleanup) >= time.Minute {
+		for client, attempts := range s.loginAttempts {
+			if len(attempts) == 0 || !attempts[len(attempts)-1].After(cutoff) {
+				delete(s.loginAttempts, client)
+			}
 		}
+		s.loginLastCleanup = now
 	}
 	attempts := s.loginAttempts[key]
 	valid := 0

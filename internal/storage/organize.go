@@ -127,19 +127,6 @@ func (s *Store) DeleteLibraryDownload(ctx context.Context, id int64, deleteFiles
 			return DeleteResult{}, err
 		}
 	}
-	if !deleteFiles {
-		var path string
-		if err := tx.GetContext(ctx, &path, `SELECT file_path FROM downloads WHERE id = ?`, id); err != nil && !errors.Is(err, sql.ErrNoRows) {
-			return DeleteResult{}, err
-		}
-		if IsLibraryMediaPath(path) {
-			if path, err := filepath.Abs(path); err == nil {
-				if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO library_hidden_files(file_path) VALUES (?)`, path); err != nil {
-					return DeleteResult{}, err
-				}
-			}
-		}
-	}
 	result, safeToRemove, err := deleteDownloadsTx(ctx, tx, []int64{id}, deleteFiles)
 	if err != nil {
 		return DeleteResult{}, err
@@ -179,16 +166,14 @@ func deleteDownloadsTx(ctx context.Context, tx *sqlx.Tx, ids []int64, deleteFile
 		}
 		ph := sqlPlaceholders(len(chunk))
 
-		if deleteFiles {
-			var chunkPaths []string
-			if err := tx.SelectContext(ctx, &chunkPaths, `SELECT DISTINCT file_path FROM downloads WHERE id IN (`+ph+`) AND file_path <> ''`, idArgs...); err != nil {
-				return result, nil, err
-			}
-			for _, p := range chunkPaths {
-				if !pathSet[p] {
-					pathSet[p] = true
-					paths = append(paths, p)
-				}
+		var chunkPaths []string
+		if err := tx.SelectContext(ctx, &chunkPaths, `SELECT DISTINCT file_path FROM downloads WHERE id IN (`+ph+`) AND file_path <> ''`, idArgs...); err != nil {
+			return result, nil, err
+		}
+		for _, p := range chunkPaths {
+			if !pathSet[p] {
+				pathSet[p] = true
+				paths = append(paths, p)
 			}
 		}
 		if _, err := tx.ExecContext(ctx, `DELETE FROM download_assets WHERE download_id IN (`+ph+`)`, idArgs...); err != nil {
@@ -205,7 +190,7 @@ func deleteDownloadsTx(ctx context.Context, tx *sqlx.Tx, ids []int64, deleteFile
 
 	// 只删除已无任何其他下载记录引用的本地文件，避免误删跨推文去重共享的实体文件。
 	safeToRemove := []string{}
-	if deleteFiles && len(paths) > 0 {
+	if len(paths) > 0 {
 		stillReferenced := make(map[string]bool, len(paths))
 		for start := 0; start < len(paths); start += deleteChunkSize {
 			chunk := paths[start:min(start+deleteChunkSize, len(paths))]
@@ -220,6 +205,17 @@ func deleteDownloadsTx(ctx context.Context, tx *sqlx.Tx, ids []int64, deleteFile
 			for _, rp := range refPaths {
 				stillReferenced[rp] = true
 			}
+		}
+		if !deleteFiles {
+			for _, p := range paths {
+				if stillReferenced[p] || !filepath.IsAbs(p) || strings.HasPrefix(p, "asset:") || !IsLibraryMediaPath(p) {
+					continue
+				}
+				if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO library_hidden_files(file_path) VALUES (?)`, filepath.Clean(p)); err != nil {
+					return result, nil, err
+				}
+			}
+			return result, safeToRemove, nil
 		}
 		// 历史迁移或跨记录复用后，其他记录可能只通过 download_assets 关联到同一本地文件，
 		// file_path 指向别处；这类共享文件同样不能删。
@@ -247,21 +243,91 @@ func deleteDownloadsTx(ctx context.Context, tx *sqlx.Tx, ids []int64, deleteFile
 	return result, safeToRemove, nil
 }
 
+type openDeleteRoot struct {
+	absRoot string
+	dir     *os.Root
+}
+
+func openDeleteRoots(roots []string) []openDeleteRoot {
+	opened := make([]openDeleteRoot, 0, len(roots))
+	seen := make(map[string]struct{}, len(roots))
+	for _, root := range roots {
+		trimmed := strings.TrimSpace(root)
+		if trimmed == "" {
+			continue
+		}
+		absRoot, err := filepath.Abs(trimmed)
+		if err != nil {
+			continue
+		}
+		absRoot = filepath.Clean(absRoot)
+		if _, dup := seen[absRoot]; dup {
+			continue
+		}
+		seen[absRoot] = struct{}{}
+		dir, err := os.OpenRoot(absRoot)
+		if err != nil {
+			continue
+		}
+		opened = append(opened, openDeleteRoot{absRoot: absRoot, dir: dir})
+	}
+	return opened
+}
+
+func removeFileWithinOpenRoots(target string, roots []openDeleteRoot) (removed bool, notExist bool) {
+	if strings.TrimSpace(target) == "" || len(roots) == 0 {
+		return false, false
+	}
+	absTarget, err := filepath.Abs(target)
+	if err != nil {
+		return false, false
+	}
+	absTarget = filepath.Clean(absTarget)
+	for _, root := range roots {
+		rel, err := filepath.Rel(root.absRoot, absTarget)
+		if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
+			continue
+		}
+		removeErr := root.dir.Remove(rel)
+		if removeErr == nil {
+			return true, false
+		}
+		if errors.Is(removeErr, os.ErrNotExist) {
+			return false, true
+		}
+		return false, false
+	}
+	return false, false
+}
+
 // removeDeletedDownloadFiles 删除已提交事务确认无人引用的本地文件及其 JSON sidecar、
 // 视频海报（.preview.jpg）。
 func (s *Store) removeDeletedDownloadFiles(ctx context.Context, paths []string, result *DeleteResult) {
 	if len(paths) == 0 {
 		return
 	}
-	roots, _ := s.DownloadRoots(ctx)
+	roots, err := s.DownloadRoots(ctx)
+	if err != nil {
+		result.SkippedFiles += len(paths)
+		return
+	}
+	opened := openDeleteRoots(roots)
+	defer func() {
+		for _, root := range opened {
+			_ = root.dir.Close()
+		}
+	}()
 	for _, p := range paths {
-		if removeFileWithinRoots(p, roots) {
+		removed, notExist := removeFileWithinOpenRoots(p, opened)
+		if removed {
 			result.DeletedFiles++
-			// 同步清理伴随 JSON sidecar 与视频海报（如果存在）。
-			_ = removeFileWithinRoots(p+".json", roots)
-			_ = removeFileWithinRoots(p+videoPosterSuffix, roots)
 		} else {
 			result.SkippedFiles++
+		}
+		if removed || notExist {
+			// 同步清理伴随 JSON sidecar 与视频海报（即使主文件已不存在）。
+			_, _ = removeFileWithinOpenRoots(p+".json", opened)
+			_, _ = removeFileWithinOpenRoots(p+videoPosterSuffix, opened)
 		}
 	}
 }
@@ -344,8 +410,10 @@ func deleteTweetsTx(ctx context.Context, tx *sqlx.Tx, ids []string) (int, error)
 		}
 		for _, stmt := range []string{
 			`DELETE FROM tweet_relations WHERE tweet_id IN (` + ph + `)`,
+			`DELETE FROM tweet_relations WHERE related_id IN (` + ph + `)`,
 			`DELETE FROM tweet_jobs WHERE tweet_id IN (` + ph + `)`,
 			`DELETE FROM tweet_media WHERE tweet_id IN (` + ph + `)`,
+			`DELETE FROM media_context WHERE tweet_id IN (` + ph + `)`,
 		} {
 			if _, err := tx.ExecContext(ctx, stmt, args...); err != nil {
 				return deleted, err
@@ -405,11 +473,12 @@ func removeFileWithinRoots(target string, roots []string) bool {
 			continue
 		}
 		dir, err := os.OpenRoot(absRoot)
-		if err == nil {
-			defer dir.Close()
-			return dir.Remove(rel) == nil
+		if err != nil {
+			continue
 		}
-		return false
+		err = dir.Remove(rel)
+		_ = dir.Close()
+		return err == nil
 	}
 	return false
 }

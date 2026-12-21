@@ -1,18 +1,24 @@
 package httpapi
 
 import (
+	"context"
 	"fmt"
 	"image"
 	"image/color"
 	"image/jpeg"
 	_ "image/png"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
+	"github.com/chenbin3625/open-Xdownload/internal/config"
 	"github.com/go-chi/chi/v5"
 )
+
+const maxThumbnailPixels = 40_000_000
 
 func (s *Server) serveAvatar(w http.ResponseWriter, r *http.Request) {
 	screenName := strings.TrimPrefix(strings.TrimSpace(chi.URLParam(r, "screenName")), "@")
@@ -25,19 +31,36 @@ func (s *Server) serveAvatar(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	resolved, ok := resolvePathWithinRoots(entry.FilePath, []string{s.store.AvatarDir()})
-	if !ok {
+	avatarDir := s.store.AvatarDir()
+	absAvatarDir, err := filepath.Abs(avatarDir)
+	if err != nil {
 		http.NotFound(w, r)
 		return
 	}
-	f, err := os.Open(resolved)
+	absEntryPath, err := filepath.Abs(entry.FilePath)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	rel, err := filepath.Rel(filepath.Clean(absAvatarDir), filepath.Clean(absEntryPath))
+	if err != nil || rel == "." || !filepath.IsLocal(rel) {
+		http.NotFound(w, r)
+		return
+	}
+	root, err := os.OpenRoot(absAvatarDir)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	defer root.Close()
+	f, err := root.Open(rel)
 	if err != nil {
 		http.NotFound(w, r)
 		return
 	}
 	defer f.Close()
 	info, err := f.Stat()
-	if err != nil || info.IsDir() {
+	if err != nil || !info.Mode().IsRegular() {
 		http.NotFound(w, r)
 		return
 	}
@@ -46,7 +69,7 @@ func (s *Server) serveAvatar(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Cache-Control", "private, max-age=86400")
 	setMediaSecurityHeaders(w)
-	http.ServeContent(w, r, filepath.Base(resolved), info.ModTime(), f)
+	http.ServeContent(w, r, filepath.Base(rel), info.ModTime(), f)
 }
 
 var (
@@ -68,21 +91,43 @@ func (s *Server) thumbnailLimiter() countingSemaphore {
 	return fallbackThumbLimiter
 }
 
-func serveThumbnailFile(w http.ResponseWriter, r *http.Request, thumbPath string) bool {
-	f, err := os.Open(thumbPath)
+func serveThumbnailFile(w http.ResponseWriter, r *http.Request, thumbDir, thumbName string) bool {
+	root, err := os.OpenRoot(thumbDir)
+	if err != nil {
+		return false
+	}
+	defer root.Close()
+	f, err := root.Open(thumbName)
 	if err != nil {
 		return false
 	}
 	defer f.Close()
 	info, err := f.Stat()
-	if err != nil || info.IsDir() || info.Size() == 0 {
+	if err != nil || !info.Mode().IsRegular() || info.Size() == 0 {
 		return false
 	}
 	w.Header().Set("Content-Type", "image/jpeg")
 	w.Header().Set("Cache-Control", "private, max-age=86400")
 	setMediaSecurityHeaders(w)
-	http.ServeContent(w, r, filepath.Base(thumbPath), info.ModTime(), f)
+	http.ServeContent(w, r, thumbName, info.ModTime(), f)
 	return true
+}
+
+func (s *Server) openThumbnailSource(ctx context.Context, recordFilePath string, assets map[config.AssetKind]string) (io.ReadSeekCloser, error) {
+	if assetID := assets[config.AssetImage]; assetID != "" {
+		if _, file, _, err := s.openAssetByID(ctx, assetID); err == nil {
+			return file, nil
+		}
+	}
+	cfg, err := s.store.GetConfig(ctx)
+	if err != nil {
+		return nil, err
+	}
+	archive, srcFile, _, _, err := s.openDownloadFileInfo(ctx, cfg.DownloadDir, recordFilePath)
+	if err != nil {
+		return nil, err
+	}
+	return rootFileReadCloser{file: srcFile, root: archive}, nil
 }
 
 // serveDownloadThumbnail 返回本地生成并缓存的 JPEG 缩略图（最大边 480px），
@@ -94,45 +139,65 @@ func (s *Server) serveDownloadThumbnail(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	record, err := s.store.GetDownload(r.Context(), id)
-	if err != nil || record == nil {
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	if record == nil {
 		http.NotFound(w, r)
 		return
 	}
+	assets, err := s.store.DownloadAssets(r.Context(), id)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
 	ext := strings.ToLower(filepath.Ext(record.FilePath))
-	if ext != ".jpg" && ext != ".jpeg" && ext != ".png" {
-		s.serveDownloadPreview(w, r)
+	hasImageAsset := assets[config.AssetImage] != ""
+	if !hasImageAsset && ext != ".jpg" && ext != ".jpeg" && ext != ".png" {
+		s.serveDownloadPreviewWithRecord(w, r, record, assets)
 		return
 	}
 	thumbDir := s.store.ThumbnailDir()
-	thumbPath := filepath.Join(thumbDir, fmt.Sprintf("%d.jpg", id))
-	if serveThumbnailFile(w, r, thumbPath) {
+	thumbName := fmt.Sprintf("%d.jpg", id)
+	thumbPath := filepath.Join(thumbDir, thumbName)
+	if serveThumbnailFile(w, r, thumbDir, thumbName) {
+		return
+	}
+	if r.Method == http.MethodHead {
+		s.serveDownloadFileWithRecord(w, r, record, assets)
 		return
 	}
 
+	genCtx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 20*time.Second)
+	defer cancel()
 	genErr := s.thumbnailGroup().Do(r.Context(), thumbPath, func() error {
-		if info, statErr := os.Stat(thumbPath); statErr == nil && !info.IsDir() && info.Size() > 0 {
+		if info, statErr := os.Stat(thumbPath); statErr == nil && info.Mode().IsRegular() && info.Size() > 0 {
 			return nil
 		}
 		limiter := s.thumbnailLimiter()
-		if err := limiter.acquire(r.Context()); err != nil {
+		if err := limiter.acquire(genCtx); err != nil {
 			return err
 		}
 		defer limiter.release()
 
-		cfg, err := s.store.GetConfig(r.Context())
+		srcFile, err := s.openThumbnailSource(genCtx, record.FilePath, assets)
 		if err != nil {
 			return err
 		}
-		srcPath, _, err := s.resolveDownloadPath(r.Context(), cfg.DownloadDir, record.FilePath)
-		if err != nil {
-			return err
+		defer srcFile.Close()
+
+		imgCfg, _, cfgErr := image.DecodeConfig(srcFile)
+		if cfgErr != nil {
+			return cfgErr
 		}
-		srcFile, err := os.Open(srcPath)
-		if err != nil {
-			return err
+		if imgCfg.Width <= 0 || imgCfg.Height <= 0 || int64(imgCfg.Width)*int64(imgCfg.Height) > maxThumbnailPixels {
+			return fmt.Errorf("image dimensions exceed thumbnail limit: %dx%d", imgCfg.Width, imgCfg.Height)
+		}
+		if _, seekErr := srcFile.Seek(0, io.SeekStart); seekErr != nil {
+			return seekErr
 		}
 		img, _, decodeErr := image.Decode(srcFile)
-		_ = srcFile.Close()
 		if decodeErr != nil {
 			return decodeErr
 		}
@@ -160,10 +225,10 @@ func (s *Server) serveDownloadThumbnail(w http.ResponseWriter, r *http.Request) 
 		}
 		return nil
 	})
-	if genErr == nil && serveThumbnailFile(w, r, thumbPath) {
+	if genErr == nil && serveThumbnailFile(w, r, thumbDir, thumbName) {
 		return
 	}
-	s.serveDownloadFile(w, r)
+	s.serveDownloadFileWithRecord(w, r, record, assets)
 }
 
 func resizeDownMaxDim(src image.Image, maxDim int) image.Image {

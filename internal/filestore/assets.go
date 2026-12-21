@@ -17,10 +17,11 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 	"unicode"
-	"unicode/utf8"
 
 	"github.com/chenbin3625/open-Xdownload/internal/config"
+	"github.com/chenbin3625/open-Xdownload/internal/fsutil"
 	"github.com/chenbin3625/open-Xdownload/internal/httpx"
 	"github.com/chenbin3625/open-Xdownload/internal/parser"
 	"github.com/minio/minio-go/v7"
@@ -28,13 +29,59 @@ import (
 )
 
 var assetTokens = regexp.MustCompile(`\{([^{}]+)\}`)
-var windowsReservedAssetName = regexp.MustCompile(`^(COM|LPT)[1-9]$`)
+
+const (
+	maxValidatedRootEntries = 64
+	validatedRootTTL        = 30 * time.Second
+	assetCopyChunkBytes     = 8 << 20
+)
+
+var validatedRoots = struct {
+	sync.RWMutex
+	entries map[string]int64
+}{
+	entries: map[string]int64{},
+}
+
+func validateDownloadRootCached(rootPath string) error {
+	clean := filepath.Clean(rootPath)
+	nowNano := time.Now().UnixNano()
+	validatedRoots.RLock()
+	exp, ok := validatedRoots.entries[clean]
+	validatedRoots.RUnlock()
+	if ok && nowNano < exp {
+		return nil
+	}
+	if err := config.ValidateDownloadRoot(clean); err != nil {
+		return err
+	}
+	validatedRoots.Lock()
+	if len(validatedRoots.entries) >= maxValidatedRootEntries {
+		for k, v := range validatedRoots.entries {
+			if nowNano >= v {
+				delete(validatedRoots.entries, k)
+			}
+		}
+		if len(validatedRoots.entries) >= maxValidatedRootEntries {
+			for k := range validatedRoots.entries {
+				delete(validatedRoots.entries, k)
+				break
+			}
+		}
+	}
+	validatedRoots.entries[clean] = nowNano + int64(validatedRootTTL)
+	validatedRoots.Unlock()
+	return nil
+}
 
 // TemplateUserDir 只渲染资产目录模板里依赖 {kind} 与 {username} 的部分，用于把
 // 归档用户的实体目录与媒体落盘目录对齐（默认 {kind}/{username} 即 image/<handle>、
 // video/<handle>）。模板依赖推文级变量（{tweet_id}/{year}/{text} 等）时无法在仅有
 // 用户信息的情况下确定目录，返回 ok=false，调用方应退回旧的归档目录布局。
 func TemplateUserDir(rule config.AssetRule, kind config.AssetKind, screenName string) (string, bool) {
+	if err := config.ValidateAssetTemplate(rule.Prefix, false); err != nil {
+		return "", false
+	}
 	if err := config.ValidateAssetTemplate(rule.DirectoryTemplate, false); err != nil {
 		return "", false
 	}
@@ -73,6 +120,9 @@ func TemplateUserDir(rule config.AssetRule, kind config.AssetKind, screenName st
 }
 
 func TemplatePath(rule config.AssetRule, kind config.AssetKind, tweet parser.TweetData, media parser.Media, index int, ext string) (string, error) {
+	if err := config.ValidateAssetTemplate(rule.Prefix, false); err != nil {
+		return "", err
+	}
 	if err := config.ValidateAssetTemplate(rule.DirectoryTemplate, false); err != nil {
 		return "", err
 	}
@@ -100,7 +150,7 @@ func TemplatePath(rule config.AssetRule, kind config.AssetKind, tweet parser.Twe
 		"year":         tweet.CreatedAt.UTC().Format("2006"),
 		"month":        tweet.CreatedAt.UTC().Format("01"),
 		"day":          tweet.CreatedAt.UTC().Format("02"),
-		"text":         safeAssetSegment(truncateSegment(tweet.Text, 64)),
+		"text":         safeAssetSegment(fsutil.TruncateUTF8Bytes(tweet.Text, 64)),
 		"ext":          extSegment,
 		"kind":         string(kind),
 	}
@@ -126,7 +176,7 @@ func TemplatePath(rule config.AssetRule, kind config.AssetKind, tweet parser.Twe
 	values["text"] = ""
 	if count := strings.Count(rule.FilenameTemplate, "{text}"); count > 0 {
 		available := max(0, config.MaxFilenameLength-len(render(rule.FilenameTemplate))) / count
-		values["text"] = truncateSegment(cleanAssetSegment(tweet.Text), available)
+		values["text"] = fsutil.TruncateUTF8Bytes(cleanAssetSegment(tweet.Text), available)
 	}
 	renderedName := render(rule.FilenameTemplate)
 	if values["ext"] == "" && strings.HasSuffix(rule.FilenameTemplate, "_{ext}") {
@@ -152,7 +202,7 @@ func TemplatePath(rule config.AssetRule, kind config.AssetKind, tweet parser.Twe
 		if available < 1 {
 			return "", fmt.Errorf("文件扩展名过长")
 		}
-		name = truncateSegment(strings.TrimSuffix(name, extension), available) + suffix + extension
+		name = fsutil.TruncateUTF8Bytes(strings.TrimSuffix(name, extension), available) + suffix + extension
 	}
 	key := path.Join(append(parts, name)...)
 	if len(key) > 1000 || !validAssetKey(key) {
@@ -161,17 +211,8 @@ func TemplatePath(rule config.AssetRule, kind config.AssetKind, tweet parser.Twe
 	return key, nil
 }
 
-func truncateSegment(value string, maxBytes int) string {
-	if len(value) <= maxBytes {
-		return value
-	}
-	for maxBytes > 0 && !utf8.RuneStart(value[maxBytes]) {
-		maxBytes--
-	}
-	return value[:maxBytes]
-}
 func safeAssetSegment(value string) string {
-	return truncateSegment(cleanAssetSegment(value), 220)
+	return fsutil.TruncateUTF8Bytes(cleanAssetSegment(value), 220)
 }
 
 func cleanAssetSegment(value string) string {
@@ -193,8 +234,8 @@ func cleanAssetSegment(value string) string {
 	if value == "" || value == "." || value == ".." {
 		return "_"
 	}
-	base := strings.ToUpper(strings.TrimRightFunc(strings.SplitN(value, ".", 2)[0], unicode.IsSpace))
-	if base == "CON" || base == "PRN" || base == "AUX" || base == "NUL" || base == "CONIN$" || base == "CONOUT$" || windowsReservedAssetName.MatchString(base) {
+	base := strings.TrimRightFunc(strings.SplitN(value, ".", 2)[0], unicode.IsSpace)
+	if fsutil.IsWindowsReservedName(base) {
 		value = "_" + value
 	}
 	return value
@@ -256,10 +297,6 @@ func S3Client(target config.StorageTarget) (*minio.Client, error) {
 		}
 		secret = os.Getenv(target.SecretKeyEnv)
 	}
-	transport, err := httpx.Transport("")
-	if err != nil {
-		return nil, err
-	}
 	h := sha256.New()
 	_, _ = h.Write([]byte(access))
 	_, _ = h.Write([]byte{0})
@@ -276,6 +313,10 @@ func S3Client(target config.StorageTarget) (*minio.Client, error) {
 		s3Clients.seq++
 		entry.lastUsed = s3Clients.seq
 		return entry.client, nil
+	}
+	transport, err := httpx.Transport("")
+	if err != nil {
+		return nil, err
 	}
 	client, err := minio.New(u.Host, &minio.Options{
 		Creds:     credentials.NewStaticV4(access, secret, target.SessionToken),
@@ -310,9 +351,18 @@ func assetCollisionCandidate(key, safeID string, attempt int) string {
 	if attempt == 0 {
 		return key
 	}
-	extension := path.Ext(key)
-	stemBudget := max(1, min(170, 230-len(extension)-len(safeID)-len(strconv.Itoa(attempt))-2))
-	return path.Join(path.Dir(key), truncateSegment(strings.TrimSuffix(path.Base(key), extension), stemBudget)+"_"+safeID+"_"+strconv.Itoa(attempt)+extension)
+	base := path.Base(key)
+	extension := path.Ext(base)
+	suffix := "_" + safeID + "_" + strconv.Itoa(attempt)
+	if len(extension) > 32 || len(extension)+len(suffix) >= 254 {
+		extension = ""
+	}
+	stemBudget := max(1, min(170, 230-len(extension)-len(suffix)))
+	candidateBase := fsutil.TruncateUTF8Bytes(strings.TrimSuffix(base, extension), stemBudget) + suffix + extension
+	if len(candidateBase) > 255 {
+		candidateBase = fsutil.TruncateUTF8Bytes(candidateBase, 255)
+	}
+	return path.Join(path.Dir(key), candidateBase)
 }
 
 func PutAsset(ctx context.Context, target config.StorageTarget, key, source, contentType, assetID string) (string, error) {
@@ -330,13 +380,8 @@ func putAsset(ctx context.Context, target config.StorageTarget, key, source, con
 	if !validAssetKey(key) {
 		return "", fmt.Errorf("无效的资产 key")
 	}
-	safeID := truncateSegment(safeAssetSegment(assetID), 64)
-	file, err := os.Open(source)
-	if err != nil {
-		return "", err
-	}
-	defer file.Close()
-	info, err := file.Stat()
+	safeID := fsutil.TruncateUTF8Bytes(safeAssetSegment(assetID), 64)
+	info, err := os.Stat(source)
 	if err != nil {
 		return "", err
 	}
@@ -344,6 +389,11 @@ func putAsset(ctx context.Context, target config.StorageTarget, key, source, con
 		return "", fmt.Errorf("资产源文件不是普通文件: %s", source)
 	}
 	if target.Type == "s3" {
+		file, err := os.Open(source)
+		if err != nil {
+			return "", err
+		}
+		defer file.Close()
 		client, err := S3Client(target)
 		if err != nil {
 			return "", err
@@ -383,7 +433,7 @@ func putAsset(ctx context.Context, target config.StorageTarget, key, source, con
 	if !filepath.IsAbs(target.Root) {
 		return "", fmt.Errorf("本地或 NAS 目标必须使用绝对目录")
 	}
-	if err := config.ValidateDownloadRoot(target.Root); err != nil {
+	if err := validateDownloadRootCached(target.Root); err != nil {
 		return "", err
 	}
 	if err := os.MkdirAll(target.Root, 0o700); err != nil {
@@ -402,8 +452,8 @@ func putAsset(ctx context.Context, target config.StorageTarget, key, source, con
 		}
 	}
 
-	// 若调用方把新下载的临时文件放在同一 target.Root 下（例如 .xdl-tmp），先尝试在 os.Root
-	// 边界内直接 Link/Rename 零拷贝发布；跨盘或不可链接时再退回复制 + fsync。
+	// 若调用方把新下载的临时文件放在同一 target.Root 下（例如 .xdl-tmp），在打开 source
+	// 句柄前先尝试在 os.Root 边界内直接 Link/Rename 零拷贝发布（避免 Windows 句柄占用阻止改名）。
 	if fromTemp {
 		if relSource, ok := relPathWithinRoot(target.Root, source); ok {
 			if candidate, published, pubErr := publishRootFile(root, relSource, key, safeID); published || pubErr != nil {
@@ -411,6 +461,12 @@ func putAsset(ctx context.Context, target config.StorageTarget, key, source, con
 			}
 		}
 	}
+
+	file, err := os.Open(source)
+	if err != nil {
+		return "", err
+	}
+	defer file.Close()
 
 	// 同一资产的所有冲突候选名位于相同父目录：先一次性写入并 fsync 临时文件，
 	// 随后循环以不覆盖方式发布到唯一目标名，避免每次命名冲突都重复复制与 fsync 大文件。
@@ -423,7 +479,22 @@ func putAsset(ctx context.Context, target config.StorageTarget, key, source, con
 	if err != nil {
 		return "", err
 	}
-	_, copyErr := io.Copy(out, &contextAssetReader{ctx: ctx, reader: file})
+	// 分块调用 io.CopyN 并在块间检查 ctx.Err()，保持 *os.File.ReadFrom 解包
+	// io.LimitReader 以启用 Linux copy_file_range(2) / CoW reflink。
+	var copyErr error
+	for {
+		if err := ctx.Err(); err != nil {
+			copyErr = err
+			break
+		}
+		if _, err := io.CopyN(out, file, assetCopyChunkBytes); err != nil {
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			copyErr = err
+			break
+		}
+	}
 	if copyErr == nil {
 		copyErr = out.Sync()
 	}
@@ -444,7 +515,7 @@ func putAsset(ctx context.Context, target config.StorageTarget, key, source, con
 		}
 		targetRel := filepath.FromSlash(candidate)
 		err = root.Link(temp, targetRel)
-		if errors.Is(err, syscall.EPERM) || errors.Is(err, syscall.EOPNOTSUPP) || errors.Is(err, syscall.ENOSYS) || errors.Is(err, syscall.EXDEV) || errors.Is(err, syscall.ENOTSUP) {
+		if fsutil.IsHardLinkUnsupported(err) {
 			reservation, reserveErr := root.OpenFile(targetRel, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 			if reserveErr != nil {
 				err = reserveErr
@@ -479,7 +550,8 @@ func relPathWithinRoot(rootDir, source string) (string, bool) {
 	return rel, true
 }
 
-// publishRootFile 尝试将 root 内部的临时文件零拷贝发布为不覆盖的候选资产 key。
+// publishRootFile 尝试将 root 内部的临时文件零拷贝发布为不覆盖的候选资产 key，
+// 成功时统一消费 relSource（Link 成功后删除源路径，与 Rename 回退语义一致）。
 // 遇到 EXDEV 时返回 ( "", false, nil ) 交由调用方退回跨卷复制。
 func publishRootFile(root *os.Root, relSource, key, safeID string) (string, bool, error) {
 	for attempt := 0; attempt < 10; attempt++ {
@@ -489,10 +561,14 @@ func publishRootFile(root *os.Root, relSource, key, safeID string) (string, bool
 		}
 		targetRel := filepath.FromSlash(candidate)
 		err := root.Link(relSource, targetRel)
+		if err == nil {
+			_ = root.Remove(relSource)
+			return candidate, true, nil
+		}
 		if errors.Is(err, syscall.EXDEV) {
 			return "", false, nil
 		}
-		if errors.Is(err, syscall.EPERM) || errors.Is(err, syscall.EOPNOTSUPP) || errors.Is(err, syscall.ENOSYS) || errors.Is(err, syscall.ENOTSUP) {
+		if fsutil.IsHardLinkUnsupported(err) {
 			reservation, reserveErr := root.OpenFile(targetRel, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 			if reserveErr != nil {
 				err = reserveErr
@@ -575,11 +651,42 @@ func LocalAssetSize(rootPath, key string) (int64, error) {
 	return info.Size(), nil
 }
 
+// StatAsset checks asset existence and size without downloading object bytes.
+// Returns (0, false, nil) when the asset does not exist.
+func StatAsset(ctx context.Context, target config.StorageTarget, key string) (size int64, ok bool, err error) {
+	if !validAssetKey(key) {
+		return 0, false, fmt.Errorf("无效的资产 key")
+	}
+	if target.Type == "s3" {
+		client, err := S3Client(target)
+		if err != nil {
+			return 0, false, err
+		}
+		info, err := client.StatObject(ctx, target.Bucket, key, minio.StatObjectOptions{})
+		if err != nil {
+			response := minio.ToErrorResponse(err)
+			if response.StatusCode == 404 || response.Code == "NoSuchKey" || response.Code == "NotFound" {
+				return 0, false, nil
+			}
+			return 0, false, err
+		}
+		return info.Size, true, nil
+	}
+	size, err = LocalAssetSize(target.Root, key)
+	if os.IsNotExist(err) {
+		return 0, false, nil
+	}
+	if err != nil {
+		return 0, false, err
+	}
+	return size, true, nil
+}
+
 func openLocalAssetRoot(path string) (*os.Root, error) {
 	if !filepath.IsAbs(path) {
 		return nil, fmt.Errorf("本地或 NAS 目标必须使用绝对目录")
 	}
-	if err := config.ValidateDownloadRoot(path); err != nil {
+	if err := validateDownloadRootCached(path); err != nil {
 		return nil, err
 	}
 	return os.OpenRoot(path)

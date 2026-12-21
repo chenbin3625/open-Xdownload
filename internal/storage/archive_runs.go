@@ -159,7 +159,12 @@ type ArchiveRunPage struct {
 }
 
 func (s *Store) migrateArchiveRuns() error {
-	_, err := s.db.Exec(`
+	tx, err := s.db.Beginx()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	_, err = tx.Exec(`
 CREATE TABLE IF NOT EXISTS archive_user_runs (
 	id INTEGER PRIMARY KEY AUTOINCREMENT,
 	job_id INTEGER NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
@@ -207,17 +212,43 @@ CREATE TABLE IF NOT EXISTS archive_user_firsts (
 		{"media_stage", `ALTER TABLE archive_user_runs ADD COLUMN media_stage TEXT NOT NULL DEFAULT ''`},
 	} {
 		var exists int
-		if err := s.db.Get(&exists, `SELECT COUNT(*) FROM pragma_table_info('archive_user_runs') WHERE name = ?`, column.name); err != nil {
+		if err := tx.Get(&exists, `SELECT COUNT(*) FROM pragma_table_info('archive_user_runs') WHERE name = ?`, column.name); err != nil {
 			return err
 		}
 		if exists == 0 {
-			if _, err := s.db.Exec(column.statement); err != nil {
+			if _, err := tx.Exec(column.statement); err != nil {
 				return err
 			}
 		}
 	}
-	return nil
+	return tx.Commit()
 }
+
+const recordArchiveRunUpsertSQL = `
+INSERT INTO archive_user_runs (job_id, user_id, screen_name, name, pipeline, incremental, prior, status, tweets, media, existing, failed, error, phase, tweet_stage, media_stage, started_at, finished_at)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(job_id, user_id) DO UPDATE SET
+	screen_name = CASE WHEN excluded.screen_name <> '' THEN excluded.screen_name ELSE archive_user_runs.screen_name END,
+	name = CASE WHEN excluded.name <> '' THEN excluded.name ELSE archive_user_runs.name END,
+	incremental = archive_user_runs.incremental OR excluded.incremental,
+	prior = archive_user_runs.prior OR excluded.prior,
+	status = CASE
+		WHEN excluded.status = 'completed' AND archive_user_runs.failed + excluded.failed > 0 THEN 'partial'
+		ELSE excluded.status
+	END,
+	tweets = archive_user_runs.tweets + excluded.tweets,
+	media = archive_user_runs.media + excluded.media,
+	existing = archive_user_runs.existing + excluded.existing,
+	failed = archive_user_runs.failed + excluded.failed,
+	error = CASE
+		WHEN excluded.error <> '' THEN excluded.error
+		WHEN excluded.status IN ('completed', 'unchanged') THEN ''
+		ELSE archive_user_runs.error
+	END,
+	phase = CASE WHEN excluded.phase <> '' THEN excluded.phase ELSE archive_user_runs.phase END,
+	tweet_stage = CASE WHEN excluded.tweet_stage <> '' THEN excluded.tweet_stage ELSE archive_user_runs.tweet_stage END,
+	media_stage = CASE WHEN excluded.media_stage <> '' THEN excluded.media_stage ELSE archive_user_runs.media_stage END,
+	finished_at = excluded.finished_at`
 
 func archiveRunFinal(status ArchiveRunStatus) bool {
 	return status != ArchiveRunRunning
@@ -239,8 +270,17 @@ func (s *Store) RecordArchiveRun(ctx context.Context, update ArchiveRunUpdate) e
 	}
 	now := time.Now().UTC()
 	var finishedAt *time.Time
-	if archiveRunFinal(update.Status) {
+	isFinal := archiveRunFinal(update.Status)
+	if isFinal {
 		finishedAt = &now
+	}
+	args := []any{
+		update.JobID, update.UserID, update.ScreenName, update.Name, update.Pipeline, update.Incremental, update.Prior, update.Status,
+		update.Tweets, update.Media, update.Existing, update.Failed, update.Error, update.Phase, update.TweetStage, update.MediaStage, now, finishedAt,
+	}
+	if !isFinal {
+		_, err := s.db.ExecContext(ctx, recordArchiveRunUpsertSQL, args...)
+		return err
 	}
 	tx, err := s.db.BeginTxx(ctx, nil)
 	if err != nil {
@@ -248,37 +288,18 @@ func (s *Store) RecordArchiveRun(ctx context.Context, update ArchiveRunUpdate) e
 	}
 	defer tx.Rollback()
 	var totals struct {
-		Prior    bool `db:"prior"`
-		Tweets   int  `db:"tweets"`
-		Media    int  `db:"media"`
-		Existing int  `db:"existing"`
+		Prior    bool             `db:"prior"`
+		Status   ArchiveRunStatus `db:"status"`
+		Tweets   int              `db:"tweets"`
+		Media    int              `db:"media"`
+		Existing int              `db:"existing"`
 	}
-	if err := tx.GetContext(ctx, &totals, `
-INSERT INTO archive_user_runs (job_id, user_id, screen_name, name, pipeline, incremental, prior, status, tweets, media, existing, failed, error, phase, tweet_stage, media_stage, started_at, finished_at)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-ON CONFLICT(job_id, user_id) DO UPDATE SET
-	screen_name = CASE WHEN excluded.screen_name <> '' THEN excluded.screen_name ELSE archive_user_runs.screen_name END,
-	name = CASE WHEN excluded.name <> '' THEN excluded.name ELSE archive_user_runs.name END,
-	incremental = archive_user_runs.incremental OR excluded.incremental,
-	prior = archive_user_runs.prior OR excluded.prior,
-	status = excluded.status,
-	tweets = archive_user_runs.tweets + excluded.tweets,
-	media = archive_user_runs.media + excluded.media,
-	existing = archive_user_runs.existing + excluded.existing,
-	failed = archive_user_runs.failed + excluded.failed,
-	error = CASE WHEN excluded.error <> '' THEN excluded.error ELSE archive_user_runs.error END,
-	phase = CASE WHEN excluded.phase <> '' THEN excluded.phase ELSE archive_user_runs.phase END,
-	tweet_stage = CASE WHEN excluded.tweet_stage <> '' THEN excluded.tweet_stage ELSE archive_user_runs.tweet_stage END,
-	media_stage = CASE WHEN excluded.media_stage <> '' THEN excluded.media_stage ELSE archive_user_runs.media_stage END,
-	finished_at = excluded.finished_at
-RETURNING prior, tweets, media, existing`,
-		update.JobID, update.UserID, update.ScreenName, update.Name, update.Pipeline, update.Incremental, update.Prior, update.Status,
-		update.Tweets, update.Media, update.Existing, update.Failed, update.Error, update.Phase, update.TweetStage, update.MediaStage, now, finishedAt); err != nil {
+	if err := tx.GetContext(ctx, &totals, recordArchiveRunUpsertSQL+`
+RETURNING prior, status, tweets, media, existing`, args...); err != nil {
 		return err
 	}
-	if archiveRunFinal(update.Status) {
-		if !totals.Prior && (update.Status == ArchiveRunCompleted || update.Status == ArchiveRunPartial) {
-			if _, err := tx.ExecContext(ctx, `
+	if !totals.Prior && (totals.Status == ArchiveRunCompleted || totals.Status == ArchiveRunPartial) {
+		if _, err := tx.ExecContext(ctx, `
 INSERT INTO archive_user_firsts (user_id, pipeline, job_id, tweets, media, existing, completed_at)
 VALUES (?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(user_id, pipeline) DO UPDATE SET
@@ -289,17 +310,19 @@ ON CONFLICT(user_id, pipeline) DO UPDATE SET
 	completed_at = excluded.completed_at
 WHERE archive_user_firsts.tweets + archive_user_firsts.media + archive_user_firsts.existing = 0
 	AND excluded.tweets + excluded.media + excluded.existing > 0`,
-				update.UserID, update.Pipeline, update.JobID, totals.Tweets, totals.Media, totals.Existing, now); err != nil {
-				return err
-			}
-		}
-		if _, err := tx.ExecContext(ctx, `
-DELETE FROM archive_user_runs
-WHERE user_id = ? AND pipeline = ? AND id NOT IN (
-	SELECT id FROM archive_user_runs WHERE user_id = ? AND pipeline = ? ORDER BY id DESC LIMIT ?
-)`, update.UserID, update.Pipeline, update.UserID, update.Pipeline, maxArchiveUserRunsPerUser); err != nil {
+			update.UserID, update.Pipeline, update.JobID, totals.Tweets, totals.Media, totals.Existing, now); err != nil {
 			return err
 		}
+	}
+	if _, err := tx.ExecContext(ctx, `
+DELETE FROM archive_user_runs
+WHERE user_id = ? AND pipeline = ?
+  AND id < COALESCE((
+	SELECT id FROM archive_user_runs
+	WHERE user_id = ? AND pipeline = ?
+	ORDER BY id DESC LIMIT 1 OFFSET ?
+  ), -1)`, update.UserID, update.Pipeline, update.UserID, update.Pipeline, maxArchiveUserRunsPerUser-1); err != nil {
+		return err
 	}
 	return tx.Commit()
 }
@@ -326,12 +349,17 @@ func (s *Store) ListArchiveRuns(ctx context.Context, jobID int64, page, pageSize
 		page = 1
 	}
 	result := ArchiveRunPage{Items: []ArchiveUserRun{}, Page: page, PageSize: pageSize}
-	if err := s.reader().GetContext(ctx, &result.Summary, `
+	tx, err := s.reader().BeginTxx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return result, err
+	}
+	defer tx.Rollback()
+	if err := tx.GetContext(ctx, &result.Summary, `
 SELECT COUNT(*) AS users,
-	COALESCE(SUM(CASE WHEN r.status IN ('completed','partial','unchanged') THEN 1 ELSE 0 END), 0) AS completed,
+	COALESCE(SUM(CASE WHEN r.status IN ('completed','unchanged') THEN 1 ELSE 0 END), 0) AS completed,
 	COALESCE(SUM(CASE WHEN r.status = 'running' THEN 1 ELSE 0 END), 0) AS running,
-	COALESCE(SUM(CASE WHEN r.status IN ('failed','partial') THEN 1 ELSE 0 END), 0) AS failed,
-	COALESCE(SUM(CASE WHEN r.status IN ('skipped','suspended') THEN 1 ELSE 0 END), 0) AS skipped,
+	COALESCE(SUM(CASE WHEN r.status IN ('failed','partial','suspended') THEN 1 ELSE 0 END), 0) AS failed,
+	COALESCE(SUM(CASE WHEN r.status = 'skipped' THEN 1 ELSE 0 END), 0) AS skipped,
 	COALESCE(SUM(CASE WHEN r.incremental = 1 THEN 1 ELSE 0 END), 0) AS incremental,
 	COALESCE(SUM(CASE WHEN `+archiveRunFirstDoneSQL+` THEN 1 ELSE 0 END), 0) AS first_done,
 	COALESCE(SUM(CASE WHEN `+archiveRunFirstZeroSQL+` THEN 1 ELSE 0 END), 0) AS first_zero,
@@ -359,17 +387,21 @@ WHERE r.job_id = ?`, jobID); err != nil {
 		where = append(where, `NOT `+archiveRunFirstDoneSQL)
 	}
 	clause := " WHERE " + strings.Join(where, " AND ")
-	if err := s.reader().GetContext(ctx, &result.Total, `
+	if len(where) == 1 {
+		result.Total = result.Summary.Users
+	} else {
+		if err := tx.GetContext(ctx, &result.Total, `
 SELECT COUNT(*) FROM archive_user_runs r
 LEFT JOIN archive_user_firsts f ON f.user_id = r.user_id AND f.pipeline = r.pipeline`+clause, args...); err != nil {
-		return result, err
+			return result, err
+		}
 	}
 	rows := []archiveUserRunRow{}
 	query := archiveRunSelect + clause + `
 ORDER BY CASE WHEN ` + archiveRunFirstZeroSQL + ` THEN 0 WHEN r.status IN ('failed','partial','suspended') THEN 1 ELSE 2 END, r.id
 LIMIT ? OFFSET ?`
 	args = append(args, pageSize, (page-1)*pageSize)
-	if err := s.reader().SelectContext(ctx, &rows, query, args...); err != nil {
+	if err := tx.SelectContext(ctx, &rows, query, args...); err != nil {
 		return result, err
 	}
 	for _, row := range rows {

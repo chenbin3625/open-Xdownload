@@ -64,11 +64,14 @@ func lookupUserPayload(ctx context.Context, requester Requester, path string, va
 	}
 	var last []byte
 	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		payload, retry, err := fetch(ctx, path, values, last)
 		if err != nil {
 			return nil, err
 		}
-		if !AgeRestrictedPayload(payload) || !retry {
+		if !retry || !AgeRestrictedPayload(payload) {
 			return payload, nil
 		}
 		last = payload

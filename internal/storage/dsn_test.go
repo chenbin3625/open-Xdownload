@@ -160,3 +160,20 @@ func TestSQLiteReadDSN(t *testing.T) {
 		t.Fatalf("read dsn = %q must not contain _txlock=immediate", dsn)
 	}
 }
+
+func TestSQLiteDSNMemoryPaths(t *testing.T) {
+	dsn, err := sqliteDSNForOS(":memory:", "linux")
+	if err != nil {
+		t.Fatalf("sqliteDSNForOS(:memory:): %v", err)
+	}
+	if !strings.HasPrefix(dsn, ":memory:?") || !strings.Contains(dsn, "_txlock=immediate") {
+		t.Fatalf("memory dsn = %q, unexpected format", dsn)
+	}
+	shared, err := sqliteDSNForOS("file::memory:?cache=shared", "linux")
+	if err != nil {
+		t.Fatalf("sqliteDSNForOS(file::memory:?cache=shared): %v", err)
+	}
+	if !strings.HasPrefix(shared, "file::memory:?cache=shared&") || strings.Count(shared, "?") != 1 {
+		t.Fatalf("shared memory dsn = %q, unexpected format", shared)
+	}
+}

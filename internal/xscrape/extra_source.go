@@ -24,7 +24,7 @@ func (s *source) WalkLikes(ctx context.Context, user xapi.User, options xapi.Twe
 		return err
 	}
 	if user.ID == "" && account.ScreenName != "" {
-		resolved, err := s.GetUserByInput(ctx, account.ScreenName)
+		resolved, err := xapi.GetUserByInput(ctx, accountRequester{source: s, account: account}, account.ScreenName, nil)
 		if err != nil {
 			return err
 		}

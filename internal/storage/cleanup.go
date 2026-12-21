@@ -144,7 +144,6 @@ type CleanupResult struct {
 
 type cleanupQueryer interface {
 	SelectContext(ctx context.Context, dest any, query string, args ...any) error
-	GetContext(ctx context.Context, dest any, query string, args ...any) error
 }
 
 // ---------------------------------------------------------------------------
@@ -276,6 +275,9 @@ func prepareCleanupRequest(raw CleanupRequest) (CleanupRequest, cleanupFilter, e
 		}
 		filter.afterStart = date
 	}
+	if !filter.afterStart.IsZero() && !filter.beforeEnd.IsZero() && !filter.afterStart.Before(filter.beforeEnd) {
+		return req, filter, ErrValidation("开始日期不能晚于结束日期")
+	}
 	if req.MinBytes != nil && *req.MinBytes < 0 {
 		return req, filter, ErrValidation("最小文件大小不能为负数")
 	}
@@ -295,6 +297,12 @@ func prepareCleanupRequest(raw CleanupRequest) (CleanupRequest, cleanupFilter, e
 	}
 	if req.Mode == CleanupModeMedia && !cleanupHasMediaCondition(req) {
 		return req, filter, ErrValidation("请至少设置一项清理条件")
+	}
+	if req.Mode == CleanupModeDuplicates {
+		if req.ExcludeStarred != nil || req.OlderThanDays > 0 || req.BeforeDate != "" || req.AfterDate != "" ||
+			len(req.TargetIDs) > 0 || len(req.Users) > 0 || req.MaxBytes != nil || req.DeleteTweets {
+			return req, filter, ErrValidation("重复文件清理仅支持媒体类型、最小文件大小和保留策略筛选")
+		}
 	}
 	if req.Mode == CleanupModeCache {
 		if len(req.CacheTargets) == 0 {
@@ -320,6 +328,91 @@ type cleanupUserPrefix struct {
 	screenName string
 }
 
+type cleanupPrefixIndex struct {
+	prefixes []cleanupUserPrefix
+	index    map[string]int
+}
+
+type cleanupTargetVersionKey struct {
+	policyVersion int64
+	targetID      string
+	targetVersion int64
+}
+
+type cleanupTargetIDKey struct {
+	policyVersion int64
+	targetID      string
+}
+
+type cleanupTargetOnlyVersionKey struct {
+	targetID      string
+	targetVersion int64
+}
+
+type cleanupTargetIndex struct {
+	byPolicyAndVersion map[cleanupTargetVersionKey]config.StorageTarget
+	byPolicyAndID      map[cleanupTargetIDKey]config.StorageTarget
+	byVersion          map[cleanupTargetOnlyVersionKey]config.StorageTarget
+	byID               map[string]config.StorageTarget
+}
+
+func newCleanupTargetIndex(documents map[int64]config.StorageDocument) *cleanupTargetIndex {
+	idx := &cleanupTargetIndex{
+		byPolicyAndVersion: map[cleanupTargetVersionKey]config.StorageTarget{},
+		byPolicyAndID:      map[cleanupTargetIDKey]config.StorageTarget{},
+		byVersion:          map[cleanupTargetOnlyVersionKey]config.StorageTarget{},
+		byID:               map[string]config.StorageTarget{},
+	}
+	versions := make([]int64, 0, len(documents))
+	for version := range documents {
+		versions = append(versions, version)
+	}
+	sort.Slice(versions, func(i, j int) bool { return versions[i] > versions[j] })
+	for _, version := range versions {
+		doc := documents[version]
+		for _, target := range doc.Targets {
+			if target.ID == "" {
+				continue
+			}
+			pvKey := cleanupTargetVersionKey{policyVersion: version, targetID: target.ID, targetVersion: target.Version}
+			if _, ok := idx.byPolicyAndVersion[pvKey]; !ok {
+				idx.byPolicyAndVersion[pvKey] = target
+			}
+			piKey := cleanupTargetIDKey{policyVersion: version, targetID: target.ID}
+			if _, ok := idx.byPolicyAndID[piKey]; !ok {
+				idx.byPolicyAndID[piKey] = target
+			}
+			tvKey := cleanupTargetOnlyVersionKey{targetID: target.ID, targetVersion: target.Version}
+			if _, ok := idx.byVersion[tvKey]; !ok {
+				idx.byVersion[tvKey] = target
+			}
+			if _, ok := idx.byID[target.ID]; !ok {
+				idx.byID[target.ID] = target
+			}
+		}
+	}
+	return idx
+}
+
+func (idx *cleanupTargetIndex) resolve(policyVersion int64, targetID string, targetVersion int64) (config.StorageTarget, bool) {
+	if idx == nil || targetID == "" {
+		return config.StorageTarget{}, false
+	}
+	if t, ok := idx.byPolicyAndVersion[cleanupTargetVersionKey{policyVersion: policyVersion, targetID: targetID, targetVersion: targetVersion}]; ok {
+		return t, true
+	}
+	if t, ok := idx.byPolicyAndID[cleanupTargetIDKey{policyVersion: policyVersion, targetID: targetID}]; ok {
+		return t, true
+	}
+	if t, ok := idx.byVersion[cleanupTargetOnlyVersionKey{targetID: targetID, targetVersion: targetVersion}]; ok {
+		return t, true
+	}
+	if t, ok := idx.byID[targetID]; ok {
+		return t, true
+	}
+	return config.StorageTarget{}, false
+}
+
 type cleanupAsset struct {
 	ID            string
 	Kind          config.AssetKind
@@ -340,11 +433,21 @@ func (a *cleanupAsset) localPath() string {
 	if strings.TrimSpace(a.Target.Root) == "" || strings.TrimSpace(a.Key) == "" {
 		return ""
 	}
-	abs, err := filepath.Abs(filepath.Join(a.Target.Root, filepath.FromSlash(a.Key)))
+	absRoot, err := filepath.Abs(a.Target.Root)
 	if err != nil {
 		return ""
 	}
-	return filepath.Clean(abs)
+	absRoot = filepath.Clean(absRoot)
+	absJoined, err := filepath.Abs(filepath.Join(absRoot, filepath.FromSlash(a.Key)))
+	if err != nil {
+		return ""
+	}
+	absJoined = filepath.Clean(absJoined)
+	rel, err := filepath.Rel(absRoot, absJoined)
+	if err != nil || !filepath.IsLocal(rel) || rel == "." {
+		return ""
+	}
+	return absJoined
 }
 
 type cleanupDownload struct {
@@ -384,7 +487,7 @@ func (d *cleanupDownload) effectiveDate(dateField string) time.Time {
 	return d.CreatedAt
 }
 
-func (d *cleanupDownload) size(assets map[string]*cleanupAsset) int64 {
+func (d *cleanupDownload) size() int64 {
 	if d.Bytes > 0 {
 		return d.Bytes
 	}
@@ -434,7 +537,7 @@ type cleanupDataset struct {
 	assets      map[string]*cleanupAsset
 	documents   map[int64]config.StorageDocument
 	latestDoc   config.StorageDocument
-	prefixes    []cleanupUserPrefix
+	prefixes    *cleanupPrefixIndex
 	targetNames map[string]string
 }
 
@@ -476,54 +579,9 @@ func loadCleanupDocuments(ctx context.Context, q sqlxContextSelector) (map[int64
 	return documents, latest, nil
 }
 
-func resolveCleanupTarget(documents map[int64]config.StorageDocument, policyVersion int64, targetID string, targetVersion int64) (config.StorageTarget, bool) {
-	if doc, ok := documents[policyVersion]; ok {
-		for _, target := range doc.Targets {
-			if target.ID == targetID && target.Version == targetVersion {
-				return target, true
-			}
-		}
-		for _, target := range doc.Targets {
-			if target.ID == targetID {
-				return target, true
-			}
-		}
-	}
-	versions := make([]int64, 0, len(documents))
-	for version := range documents {
-		versions = append(versions, version)
-	}
-	sort.Slice(versions, func(i, j int) bool { return versions[i] > versions[j] })
-	for _, version := range versions {
-		for _, target := range documents[version].Targets {
-			if target.ID == targetID && target.Version == targetVersion {
-				return target, true
-			}
-		}
-		for _, target := range documents[version].Targets {
-			if target.ID == targetID {
-				return target, true
-			}
-		}
-	}
-	return config.StorageTarget{}, false
-}
-
 func buildCleanupTargetNames(documents map[int64]config.StorageDocument, latest config.StorageDocument) map[string]string {
 	names := map[string]string{LegacyLocalTargetID: "本地历史文件"}
-	versions := make([]int64, 0, len(documents))
-	for version := range documents {
-		versions = append(versions, version)
-	}
-	sort.Slice(versions, func(i, j int) bool { return versions[i] > versions[j] })
-	if len(versions) > 0 {
-		versions = append([]int64{999999999999}, versions...)
-	}
-	for idx, version := range versions {
-		doc := documents[version]
-		if idx == 0 {
-			doc = latest
-		}
+	apply := func(doc config.StorageDocument, overwrite bool) {
 		for _, target := range doc.Targets {
 			if target.ID == "" {
 				continue
@@ -532,57 +590,79 @@ func buildCleanupTargetNames(documents map[int64]config.StorageDocument, latest 
 			if name == "" {
 				name = target.ID
 			}
-			if _, exists := names[target.ID]; !exists || idx == 0 {
-				if idx == 0 || !exists {
-					names[target.ID] = name
-				}
+			if overwrite {
+				names[target.ID] = name
+			} else if _, exists := names[target.ID]; !exists {
+				names[target.ID] = name
 			}
 		}
+	}
+	apply(latest, true)
+	versions := make([]int64, 0, len(documents))
+	for version := range documents {
+		versions = append(versions, version)
+	}
+	sort.Slice(versions, func(i, j int) bool { return versions[i] > versions[j] })
+	for _, version := range versions {
+		apply(documents[version], false)
 	}
 	return names
 }
 
-func loadCleanupUserPrefixes(ctx context.Context, q cleanupQueryer) ([]cleanupUserPrefix, error) {
+func loadCleanupUserPrefixes(ctx context.Context, q cleanupQueryer) (*cleanupPrefixIndex, error) {
 	type row struct {
 		ScreenName string `db:"screen_name"`
-		Prefix     string `db:"prefix"`
+		ParentDir  string `db:"parent_dir"`
+		Name       string `db:"name"`
 	}
 	rows := []row{}
 	if err := q.SelectContext(ctx, &rows, `
 SELECT COALESCE(u.screen_name, '') AS screen_name,
-  REPLACE(ue.parent_dir, char(92), '/') || '/' || REPLACE(ue.name, char(92), '/') || '/' AS prefix
+       COALESCE(ue.parent_dir, '') AS parent_dir,
+       COALESCE(ue.name, '') AS name
 FROM user_entities ue JOIN users u ON u.id = ue.user_id
 ORDER BY ue.id`); err != nil {
 		return nil, err
 	}
-	prefixes := make([]cleanupUserPrefix, 0, len(rows))
+	idx := &cleanupPrefixIndex{
+		prefixes: make([]cleanupUserPrefix, 0, len(rows)),
+		index:    make(map[string]int, len(rows)),
+	}
 	for _, r := range rows {
 		screen := strings.TrimSpace(r.ScreenName)
-		if screen == "" || r.Prefix == "" {
+		prefix := libraryEntityPrefixPath(r.ParentDir, r.Name)
+		if screen == "" || prefix == "" {
 			continue
 		}
-		prefixes = append(prefixes, cleanupUserPrefix{
-			prefix:     strings.ToLower(r.Prefix),
+		if _, exists := idx.index[prefix]; !exists {
+			idx.index[prefix] = len(idx.prefixes)
+		}
+		idx.prefixes = append(idx.prefixes, cleanupUserPrefix{
+			prefix:     prefix,
 			screenName: screen,
 		})
 	}
-	return prefixes, nil
+	return idx, nil
 }
 
-func attributeCleanupUser(prefixes []cleanupUserPrefix, path, tweetScreen string) string {
+func attributeCleanupUser(prefixes *cleanupPrefixIndex, path, tweetScreen string) string {
 	if screen := strings.TrimSpace(tweetScreen); screen != "" {
 		return screen
 	}
-	if path == "" {
+	if path == "" || prefixes == nil || len(prefixes.index) == 0 {
 		return "unknown"
 	}
-	lower := strings.ToLower(strings.ReplaceAll(path, `\`, `/`))
-	for _, prefix := range prefixes {
-		if strings.HasPrefix(lower, prefix.prefix) {
-			return prefix.screenName
+	lower := libraryMatchPath(path)
+	best := -1
+	for slash := strings.LastIndexByte(lower, '/'); slash >= 0; slash = strings.LastIndexByte(lower[:slash], '/') {
+		if index, ok := prefixes.index[lower[:slash+1]]; ok && (best < 0 || index < best) {
+			best = index
 		}
 	}
-	return "unknown"
+	if best < 0 {
+		return "unknown"
+	}
+	return prefixes.prefixes[best].screenName
 }
 
 func loadCleanupDataset(ctx context.Context, q cleanupQueryer) (*cleanupDataset, error) {
@@ -590,6 +670,7 @@ func loadCleanupDataset(ctx context.Context, q cleanupQueryer) (*cleanupDataset,
 	if err != nil {
 		return nil, err
 	}
+	targetIdx := newCleanupTargetIndex(documents)
 	prefixes, err := loadCleanupUserPrefixes(ctx, q)
 	if err != nil {
 		return nil, err
@@ -689,7 +770,7 @@ ORDER BY da.download_id ASC, da.kind ASC`); err != nil {
 		}
 		asset := ds.assets[link.ID]
 		if asset == nil {
-			target, hasTarget := resolveCleanupTarget(documents, link.PolicyVersion, link.TargetID, link.TargetVersion)
+			target, hasTarget := targetIdx.resolve(link.PolicyVersion, link.TargetID, link.TargetVersion)
 			asset = &cleanupAsset{
 				ID:            link.ID,
 				Kind:          config.AssetKind(link.Kind),
@@ -836,12 +917,11 @@ func newEmptyKindBreakdown() map[string]CleanupBreakdown {
 	}
 }
 
-func summarizeCleanupResources(resources map[string]*cleanupResource, order []string) (byKind, byTarget map[string]CleanupBreakdown, fileCount int, reclaimable int64, samples []CleanupSampleItem, truncated bool, hasS3 bool) {
+func summarizeCleanupResources(resources map[string]*cleanupResource, order []string) (byKind, byTarget map[string]CleanupBreakdown, fileCount int, reclaimable int64, truncated bool, hasS3 bool) {
 	byKind = newEmptyKindBreakdown()
 	byTarget = map[string]CleanupBreakdown{}
-	samples = []CleanupSampleItem{}
 	fileCount = len(resources)
-	for _, key := range order {
+	for i, key := range order {
 		res := resources[key]
 		if res == nil {
 			continue
@@ -859,16 +939,10 @@ func summarizeCleanupResources(resources map[string]*cleanupResource, order []st
 		ts.Bytes += res.Bytes
 		byTarget[res.TargetID] = ts
 		reclaimable += res.Bytes
-		path := res.LocalPath
-		if path == "" && res.RemoteAsset != nil {
-			path = res.RemoteAsset.Key
-		}
 		if res.RemoteAsset != nil && res.RemoteAsset.HasTarget && res.RemoteAsset.Target.Type == "s3" {
 			hasS3 = true
 		}
-		if len(samples) < cleanupSampleLimit {
-			samples = append(samples, CleanupSampleItem{Path: path, Kind: kind, TargetID: res.TargetID, Bytes: res.Bytes})
-		} else {
+		if i >= cleanupSampleLimit {
 			truncated = true
 		}
 	}
@@ -913,7 +987,7 @@ type mediaCleanupPlan struct {
 	hasS3            bool
 }
 
-func matchMediaDownload(dl *cleanupDownload, filter cleanupFilter, ds *cleanupDataset, now time.Time) bool {
+func matchMediaDownload(dl *cleanupDownload, filter cleanupFilter, now time.Time) bool {
 	if len(filter.kinds) > 0 && !filter.kinds[dl.kind()] {
 		return false
 	}
@@ -951,7 +1025,7 @@ func matchMediaDownload(dl *cleanupDownload, filter cleanupFilter, ds *cleanupDa
 			}
 		}
 	}
-	size := dl.size(ds.assets)
+	size := dl.size()
 	if filter.minBytes != nil && size < *filter.minBytes {
 		return false
 	}
@@ -961,11 +1035,14 @@ func matchMediaDownload(dl *cleanupDownload, filter cleanupFilter, ds *cleanupDa
 	return true
 }
 
-func selectMediaCandidates(ds *cleanupDataset, filter cleanupFilter, now time.Time) ([]*cleanupDownload, int) {
+func selectMediaCandidates(ctx context.Context, ds *cleanupDataset, filter cleanupFilter, now time.Time) ([]*cleanupDownload, int, error) {
 	candidates := []*cleanupDownload{}
 	excluded := 0
 	for _, dl := range ds.downloads {
-		if !matchMediaDownload(dl, filter, ds, now) {
+		if err := ctx.Err(); err != nil {
+			return nil, 0, err
+		}
+		if !matchMediaDownload(dl, filter, now) {
 			continue
 		}
 		if filter.excludeStarred && dl.starred() {
@@ -974,10 +1051,10 @@ func selectMediaCandidates(ds *cleanupDataset, filter cleanupFilter, now time.Ti
 		}
 		candidates = append(candidates, dl)
 	}
-	return candidates, excluded
+	return candidates, excluded, nil
 }
 
-func buildMediaPlan(ds *cleanupDataset, candidates []*cleanupDownload, filter cleanupFilter) *mediaCleanupPlan {
+func buildMediaPlan(ctx context.Context, ds *cleanupDataset, candidates []*cleanupDownload, filter cleanupFilter) (*mediaCleanupPlan, error) {
 	plan := &mediaCleanupPlan{
 		candidates: candidates,
 		resources:  map[string]*cleanupResource{},
@@ -1001,6 +1078,9 @@ func buildMediaPlan(ds *cleanupDataset, candidates []*cleanupDownload, filter cl
 		}
 	}
 	for _, dl := range ds.downloads {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		if deleted[dl.ID] {
 			continue
 		}
@@ -1028,6 +1108,9 @@ func buildMediaPlan(ds *cleanupDataset, candidates []*cleanupDownload, filter cl
 		}
 	}
 	for _, assetID := range order {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		asset := candidateAssets[assetID]
 		if referencedAssets[assetID] {
 			continue
@@ -1044,11 +1127,14 @@ func buildMediaPlan(ds *cleanupDataset, candidates []*cleanupDownload, filter cl
 		}
 	}
 	for _, dl := range candidates {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		path, ok := cleanupLocalPath(dl.FilePath)
 		if !ok || referencedPaths[path] {
 			continue
 		}
-		addLocalCleanupResource(&plan.resourceOrder, plan.resources, path, localFileSize(path, dl.size(ds.assets)), dl.kind(), LegacyLocalTargetID, nil)
+		addLocalCleanupResource(&plan.resourceOrder, plan.resources, path, localFileSize(path, dl.size()), dl.kind(), LegacyLocalTargetID, nil)
 	}
 	// 需要同步删除的推文：仅当启用删除推文、推文记录存在、不再有任何未删除下载，且（排除星标时）推文未星标。
 	if filter.req.DeleteTweets {
@@ -1088,7 +1174,8 @@ func buildMediaPlan(ds *cleanupDataset, candidates []*cleanupDownload, filter cl
 			Kind:       kind,
 			TargetID:   targetID,
 			TargetName: ds.targetName(targetID),
-			Bytes:      dl.size(ds.assets),
+			Bytes:      dl.size(),
+			Starred:    dl.starred(),
 		}
 		if dl.User != "" && dl.User != "unknown" {
 			sample.User = dl.User
@@ -1098,15 +1185,14 @@ func buildMediaPlan(ds *cleanupDataset, candidates []*cleanupDownload, filter cl
 		}
 		plan.samples = append(plan.samples, sample)
 	}
-	byKind, byTarget, fileCount, reclaimable, resourceSamples, truncated, hasS3 := summarizeCleanupResources(plan.resources, plan.resourceOrder)
+	byKind, byTarget, fileCount, reclaimable, truncated, hasS3 := summarizeCleanupResources(plan.resources, plan.resourceOrder)
 	plan.byKind = byKind
 	plan.byTarget = byTarget
 	plan.fileCount = fileCount
 	plan.reclaimableBytes = reclaimable
 	plan.hasS3 = hasS3 || anyTargetS3(ds, plan.byTarget)
 	plan.truncated = plan.truncated || truncated
-	_ = resourceSamples
-	return plan
+	return plan, nil
 }
 
 func anyTargetS3(ds *cleanupDataset, byTarget map[string]CleanupBreakdown) bool {
@@ -1138,6 +1224,8 @@ func buildMediaWarnings(plan *mediaCleanupPlan, filter cleanupFilter, deletedTwe
 
 type duplicateUpdate struct {
 	DownloadID int64
+	KeeperID   int64
+	GroupHash  string
 	FilePath   string
 }
 
@@ -1145,11 +1233,13 @@ type duplicateLinkUpdate struct {
 	DownloadID int64
 	Kind       string
 	AssetID    string
+	GroupHash  string
 }
 
 type duplicateLinkDelete struct {
 	DownloadID int64
 	Kind       string
+	GroupHash  string
 }
 
 type duplicateCopy struct {
@@ -1162,11 +1252,22 @@ type duplicateCopy struct {
 	Exists    bool
 }
 
+type duplicateGroupCheck struct {
+	Hash         string
+	KeeperID     int64
+	KeeperPath   string
+	MemberIDs    []int64
+	ResourceKeys []string
+}
+
 type duplicatePlan struct {
 	updates         []duplicateUpdate
 	linkUpdates     []duplicateLinkUpdate
 	linkDeletes     []duplicateLinkDelete
 	deleteAssets    []*cleanupAsset
+	assetGroupHash  map[string]string
+	resourceGroups  map[string][]string
+	groupChecks     map[string]duplicateGroupCheck
 	resourceOrder   []string
 	deleteOrder     []string
 	resources       map[string]*cleanupResource
@@ -1196,10 +1297,12 @@ func downloadDuplicateCopies(dl *cleanupDownload) []duplicateCopy {
 		localPath := asset.localPath()
 		if localPath != "" {
 			exists := false
+			bytes := max(asset.Size, dl.Bytes)
 			if info, err := os.Stat(localPath); err == nil && info.Mode().IsRegular() {
 				exists = true
+				bytes = info.Size()
 				if asset.Size == 0 {
-					asset.Size = info.Size()
+					asset.Size = bytes
 				}
 			}
 			add(duplicateCopy{
@@ -1208,7 +1311,7 @@ func downloadDuplicateCopies(dl *cleanupDownload) []duplicateCopy {
 				Asset:     asset,
 				Kind:      assetKindCategory(asset),
 				TargetID:  assetTargetID(asset),
-				Bytes:     localFileSize(localPath, maxInt64(asset.Size, dl.Bytes)),
+				Bytes:     bytes,
 				Exists:    exists,
 			})
 			continue
@@ -1218,21 +1321,23 @@ func downloadDuplicateCopies(dl *cleanupDownload) []duplicateCopy {
 			Asset:    asset,
 			Kind:     assetKindCategory(asset),
 			TargetID: assetTargetID(asset),
-			Bytes:    maxInt64(asset.Size, dl.Bytes),
+			Bytes:    max(asset.Size, dl.Bytes),
 			Exists:   true,
 		})
 	}
 	if path, ok := cleanupLocalPath(dl.FilePath); ok {
 		exists := false
+		bytes := dl.Bytes
 		if info, err := os.Stat(path); err == nil && info.Mode().IsRegular() {
 			exists = true
+			bytes = info.Size()
 		}
 		add(duplicateCopy{
 			Identity:  "local:" + path,
 			LocalPath: path,
 			Kind:      classifyLibraryKind(path),
 			TargetID:  LegacyLocalTargetID,
-			Bytes:     localFileSize(path, dl.Bytes),
+			Bytes:     bytes,
 			Exists:    exists,
 		})
 	}
@@ -1246,13 +1351,6 @@ func downloadDuplicateCopies(dl *cleanupDownload) []duplicateCopy {
 		})
 	}
 	return copies
-}
-
-func maxInt64(a, b int64) int64 {
-	if a > b {
-		return a
-	}
-	return b
 }
 
 func betterDuplicateKeeper(candidate, current *cleanupDownload, candidateExists, currentExists bool, strategy string) bool {
@@ -1277,13 +1375,16 @@ func betterDuplicateKeeper(candidate, current *cleanupDownload, candidateExists,
 	return candidate.ID < current.ID
 }
 
-func buildDuplicatePlan(ds *cleanupDataset, filter cleanupFilter) *duplicatePlan {
+func buildDuplicatePlan(ctx context.Context, ds *cleanupDataset, filter cleanupFilter) (*duplicatePlan, error) {
 	plan := &duplicatePlan{
-		resources: map[string]*cleanupResource{},
-		byKind:    newEmptyKindBreakdown(),
-		byTarget:  map[string]CleanupBreakdown{},
-		samples:   []CleanupSampleItem{},
-		warnings:  []string{},
+		resources:      map[string]*cleanupResource{},
+		assetGroupHash: map[string]string{},
+		resourceGroups: map[string][]string{},
+		groupChecks:    map[string]duplicateGroupCheck{},
+		byKind:         newEmptyKindBreakdown(),
+		byTarget:       map[string]CleanupBreakdown{},
+		samples:        []CleanupSampleItem{},
+		warnings:       []string{},
 	}
 	strategy := filter.req.KeepStrategy
 	if strategy == "" {
@@ -1301,10 +1402,7 @@ func buildDuplicatePlan(ds *cleanupDataset, filter cleanupFilter) *duplicatePlan
 		groups[dl.ContentHash] = append(groups[dl.ContentHash], dl)
 	}
 	copiesByDownload := map[int64][]duplicateCopy{}
-	for _, dl := range ds.downloads {
-		copiesByDownload[dl.ID] = downloadDuplicateCopies(dl)
-	}
-	// 逐组规划。
+	// 逐组规划：仅对成员数 >= 2 的组执行磁盘 stat。
 	redirectedPath := map[int64]string{}
 	linkMap := map[int64]map[string]string{}
 	for _, dl := range ds.downloads {
@@ -1316,14 +1414,20 @@ func buildDuplicatePlan(ds *cleanupDataset, filter cleanupFilter) *duplicatePlan
 	}
 	keeperByGroup := map[string]*cleanupDownload{}
 	groupQualifies := map[string]bool{}
+	groupKeptAssets := map[string]map[string]bool{}
 	for _, hash := range groupOrder {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		members := groups[hash]
 		if len(members) < 2 {
 			continue
 		}
 		identitySet := map[string]duplicateCopy{}
 		for _, dl := range members {
-			for _, copy := range copiesByDownload[dl.ID] {
+			copies := downloadDuplicateCopies(dl)
+			copiesByDownload[dl.ID] = copies
+			for _, copy := range copies {
 				identitySet[copy.Identity] = copy
 			}
 		}
@@ -1375,35 +1479,104 @@ func buildDuplicatePlan(ds *cleanupDataset, filter cleanupFilter) *duplicatePlan
 			continue
 		}
 		keeperByGroup[hash] = keeper
-		keptID := ""
-		keptCopies := copiesByDownload[keeper.ID]
-		// 保留副本优先本地/可访问副本，其次第一个。
-		if len(keptCopies) > 0 {
-			keptID = keptCopies[0].Identity
-			for _, copy := range keptCopies {
-				if copy.Exists {
-					keptID = copy.Identity
-					break
+		keptCopyIDs := map[string]bool{}
+		keptAssetIDs := map[string]bool{}
+		keptAssetsByKind := map[string]string{}
+		// 保留 keeper 每种 asset.Kind 的一份物理副本；无资产记录时保留一个本地/可访问副本。
+		if len(keeper.Assets) == 0 {
+			keptCopies := copiesByDownload[keeper.ID]
+			if len(keptCopies) > 0 {
+				keptID := keptCopies[0].Identity
+				for _, copy := range keptCopies {
+					if copy.Exists {
+						keptID = copy.Identity
+						break
+					}
+				}
+				keptCopyIDs[keptID] = true
+			}
+		} else {
+			keeperCopyByKind := map[string]duplicateCopy{}
+			for _, copy := range copiesByDownload[keeper.ID] {
+				if copy.Asset == nil {
+					continue
+				}
+				k := string(copy.Asset.Kind)
+				if existing, ok := keeperCopyByKind[k]; !ok || (!existing.Exists && copy.Exists) {
+					keeperCopyByKind[k] = copy
+				}
+			}
+			for _, asset := range keeper.Assets {
+				keptAssetsByKind[string(asset.Kind)] = asset.ID
+				keptAssetIDs[asset.ID] = true
+			}
+			for _, copy := range keeperCopyByKind {
+				keptCopyIDs[copy.Identity] = true
+			}
+		}
+		// 若组内其他成员持有 keeper 缺少的辅助资产类型（如 poster/preview），由 keeper 接收保留而非解绑删除。
+		adoptedByKind := map[string]duplicateCopy{}
+		for _, dl := range members {
+			if dl.ID == keeper.ID {
+				continue
+			}
+			for _, copy := range copiesByDownload[dl.ID] {
+				if copy.Asset == nil {
+					continue
+				}
+				k := string(copy.Asset.Kind)
+				if keptAssetsByKind[k] != "" {
+					continue
+				}
+				if existing, ok := adoptedByKind[k]; !ok || (!existing.Exists && copy.Exists) {
+					adoptedByKind[k] = copy
 				}
 			}
 		}
-		keptAssetsByKind := map[string]string{}
-		for _, asset := range keeper.Assets {
-			keptAssetsByKind[string(asset.Kind)] = asset.ID
+		if len(adoptedByKind) > 0 {
+			adoptedKinds := make([]string, 0, len(adoptedByKind))
+			for k := range adoptedByKind {
+				adoptedKinds = append(adoptedKinds, k)
+			}
+			sort.Strings(adoptedKinds)
+			if linkMap[keeper.ID] == nil {
+				linkMap[keeper.ID] = map[string]string{}
+			}
+			for _, k := range adoptedKinds {
+				copy := adoptedByKind[k]
+				keptAssetsByKind[k] = copy.Asset.ID
+				keptAssetIDs[copy.Asset.ID] = true
+				keptCopyIDs[copy.Identity] = true
+				linkMap[keeper.ID][k] = copy.Asset.ID
+				plan.linkUpdates = append(plan.linkUpdates, duplicateLinkUpdate{
+					DownloadID: keeper.ID,
+					Kind:       k,
+					AssetID:    copy.Asset.ID,
+					GroupHash:  hash,
+				})
+			}
 		}
+		groupKeptAssets[hash] = keptAssetIDs
+		memberIDs := make([]int64, 0, len(members))
 		for _, dl := range members {
+			memberIDs = append(memberIDs, dl.ID)
 			if dl.ID == keeper.ID {
 				continue
 			}
 			changed := false
 			if keeper.FilePath != "" && dl.FilePath != keeper.FilePath {
 				if _, exists := redirectedPath[dl.ID]; !exists {
-					plan.updates = append(plan.updates, duplicateUpdate{DownloadID: dl.ID, FilePath: keeper.FilePath})
+					plan.updates = append(plan.updates, duplicateUpdate{
+						DownloadID: dl.ID,
+						KeeperID:   keeper.ID,
+						GroupHash:  hash,
+						FilePath:   keeper.FilePath,
+					})
 				}
 				redirectedPath[dl.ID] = keeper.FilePath
 				changed = true
 			}
-			// 重定向资产关联（补齐保留记录上存在但当前记录缺失的 kind）。
+			// 按 asset.Kind 重定向资产关联（此时 keptAssetsByKind 已涵盖 keeper 原有和接收的辅助 kind）。
 			links := linkMap[dl.ID]
 			if links == nil {
 				links = map[string]string{}
@@ -1422,15 +1595,14 @@ func buildDuplicatePlan(ds *cleanupDataset, filter cleanupFilter) *duplicatePlan
 			}
 			sort.Strings(kinds)
 			for _, kind := range kinds {
-				if keptAssetID, ok := keptAssetsByKind[kind]; ok && keptAssetID != "" {
-					if links[kind] != keptAssetID {
-						plan.linkUpdates = append(plan.linkUpdates, duplicateLinkUpdate{DownloadID: dl.ID, Kind: kind, AssetID: keptAssetID})
-						links[kind] = keptAssetID
-						changed = true
-					}
-				} else {
-					plan.linkDeletes = append(plan.linkDeletes, duplicateLinkDelete{DownloadID: dl.ID, Kind: kind})
-					delete(links, kind)
+				if keptAssetID := keptAssetsByKind[kind]; keptAssetID != "" && links[kind] != keptAssetID {
+					plan.linkUpdates = append(plan.linkUpdates, duplicateLinkUpdate{
+						DownloadID: dl.ID,
+						Kind:       kind,
+						AssetID:    keptAssetID,
+						GroupHash:  hash,
+					})
+					links[kind] = keptAssetID
 					changed = true
 				}
 			}
@@ -1438,24 +1610,40 @@ func buildDuplicatePlan(ds *cleanupDataset, filter cleanupFilter) *duplicatePlan
 				plan.dedupedRecords++
 			}
 		}
-		// 候选可删除物理副本：除保留副本之外的组内副本（过滤条件作用于整组）。
+		check := duplicateGroupCheck{
+			Hash:       hash,
+			KeeperID:   keeper.ID,
+			KeeperPath: keeper.FilePath,
+			MemberIDs:  memberIDs,
+		}
+		// 候选可删除物理副本：除保留副本及接收的辅助资产之外的组内副本。
 		for _, dl := range members {
 			for _, copy := range copiesByDownload[dl.ID] {
-				if copy.Identity == keptID {
+				if keptCopyIDs[copy.Identity] {
+					continue
+				}
+				if copy.Asset != nil && keptAssetIDs[copy.Asset.ID] {
 					continue
 				}
 				kind := copy.Kind
 				if kind == "" {
 					kind = "other"
 				}
+				var resKey string
 				if copy.LocalPath != "" {
+					resKey = "local:" + copy.LocalPath
 					addLocalCleanupResource(&plan.resourceOrder, plan.resources, copy.LocalPath, copy.Bytes, kind, copy.TargetID, copy.Asset)
 				} else if copy.Asset != nil {
+					resKey = "asset:" + copy.Asset.ID
 					addRemoteCleanupResource(&plan.resourceOrder, plan.resources, copy.Asset)
+				}
+				if resKey != "" {
+					plan.resourceGroups[resKey] = append(plan.resourceGroups[resKey], hash)
+					check.ResourceKeys = append(check.ResourceKeys, resKey)
 				}
 			}
 		}
-		plan.duplicateGroups++
+		plan.groupChecks[hash] = check
 	}
 	// 模拟重定向后的引用状态，剔除仍被其他记录引用的物理副本。
 	referencedPaths := map[string]bool{}
@@ -1469,7 +1657,6 @@ func buildDuplicatePlan(ds *cleanupDataset, filter cleanupFilter) *duplicatePlan
 			referencedPaths[path] = true
 		}
 		links := linkMap[dl.ID]
-		// 保留记录自己的链接不因模拟删除而丢失；重定向或新补齐的链接已在上面写入 linkMap。
 		for _, assetID := range links {
 			if assetID == "" {
 				continue
@@ -1484,22 +1671,20 @@ func buildDuplicatePlan(ds *cleanupDataset, filter cleanupFilter) *duplicatePlan
 			}
 		}
 	}
-	// 注意：被删除的资产（非保留副本）若仍被保留记录或第三方记录链接，则不能删除物理对象。
+	// 仅在至少有一个资源通过引用过滤后才计入 duplicateGroups。
 	filteredOrder := make([]string, 0, len(plan.resourceOrder))
+	survivingGroups := map[string]bool{}
 	for _, key := range plan.resourceOrder {
 		res := plan.resources[key]
 		if res == nil {
 			continue
 		}
-		if res.LocalPath != "" {
-			if referencedPaths[res.LocalPath] {
-				continue
-			}
+		if res.LocalPath != "" && referencedPaths[res.LocalPath] {
+			continue
 		}
 		if res.RemoteAsset != nil && referencedAssets[res.RemoteAsset.ID] {
 			continue
 		}
-		// 若资源关联的是仍被引用的资产，跳过物理删除（但 DB 引用仍按规划更新/删除）。
 		if len(res.Assets) > 0 {
 			stillReferenced := false
 			for _, asset := range res.Assets {
@@ -1513,6 +1698,9 @@ func buildDuplicatePlan(ds *cleanupDataset, filter cleanupFilter) *duplicatePlan
 			}
 		}
 		filteredOrder = append(filteredOrder, key)
+		for _, hash := range plan.resourceGroups[key] {
+			survivingGroups[hash] = true
+		}
 		if len(plan.samples) < cleanupSampleLimit {
 			kind := res.Kind
 			if kind == "" {
@@ -1533,6 +1721,7 @@ func buildDuplicatePlan(ds *cleanupDataset, filter cleanupFilter) *duplicatePlan
 			plan.truncated = true
 		}
 	}
+	plan.duplicateGroups = len(survivingGroups)
 	// 汇总统计。
 	for _, key := range filteredOrder {
 		res := plan.resources[key]
@@ -1558,63 +1747,34 @@ func buildDuplicatePlan(ds *cleanupDataset, filter cleanupFilter) *duplicatePlan
 	}
 	plan.deleteOrder = filteredOrder
 	plan.fileCount = len(filteredOrder)
-	// 计算需要从 assets 表删除的资产：重定向后不再被任何记录引用。
-	for _, dl := range ds.downloads {
-		for _, asset := range dl.Assets {
-			if referencedAssets[asset.ID] {
-				continue
-			}
-			// 仅删除组内非保留副本曾引用的资产。
-			if _, ok := ds.assets[asset.ID]; !ok {
-				continue
-			}
-			found := false
-			for _, existing := range plan.deleteAssets {
-				if existing.ID == asset.ID {
-					found = true
-					break
-				}
-			}
-			if !found {
-				plan.deleteAssets = append(plan.deleteAssets, asset)
-			}
-		}
-	}
-	// 仅保留原本属于重复组的资产（避免误删与重复无关的孤立资产）。
-	groupAssetIDs := map[string]bool{}
+	// 仅删除原本属于重复组且不再被 keeper（含接收的辅助资产）或任何其他记录引用的资产（O(A) map 去重）。
+	deleteAssetMap := map[string]*cleanupAsset{}
 	for _, hash := range groupOrder {
 		keeper := keeperByGroup[hash]
 		if keeper == nil || !groupQualifies[hash] {
 			continue
 		}
+		keptAssets := groupKeptAssets[hash]
 		for _, dl := range groups[hash] {
 			for _, asset := range dl.Assets {
-				if keeper != nil {
-					isKeeperAsset := false
-					for _, ka := range keeper.Assets {
-						if ka.ID == asset.ID {
-							isKeeperAsset = true
-							break
-						}
-					}
-					if !isKeeperAsset {
-						groupAssetIDs[asset.ID] = true
-					}
+				if keptAssets[asset.ID] || referencedAssets[asset.ID] {
+					continue
+				}
+				if _, ok := ds.assets[asset.ID]; !ok {
+					continue
+				}
+				if _, exists := deleteAssetMap[asset.ID]; !exists {
+					deleteAssetMap[asset.ID] = asset
+					plan.deleteAssets = append(plan.deleteAssets, asset)
+					plan.assetGroupHash[asset.ID] = hash
 				}
 			}
 		}
 	}
-	finalDelete := plan.deleteAssets[:0]
-	for _, asset := range plan.deleteAssets {
-		if groupAssetIDs[asset.ID] && !referencedAssets[asset.ID] {
-			finalDelete = append(finalDelete, asset)
-		}
-	}
-	plan.deleteAssets = finalDelete
 	if plan.hasS3 {
 		plan.warnings = append(plan.warnings, "包含 S3 对象存储内容，删除后不可恢复")
 	}
-	return plan
+	return plan, nil
 }
 
 // ---------------------------------------------------------------------------
@@ -1673,7 +1833,11 @@ func cleanupOrphanRoots(ctx context.Context, s *Store, latest config.StorageDocu
 		if target.Type != "local" && target.Type != "nas" {
 			continue
 		}
-		abs, err := filepath.Abs(strings.TrimSpace(target.Root))
+		trimmed := strings.TrimSpace(target.Root)
+		if trimmed == "" {
+			continue
+		}
+		abs, err := filepath.Abs(trimmed)
 		if err != nil {
 			continue
 		}
@@ -1687,11 +1851,7 @@ func cleanupOrphanRoots(ctx context.Context, s *Store, latest config.StorageDocu
 	return roots, rootTarget
 }
 
-func targetForOrphanPath(rootTarget map[string]string, root, path string) string {
-	// 优先使用精确 root 的目标映射。
-	if targetID := rootTarget[root]; targetID != "" {
-		return targetID
-	}
+func targetForOrphanPath(rootTarget map[string]string, path string) string {
 	bestRoot := ""
 	bestTarget := ""
 	for candidateRoot, targetID := range rootTarget {
@@ -1721,26 +1881,115 @@ func orphanTempName(name string) bool {
 	return strings.HasSuffix(lower, ".tmp") || strings.HasSuffix(lower, ".part") || strings.HasSuffix(lower, ".download")
 }
 
-func loadCleanupKnownPaths(ctx context.Context, q cleanupQueryer, documents map[int64]config.StorageDocument) (map[string]bool, error) {
-	known := map[string]bool{}
-	add := func(path string) {
-		path = strings.TrimSpace(path)
-		if path == "" {
+type cleanupRootAlias struct {
+	prefix string
+	target string
+}
+
+func buildCleanupRootAliases(roots []string, documents map[int64]config.StorageDocument) []cleanupRootAlias {
+	seen := map[string]bool{}
+	var aliases []cleanupRootAlias
+	addRoot := func(raw string) {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
 			return
 		}
-		if abs, err := filepath.Abs(path); err == nil {
-			clean := filepath.Clean(abs)
-			known[clean] = true
-			known[strings.ToLower(clean)] = true
-			if resolved, err := filepath.EvalSymlinks(clean); err == nil {
-				resolved = filepath.Clean(resolved)
-				known[resolved] = true
-				known[strings.ToLower(resolved)] = true
+		abs, err := filepath.Abs(trimmed)
+		if err != nil {
+			return
+		}
+		clean := filepath.Clean(abs)
+		if seen[clean] {
+			return
+		}
+		seen[clean] = true
+		resolved, err := filepath.EvalSymlinks(clean)
+		if err != nil {
+			return
+		}
+		resolved = filepath.Clean(resolved)
+		if resolved != clean {
+			aliases = append(aliases,
+				cleanupRootAlias{prefix: clean, target: resolved},
+				cleanupRootAlias{prefix: resolved, target: clean},
+			)
+		}
+	}
+	for _, root := range roots {
+		addRoot(root)
+	}
+	for _, doc := range documents {
+		for _, target := range doc.Targets {
+			if target.Type == "local" || target.Type == "nas" {
+				addRoot(target.Root)
+			}
+		}
+	}
+	sort.SliceStable(aliases, func(i, j int) bool { return len(aliases[i].prefix) > len(aliases[j].prefix) })
+	return aliases
+}
+
+type cleanupKnownPaths struct {
+	exact map[string]bool
+	lower map[string][]string
+}
+
+func (k *cleanupKnownPaths) add(clean string) {
+	if k.exact[clean] {
+		return
+	}
+	k.exact[clean] = true
+	low := strings.ToLower(clean)
+	k.lower[low] = append(k.lower[low], clean)
+}
+
+func (k *cleanupKnownPaths) contains(clean string) bool {
+	if k.exact[clean] {
+		return true
+	}
+	candidates := k.lower[strings.ToLower(clean)]
+	if len(candidates) == 0 {
+		return false
+	}
+	info, err := os.Stat(clean)
+	if err != nil {
+		return false
+	}
+	for _, cand := range candidates {
+		if candInfo, candErr := os.Stat(cand); candErr == nil && os.SameFile(info, candInfo) {
+			return true
+		}
+	}
+	return false
+}
+
+func loadCleanupKnownPaths(ctx context.Context, q cleanupQueryer, documents map[int64]config.StorageDocument, roots []string) (*cleanupKnownPaths, error) {
+	known := &cleanupKnownPaths{
+		exact: map[string]bool{},
+		lower: map[string][]string{},
+	}
+	aliases := buildCleanupRootAliases(roots, documents)
+	targetIdx := newCleanupTargetIndex(documents)
+	add := func(path string) {
+		path = strings.TrimSpace(path)
+		if path == "" || strings.HasPrefix(path, "asset:") {
+			return
+		}
+		abs, err := filepath.Abs(path)
+		if err != nil {
+			return
+		}
+		clean := filepath.Clean(abs)
+		known.add(clean)
+		for _, alias := range aliases {
+			rel, err := filepath.Rel(alias.prefix, clean)
+			if err == nil && filepath.IsLocal(rel) && rel != "." {
+				known.add(filepath.Join(alias.target, rel))
 			}
 		}
 	}
 	paths := []string{}
-	if err := q.SelectContext(ctx, &paths, `SELECT DISTINCT file_path FROM downloads WHERE file_path <> ''`); err != nil {
+	if err := q.SelectContext(ctx, &paths, `SELECT DISTINCT file_path FROM downloads WHERE file_path <> '' AND substr(file_path, 1, 6) <> 'asset:'`); err != nil {
 		return nil, err
 	}
 	for _, path := range paths {
@@ -1757,7 +2006,7 @@ func loadCleanupKnownPaths(ctx context.Context, q cleanupQueryer, documents map[
 		return nil, err
 	}
 	for _, asset := range assets {
-		target, ok := resolveCleanupTarget(documents, asset.PolicyVersion, asset.TargetID, asset.TargetVersion)
+		target, ok := targetIdx.resolve(asset.PolicyVersion, asset.TargetID, asset.TargetVersion)
 		if !ok || (target.Type != "local" && target.Type != "nas") || strings.TrimSpace(target.Root) == "" {
 			continue
 		}
@@ -1766,10 +2015,44 @@ func loadCleanupKnownPaths(ctx context.Context, q cleanupQueryer, documents map[
 	return known, nil
 }
 
-func scanOrphanCandidates(ctx context.Context, roots []string, rootTarget map[string]string, known map[string]bool, filter cleanupFilter, now time.Time) ([]orphanCandidate, error) {
+func pruneNestedWalkRoots(roots []string) []string {
+	sorted := append([]string(nil), roots...)
+	sort.SliceStable(sorted, func(i, j int) bool { return len(sorted[i]) < len(sorted[j]) })
+	walkRoots := make([]string, 0, len(sorted))
+	seenResolved := map[string]bool{}
+	for _, root := range sorted {
+		nested := false
+		for _, parent := range walkRoots {
+			if rel, err := filepath.Rel(parent, root); err == nil && filepath.IsLocal(rel) {
+				nested = true
+				break
+			}
+		}
+		if nested {
+			continue
+		}
+		resolved, err := filepath.EvalSymlinks(root)
+		if err == nil {
+			resolved = filepath.Clean(resolved)
+			if seenResolved[resolved] {
+				continue
+			}
+			seenResolved[resolved] = true
+		}
+		walkRoots = append(walkRoots, root)
+	}
+	return walkRoots
+}
+
+func scanOrphanCandidates(ctx context.Context, roots []string, rootTarget map[string]string, known *cleanupKnownPaths, prefixes *cleanupPrefixIndex, filter cleanupFilter, now time.Time) ([]orphanCandidate, error) {
 	byKey := map[string]orphanCandidate{}
 	order := []string{}
-	for _, root := range roots {
+	walkRoots := pruneNestedWalkRoots(roots)
+	for _, root := range walkRoots {
+		resolvedRoot := root
+		if resolved, err := filepath.EvalSymlinks(root); err == nil {
+			resolvedRoot = filepath.Clean(resolved)
+		}
 		walkErr := filepath.WalkDir(root, func(path string, entry os.DirEntry, walkErr error) error {
 			if err := ctx.Err(); err != nil {
 				return err
@@ -1797,22 +2080,31 @@ func scanOrphanCandidates(ctx context.Context, roots []string, rootTarget map[st
 				return nil
 			}
 			cleaned := filepath.Clean(path)
-			if known[cleaned] || known[strings.ToLower(cleaned)] {
+			if known.contains(cleaned) {
 				return nil
 			}
-			if resolved, err := filepath.EvalSymlinks(cleaned); err == nil {
-				resolved = filepath.Clean(resolved)
-				if known[resolved] || known[strings.ToLower(resolved)] {
-					return nil
+			if resolvedRoot != root {
+				if rel, err := filepath.Rel(root, cleaned); err == nil && filepath.IsLocal(rel) && rel != "." {
+					if known.contains(filepath.Join(resolvedRoot, rel)) {
+						return nil
+					}
 				}
 			}
 			info, err := entry.Info()
 			if err != nil || !info.Mode().IsRegular() {
 				return nil
 			}
-			if len(filter.kinds) > 0 {
-				kind := classifyLibraryKind(cleaned)
-				if !filter.kinds[kind] {
+			kind := classifyLibraryKind(cleaned)
+			if len(filter.kinds) > 0 && !filter.kinds[kind] {
+				return nil
+			}
+			targetID := targetForOrphanPath(rootTarget, cleaned)
+			if len(filter.targets) > 0 && !filter.targets[targetID] {
+				return nil
+			}
+			if len(filter.users) > 0 {
+				user := attributeCleanupUser(prefixes, cleaned, "")
+				if !filter.users[strings.ToLower(user)] {
 					return nil
 				}
 			}
@@ -1823,28 +2115,30 @@ func scanOrphanCandidates(ctx context.Context, roots []string, rootTarget map[st
 					return nil
 				}
 			}
+			if !filter.beforeEnd.IsZero() && !modTime.Before(filter.beforeEnd) {
+				return nil
+			}
+			if !filter.afterStart.IsZero() && modTime.Before(filter.afterStart) {
+				return nil
+			}
 			if filter.minBytes != nil && info.Size() < *filter.minBytes {
 				return nil
 			}
 			if filter.maxBytes != nil && info.Size() > *filter.maxBytes {
 				return nil
 			}
-			key := cleaned
-			if known[key] {
+			if _, exists := byKey[cleaned]; exists {
 				return nil
 			}
-			if _, exists := byKey[key]; exists {
-				return nil
-			}
-			byKey[key] = orphanCandidate{
+			byKey[cleaned] = orphanCandidate{
 				Path:     cleaned,
 				Root:     root,
 				Bytes:    info.Size(),
 				ModTime:  modTime,
-				Kind:     classifyLibraryKind(cleaned),
-				TargetID: targetForOrphanPath(rootTarget, root, cleaned),
+				Kind:     kind,
+				TargetID: targetID,
 			}
-			order = append(order, key)
+			order = append(order, cleaned)
 			return nil
 		})
 		if err := ctx.Err(); err != nil {
@@ -1863,14 +2157,22 @@ func scanOrphanCandidates(ctx context.Context, roots []string, rootTarget map[st
 // 缓存与数据库
 // ---------------------------------------------------------------------------
 
-func summarizeCleanupDir(dir string) (int, int64, []string) {
-	files := []string{}
+type cleanupDirFile struct {
+	path string
+	size int64
+}
+
+func summarizeCleanupDir(ctx context.Context, dir string, sortFiles bool) (int, int64, []cleanupDirFile) {
+	files := []cleanupDirFile{}
 	var count int
 	var bytes int64
 	if strings.TrimSpace(dir) == "" {
 		return 0, 0, files
 	}
 	_ = filepath.WalkDir(dir, func(path string, entry os.DirEntry, walkErr error) error {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		if walkErr != nil {
 			return nil
 		}
@@ -1884,33 +2186,39 @@ func summarizeCleanupDir(dir string) (int, int64, []string) {
 		if err != nil || !info.Mode().IsRegular() {
 			return nil
 		}
+		size := info.Size()
 		count++
-		bytes += info.Size()
-		files = append(files, path)
+		bytes += size
+		files = append(files, cleanupDirFile{path: path, size: size})
 		return nil
 	})
-	sort.Strings(files)
+	if sortFiles {
+		sort.Slice(files, func(i, j int) bool { return files[i].path < files[j].path })
+	}
 	return count, bytes, files
 }
 
-func cleanCleanupDir(dir string) (int, int64, []string, error) {
-	count, _, files := summarizeCleanupDir(dir)
+func cleanCleanupDir(ctx context.Context, dir string) (int, int64, []string, error) {
+	count, _, files := summarizeCleanupDir(ctx, dir, false)
 	if count == 0 {
-		return 0, 0, files, nil
+		return 0, 0, nil, nil
 	}
 	root, err := os.OpenRoot(dir)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return 0, 0, files, nil
+			return 0, 0, nil, nil
 		}
-		return 0, 0, files, err
+		return 0, 0, nil, err
 	}
 	defer root.Close()
 	var deleted int
 	var removedBytes int64
 	warnings := []string{}
 	for _, file := range files {
-		rel, err := filepath.Rel(dir, file)
+		if err := ctx.Err(); err != nil {
+			return deleted, removedBytes, warnings, err
+		}
+		rel, err := filepath.Rel(dir, file.path)
 		if err != nil || !filepath.IsLocal(rel) {
 			continue
 		}
@@ -1922,7 +2230,7 @@ func cleanCleanupDir(dir string) (int, int64, []string, error) {
 			continue
 		}
 		if err := root.Remove(rel); err != nil {
-			warnings = append(warnings, fmt.Sprintf("删除缓存文件失败: %s", file))
+			warnings = append(warnings, fmt.Sprintf("删除缓存文件失败: %s", file.path))
 			continue
 		}
 		deleted++
@@ -1961,13 +2269,13 @@ func databaseBytesAt(dbPath string) int64 {
 
 func (s *Store) cleanupDatabaseMetrics(ctx context.Context) (dbBytes, reclaimable int64) {
 	dbPath := s.databaseFilePath(ctx)
-	dbBytes = databaseBytesAt(dbPath)
-	_, err := os.Stat(dbPath + "-wal")
-	walBytes := int64(0)
-	if err == nil {
-		if info, statErr := os.Stat(dbPath + "-wal"); statErr == nil {
-			walBytes = info.Size()
-		}
+	var walBytes int64
+	if info, err := os.Stat(dbPath); err == nil {
+		dbBytes += info.Size()
+	}
+	if info, err := os.Stat(dbPath + "-wal"); err == nil {
+		walBytes = info.Size()
+		dbBytes += walBytes
 	}
 	var pageSize, freePages int64
 	if err := s.reader().GetContext(ctx, &pageSize, `PRAGMA page_size`); err == nil && pageSize > 0 {
@@ -1993,6 +2301,7 @@ func (s *Store) GetCleanupOptions(ctx context.Context) (CleanupOptions, error) {
 	if err != nil {
 		return options, err
 	}
+	targetIdx := newCleanupTargetIndex(documents)
 	names := buildCleanupTargetNames(documents, latest)
 	type targetStatRow struct {
 		TargetID string `db:"target_id"`
@@ -2073,16 +2382,8 @@ GROUP BY target_id`); err != nil {
 	sort.Strings(extraIDs)
 	for _, id := range extraIDs {
 		typ := "unknown"
-		if target, ok := resolveCleanupTarget(documents, 0, id, 0); ok {
+		if target, ok := targetIdx.resolve(0, id, 0); ok {
 			typ = target.Type
-		} else {
-			for _, doc := range documents {
-				for _, target := range doc.Targets {
-					if target.ID == id {
-						typ = target.Type
-					}
-				}
-			}
 		}
 		name := names[id]
 		if name == "" {
@@ -2127,8 +2428,8 @@ WHERE NOT EXISTS (SELECT 1 FROM download_assets da WHERE da.download_id = d.id)`
 		})
 		options.Users = users
 	}
-	thumbCount, thumbBytes, _ := summarizeCleanupDir(s.ThumbnailDir())
-	avatarCount, avatarBytes, _ := summarizeCleanupDir(s.AvatarDir())
+	thumbCount, thumbBytes, _ := summarizeCleanupDir(ctx, s.ThumbnailDir(), false)
+	avatarCount, avatarBytes, _ := summarizeCleanupDir(ctx, s.AvatarDir(), false)
 	dbBytes, reclaimable := s.cleanupDatabaseMetrics(ctx)
 	options.Cache = CleanupCacheSummary{
 		ThumbnailsCount:          thumbCount,
@@ -2196,8 +2497,14 @@ func (s *Store) previewMediaCleanup(ctx context.Context, req CleanupRequest, fil
 		return CleanupPreview{}, err
 	}
 	now := time.Now().UTC()
-	candidates, excluded := selectMediaCandidates(ds, filter, now)
-	plan := buildMediaPlan(ds, candidates, filter)
+	candidates, excluded, err := selectMediaCandidates(ctx, ds, filter, now)
+	if err != nil {
+		return CleanupPreview{}, err
+	}
+	plan, err := buildMediaPlan(ctx, ds, candidates, filter)
+	if err != nil {
+		return CleanupPreview{}, err
+	}
 	plan.excludedStarred = excluded
 	preview := CleanupPreview{
 		Mode:                 CleanupModeMedia,
@@ -2221,7 +2528,10 @@ func (s *Store) previewDuplicateCleanup(ctx context.Context, req CleanupRequest,
 	if err != nil {
 		return CleanupPreview{}, err
 	}
-	plan := buildDuplicatePlan(ds, filter)
+	plan, err := buildDuplicatePlan(ctx, ds, filter)
+	if err != nil {
+		return CleanupPreview{}, err
+	}
 	return CleanupPreview{
 		Mode:             CleanupModeDuplicates,
 		FileCount:        plan.fileCount,
@@ -2247,18 +2557,25 @@ func (s *Store) previewOrphanCleanup(ctx context.Context, req CleanupRequest, fi
 		return CleanupPreview{}, err
 	}
 	roots, rootTarget := cleanupOrphanRoots(ctx, s, latest, cfg)
-	known, err := loadCleanupKnownPaths(ctx, s.reader(), documents)
+	known, err := loadCleanupKnownPaths(ctx, s.reader(), documents, roots)
 	if err != nil {
 		return CleanupPreview{}, err
 	}
-	candidates, err := scanOrphanCandidates(ctx, roots, rootTarget, known, filter, time.Now().UTC())
+	var prefixes *cleanupPrefixIndex
+	if len(filter.users) > 0 {
+		prefixes, err = loadCleanupUserPrefixes(ctx, s.reader())
+		if err != nil {
+			return CleanupPreview{}, err
+		}
+	}
+	candidates, err := scanOrphanCandidates(ctx, roots, rootTarget, known, prefixes, filter, time.Now().UTC())
 	if err != nil {
 		return CleanupPreview{}, err
 	}
-	return buildOrphanPreview(req, candidates, rootTarget, latest, documents), nil
+	return buildOrphanPreview(candidates, latest, documents), nil
 }
 
-func buildOrphanPreview(req CleanupRequest, candidates []orphanCandidate, rootTarget map[string]string, latest config.StorageDocument, documents map[int64]config.StorageDocument) CleanupPreview {
+func buildOrphanPreview(candidates []orphanCandidate, latest config.StorageDocument, documents map[int64]config.StorageDocument) CleanupPreview {
 	preview := CleanupPreview{
 		Mode:     CleanupModeOrphans,
 		ByKind:   newEmptyKindBreakdown(),
@@ -2306,33 +2623,30 @@ func (s *Store) previewCacheCleanup(ctx context.Context, req CleanupRequest, fil
 	for _, target := range req.CacheTargets {
 		selected[target] = true
 	}
+	appendSamples := func(kind string, files []cleanupDirFile) {
+		for _, file := range files {
+			if len(preview.Samples) >= cleanupSampleLimit {
+				preview.Truncated = true
+				break
+			}
+			preview.Samples = append(preview.Samples, CleanupSampleItem{Path: file.path, Kind: kind, Bytes: file.size})
+		}
+	}
 	if selected["thumbnails"] {
-		count, bytes, files := summarizeCleanupDir(s.ThumbnailDir())
+		count, bytes, files := summarizeCleanupDir(ctx, s.ThumbnailDir(), true)
 		preview.FileCount += count
 		preview.RecordCount += count
 		preview.ReclaimableBytes += bytes
 		preview.ByKind["thumbnails"] = CleanupBreakdown{Count: count, Bytes: bytes}
-		for _, file := range files {
-			if len(preview.Samples) < cleanupSampleLimit {
-				preview.Samples = append(preview.Samples, CleanupSampleItem{Path: file, Kind: "thumbnails", Bytes: fileSizeQuiet(file)})
-			} else {
-				preview.Truncated = true
-			}
-		}
+		appendSamples("thumbnails", files)
 	}
 	if selected["avatars"] {
-		count, bytes, files := summarizeCleanupDir(s.AvatarDir())
+		count, bytes, files := summarizeCleanupDir(ctx, s.AvatarDir(), true)
 		preview.FileCount += count
 		preview.RecordCount += count
 		preview.ReclaimableBytes += bytes
 		preview.ByKind["avatars"] = CleanupBreakdown{Count: count, Bytes: bytes}
-		for _, file := range files {
-			if len(preview.Samples) < cleanupSampleLimit {
-				preview.Samples = append(preview.Samples, CleanupSampleItem{Path: file, Kind: "avatars", Bytes: fileSizeQuiet(file)})
-			} else {
-				preview.Truncated = true
-			}
-		}
+		appendSamples("avatars", files)
 	}
 	if selected["vacuum"] {
 		_, reclaimable := s.cleanupDatabaseMetrics(ctx)
@@ -2342,13 +2656,6 @@ func (s *Store) previewCacheCleanup(ctx context.Context, req CleanupRequest, fil
 	}
 	_ = filter
 	return preview
-}
-
-func fileSizeQuiet(path string) int64 {
-	if info, err := os.Stat(path); err == nil && info.Mode().IsRegular() {
-		return info.Size()
-	}
-	return 0
 }
 
 // ExecuteStorageCleanup 执行清理：数据库事务提交后再删除物理文件/对象。
@@ -2409,8 +2716,51 @@ type cleanupDeleteResult struct {
 }
 
 func (s *Store) deleteCleanupResources(ctx context.Context, resources map[string]*cleanupResource, order []string) cleanupDeleteResult {
+	delCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Minute)
+	defer cancel()
+
 	counts := cleanupDeleteCounts{}
-	roots, _ := s.DownloadRoots(ctx)
+	documents, latest, docErr := loadCleanupDocuments(delCtx, s.reader())
+	if docErr != nil {
+		counts.addWarning(fmt.Sprintf("加载存储策略失败，已跳过物理文件删除: %v", docErr))
+		counts.skippedFiles += len(order)
+		return cleanupDeleteResult{skippedFiles: counts.skippedFiles, warnings: counts.warnings}
+	}
+
+	rootSet := map[string]bool{}
+	roots := []string{}
+	addRoot := func(raw string) {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			return
+		}
+		abs, err := filepath.Abs(trimmed)
+		if err != nil {
+			return
+		}
+		clean := filepath.Clean(abs)
+		if rootSet[clean] {
+			return
+		}
+		rootSet[clean] = true
+		roots = append(roots, clean)
+	}
+	if cfg, cfgErr := s.GetConfig(delCtx); cfgErr == nil {
+		addRoot(cfg.DownloadDir)
+	}
+	if dbRoots, err := s.DownloadRoots(delCtx); err != nil {
+		counts.addWarning(fmt.Sprintf("读取下载根目录失败: %v", err))
+	} else {
+		for _, r := range dbRoots {
+			addRoot(r)
+		}
+	}
+	for _, target := range latest.Targets {
+		if target.Type == "local" || target.Type == "nas" {
+			addRoot(target.Root)
+		}
+	}
+
 	assetTasks := []*cleanupResource{}
 	legacyPaths := []string{}
 	for _, key := range order {
@@ -2434,7 +2784,7 @@ func (s *Store) deleteCleanupResources(ctx context.Context, resources map[string
 			go func() {
 				defer wg.Done()
 				for res := range jobs {
-					s.deleteCleanupAssetResource(ctx, res, roots, &counts)
+					s.deleteCleanupAssetResource(delCtx, documents, res, roots, &counts)
 				}
 			}()
 		}
@@ -2444,8 +2794,13 @@ func (s *Store) deleteCleanupResources(ctx context.Context, resources map[string
 		close(jobs)
 		wg.Wait()
 	}
-	// 历史本地文件（无 assets 记录）。
+	// 历史本地文件（无 assets 记录）：删除前再次核实无人引用。
 	for _, path := range legacyPaths {
+		referenced, refErr := pathStillReferencedWith(delCtx, s.reader(), documents, path)
+		if refErr != nil || referenced {
+			counts.addSkipped()
+			continue
+		}
 		size := localFileSize(path, 0)
 		if removeFileWithinRoots(path, roots) {
 			_ = removeFileWithinRoots(path+".json", roots)
@@ -2465,7 +2820,7 @@ func (s *Store) deleteCleanupResources(ctx context.Context, resources map[string
 	}
 }
 
-func (s *Store) deleteCleanupAssetResource(ctx context.Context, res *cleanupResource, roots []string, counts *cleanupDeleteCounts) {
+func (s *Store) deleteCleanupAssetResource(ctx context.Context, documents map[int64]config.StorageDocument, res *cleanupResource, roots []string, counts *cleanupDeleteCounts) {
 	var asset *cleanupAsset
 	if res.RemoteAsset != nil {
 		asset = res.RemoteAsset
@@ -2474,6 +2829,28 @@ func (s *Store) deleteCleanupAssetResource(ctx context.Context, res *cleanupReso
 	}
 	if asset == nil {
 		return
+	}
+	// 提交后再核实数据库无引用，防止提交与删除之间的并发写入复活资产或路径。
+	checkAssets := res.Assets
+	if res.RemoteAsset != nil {
+		checkAssets = append([]*cleanupAsset{res.RemoteAsset}, checkAssets...)
+	}
+	for _, item := range checkAssets {
+		var refCount int
+		if err := s.reader().GetContext(ctx, &refCount, `SELECT COUNT(*) FROM assets WHERE id = ?`, item.ID); err != nil || refCount > 0 {
+			counts.addSkipped()
+			return
+		}
+		if err := s.reader().GetContext(ctx, &refCount, `SELECT COUNT(*) FROM download_assets WHERE asset_id = ?`, item.ID); err != nil || refCount > 0 {
+			counts.addSkipped()
+			return
+		}
+	}
+	if res.LocalPath != "" {
+		if referenced, refErr := pathStillReferencedWith(ctx, s.reader(), documents, res.LocalPath); refErr != nil || referenced {
+			counts.addSkipped()
+			return
+		}
 	}
 	var size int64
 	if res.LocalPath != "" {
@@ -2499,43 +2876,151 @@ func (s *Store) deleteCleanupAssetResource(ctx context.Context, res *cleanupReso
 
 func (s *Store) executeMediaCleanup(ctx context.Context, req CleanupRequest, filter cleanupFilter) (CleanupResult, error) {
 	result := CleanupResult{Mode: req.Mode, Warnings: []string{}}
+	// 先在只读连接上加载数据与规划（含磁盘 stat），避免长时间持有 SQLite 写锁。
+	ds, err := loadCleanupDataset(ctx, s.reader())
+	if err != nil {
+		return result, err
+	}
+	now := time.Now().UTC()
+	candidates, excluded, err := selectMediaCandidates(ctx, ds, filter, now)
+	if err != nil {
+		return result, err
+	}
+	result.ExcludedStarredCount = excluded
+	if len(candidates) == 0 {
+		if excluded > 0 {
+			result.Warnings = append(result.Warnings, fmt.Sprintf("已跳过 %d 条已星标媒体", excluded))
+		}
+		return result, nil
+	}
+	plan, err := buildMediaPlan(ctx, ds, candidates, filter)
+	if err != nil {
+		return result, err
+	}
+	plan.excludedStarred = excluded
+
 	tx, err := s.db.BeginTxx(ctx, nil)
 	if err != nil {
 		return result, err
 	}
 	defer tx.Rollback()
-	ds, err := loadCleanupDataset(ctx, tx)
-	if err != nil {
-		return result, err
+
+	// 短写事务内重新核实候选下载记录（过滤已删除或期间被星标的记录）。
+	candidateIDs := make([]int64, 0, len(candidates))
+	for _, dl := range candidates {
+		candidateIDs = append(candidateIDs, dl.ID)
 	}
-	now := time.Now().UTC()
-	candidates, excluded := selectMediaCandidates(ds, filter, now)
-	plan := buildMediaPlan(ds, candidates, filter)
-	plan.excludedStarred = excluded
-	result.ExcludedStarredCount = excluded
-	if len(candidates) == 0 {
+	stillValid := make(map[int64]bool, len(candidateIDs))
+	for start := 0; start < len(candidateIDs); start += deleteChunkSize {
+		chunk := candidateIDs[start:min(start+deleteChunkSize, len(candidateIDs))]
+		args := make([]any, len(chunk))
+		for i, id := range chunk {
+			args[i] = id
+		}
+		var rows []struct {
+			ID              int64 `db:"id"`
+			DownloadStarred bool  `db:"download_starred"`
+			TweetStarred    bool  `db:"tweet_starred"`
+		}
+		query := `
+SELECT d.id,
+       COALESCE(d.starred, 0) <> 0 AS download_starred,
+       COALESCE(t.starred, 0) <> 0 AS tweet_starred
+FROM downloads d
+LEFT JOIN tweets t ON t.id = d.tweet_id AND d.tweet_id <> ''
+WHERE d.id IN (` + sqlPlaceholders(len(chunk)) + `)`
+		if err := tx.SelectContext(ctx, &rows, query, args...); err != nil {
+			return result, err
+		}
+		for _, row := range rows {
+			if filter.excludeStarred && (row.DownloadStarred || row.TweetStarred) {
+				result.ExcludedStarredCount++
+				continue
+			}
+			stillValid[row.ID] = true
+		}
+	}
+	deleteIDs := make([]int64, 0, len(stillValid))
+	for _, id := range candidateIDs {
+		if stillValid[id] {
+			deleteIDs = append(deleteIDs, id)
+		}
+	}
+	if len(deleteIDs) == 0 {
+		plan.excludedStarred = result.ExcludedStarredCount
+		if result.ExcludedStarredCount > 0 {
+			result.Warnings = append(result.Warnings, fmt.Sprintf("已跳过 %d 条已星标媒体", result.ExcludedStarredCount))
+		}
 		return result, nil
 	}
-	ids := make([]int64, 0, len(candidates))
-	for _, dl := range candidates {
-		ids = append(ids, dl.ID)
-	}
-	deletedRecords, err := deleteCleanupDownloadsTx(ctx, tx, ids)
+	deletedRecords, err := deleteCleanupDownloadsTx(ctx, tx, deleteIDs)
 	if err != nil {
 		return result, err
 	}
 	result.DeletedRecords = deletedRecords
 	if req.DeleteTweets && len(plan.tweetsToDelete) > 0 {
-		deleted, err := deleteTweetsTx(ctx, tx, plan.tweetsToDelete)
-		if err != nil {
-			return result, err
+		var tweetsToDelete []string
+		for start := 0; start < len(plan.tweetsToDelete); start += deleteChunkSize {
+			chunk := plan.tweetsToDelete[start:min(start+deleteChunkSize, len(plan.tweetsToDelete))]
+			args := make([]any, len(chunk))
+			for i, id := range chunk {
+				args[i] = id
+			}
+			ph := sqlPlaceholders(len(chunk))
+			var rows []struct {
+				ID          string `db:"id"`
+				Starred     bool   `db:"starred"`
+				RemainingDL int    `db:"remaining_dl"`
+			}
+			query := `
+SELECT t.id,
+       COALESCE(t.starred, 0) <> 0 AS starred,
+       (SELECT COUNT(*) FROM downloads d WHERE d.tweet_id = t.id) AS remaining_dl
+FROM tweets t
+WHERE t.id IN (` + ph + `)`
+			if err := tx.SelectContext(ctx, &rows, query, args...); err != nil {
+				return result, err
+			}
+			for _, row := range rows {
+				if row.RemainingDL > 0 || (filter.excludeStarred && row.Starred) {
+					continue
+				}
+				tweetsToDelete = append(tweetsToDelete, row.ID)
+			}
 		}
-		result.DeletedTweets = deleted
+		if len(tweetsToDelete) > 0 {
+			deleted, err := deleteTweetsTx(ctx, tx, tweetsToDelete)
+			if err != nil {
+				return result, err
+			}
+			result.DeletedTweets = deleted
+		}
 	}
 	// 删除脱钩后不再被任何 download_assets 引用的 assets / media_assets 行。
+	stillLinkedAssets := map[string]bool{}
 	if len(plan.deleteAssetIDs) > 0 {
 		for start := 0; start < len(plan.deleteAssetIDs); start += deleteChunkSize {
 			chunk := plan.deleteAssetIDs[start:min(start+deleteChunkSize, len(plan.deleteAssetIDs))]
+			args := make([]any, len(chunk))
+			for i, id := range chunk {
+				args[i] = id
+			}
+			var linked []string
+			if err := tx.SelectContext(ctx, &linked, `SELECT DISTINCT asset_id FROM download_assets WHERE asset_id IN (`+sqlPlaceholders(len(chunk))+`)`, args...); err != nil {
+				return result, err
+			}
+			for _, id := range linked {
+				stillLinkedAssets[id] = true
+			}
+		}
+		unreferenced := make([]string, 0, len(plan.deleteAssetIDs))
+		for _, id := range plan.deleteAssetIDs {
+			if !stillLinkedAssets[id] {
+				unreferenced = append(unreferenced, id)
+			}
+		}
+		for start := 0; start < len(unreferenced); start += deleteChunkSize {
+			chunk := unreferenced[start:min(start+deleteChunkSize, len(unreferenced))]
 			args := make([]any, len(chunk))
 			for i, id := range chunk {
 				args[i] = id
@@ -2552,10 +3037,32 @@ func (s *Store) executeMediaCleanup(ctx context.Context, req CleanupRequest, fil
 	if err := tx.Commit(); err != nil {
 		return result, err
 	}
-	counts := s.deleteCleanupResources(ctx, plan.resources, plan.resourceOrder)
+	// 仅删除关联资产已真正从 DB 清除的资源（deleteCleanupResources 内部也会再次校验引用）。
+	deleteOrder := make([]string, 0, len(plan.resourceOrder))
+	for _, key := range plan.resourceOrder {
+		res := plan.resources[key]
+		if res == nil {
+			continue
+		}
+		skip := false
+		if res.RemoteAsset != nil && stillLinkedAssets[res.RemoteAsset.ID] {
+			skip = true
+		}
+		for _, asset := range res.Assets {
+			if stillLinkedAssets[asset.ID] {
+				skip = true
+				break
+			}
+		}
+		if !skip {
+			deleteOrder = append(deleteOrder, key)
+		}
+	}
+	counts := s.deleteCleanupResources(ctx, plan.resources, deleteOrder)
 	result.DeletedFiles = counts.deletedFiles
 	result.SkippedFiles = counts.skippedFiles
 	result.ReclaimedBytes = counts.reclaimedBytes
+	plan.excludedStarred = result.ExcludedStarredCount
 	plan.hasS3 = plan.hasS3 || anyTargetS3(ds, plan.byTarget)
 	warnings := buildMediaWarnings(plan, filter, result.DeletedTweets)
 	result.Warnings = append(result.Warnings, warnings...)
@@ -2591,38 +3098,192 @@ func deleteCleanupDownloadsTx(ctx context.Context, tx *sqlx.Tx, ids []int64) (in
 
 func (s *Store) executeDuplicateCleanup(ctx context.Context, req CleanupRequest, filter cleanupFilter) (CleanupResult, error) {
 	result := CleanupResult{Mode: req.Mode, Warnings: []string{}}
+	// 先在只读连接上加载数据与规划（含磁盘 stat），避免长时间持有 SQLite 写锁。
+	ds, err := loadCleanupDataset(ctx, s.reader())
+	if err != nil {
+		return result, err
+	}
+	plan, err := buildDuplicatePlan(ctx, ds, filter)
+	if err != nil {
+		return result, err
+	}
+	if len(plan.updates) == 0 && len(plan.linkUpdates) == 0 && len(plan.linkDeletes) == 0 && len(plan.deleteAssets) == 0 && len(plan.deleteOrder) == 0 {
+		result.Warnings = append(result.Warnings, plan.warnings...)
+		return result, nil
+	}
+
 	tx, err := s.db.BeginTxx(ctx, nil)
 	if err != nil {
 		return result, err
 	}
 	defer tx.Rollback()
-	ds, err := loadCleanupDataset(ctx, tx)
-	if err != nil {
-		return result, err
+
+	// 短写事务内重新核实受影响的下载记录与资产，避免并发修改造成错指或误删。
+	affectedDownloadIDs := []int64{}
+	seenDL := map[int64]bool{}
+	for _, check := range plan.groupChecks {
+		for _, id := range check.MemberIDs {
+			if !seenDL[id] {
+				seenDL[id] = true
+				affectedDownloadIDs = append(affectedDownloadIDs, id)
+			}
+		}
 	}
-	plan := buildDuplicatePlan(ds, filter)
-	for _, update := range plan.updates {
-		if _, err := tx.ExecContext(ctx, `UPDATE downloads SET file_path = ? WHERE id = ?`, update.FilePath, update.DownloadID); err != nil {
+	type currentDLState struct {
+		ID          int64  `db:"id"`
+		FilePath    string `db:"file_path"`
+		ContentHash string `db:"content_hash"`
+	}
+	dlState := make(map[int64]currentDLState, len(affectedDownloadIDs))
+	for start := 0; start < len(affectedDownloadIDs); start += deleteChunkSize {
+		chunk := affectedDownloadIDs[start:min(start+deleteChunkSize, len(affectedDownloadIDs))]
+		args := make([]any, len(chunk))
+		for i, id := range chunk {
+			args[i] = id
+		}
+		var rows []currentDLState
+		if err := tx.SelectContext(ctx, &rows, `SELECT id, COALESCE(file_path, '') AS file_path, COALESCE(content_hash, '') AS content_hash FROM downloads WHERE id IN (`+sqlPlaceholders(len(chunk))+`)`, args...); err != nil {
 			return result, err
+		}
+		for _, row := range rows {
+			dlState[row.ID] = row
+		}
+	}
+	targetAssetSet := map[string]bool{}
+	targetAssetIDs := []string{}
+	for _, update := range plan.linkUpdates {
+		if !targetAssetSet[update.AssetID] {
+			targetAssetSet[update.AssetID] = true
+			targetAssetIDs = append(targetAssetIDs, update.AssetID)
+		}
+	}
+	existingAssets := make(map[string]bool, len(targetAssetIDs))
+	for start := 0; start < len(targetAssetIDs); start += deleteChunkSize {
+		chunk := targetAssetIDs[start:min(start+deleteChunkSize, len(targetAssetIDs))]
+		args := make([]any, len(chunk))
+		for i, id := range chunk {
+			args[i] = id
+		}
+		var rows []string
+		if err := tx.SelectContext(ctx, &rows, `SELECT id FROM assets WHERE id IN (`+sqlPlaceholders(len(chunk))+`)`, args...); err != nil {
+			return result, err
+		}
+		for _, id := range rows {
+			existingAssets[id] = true
+		}
+	}
+	skipGroups := map[string]bool{}
+	for hash, check := range plan.groupChecks {
+		keeper, ok := dlState[check.KeeperID]
+		if !ok || keeper.ContentHash != hash || keeper.FilePath != check.KeeperPath {
+			skipGroups[hash] = true
+			continue
+		}
+		for _, id := range check.MemberIDs {
+			member, ok := dlState[id]
+			if !ok || member.ContentHash != hash {
+				skipGroups[hash] = true
+				break
+			}
 		}
 	}
 	for _, update := range plan.linkUpdates {
-		if _, err := tx.ExecContext(ctx, `INSERT INTO download_assets(download_id, kind, asset_id) VALUES(?, ?, ?) ON CONFLICT(download_id, kind) DO UPDATE SET asset_id = excluded.asset_id`, update.DownloadID, update.Kind, update.AssetID); err != nil {
+		if !existingAssets[update.AssetID] {
+			skipGroups[update.GroupHash] = true
+		}
+	}
+
+	dedupedIDs := map[int64]bool{}
+	if len(plan.updates) > 0 {
+		updateStmt, err := tx.PrepareContext(ctx, `UPDATE downloads SET file_path = ? WHERE id = ?`)
+		if err != nil {
+			return result, err
+		}
+		for _, update := range plan.updates {
+			if skipGroups[update.GroupHash] {
+				continue
+			}
+			if _, err := updateStmt.ExecContext(ctx, update.FilePath, update.DownloadID); err != nil {
+				_ = updateStmt.Close()
+				return result, err
+			}
+			dedupedIDs[update.DownloadID] = true
+		}
+		if err := updateStmt.Close(); err != nil {
 			return result, err
 		}
 	}
-	for _, del := range plan.linkDeletes {
-		if _, err := tx.ExecContext(ctx, `DELETE FROM download_assets WHERE download_id = ? AND kind = ?`, del.DownloadID, del.Kind); err != nil {
+	if len(plan.linkUpdates) > 0 {
+		linkStmt, err := tx.PrepareContext(ctx, `INSERT INTO download_assets(download_id, kind, asset_id) VALUES(?, ?, ?) ON CONFLICT(download_id, kind) DO UPDATE SET asset_id = excluded.asset_id`)
+		if err != nil {
+			return result, err
+		}
+		for _, update := range plan.linkUpdates {
+			if skipGroups[update.GroupHash] {
+				continue
+			}
+			if _, err := linkStmt.ExecContext(ctx, update.DownloadID, update.Kind, update.AssetID); err != nil {
+				_ = linkStmt.Close()
+				return result, err
+			}
+			if check, ok := plan.groupChecks[update.GroupHash]; ok && update.DownloadID != check.KeeperID {
+				dedupedIDs[update.DownloadID] = true
+			}
+		}
+		if err := linkStmt.Close(); err != nil {
 			return result, err
 		}
 	}
+	if len(plan.linkDeletes) > 0 {
+		delStmt, err := tx.PrepareContext(ctx, `DELETE FROM download_assets WHERE download_id = ? AND kind = ?`)
+		if err != nil {
+			return result, err
+		}
+		for _, del := range plan.linkDeletes {
+			if skipGroups[del.GroupHash] {
+				continue
+			}
+			if _, err := delStmt.ExecContext(ctx, del.DownloadID, del.Kind); err != nil {
+				_ = delStmt.Close()
+				return result, err
+			}
+		}
+		if err := delStmt.Close(); err != nil {
+			return result, err
+		}
+	}
+	stillLinkedAssets := map[string]bool{}
 	if len(plan.deleteAssets) > 0 {
 		ids := make([]string, 0, len(plan.deleteAssets))
 		for _, asset := range plan.deleteAssets {
+			if skipGroups[plan.assetGroupHash[asset.ID]] {
+				stillLinkedAssets[asset.ID] = true
+				continue
+			}
 			ids = append(ids, asset.ID)
 		}
 		for start := 0; start < len(ids); start += deleteChunkSize {
 			chunk := ids[start:min(start+deleteChunkSize, len(ids))]
+			args := make([]any, len(chunk))
+			for i, id := range chunk {
+				args[i] = id
+			}
+			var linked []string
+			if err := tx.SelectContext(ctx, &linked, `SELECT DISTINCT asset_id FROM download_assets WHERE asset_id IN (`+sqlPlaceholders(len(chunk))+`)`, args...); err != nil {
+				return result, err
+			}
+			for _, id := range linked {
+				stillLinkedAssets[id] = true
+			}
+		}
+		deleteIDs := make([]string, 0, len(ids))
+		for _, id := range ids {
+			if !stillLinkedAssets[id] {
+				deleteIDs = append(deleteIDs, id)
+			}
+		}
+		for start := 0; start < len(deleteIDs); start += deleteChunkSize {
+			chunk := deleteIDs[start:min(start+deleteChunkSize, len(deleteIDs))]
 			args := make([]any, len(chunk))
 			for i, id := range chunk {
 				args[i] = id
@@ -2639,8 +3300,32 @@ func (s *Store) executeDuplicateCleanup(ctx context.Context, req CleanupRequest,
 	if err := tx.Commit(); err != nil {
 		return result, err
 	}
-	result.DedupedRecords = plan.dedupedRecords
-	counts := s.deleteCleanupResources(ctx, plan.resources, plan.deleteOrder)
+	deleteOrder := make([]string, 0, len(plan.deleteOrder))
+	for _, key := range plan.deleteOrder {
+		skip := false
+		for _, hash := range plan.resourceGroups[key] {
+			if skipGroups[hash] {
+				skip = true
+				break
+			}
+		}
+		if res := plan.resources[key]; res != nil {
+			if res.RemoteAsset != nil && stillLinkedAssets[res.RemoteAsset.ID] {
+				skip = true
+			}
+			for _, asset := range res.Assets {
+				if stillLinkedAssets[asset.ID] {
+					skip = true
+					break
+				}
+			}
+		}
+		if !skip {
+			deleteOrder = append(deleteOrder, key)
+		}
+	}
+	result.DedupedRecords = len(dedupedIDs)
+	counts := s.deleteCleanupResources(ctx, plan.resources, deleteOrder)
 	result.DeletedFiles = counts.deletedFiles
 	result.SkippedFiles = counts.skippedFiles
 	result.ReclaimedBytes = counts.reclaimedBytes
@@ -2667,11 +3352,18 @@ func (s *Store) executeOrphanCleanup(ctx context.Context, req CleanupRequest, fi
 		return result, err
 	}
 	roots, rootTarget := cleanupOrphanRoots(ctx, s, latest, cfg)
-	known, err := loadCleanupKnownPaths(ctx, s.reader(), readDocs)
+	known, err := loadCleanupKnownPaths(ctx, s.reader(), readDocs, roots)
 	if err != nil {
 		return result, err
 	}
-	candidates, err := scanOrphanCandidates(ctx, roots, rootTarget, known, filter, time.Now().UTC())
+	var prefixes *cleanupPrefixIndex
+	if len(filter.users) > 0 {
+		prefixes, err = loadCleanupUserPrefixes(ctx, s.reader())
+		if err != nil {
+			return result, err
+		}
+	}
+	candidates, err := scanOrphanCandidates(ctx, roots, rootTarget, known, prefixes, filter, time.Now().UTC())
 	if err != nil {
 		return result, err
 	}
@@ -2697,6 +3389,9 @@ func (s *Store) executeOrphanCleanup(ctx context.Context, req CleanupRequest, fi
 		}
 	}()
 	for _, candidate := range candidates {
+		if err := ctx.Err(); err != nil {
+			return result, err
+		}
 		handle, ok := rootHandles[candidate.Root]
 		if !ok {
 			dir, openErr := os.OpenRoot(candidate.Root)
@@ -2735,7 +3430,14 @@ func (s *Store) executeOrphanCleanup(ctx context.Context, req CleanupRequest, fi
 			continue
 		}
 		referenced, refErr := pathStillReferencedWith(ctx, tx, documents, candidate.Path)
-		if refErr != nil || referenced {
+		if refErr != nil {
+			if errors.Is(refErr, context.Canceled) || errors.Is(refErr, context.DeadlineExceeded) {
+				return result, refErr
+			}
+			result.SkippedFiles++
+			continue
+		}
+		if referenced {
 			result.SkippedFiles++
 			continue
 		}
@@ -2765,7 +3467,7 @@ func (s *Store) executeCacheCleanup(ctx context.Context, req CleanupRequest, fil
 		selected[target] = true
 	}
 	if selected["thumbnails"] {
-		deleted, bytes, warnings, err := cleanCleanupDir(s.ThumbnailDir())
+		deleted, bytes, warnings, err := cleanCleanupDir(ctx, s.ThumbnailDir())
 		if err != nil {
 			result.Warnings = append(result.Warnings, fmt.Sprintf("清理缩略图缓存失败: %v", err))
 		}
@@ -2774,7 +3476,7 @@ func (s *Store) executeCacheCleanup(ctx context.Context, req CleanupRequest, fil
 		result.Warnings = append(result.Warnings, warnings...)
 	}
 	if selected["avatars"] {
-		deleted, bytes, warnings, err := cleanCleanupDir(s.AvatarDir())
+		deleted, bytes, warnings, err := cleanCleanupDir(ctx, s.AvatarDir())
 		if err != nil {
 			result.Warnings = append(result.Warnings, fmt.Sprintf("清理头像缓存失败: %v", err))
 		}
@@ -2807,6 +3509,5 @@ func (s *Store) executeCacheCleanup(ctx context.Context, req CleanupRequest, fil
 		}
 	}
 	_ = filter
-	s.invalidateLibraryDownloadsCache()
 	return result, nil
 }

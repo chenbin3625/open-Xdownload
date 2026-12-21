@@ -254,6 +254,10 @@ func Default() AppConfig {
 }
 
 func (cfg AppConfig) Normalized() AppConfig {
+	return cfg.normalized(false)
+}
+
+func (cfg AppConfig) normalized(filterAlreadyNormalized bool) AppConfig {
 	cfg.DownloadDir = strings.TrimSpace(cfg.DownloadDir)
 	if cfg.DownloadDir == "" {
 		cfg.DownloadDir = defaultDownloadDir()
@@ -281,16 +285,20 @@ func (cfg AppConfig) Normalized() AppConfig {
 		// SMB/WebDAV 存储已移除：历史库里遗留的值一律回落到本地存储。
 		cfg.StorageType = StorageLocal
 	}
-	if cfg.ArchiveFilter != nil {
-		if normalized, err := cfg.ArchiveFilter.NormalizeAndValidate(); err == nil {
-			cfg.ArchiveFilter = normalized
-			if raw, err := MarshalArchiveFilter(normalized); err == nil {
-				cfg.ArchiveFilterJSON = raw
+	if !filterAlreadyNormalized {
+		if cfg.ArchiveFilter != nil {
+			if normalized, err := cfg.ArchiveFilter.NormalizeAndValidate(); err == nil {
+				cfg.ArchiveFilter = normalized
+				if normalized == nil {
+					cfg.ArchiveFilterJSON = ""
+				} else if data, err := json.Marshal(normalized); err == nil {
+					cfg.ArchiveFilterJSON = string(data)
+				}
 			}
-		}
-	} else if strings.TrimSpace(cfg.ArchiveFilterJSON) != "" {
-		if parsed, err := ParseArchiveFilterJSON(cfg.ArchiveFilterJSON); err == nil {
-			cfg.ArchiveFilter = parsed
+		} else if strings.TrimSpace(cfg.ArchiveFilterJSON) != "" {
+			if parsed, err := ParseArchiveFilterJSON(cfg.ArchiveFilterJSON); err == nil {
+				cfg.ArchiveFilter = parsed
+			}
 		}
 	}
 	return cfg
@@ -476,19 +484,25 @@ func ResolveSubmission(submitted, stored AppConfig) (AppConfig, error) {
 	} else {
 		submitted.AdditionalCookies = RestoreAdditionalCookies(submitted.AdditionalCookies, stored.AdditionalCookies)
 	}
+	filterAlreadyNormalized := false
 	if submitted.ArchiveFilter != nil {
 		normalized, err := submitted.ArchiveFilter.NormalizeAndValidate()
 		if err != nil {
 			return AppConfig{}, err
 		}
 		submitted.ArchiveFilter = normalized
-		raw, err := MarshalArchiveFilter(normalized)
-		if err != nil {
-			return AppConfig{}, err
+		if normalized == nil {
+			submitted.ArchiveFilterJSON = ""
+		} else {
+			data, err := json.Marshal(normalized)
+			if err != nil {
+				return AppConfig{}, err
+			}
+			submitted.ArchiveFilterJSON = string(data)
 		}
-		submitted.ArchiveFilterJSON = raw
+		filterAlreadyNormalized = true
 	}
-	resolved := submitted.Normalized()
+	resolved := submitted.normalized(filterAlreadyNormalized)
 	if preserveEmptyDownloadDir {
 		resolved.DownloadDir = ""
 	}

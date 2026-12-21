@@ -137,6 +137,9 @@ func IsRateLimitError(err error) bool {
 
 // IsWAFChallengeError 报告 403 是否是 WAF/挑战页（不能据此 disable Cookie）。
 func IsWAFChallengeError(err error) bool {
+	if errors.Is(err, ErrWAFChallenge) {
+		return true
+	}
 	var httpErr *HTTPError
 	return errors.As(err, &httpErr) && httpErr.WAFChallenge
 }
@@ -170,9 +173,10 @@ func IsTransientError(err error) bool {
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ErrClientDisabled) {
 		return false
 	}
-	// 响应体超限、限流器连续等待失败、限流、WAF 挑战都不适合原地重试：
-	// 前两者是确定性失败，后两者应交给 Pool 换 Cookie / 调用方短退避。
-	if errors.Is(err, httpx.ErrBodyTooLarge) || errors.Is(err, ErrRateLimitBusyWait) {
+	// 响应体超限、限流器连续等待失败、代理不可用、目标被拦截、限流、WAF 挑战都不适合原地重试。
+	if errors.Is(err, httpx.ErrBodyTooLarge) || errors.Is(err, ErrRateLimitBusyWait) ||
+		errors.Is(err, httpx.ErrProxyDisabled) || errors.Is(err, httpx.ErrProxyQuotaExceeded) ||
+		httpx.IsBlockedTargetError(err) {
 		return false
 	}
 	if IsRateLimitError(err) || IsWAFChallengeError(err) {

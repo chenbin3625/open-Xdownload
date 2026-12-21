@@ -7,6 +7,8 @@ import (
 	"regexp"
 	"strings"
 	"unicode"
+
+	"github.com/chenbin3625/open-Xdownload/internal/httpx"
 )
 
 type AssetKind string
@@ -57,24 +59,16 @@ type AssetRule struct {
 	SeparateFolder       *bool  `json:"separateFolder,omitempty"`
 }
 
-type ThumbnailConfig struct {
-	Width   int    `json:"width"`
-	Height  int    `json:"height"`
-	Format  string `json:"format"`
-	Quality int    `json:"quality"`
-}
-
 type StorageDocument struct {
-	Version   int64                   `json:"version"`
-	Enabled   bool                    `json:"enabled"`
-	Targets   []StorageTarget         `json:"targets"`
-	Default   AssetRule               `json:"default"`
-	Rules     map[AssetKind]AssetRule `json:"rules"`
-	Thumbnail ThumbnailConfig         `json:"thumbnail"`
+	Version int64                   `json:"version"`
+	Enabled bool                    `json:"enabled"`
+	Targets []StorageTarget         `json:"targets"`
+	Default AssetRule               `json:"default"`
+	Rules   map[AssetKind]AssetRule `json:"rules"`
 }
 
 func DefaultStorage(root string) StorageDocument {
-	return StorageDocument{Enabled: true, Targets: []StorageTarget{{ID: "local", Name: "Local", Type: "local", Root: root}}, Default: AssetRule{TargetID: "local", DirectoryTemplate: "{kind}/{username}", FilenameTemplate: "{tweet_id}_{media_id}_{index}.{ext}"}, Rules: map[AssetKind]AssetRule{}, Thumbnail: ThumbnailConfig{Width: 640, Height: 640, Format: "jpeg", Quality: 82}}
+	return StorageDocument{Enabled: true, Targets: []StorageTarget{{ID: "local", Name: "Local", Type: "local", Root: root}}, Default: AssetRule{TargetID: "local", DirectoryTemplate: "{kind}/{username}", FilenameTemplate: "{tweet_id}_{media_id}_{index}.{ext}"}, Rules: map[AssetKind]AssetRule{}}
 }
 
 func (d StorageDocument) Rule(kind AssetKind) (AssetRule, StorageTarget, error) {
@@ -154,8 +148,11 @@ func (d StorageDocument) Validate() error {
 			}
 		case "s3":
 			u, err := url.Parse(t.Endpoint)
-			if err != nil || u.Hostname() == "" || (u.Scheme != "http" && u.Scheme != "https") || u.User != nil || u.RawQuery != "" || u.Fragment != "" || (u.Path != "" && u.Path != "/") {
+			if err != nil || u.Hostname() == "" || (u.Scheme != "http" && u.Scheme != "https") || u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || (u.Path != "" && u.Path != "/") {
 				return fmt.Errorf("S3 endpoint 无效")
+			}
+			if httpx.BlockedHost(u.Hostname()) {
+				return fmt.Errorf("S3 endpoint 不能使用受限地址: %s", u.Hostname())
 			}
 			if !isValidS3Bucket(t.Bucket) {
 				return fmt.Errorf("S3 bucket 无效")

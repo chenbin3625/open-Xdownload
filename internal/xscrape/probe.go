@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"net/url"
 	"sort"
 	"strings"
 	"sync"
@@ -14,7 +13,6 @@ import (
 	"github.com/chenbin3625/open-Xdownload/internal/config"
 	"github.com/chenbin3625/open-Xdownload/internal/httpx"
 	"github.com/chenbin3625/open-Xdownload/internal/xapi"
-	"github.com/tidwall/gjson"
 )
 
 // probeVerifiedTTL 是"刚探测成功过"的有效期。接口 401 在这个窗口内不再重复探测，
@@ -30,10 +28,32 @@ type probeRecords struct {
 	mu          sync.Mutex
 	verified    map[int64]time.Time
 	recheckedAt map[int64]time.Time
+	lastPrune   time.Time
+}
+
+func (p *probeRecords) pruneLocked(now time.Time) {
+	if !p.lastPrune.IsZero() {
+		elapsed := now.Sub(p.lastPrune)
+		if elapsed >= 0 && elapsed < probeVerifiedTTL {
+			return
+		}
+	}
+	p.lastPrune = now
+	for id, at := range p.verified {
+		if now.Sub(at) >= probeVerifiedTTL {
+			delete(p.verified, id)
+		}
+	}
+	for id, at := range p.recheckedAt {
+		if now.Sub(at) >= probeVerifiedTTL {
+			delete(p.recheckedAt, id)
+		}
+	}
 }
 
 func (p *probeRecords) mark(id int64, at time.Time) {
 	p.mu.Lock()
+	p.pruneLocked(at)
 	if p.verified == nil {
 		p.verified = map[int64]time.Time{}
 	}
@@ -56,6 +76,7 @@ func (p *probeRecords) forget(id int64) {
 
 func (p *probeRecords) markRechecked(id int64, at time.Time) {
 	p.mu.Lock()
+	p.pruneLocked(at)
 	if p.recheckedAt == nil {
 		p.recheckedAt = map[int64]time.Time{}
 	}
@@ -113,7 +134,7 @@ func (e *Engine) probe(ctx context.Context, creds xapi.AccountCredentials) xapi.
 	request.Header.Set("X-Twitter-Client-Language", "en")
 	request.Header.Set("Referer", "https://x.com/")
 	addAccountCookies(request, authToken, csrfToken, creds.ExtraCookies)
-	e.applyTransactionID(ctx, request, e.currentGenerator(), http.MethodGet, probePath)
+	e.applyTransactionID(ctx, request, e.currentGeneratorFor(proxy), http.MethodGet, probePath)
 
 	if err := e.paceProcess(ctx, proxy); err != nil {
 		return xapi.HomeProbeResult{Err: err}
@@ -126,7 +147,7 @@ func (e *Engine) probe(ctx context.Context, creds xapi.AccountCredentials) xapi.
 }
 
 func interpretProbe(reply *response, extraCookies map[string]string) xapi.HomeProbeResult {
-	code, message := probeErrorCode(reply.payload)
+	code, message := xapi.ProbeErrorCode(reply.payload)
 	switch reply.status {
 	case http.StatusOK:
 		// 少数接口会以 HTTP 200 携带错误码；凭证/封禁类错误码必须先于 users 解析。
@@ -139,7 +160,8 @@ func interpretProbe(reply *response, extraCookies map[string]string) xapi.HomePr
 		if code == 353 {
 			return xapi.HomeProbeResult{Unauthorized: true, Err: errors.New("ct0 与 auth_token 不匹配（code 353）")}
 		}
-		return interpretProbeUsers(reply.payload, extraCookies)
+		_, result := xapi.InterpretProbeUsers(reply.payload, xapi.TwidUserID(extraCookies))
+		return result
 	case http.StatusUnauthorized:
 		if code == 0 {
 			return xapi.HomeProbeResult{Unauthorized: true, Err: errors.New("X 拒绝了该账号（HTTP 401）")}
@@ -161,107 +183,12 @@ func interpretProbe(reply *response, extraCookies map[string]string) xapi.HomePr
 	return xapi.HomeProbeResult{Err: fmt.Errorf("X 登录校验失败: HTTP %d", reply.status)}
 }
 
-func interpretProbeUsers(payload []byte, extraCookies map[string]string) xapi.HomeProbeResult {
-	users := gjson.GetBytes(payload, "users")
-	if !users.IsArray() {
-		return xapi.HomeProbeResult{Err: errors.New("X 登录校验响应中没有 users 列表")}
-	}
-	twid := twidUserID(extraCookies)
-	var chosen gjson.Result
-	found := false
-	for _, user := range users.Array() {
-		if !user.Get("is_auth_valid").Bool() {
-			continue
-		}
-		if !found {
-			chosen = user
-			found = true
-		}
-		if twid != "" && user.Get("user_id").String() == twid {
-			chosen = user
-			break
-		}
-	}
-	if !found {
-		return xapi.HomeProbeResult{Err: errors.New("X 登录校验响应中没有 is_auth_valid 为 true 的账号")}
-	}
-	if chosen.Get("is_suspended").Bool() {
-		return xapi.HomeProbeResult{Unauthorized: true, Err: errors.New("账号已被封禁")}
-	}
-	screenName := strings.TrimSpace(chosen.Get("screen_name").String())
-	if screenName == "" {
-		return xapi.HomeProbeResult{Err: errors.New("X 登录校验响应中没有 screen_name")}
-	}
-	return xapi.HomeProbeResult{ScreenName: screenName}
-}
-
-// probeErrorCode 从响应体提取第一个 API 错误码。兼容 errors 数组和 403 的
-// 顶层 {"code":353,...} 形状。
-func probeErrorCode(payload []byte) (int, string) {
-	if len(payload) == 0 {
-		return 0, ""
-	}
-	root := gjson.ParseBytes(payload)
-	if value := root.Get("code"); value.Exists() {
-		return int(value.Int()), strings.TrimSpace(root.Get("message").String())
-	}
-	errs := root.Get("errors")
-	if errs.IsArray() {
-		for _, entry := range errs.Array() {
-			if value := entry.Get("code"); value.Exists() {
-				return int(value.Int()), strings.TrimSpace(entry.Get("message").String())
-			}
-		}
-		return 0, ""
-	}
-	if value := errs.Get("code"); value.Exists() {
-		return int(value.Int()), strings.TrimSpace(errs.Get("message").String())
-	}
-	return 0, ""
-}
-
 func probeRejection(code int, message string, reply *response) error {
-	switch code {
-	case xapi.APIErrAccountLocked:
-		return fmt.Errorf("账号已锁定（code %d）", code)
-	case 64:
-		return errors.New("账号已被封禁")
-	case 89:
-		return fmt.Errorf("Cookie 已失效（code %d）", code)
-	case 215:
-		return fmt.Errorf("Cookie 无效（code %d）", code)
-	}
-	if code > 0 {
-		if message != "" {
-			return fmt.Errorf("X 拒绝了该账号（code %d: %s）", code, message)
-		}
-		return fmt.Errorf("X 拒绝了该账号（code %d）", code)
-	}
-	return fmt.Errorf("X 拒绝了该账号（HTTP %d）", reply.status)
+	return xapi.ProbeRejection(code, message, reply.status)
 }
 
-// twidUserID 从 twid Cookie（形如 u%3D<id> 或 u=<id>）解析用户 ID。
 func twidUserID(extraCookies map[string]string) string {
-	raw := strings.TrimSpace(extraCookies["twid"])
-	if raw == "" {
-		return ""
-	}
-	if decoded, err := url.QueryUnescape(raw); err == nil {
-		raw = decoded
-	}
-	if index := strings.Index(raw, "u="); index >= 0 {
-		raw = raw[index+2:]
-	}
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		return ""
-	}
-	for _, r := range raw {
-		if r < '0' || r > '9' {
-			return ""
-		}
-	}
-	return raw
+	return xapi.TwidUserID(extraCookies)
 }
 
 // addAccountCookies 把主 Cookie 与 extra_cookies 追加到请求。cookie 值只出现在

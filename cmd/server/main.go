@@ -137,11 +137,19 @@ func run() int {
 	// 代理池：加载代理列表、安装流量闸门并周期落库；任务与 HTTP 层共用同一个实例。
 	proxyManager := proxy.NewManager(store)
 	proxyManager.Start(ctx)
-	defer proxyManager.Close()
+	var closeProxyOnce sync.Once
+	closeProxy := func() {
+		closeProxyOnce.Do(proxyManager.Close)
+	}
+	defer closeProxy()
 
 	eventBus := jobs.NewEventBus()
 	notifier := notify.NewDispatcher(store)
-	defer notifier.Close()
+	var closeNotifierOnce sync.Once
+	closeNotifier := func() {
+		closeNotifierOnce.Do(notifier.Close)
+	}
+	defer closeNotifier()
 	resolver := parser.NewService()
 	manager := jobs.NewManager(store, resolver, eventBus)
 	manager.SetNotifier(notifier)
@@ -196,7 +204,12 @@ func run() int {
 	if listen.tlsEnabled() {
 		handler = withHTTP3AltSvc(handler, listenPort(boundAddr), h3Available)
 	}
+	reqCtx, cancelReqs := context.WithCancel(context.Background())
+	defer cancelReqs()
 	server := newHTTPServer(boundAddr, handler)
+	server.BaseContext = func(net.Listener) context.Context {
+		return reqCtx
+	}
 	if tlsCertPair != nil {
 		server.TLSConfig.Certificates = []tls.Certificate{*tlsCertPair}
 	}
@@ -252,20 +265,33 @@ func run() int {
 	}
 
 	<-ctx.Done()
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	if err := server.Shutdown(shutdownCtx); err != nil {
-		log.Printf("shutdown: %v", err)
-		_ = server.Close()
-	}
-	cancel()
-	if http3Server != nil {
-		h3ShutdownCtx, h3Cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		if err := http3Server.Shutdown(h3ShutdownCtx); err != nil {
-			log.Printf("http3 shutdown: %v", err)
-			_ = http3Server.Close()
+	var shutdownWG sync.WaitGroup
+	shutdownWG.Add(1)
+	go func() {
+		defer shutdownWG.Done()
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		if err := server.Shutdown(shutdownCtx); err != nil {
+			log.Printf("shutdown: %v", err)
+			cancelReqs()
+			_ = server.Close()
 		}
-		h3Cancel()
+	}()
+	if http3Server != nil {
+		shutdownWG.Add(1)
+		go func() {
+			defer shutdownWG.Done()
+			h3ShutdownCtx, h3Cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer h3Cancel()
+			if err := http3Server.Shutdown(h3ShutdownCtx); err != nil {
+				log.Printf("http3 shutdown: %v", err)
+				cancelReqs()
+				_ = http3Server.Close()
+			}
+		}()
 	}
+	shutdownWG.Wait()
+	cancelReqs()
 	if h3Conn != nil {
 		_ = h3Conn.Close()
 	}
@@ -288,6 +314,8 @@ func run() int {
 		// docker --restart=on-failure 会把正常停机当成崩溃反复重启。
 		// 致命错误仍以非零退出，但同样不能触发 defer store.Close() 与未退净的 worker 抢写。
 		log.Printf("warning: 停机超时，仍有任务未退净；跳过数据库关闭直接退出（WAL 可在下次启动恢复）")
+		closeProxy()
+		closeNotifier()
 		os.Exit(exitCode)
 	}
 	return exitCode

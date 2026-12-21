@@ -712,10 +712,9 @@ func TestLoginVsChangePasswordRaceAndXForwardedProto(t *testing.T) {
 		if !s.checkLoginRate(httptest.NewRecorder(), req) {
 			t.Fatal("first rate check failed")
 		}
-		rec := httptest.NewRecorder()
-		ok := s.respondLogin(rec, req, *account, http.StatusOK)
-		if ok || rec.Code != http.StatusInternalServerError {
-			t.Fatalf("respondLogin ok=%v code=%d, want false/500", ok, rec.Code)
+		_, createErr := s.createLoginSession(req.Context(), *account)
+		if createErr == nil {
+			t.Fatal("createLoginSession succeeded with cancelled context")
 		}
 		s.loginMu.Lock()
 		attempts := len(s.loginAttempts["203.0.113.55"])

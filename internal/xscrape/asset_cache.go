@@ -17,6 +17,7 @@ const (
 	assetCacheTTL           = 2 * time.Minute
 	maxAssetCacheEntries    = 32
 	maxAssetCacheEntryBytes = 16 << 20
+	maxAssetCacheTotalBytes = 64 << 20
 )
 
 type assetCacheEntry struct {
@@ -36,10 +37,11 @@ type assetInflightCall struct {
 }
 
 type assetCache struct {
-	mu       sync.Mutex
-	gen      uint64
-	entries  map[string]*assetCacheEntry
-	inflight map[string]*assetInflightCall
+	mu         sync.Mutex
+	gen        uint64
+	totalBytes int
+	entries    map[string]*assetCacheEntry
+	inflight   map[string]*assetInflightCall
 }
 
 func (c *assetCache) getLocked(key string, now time.Time) (*assetCacheEntry, bool) {
@@ -48,27 +50,36 @@ func (c *assetCache) getLocked(key string, now time.Time) (*assetCacheEntry, boo
 		return nil, false
 	}
 	if !now.Before(entry.expiresAt) {
+		c.totalBytes -= len(entry.body)
 		delete(c.entries, key)
 		return nil, false
 	}
 	return entry, true
 }
 
-func (c *assetCache) putIfGen(key string, status int, header http.Header, body []byte, now time.Time, gen uint64) {
+func (c *assetCache) putIfGen(key string, status int, header http.Header, body []byte, now time.Time, gen uint64) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.gen != gen {
-		return
+		return false
+	}
+	if len(body) > maxAssetCacheEntryBytes || len(body) > maxAssetCacheTotalBytes {
+		return false
 	}
 	if c.entries == nil {
 		c.entries = make(map[string]*assetCacheEntry, 8)
 	}
 	for k, existing := range c.entries {
 		if !now.Before(existing.expiresAt) {
+			c.totalBytes -= len(existing.body)
 			delete(c.entries, k)
 		}
 	}
-	if len(c.entries) >= maxAssetCacheEntries {
+	if existing, ok := c.entries[key]; ok {
+		c.totalBytes -= len(existing.body)
+		delete(c.entries, key)
+	}
+	for len(c.entries) >= maxAssetCacheEntries || (len(c.entries) > 0 && c.totalBytes+len(body) > maxAssetCacheTotalBytes) {
 		var oldestKey string
 		var oldestExp time.Time
 		for k, existing := range c.entries {
@@ -77,9 +88,11 @@ func (c *assetCache) putIfGen(key string, status int, header http.Header, body [
 				oldestExp = existing.expiresAt
 			}
 		}
-		if oldestKey != "" {
-			delete(c.entries, oldestKey)
+		if oldestKey == "" {
+			break
 		}
+		c.totalBytes -= len(c.entries[oldestKey].body)
+		delete(c.entries, oldestKey)
 	}
 	// body 由 RoundTrip 经 io.ReadAll 独占分配且对外仅以只读 bytes.NewReader 暴露，无需二次拷贝。
 	c.entries[key] = &assetCacheEntry{
@@ -88,12 +101,16 @@ func (c *assetCache) putIfGen(key string, status int, header http.Header, body [
 		body:      body,
 		expiresAt: now.Add(assetCacheTTL),
 	}
+	c.totalBytes += len(body)
+	return true
 }
 
 func (c *assetCache) clear() {
 	c.mu.Lock()
 	c.gen++
 	c.entries = nil
+	c.inflight = nil
+	c.totalBytes = 0
 	c.mu.Unlock()
 }
 
@@ -153,8 +170,8 @@ func (t cachingAssetTransport) RoundTrip(req *http.Request) (*http.Response, err
 				return cachedHTTPResponse(req, existing.status, existing.header, existing.body), nil
 			}
 			if existing.err != nil {
-				// 若 leader 因自身取消中止而当前等待者仍存活，则允许重试一次自行发起请求。
-				if errors.Is(existing.err, context.Canceled) && req.Context().Err() == nil && attempt == 0 {
+				// 若 leader 因自身取消或超时中止而当前等待者仍存活，则允许重试一次自行发起请求。
+				if (errors.Is(existing.err, context.Canceled) || errors.Is(existing.err, context.DeadlineExceeded)) && req.Context().Err() == nil && attempt == 0 {
 					continue
 				}
 				return nil, existing.err
@@ -171,7 +188,12 @@ func (t cachingAssetTransport) RoundTrip(req *http.Request) (*http.Response, err
 		gen := cache.gen
 		cache.mu.Unlock()
 
+		finished := false
 		finish := func() {
+			if finished {
+				return
+			}
+			finished = true
 			cache.mu.Lock()
 			if cache.inflight[key] == call {
 				delete(cache.inflight, key)
@@ -179,6 +201,7 @@ func (t cachingAssetTransport) RoundTrip(req *http.Request) (*http.Response, err
 			cache.mu.Unlock()
 			close(call.done)
 		}
+		defer finish()
 
 		resp, err := t.base.RoundTrip(req)
 		if err != nil {
@@ -200,11 +223,12 @@ func (t cachingAssetTransport) RoundTrip(req *http.Request) (*http.Response, err
 		if len(buf) <= maxAssetCacheEntryBytes {
 			_ = resp.Body.Close()
 			headerClone := resp.Header.Clone()
-			cache.putIfGen(key, resp.StatusCode, headerClone, buf, t.engine.now(), gen)
-			call.status = resp.StatusCode
-			call.header = headerClone
-			call.body = buf
-			call.cached = true
+			if cache.putIfGen(key, resp.StatusCode, headerClone, buf, t.engine.now(), gen) {
+				call.status = resp.StatusCode
+				call.header = headerClone
+				call.body = buf
+				call.cached = true
+			}
 			finish()
 			resp.Body = io.NopCloser(bytes.NewReader(buf))
 			resp.ContentLength = int64(len(buf))

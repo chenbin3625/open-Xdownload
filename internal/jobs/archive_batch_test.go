@@ -148,7 +148,7 @@ func TestFollowingOverlapBeforeBatchSelection(t *testing.T) {
 			if err != nil || len(links) != 1 || links[0].ListID != list.ListID {
 				t.Fatalf("user %s links = %+v, err = %v", wantID, links, err)
 			}
-			manager.completeArchive(ctx, job, stats, 0)
+			manager.completeArchive(ctx, job, stats)
 			saved, err := store.GetJob(ctx, job.ID)
 			if err != nil || saved.Error != "" || !strings.Contains(saved.Message, "关注 @owner") || !strings.Contains(saved.Message, "@alice、@bob") {
 				t.Fatalf("completion = %+v, err = %v", saved, err)

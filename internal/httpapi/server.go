@@ -3,6 +3,7 @@ package httpapi
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -62,9 +63,13 @@ type Server struct {
 	accountCacheMu  sync.RWMutex
 	cachedAccount   *storage.Account
 	accountCacheGen uint64
+	// sessionCache 短 TTL（30s）缓存已校验通过的会话 token 哈希，避免高频请求反复查库。
+	sessionCacheMu sync.RWMutex
+	sessionCache   map[[sha256.Size]byte]time.Time
 	// 登录限速按来源地址分桶，检查时即预留额度，成功后清零。
-	loginMu       sync.Mutex
-	loginAttempts map[string][]time.Time
+	loginMu          sync.Mutex
+	loginAttempts    map[string][]time.Time
+	loginLastCleanup time.Time
 	// bcryptSem 限制并发 bcrypt 操作，避免 CPU DoS。
 	bcryptSem chan struct{}
 	// homeProber 是账号检测用的探测函数，由 cmd/server 注入；nil 表示未初始化。
@@ -145,6 +150,7 @@ func NewServer(store *storage.Store, parserService *parser.Service, manager *job
 		store: store, parser: parserService, manager: manager, eventBus: eventBus,
 		authChanged:     make(chan struct{}),
 		bcryptSem:       make(chan struct{}, maxConcurrentBcrypt),
+		sessionCache:    make(map[[sha256.Size]byte]time.Time),
 		loginAttempts:   make(map[string][]time.Time),
 		storageVersions: make(map[int64]config.StorageDocument),
 		rootCache:       make(map[rootCacheKey]cachedRootEntry),
@@ -166,7 +172,7 @@ func (s *Server) publish(event jobs.Event) {
 }
 
 func (s *Server) withMeta(ctx context.Context, event jobs.Event) jobs.Event {
-	if s == nil || s.store == nil {
+	if s == nil || s.store == nil || s.eventBus == nil || !s.eventBus.HasSubscribers() {
 		return event
 	}
 	stats, count, err := s.store.DashboardMeta(ctx)
@@ -288,12 +294,12 @@ func (s *Server) Routes() http.Handler {
 
 	// Export, RSS, Avatars & Maintenance
 	r.Post("/api/export/media-zip", s.exportMediaZIP)
-	read("/api/export/tweets", s.exportTweets)
+	r.Get("/api/export/tweets", s.exportTweets)
 	read("/api/rss/tweets", s.serveTweetRSS)
 	read("/api/avatars/{screenName}", s.serveAvatar)
 
 	read("/api/maintenance/stats", s.getMaintenanceStats)
-	read("/api/maintenance/backup", s.downloadBackup)
+	r.Get("/api/maintenance/backup", s.downloadBackup)
 	read("/api/maintenance/export-config", s.exportConfigBundle)
 	r.Post("/api/maintenance/import-config", s.importConfigBundle)
 	read("/api/maintenance/cleanup/options", s.getCleanupOptions)
@@ -342,33 +348,26 @@ func (s *Server) updateConfig(w http.ResponseWriter, r *http.Request) {
 	hasDownloadDir := canonicalizeFieldKey(fields, "downloadDir")
 	hasProxyURL := canonicalizeFieldKey(fields, "proxyUrl")
 	// 环境变量接管的字段：请求里回显的值不能参与校验（见下方 ProxyURL/DownloadDir），
-	// 落库值由 storage 的 ResolveSubmission 保证保留库内值，这里原样透传 patch。
-	cfg := stored
-	for key := range fields {
-		if strings.EqualFold(key, "archiveFilter") {
-			cfg.ArchiveFilter = nil
-			cfg.ArchiveFilterJSON = ""
-			break
+	// 落库值由 storage 的 ResolveSubmission 保证保留库内值，这里直接透传原始 patch。
+	if hasProxyURL && !config.IsEnvOverridden("ProxyURL") {
+		var submitted *string
+		if err := json.Unmarshal(fields["proxyUrl"], &submitted); err != nil {
+			writeError(w, http.StatusBadRequest, storage.ErrValidation("配置字段类型无效"))
+			return
 		}
-	}
-	payload, err := json.Marshal(fields)
-	if err != nil {
-		writeError(w, http.StatusBadRequest, storage.ErrValidation("配置格式无效"))
-		return
-	}
-	if err := json.Unmarshal(payload, &cfg); err != nil {
-		writeError(w, http.StatusBadRequest, storage.ErrValidation("配置字段类型无效"))
-		return
-	}
-	validationCfg, err := config.ResolveSubmission(cfg, stored)
-	if err != nil {
-		writeError(w, http.StatusBadRequest, storage.ErrValidation(err.Error()))
-		return
-	}
-	// 校验用的代理地址也要取"生效值"：env 注入的代理（可能是 host:port 简写，
-	// 或不含 scheme 的写法）只由部署方负责，不该让整份配置保存 400。
-	if !config.IsEnvOverridden("ProxyURL") {
-		if err := httpx.ValidateProxyURL(validationCfg.ProxyURL); err != nil {
+		candidate := ""
+		if submitted != nil {
+			trimmed := strings.TrimSpace(*submitted)
+			switch trimmed {
+			case "", config.ClearSentinel:
+				candidate = ""
+			case config.SecretPlaceholder:
+				candidate = stored.ProxyURL
+			default:
+				candidate = config.RestoreURLUserinfo(trimmed, stored.ProxyURL)
+			}
+		}
+		if err := httpx.ValidateProxyURL(candidate); err != nil {
 			var urlErr *url.Error
 			if errors.As(err, &urlErr) {
 				writeError(w, http.StatusBadRequest, storage.ErrValidation("代理地址无效"))
@@ -381,12 +380,16 @@ func (s *Server) updateConfig(w http.ResponseWriter, r *http.Request) {
 	// 下载目录同时充当媒体库的沙箱根：若允许改成 "/"，任意媒体文件都会变成
 	// "下载目录内"从而可被读取。允许根必须取自已存储的配置与环境变量生效值，
 	// 用请求里的新值会让攻击者自证合法（"/" 的允许根就包含 "/"）。
-	// 同时用大小写无关字段检测与解包结果对比兜底，防止 {"DownloadDir": "/etc"}
-	// 借 encoding/json 大小写无关匹配绕过校验。
-	if hasDownloadDir ||
-		strings.TrimSpace(cfg.DownloadDir) != strings.TrimSpace(stored.DownloadDir) ||
-		strings.TrimSpace(validationCfg.DownloadDir) != strings.TrimSpace(stored.DownloadDir) {
-		submittedDir := strings.TrimSpace(cfg.DownloadDir)
+	if hasDownloadDir {
+		var submitted *string
+		if err := json.Unmarshal(fields["downloadDir"], &submitted); err != nil {
+			writeError(w, http.StatusBadRequest, storage.ErrValidation("配置字段类型无效"))
+			return
+		}
+		submittedDir := ""
+		if submitted != nil {
+			submittedDir = strings.TrimSpace(*submitted)
+		}
 		effectiveDir := config.EffectiveDownloadDir(stored)
 		envDirActive := config.IsEnvOverridden("DownloadDir")
 		switch {
@@ -396,14 +399,11 @@ func (s *Server) updateConfig(w http.ResponseWriter, r *http.Request) {
 		case envDirActive && pathsEqual(submittedDir, effectiveDir):
 			// env 生效值的回显：运行时不会变、也不会落库，跳过校验。
 		case envDirActive && !pathsEqual(submittedDir, stored.DownloadDir):
-			// env 接管时提交新目录不会生效。旧实现会走到 validateDownloadDir 报
-			// "请用 OPEN_XDOWNLOAD_DOWNLOAD_DIR 环境变量启动"（用户其实已经在用），
-			// 这里直接说明由环境变量接管，避免误导。
 			writeError(w, http.StatusBadRequest, storage.ErrValidation(
 				"下载目录由 OPEN_XDOWNLOAD_DOWNLOAD_DIR 环境变量接管，保存不会写入库；如需修改请调整该环境变量"))
 			return
 		default:
-			if err := validateDownloadDir(validationCfg.DownloadDir, localDirectoryAllowedRoots(stored)); err != nil {
+			if err := validateDownloadDir(submittedDir, localDirectoryAllowedRoots(stored)); err != nil {
 				writeError(w, http.StatusBadRequest, storage.ErrValidation(err.Error()))
 				return
 			}
@@ -761,7 +761,7 @@ func (s *Server) createJob(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err)
 		return
 	}
-	kind, input, title, err := s.prepareJob(r.Context(), req)
+	kind, input, title, err := s.prepareJob(req)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err)
 		return
@@ -771,8 +771,12 @@ func (s *Server) createJob(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
-	s.manager.Notify()
-	s.publish(s.withMeta(r.Context(), jobs.Event{Type: "job.created", JobID: job.ID, Payload: job}))
+	if s.manager != nil {
+		s.manager.Notify()
+	}
+	if s.eventBus != nil && s.eventBus.HasSubscribers() {
+		s.publish(s.withMeta(r.Context(), jobs.Event{Type: "job.created", JobID: job.ID, Payload: job}))
+	}
 	writeJSON(w, http.StatusCreated, job)
 }
 
@@ -794,7 +798,7 @@ func (s *Server) createJobsBatch(w http.ResponseWriter, r *http.Request) {
 	prepared := make([]storage.JobDraft, 0, len(req.Items))
 	seen := map[string]struct{}{}
 	for _, item := range req.Items {
-		kind, input, title, err := s.prepareJob(r.Context(), item)
+		kind, input, title, err := s.prepareJob(item)
 		if err != nil {
 			writeError(w, http.StatusBadRequest, err)
 			return
@@ -816,8 +820,12 @@ func (s *Server) createJobsBatch(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
-	s.manager.Notify()
-	s.publish(s.withMeta(r.Context(), jobs.Event{Type: "jobs.created", Payload: created}))
+	if s.manager != nil {
+		s.manager.Notify()
+	}
+	if s.eventBus != nil && s.eventBus.HasSubscribers() {
+		s.publish(s.withMeta(r.Context(), jobs.Event{Type: "jobs.created", Payload: created}))
+	}
 	writeJSON(w, http.StatusCreated, created)
 }
 
@@ -838,12 +846,7 @@ func (s *Server) createArchiveSchedule(w http.ResponseWriter, r *http.Request) {
 	}
 	schedule, err := s.store.CreateArchiveSchedule(r.Context(), archiveScheduleFromRequest(req))
 	if err != nil {
-		var uf *storage.UserFacingError
-		if errors.As(err, &uf) {
-			writeError(w, uf.Status, err)
-		} else {
-			writeError(w, http.StatusInternalServerError, err)
-		}
+		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
 	s.publish(jobs.Event{Type: "archive_schedule.created", Payload: schedule})
@@ -869,12 +872,7 @@ func (s *Server) updateArchiveSchedule(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusNotFound, storage.ErrNotFound("计划不存在", err))
 			return
 		}
-		var uf *storage.UserFacingError
-		if errors.As(err, &uf) {
-			writeError(w, uf.Status, err)
-		} else {
-			writeError(w, http.StatusInternalServerError, err)
-		}
+		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
 	s.publish(jobs.Event{Type: "archive_schedule.updated", Payload: updated})
@@ -901,19 +899,13 @@ func (s *Server) runArchiveSchedule(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err)
 		return
 	}
+	if s.manager == nil {
+		writeError(w, http.StatusServiceUnavailable, &storage.UserFacingError{Status: http.StatusServiceUnavailable, Message: "任务管理器不可用"})
+		return
+	}
 	created, err := s.manager.RunArchiveScheduleNow(r.Context(), id)
 	if err != nil {
-		// 业务拒绝（计划不存在/上次仍未结束）走 typed error 映射到 4xx；
-		// 其它（DB/IO）一律 500，不能把内部错误原文当 400 回给客户端。
-		var uf *storage.UserFacingError
-		switch {
-		case errors.As(err, &uf):
-			writeError(w, uf.Status, err)
-		case errors.Is(err, sql.ErrNoRows):
-			writeError(w, http.StatusNotFound, storage.ErrNotFound("记录不存在", err))
-		default:
-			writeError(w, http.StatusInternalServerError, err)
-		}
+		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
 	writeJSON(w, http.StatusAccepted, created)
@@ -934,11 +926,6 @@ func (s *Server) previewFollowing(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	preview, err := s.manager.PreviewFollowing(ctx, input)
 	if err != nil {
-		var uf *storage.UserFacingError
-		if errors.As(err, &uf) {
-			writeError(w, uf.Status, err)
-			return
-		}
 		writeError(w, http.StatusBadGateway, err)
 		return
 	}
@@ -996,28 +983,7 @@ func archiveScheduleFromRequest(req archiveScheduleRequest) storage.ArchiveSched
 	}
 }
 
-func isAllowedDirectMediaURL(parsed *url.URL) bool {
-	// 单一口径见 httpx.IsTwimgHost：媒体下载/海报回源/解析规范化共用同一规则。
-	return httpx.IsTwimgHost(parsed.Hostname())
-}
-
-type localDirectoryListing struct {
-	Path    string                `json:"path"`
-	Parent  string                `json:"parent"`
-	Entries []localDirectoryEntry `json:"entries"`
-}
-
-type localDirectoryRequest struct {
-	Path string `json:"path"`
-}
-
-type localDirectoryEntry struct {
-	Name        string `json:"name"`
-	Path        string `json:"path"`
-	HasChildren bool   `json:"hasChildren"`
-}
-
-func (s *Server) prepareJob(ctx context.Context, req jobRequest) (storage.JobKind, string, string, error) {
+func (s *Server) prepareJob(req jobRequest) (storage.JobKind, string, string, error) {
 	if !req.ArchiveMode.Valid() {
 		return "", "", "", storage.ErrValidation("无效的归档模式")
 	}
@@ -1102,7 +1068,7 @@ func (s *Server) prepareJob(ctx context.Context, req jobRequest) (storage.JobKin
 		if err != nil || parsed.Scheme == "" || parsed.Host == "" || (parsed.Scheme != "http" && parsed.Scheme != "https") {
 			return "", "", "", fmt.Errorf("请输入有效的媒体 URL")
 		}
-		if !isAllowedDirectMediaURL(parsed) {
+		if !httpx.IsTwimgHost(parsed.Hostname()) {
 			return "", "", "", fmt.Errorf("媒体 URL 仅支持 twimg.com 域名")
 		}
 		if strings.TrimSpace(req.Title) == "" {
@@ -1121,6 +1087,22 @@ func (s *Server) prepareJob(ctx context.Context, req jobRequest) (storage.JobKin
 		return "", "", "", fmt.Errorf("不支持的任务类型: %s", req.Kind)
 	}
 	return req.Kind, req.Input, strings.TrimSpace(req.Title), nil
+}
+
+type localDirectoryListing struct {
+	Path    string                `json:"path"`
+	Parent  string                `json:"parent"`
+	Entries []localDirectoryEntry `json:"entries"`
+}
+
+type localDirectoryRequest struct {
+	Path string `json:"path"`
+}
+
+type localDirectoryEntry struct {
+	Name        string `json:"name"`
+	Path        string `json:"path"`
+	HasChildren bool   `json:"hasChildren"`
 }
 
 func parserOptionsFromConfig(cfg config.AppConfig) parser.ParseOptions {
@@ -1242,6 +1224,10 @@ func (s *Server) cancelJob(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err)
 		return
 	}
+	if s.manager == nil {
+		writeError(w, http.StatusServiceUnavailable, &storage.UserFacingError{Status: http.StatusServiceUnavailable, Message: "任务管理器不可用"})
+		return
+	}
 	job, err := s.manager.CancelJob(r.Context(), id)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -1278,7 +1264,9 @@ func (s *Server) deleteJob(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	s.publish(s.withMeta(r.Context(), jobs.Event{Type: "job.deleted", Payload: map[string]any{"id": id}}))
+	if s.eventBus != nil && s.eventBus.HasSubscribers() {
+		s.publish(s.withMeta(r.Context(), jobs.Event{Type: "job.deleted", Payload: map[string]any{"id": id}}))
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
@@ -1290,22 +1278,23 @@ func (s *Server) retryJob(w http.ResponseWriter, r *http.Request) {
 	}
 	job, err := s.store.RetryJob(r.Context(), id)
 	if err != nil {
-		var uf *storage.UserFacingError
 		switch {
 		case errors.Is(err, sql.ErrNoRows):
 			writeError(w, http.StatusNotFound, storage.ErrNotFound("任务不存在", err))
 		case errors.Is(err, storage.ErrJobRetryBusy):
 			// 业务冲突（原任务仍在运行）：保持 400 + 可读文案，前端直接展示该消息。
 			writeError(w, http.StatusBadRequest, storage.ErrValidation(err.Error()))
-		case errors.As(err, &uf):
-			writeError(w, uf.Status, err)
 		default:
 			writeError(w, http.StatusInternalServerError, err)
 		}
 		return
 	}
-	s.manager.Notify()
-	s.publish(s.withMeta(r.Context(), jobs.Event{Type: "job.created", JobID: job.ID, Payload: job}))
+	if s.manager != nil {
+		s.manager.Notify()
+	}
+	if s.eventBus != nil && s.eventBus.HasSubscribers() {
+		s.publish(s.withMeta(r.Context(), jobs.Event{Type: "job.created", JobID: job.ID, Payload: job}))
+	}
 	writeJSON(w, http.StatusOK, job)
 }
 
@@ -1473,27 +1462,14 @@ func (s *Server) listDownloads(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	filter := storage.LibraryFilter{Kind: strings.TrimSpace(q.Get("kind")), User: strings.TrimSpace(q.Get("user")), Search: strings.TrimSpace(q.Get("search"))}
-	if rawStarred := q.Get("starred"); rawStarred != "" {
-		v := rawStarred == "1" || rawStarred == "true"
-		filter.Starred = &v
-	}
-	for key, target := range map[string]*time.Time{"from": &filter.From, "to": &filter.To} {
-		if value := q.Get(key); value != "" {
-			date, err := time.Parse("2006-01-02", value)
-			if err != nil {
-				writeError(w, http.StatusBadRequest, storage.ErrValidation("无效的日期"))
-				return
-			}
-			*target = date
-		}
-	}
-	if !filter.From.IsZero() && !filter.To.IsZero() && filter.From.After(filter.To) {
-		writeError(w, http.StatusBadRequest, storage.ErrValidation("开始日期不能晚于结束日期"))
+	filter.Starred = parseOptionalBoolQuery(q.Get("starred"))
+	fromDate, toDate, err := parseDateRange(q.Get("from"), q.Get("to"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err)
 		return
 	}
-	if !filter.To.IsZero() {
-		filter.To = filter.To.AddDate(0, 0, 1)
-	}
+	filter.From = fromDate
+	filter.To = toDate
 	for key, target := range map[string]**int64{"minBytes": &filter.MinBytes, "maxBytes": &filter.MaxBytes} {
 		if value := q.Get(key); value != "" {
 			bytes, err := strconv.ParseInt(value, 10, 64)
@@ -1508,7 +1484,7 @@ func (s *Server) listDownloads(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, storage.ErrValidation("最小体积不能大于最大体积"))
 		return
 	}
-	omitUsers := q.Get("omitUsers") == "1" || strings.EqualFold(q.Get("omitUsers"), "true")
+	omitUsers := parseBoolQuery(q.Get("omitUsers"))
 	result, err := s.store.ListLibraryDownloadsPage(r.Context(), storage.LibraryPageOptions{
 		Page:      page,
 		PageSize:  pageSize,
@@ -1539,7 +1515,12 @@ func (s *Server) serveDownloadPreview(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err)
 		return
 	}
-	if s.serveDownloadAsset(w, r, id, true) {
+	assets, err := s.store.DownloadAssets(r.Context(), id)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	if s.serveDownloadAssetWithMap(w, r, assets, true) {
 		return
 	}
 	record, err := s.store.GetDownload(r.Context(), id)
@@ -1551,6 +1532,17 @@ func (s *Server) serveDownloadPreview(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, fmt.Errorf("download not found"))
 		return
 	}
+	s.serveDownloadPreviewResolved(w, r, record)
+}
+
+func (s *Server) serveDownloadPreviewWithRecord(w http.ResponseWriter, r *http.Request, record *storage.DownloadRecord, assets map[config.AssetKind]string) {
+	if s.serveDownloadAssetWithMap(w, r, assets, true) {
+		return
+	}
+	s.serveDownloadPreviewResolved(w, r, record)
+}
+
+func (s *Server) serveDownloadPreviewResolved(w http.ResponseWriter, r *http.Request, record *storage.DownloadRecord) {
 	cfg, err := s.store.GetConfig(r.Context())
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err)
@@ -1562,11 +1554,13 @@ func (s *Server) serveDownloadPreview(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer archive.Close()
-	defer video.Close()
 	if storage.IsLibraryMediaPath(videoName) && !isVideoURL(videoName) {
+		defer video.Close()
 		serveOpenedMediaInfo(w, r, video, videoInfo)
 		return
 	}
+	// Release the video FD before checking/fetching the remote poster (up to 20s).
+	_ = video.Close()
 	posterName := videoName + ".preview.jpg"
 	posterPath := filepath.Join(archive.Name(), posterName)
 	if poster, err := archive.Open(posterName); err == nil {
@@ -1575,6 +1569,10 @@ func (s *Server) serveDownloadPreview(w http.ResponseWriter, r *http.Request) {
 		return
 	} else if !errors.Is(err, os.ErrNotExist) {
 		writeError(w, http.StatusForbidden, fmt.Errorf("预览图不可访问"))
+		return
+	}
+	if r.Method == http.MethodHead {
+		writeError(w, http.StatusNotFound, fmt.Errorf("本地视频预览图不存在"))
 		return
 	}
 	if cfg.OfflineThumbnails {
@@ -1587,7 +1585,7 @@ func (s *Server) serveDownloadPreview(w http.ResponseWriter, r *http.Request) {
 	}
 	posterURL = smallPreviewURL(posterURL)
 	parsed, err := url.Parse(posterURL)
-	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || !isAllowedPreviewHost(parsed.Hostname()) {
+	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || !httpx.IsTwimgHost(parsed.Hostname()) {
 		writeError(w, http.StatusNotFound, fmt.Errorf("没有可用的视频预览图"))
 		return
 	}
@@ -1607,7 +1605,7 @@ func (s *Server) serveDownloadPreview(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	client := httpx.Client(posterProxyURL, 20*time.Second)
-	httpx.RestrictRedirects(client, isAllowedPreviewHost)
+	httpx.RestrictRedirects(client, httpx.IsTwimgHost)
 	// 回源用与会话解绑的 ctx：single-flight 的 leader 如果因为浏览器取消而中断，
 	// 其它等待同一张海报的请求不应该跟着失败。超时由 client.Timeout 兜底。
 	fetchCtx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 20*time.Second)
@@ -1860,10 +1858,6 @@ func fetchRemotePoster(ctx context.Context, client *http.Client, limiter countin
 		return err
 	}
 	return nil
-}
-
-func isAllowedPreviewHost(host string) bool {
-	return httpx.IsTwimgHost(host)
 }
 
 // posterFetchLimiter bounds concurrent remote poster fetches: a gallery grid
@@ -2171,7 +2165,12 @@ func (s *Server) serveDownloadFile(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err)
 		return
 	}
-	if s.serveDownloadAsset(w, r, id, false) {
+	assets, err := s.store.DownloadAssets(r.Context(), id)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	if s.serveDownloadAssetWithMap(w, r, assets, false) {
 		return
 	}
 	record, err := s.store.GetDownload(r.Context(), id)
@@ -2183,6 +2182,17 @@ func (s *Server) serveDownloadFile(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, fmt.Errorf("download not found"))
 		return
 	}
+	s.serveDownloadFileResolved(w, r, record)
+}
+
+func (s *Server) serveDownloadFileWithRecord(w http.ResponseWriter, r *http.Request, record *storage.DownloadRecord, assets map[config.AssetKind]string) {
+	if s.serveDownloadAssetWithMap(w, r, assets, false) {
+		return
+	}
+	s.serveDownloadFileResolved(w, r, record)
+}
+
+func (s *Server) serveDownloadFileResolved(w http.ResponseWriter, r *http.Request, record *storage.DownloadRecord) {
 	cfg, err := s.store.GetConfig(r.Context())
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err)
@@ -2250,6 +2260,10 @@ func (s *Server) listFailedTweets(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) retryFailedTweets(w http.ResponseWriter, r *http.Request) {
+	if s.manager == nil {
+		writeError(w, http.StatusServiceUnavailable, &storage.UserFacingError{Status: http.StatusServiceUnavailable, Message: "任务管理器不可用"})
+		return
+	}
 	job, err := s.manager.RetryFailedTweetsNow(r.Context())
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err)
@@ -2268,7 +2282,9 @@ func (s *Server) deleteFailedTweet(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
-	s.publish(s.withMeta(r.Context(), jobs.Event{Type: "failed_tweet.deleted", Payload: map[string]any{"id": id}}))
+	if s.eventBus != nil && s.eventBus.HasSubscribers() {
+		s.publish(s.withMeta(r.Context(), jobs.Event{Type: "failed_tweet.deleted", Payload: map[string]any{"id": id}}))
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
@@ -2384,30 +2400,44 @@ func decodeJSONObject(w http.ResponseWriter, r *http.Request) (map[string]json.R
 	return fields, nil
 }
 
-func writeStorageError(w http.ResponseWriter, err error) {
-	var uf *storage.UserFacingError
-	if err != nil {
-		if ok := asUserFacingError(err, &uf); ok {
-			writeError(w, uf.Status, err)
-			return
-		}
-	}
-	writeError(w, http.StatusInternalServerError, err)
+func parseBoolQuery(raw string) bool {
+	raw = strings.TrimSpace(raw)
+	return raw == "1" || strings.EqualFold(raw, "true")
 }
 
-func asUserFacingError(err error, target **storage.UserFacingError) bool {
-	for err != nil {
-		if uf, ok := err.(*storage.UserFacingError); ok {
-			*target = uf
-			return true
-		}
-		u, ok := err.(interface{ Unwrap() error })
-		if !ok {
-			break
-		}
-		err = u.Unwrap()
+func parseOptionalBoolQuery(raw string) *bool {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil
 	}
-	return false
+	v := parseBoolQuery(raw)
+	return &v
+}
+
+// parseDateRange parses optional YYYY-MM-DD bounds, returning [from, to+1day).
+func parseDateRange(fromRaw, toRaw string) (time.Time, time.Time, error) {
+	var fromDate, toDate time.Time
+	if raw := strings.TrimSpace(fromRaw); raw != "" {
+		date, err := time.Parse("2006-01-02", raw)
+		if err != nil {
+			return time.Time{}, time.Time{}, storage.ErrValidation("无效的日期")
+		}
+		fromDate = date
+	}
+	if raw := strings.TrimSpace(toRaw); raw != "" {
+		date, err := time.Parse("2006-01-02", raw)
+		if err != nil {
+			return time.Time{}, time.Time{}, storage.ErrValidation("无效的日期")
+		}
+		toDate = date
+	}
+	if !fromDate.IsZero() && !toDate.IsZero() && fromDate.After(toDate) {
+		return time.Time{}, time.Time{}, storage.ErrValidation("开始日期不能晚于结束日期")
+	}
+	if !toDate.IsZero() {
+		toDate = toDate.AddDate(0, 0, 1)
+	}
+	return fromDate, toDate, nil
 }
 
 func writeJSON(w http.ResponseWriter, status int, payload any) {
@@ -2511,12 +2541,9 @@ func displayUserInput(input string) string {
 	return "@" + input
 }
 
-// localDirectoryAllowedRoots 返回本地目录浏览/创建允许的根集合：用户家目录与当前
-// 配置的下载目录。无鉴权本地服务下，限制任意路径枚举/创建（S5）。刻意不含进程工作
-// 目录：launchd、未配 WorkingDirectory 的 systemd 下 cwd 就是 "/"，会让沙箱整体失效。
-// 默认下载目录 <cwd>/downloads 作为"当前下载目录"仍然可用。
 // localDirectoryAllowedRoots 返回本地目录选择器/配置校验允许的根：
-// 家目录 + 库内下载目录 + 环境变量生效的下载目录。
+// 家目录 + 库内下载目录 + 环境变量生效的下载目录。刻意不含进程工作目录：
+// launchd、未配 WorkingDirectory 的 systemd 下 cwd 就是 "/"，会让沙箱整体失效。
 //
 // 第三个根是必须的：GET /api/config 返回的是 env 生效目录，前端保存时会把该值
 // 原样回传；如果只拿库内目录当允许根，env 覆盖部署下任何保存都会 400，而且报错
@@ -2610,6 +2637,10 @@ func withinAllowedRoot(path string, roots []string) bool {
 	if err != nil {
 		return false
 	}
+	return withinAllowedRootResolved(cleaned, roots)
+}
+
+func withinAllowedRootResolved(cleaned string, roots []string) bool {
 	for _, root := range roots {
 		rootAbs, err := resolvePathForCheck(root)
 		if err != nil {
@@ -2701,10 +2732,10 @@ func validateDownloadDir(value string, allowedRoots []string) error {
 	// 下载目录同时是媒体库的沙箱根：设成文件系统根或家目录本身，其下所有图片/视频都会
 	// 变成可读的"媒体库文件"。当前下载目录保持不变是允许的。
 	resolved, resolveErr := resolvePathForCheck(path)
-	if isFilesystemRoot(path) || (resolveErr == nil && isFilesystemRoot(resolved)) || isHomeDirectory(path) {
+	if isFilesystemRoot(path) || (resolveErr == nil && (isFilesystemRoot(resolved) || isResolvedHomeDirectory(resolved))) {
 		return fmt.Errorf("下载目录不能是文件系统根目录或家目录本身，请选择其中的子目录")
 	}
-	if !withinAllowedRoot(path, allowedRoots) {
+	if resolveErr != nil || !withinAllowedRootResolved(resolved, allowedRoots) {
 		return fmt.Errorf("下载目录不允许：仅限家目录或当前下载目录范围内；" +
 			"如需指向其他位置（例如外置磁盘），请用 OPEN_XDOWNLOAD_DOWNLOAD_DIR 环境变量启动")
 	}
@@ -2714,14 +2745,6 @@ func validateDownloadDir(value string, allowedRoots []string) error {
 func isFilesystemRoot(path string) bool {
 	cleaned := filepath.Clean(path)
 	return filepath.Dir(cleaned) == cleaned
-}
-
-func isHomeDirectory(path string) bool {
-	resolved, err := resolvePathForCheck(path)
-	if err != nil {
-		return false
-	}
-	return isResolvedHomeDirectory(resolved)
 }
 
 func isResolvedHomeDirectory(resolved string) bool {
@@ -2741,28 +2764,25 @@ func createLocalDirectoryPath(value string, allowedRoots []string) (string, erro
 	if err != nil {
 		return "", err
 	}
-	if !withinAllowedRoot(path, allowedRoots) {
-		return "", fmt.Errorf("不允许创建此位置的目录（仅限家目录与下载目录范围）")
-	}
 	// Resolve symlinks on the existing prefix of the path before creating
-	// directories, then re-check the resolved path. This prevents a symlink
+	// directories, then check the resolved path once. This prevents a symlink
 	// inside the allowed root from redirecting MkdirAll to a location outside it.
 	resolved, err := resolvePathForCheck(path)
 	if err != nil {
 		return "", err
 	}
-	if !withinAllowedRoot(resolved, allowedRoots) {
+	if !withinAllowedRootResolved(resolved, allowedRoots) {
 		return "", fmt.Errorf("不允许创建此位置的目录（仅限家目录与下载目录范围）")
 	}
-	if err := os.MkdirAll(path, 0o700); err != nil {
+	if err := os.MkdirAll(resolved, 0o700); err != nil {
 		return "", err
 	}
-	info, err := os.Stat(path)
+	info, err := os.Stat(resolved)
 	if err != nil {
 		return "", err
 	}
 	if !info.IsDir() {
-		return "", fmt.Errorf("%s 不是目录", path)
+		return "", fmt.Errorf("%s 不是目录", resolved)
 	}
-	return path, nil
+	return resolved, nil
 }

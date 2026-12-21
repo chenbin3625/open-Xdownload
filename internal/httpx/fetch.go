@@ -7,7 +7,17 @@ import (
 	"math"
 	"net/http"
 	"strings"
+	"sync"
 )
+
+const copyBufSize = 128 << 10
+
+var copyBufPool = sync.Pool{
+	New: func() any {
+		buf := make([]byte, copyBufSize)
+		return &buf
+	},
+}
 
 // ErrBodyTooLarge 表示响应体超过调用方给定的上限。
 var ErrBodyTooLarge = errors.New("响应体超过大小上限")
@@ -23,7 +33,9 @@ func CopyLimited(dst io.Writer, src io.Reader, limit int64) (int64, error) {
 	if limit == math.MaxInt64 {
 		readLimit = math.MaxInt64
 	}
-	n, err := io.Copy(dst, io.LimitReader(src, readLimit))
+	bufPtr := copyBufPool.Get().(*[]byte)
+	n, err := io.CopyBuffer(dst, io.LimitReader(src, readLimit), *bufPtr)
+	copyBufPool.Put(bufPtr)
 	if err != nil {
 		return n, err
 	}

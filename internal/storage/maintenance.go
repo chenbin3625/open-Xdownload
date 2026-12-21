@@ -2,6 +2,7 @@ package storage
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -9,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/chenbin3625/open-Xdownload/internal/config"
+	"github.com/jmoiron/sqlx"
 )
 
 // StorageStats 汇总磁盘容量、归档媒体分布与 Top 用户占用，用于存储统计面板。
@@ -55,17 +57,25 @@ func (s *Store) GetStorageStats(ctx context.Context) (StorageStats, error) {
 			stats.DiskAvailable = true
 		}
 	}
-	if info, err := os.Stat(filepath.Join(s.dataDir, "open-xdownload.db")); err == nil {
-		stats.DatabaseBytes = info.Size()
+	if s.dbPath != "" {
+		for _, path := range []string{s.dbPath, s.dbPath + "-wal", s.dbPath + "-shm"} {
+			if info, err := os.Stat(path); err == nil {
+				stats.DatabaseBytes += info.Size()
+			}
+		}
 	}
-	_ = s.reader().GetContext(ctx, &stats.TotalTweets, `SELECT COUNT(*) FROM tweets`)
+	totalTweets, _, err := s.tweetSummary(ctx)
+	if err != nil {
+		return stats, err
+	}
+	stats.TotalTweets = totalTweets
 	snap, snapErr := s.librarySnapshot(ctx)
 	if snapErr == nil && !snap.entriesTruncated {
-		stats.TotalDownloads = len(snap.entries)
 		for _, entry := range snap.entries {
 			if entry.FilePath == "" {
 				continue
 			}
+			stats.TotalDownloads++
 			stats.TotalBytes += entry.Bytes
 			kind := classifyLibraryKind(entry.FilePath)
 			ks := stats.ByKind[kind]
@@ -73,14 +83,6 @@ func (s *Store) GetStorageStats(ctx context.Context) (StorageStats, error) {
 			ks.Bytes += entry.Bytes
 			stats.ByKind[kind] = ks
 		}
-		// 如果存在 file_path 为空的记录，按旧语义排除在 TotalDownloads 之外。
-		emptyPaths := 0
-		for _, entry := range snap.entries {
-			if entry.FilePath == "" {
-				emptyPaths++
-			}
-		}
-		stats.TotalDownloads -= emptyPaths
 	} else if snapErr == nil {
 		for kind, ks := range snap.storageByKind {
 			stats.ByKind[kind] = ks
@@ -88,24 +90,7 @@ func (s *Store) GetStorageStats(ctx context.Context) (StorageStats, error) {
 			stats.TotalBytes += ks.Bytes
 		}
 	} else {
-		type dlMeta struct {
-			FilePath string `db:"file_path"`
-			Bytes    int64  `db:"bytes"`
-		}
-		rows := []dlMeta{}
-		if err := s.reader().SelectContext(ctx, &rows, `
-SELECT file_path, MAX(bytes) AS bytes FROM downloads WHERE file_path <> '' GROUP BY file_path`); err != nil {
-			return stats, err
-		}
-		stats.TotalDownloads = len(rows)
-		for _, r := range rows {
-			stats.TotalBytes += r.Bytes
-			kind := classifyLibraryKind(r.FilePath)
-			ks := stats.ByKind[kind]
-			ks.Count++
-			ks.Bytes += r.Bytes
-			stats.ByKind[kind] = ks
-		}
+		return stats, snapErr
 	}
 	// 统计可合并的重复 content_hash（对应多个不同磁盘路径）
 	type dupRow struct {
@@ -127,31 +112,27 @@ WHERE content_hash <> '' AND file_path <> ''
     HAVING MIN(file_path) <> MAX(file_path)
   )
 GROUP BY content_hash
-HAVING COUNT(DISTINCT file_path) > 1`); err == nil {
-		stats.DuplicateGroups = len(dups)
-		for _, d := range dups {
-			stats.DuplicateBytes += d.Bytes * int64(d.Paths-1)
+HAVING COUNT(DISTINCT file_path) > 1`); err != nil {
+		return stats, err
+	}
+	stats.DuplicateGroups = len(dups)
+	for _, d := range dups {
+		stats.DuplicateBytes += d.Bytes * int64(d.Paths-1)
+	}
+	users, err := s.ListLibraryUsers(ctx)
+	if err != nil {
+		return stats, err
+	}
+	sort.Slice(users, func(i, j int) bool {
+		if users[i].TotalBytes != users[j].TotalBytes {
+			return users[i].TotalBytes > users[j].TotalBytes
 		}
+		return users[i].MediaCount > users[j].MediaCount
+	})
+	if len(users) > 15 {
+		users = users[:15]
 	}
-	var users []LibraryUserSummary
-	var usersErr error
-	if snapErr == nil {
-		users, usersErr = s.listLibraryUsersFromSnapshot(ctx, snap)
-	} else {
-		users, usersErr = s.ListLibraryUsers(ctx)
-	}
-	if usersErr == nil {
-		sort.Slice(users, func(i, j int) bool {
-			if users[i].TotalBytes != users[j].TotalBytes {
-				return users[i].TotalBytes > users[j].TotalBytes
-			}
-			return users[i].MediaCount > users[j].MediaCount
-		})
-		if len(users) > 15 {
-			users = users[:15]
-		}
-		stats.TopUsers = users
-	}
+	stats.TopUsers = users
 	return stats, nil
 }
 
@@ -200,11 +181,11 @@ func pathStillReferencedWith(ctx context.Context, q sqlxContextGetter, documents
 		}
 	}
 	for _, candidate := range candidates {
-		var n int
-		if err := q.GetContext(ctx, &n, `SELECT COUNT(*) FROM downloads WHERE file_path = ?`, candidate); err != nil {
+		var exists bool
+		if err := q.GetContext(ctx, &exists, `SELECT EXISTS(SELECT 1 FROM downloads WHERE file_path = ?)`, candidate); err != nil {
 			return false, err
 		}
-		if n > 0 {
+		if exists {
 			return true, nil
 		}
 		referenced, err := assetPathReferencedWith(ctx, q, documents, candidate, false)
@@ -231,6 +212,13 @@ func assetPathReferencedWith(ctx context.Context, q sqlxContextGetter, documents
 	if linkedOnly {
 		query += ` AND EXISTS (SELECT 1 FROM download_assets da WHERE da.asset_id = a.id)`
 	}
+	type assetTargetKey struct {
+		id           string
+		version      int64
+		cleanRoot    string
+		resolvedRoot string
+	}
+	seenTargets := make(map[assetTargetKey]struct{})
 	for _, document := range documents {
 		for _, target := range document.Targets {
 			if target.Type == "s3" || strings.TrimSpace(target.Root) == "" {
@@ -240,12 +228,26 @@ func assetPathReferencedWith(ctx context.Context, q sqlxContextGetter, documents
 			if err != nil {
 				continue
 			}
-			absRoot = filepath.Clean(absRoot)
-			rel, err := filepath.Rel(absRoot, absPath)
-			if (err != nil || !filepath.IsLocal(rel)) && resolvePathErr == nil {
-				if resolvedRoot, resolveRootErr := filepath.EvalSymlinks(absRoot); resolveRootErr == nil {
-					rel, err = filepath.Rel(filepath.Clean(resolvedRoot), resolvedPath)
+			cleanRoot := filepath.Clean(absRoot)
+			resolvedRoot := ""
+			if resolvePathErr == nil {
+				if resolved, resolveRootErr := filepath.EvalSymlinks(cleanRoot); resolveRootErr == nil {
+					resolvedRoot = filepath.Clean(resolved)
 				}
+			}
+			key := assetTargetKey{
+				id:           target.ID,
+				version:      target.Version,
+				cleanRoot:    cleanRoot,
+				resolvedRoot: resolvedRoot,
+			}
+			if _, dup := seenTargets[key]; dup {
+				continue
+			}
+			seenTargets[key] = struct{}{}
+			rel, err := filepath.Rel(cleanRoot, absPath)
+			if (err != nil || !filepath.IsLocal(rel)) && resolvePathErr == nil && resolvedRoot != "" {
+				rel, err = filepath.Rel(resolvedRoot, resolvedPath)
 			}
 			if err != nil || !filepath.IsLocal(rel) {
 				continue
@@ -265,9 +267,27 @@ func assetPathReferencedWith(ctx context.Context, q sqlxContextGetter, documents
 // CreateOnlineBackup 使用 SQLite VACUUM INTO 生成一致的热备份快照文件（无需停服）。
 func (s *Store) CreateOnlineBackup(ctx context.Context, destPath string) error {
 	clean := filepath.Clean(destPath)
-	_ = os.Remove(clean)
+	if err := os.Remove(clean); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
 	// VACUUM INTO 不支持绑定参数；此处对单引号进行标准 SQL 转义，路径由服务端受控生成。
 	escaped := strings.ReplaceAll(clean, "'", "''")
-	_, err := s.db.ExecContext(ctx, fmt.Sprintf(`VACUUM INTO '%s'`, escaped))
+	stmt := fmt.Sprintf(`VACUUM INTO '%s'`, escaped)
+	if s.dbPath == "" {
+		_, err := s.db.ExecContext(ctx, stmt)
+		return err
+	}
+	dsn, err := sqliteDSN(s.dbPath)
+	if err != nil {
+		return err
+	}
+	backupDB, err := sqlx.Open("sqlite", dsn)
+	if err != nil {
+		return err
+	}
+	defer backupDB.Close()
+	backupDB.SetMaxOpenConns(1)
+	backupDB.SetMaxIdleConns(1)
+	_, err = backupDB.ExecContext(ctx, stmt)
 	return err
 }

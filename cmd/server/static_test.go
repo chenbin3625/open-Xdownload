@@ -664,7 +664,7 @@ func TestRangeRequestOnIndexOrSPARouteDoesNotRedirect(t *testing.T) {
 	}
 }
 
-func TestInjectedIndexHTMLReturns304OnMatchingETag(t *testing.T) {
+func TestInjectedIndexHTMLOmitsETagWithNoStore(t *testing.T) {
 	handler := webAppHandler(http.NotFoundHandler(), testWebFS(), func(_ *http.Request, html []byte) []byte {
 		return append(html, []byte(`<script id="b">{}</script>`)...)
 	})
@@ -672,21 +672,14 @@ func TestInjectedIndexHTMLReturns304OnMatchingETag(t *testing.T) {
 	firstReq.Header.Set("Accept-Encoding", "gzip")
 	first := httptest.NewRecorder()
 	handler.ServeHTTP(first, firstReq)
-	etag := first.Header().Get("ETag")
-	if etag == "" {
-		t.Fatal("missing ETag")
+	if first.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", first.Code)
 	}
-
-	secondReq := httptest.NewRequest(http.MethodGet, "/", nil)
-	secondReq.Header.Set("Accept-Encoding", "gzip")
-	secondReq.Header.Set("If-None-Match", etag)
-	second := httptest.NewRecorder()
-	handler.ServeHTTP(second, secondReq)
-	if second.Code != http.StatusNotModified {
-		t.Fatalf("status = %d, want 304", second.Code)
+	if got := first.Header().Get("Cache-Control"); got != "no-store" {
+		t.Fatalf("Cache-Control = %q, want no-store", got)
 	}
-	if second.Body.Len() != 0 {
-		t.Fatalf("304 should have empty body, got %d bytes", second.Body.Len())
+	if etag := first.Header().Get("ETag"); etag != "" {
+		t.Fatalf("no-store injected HTML should omit ETag, got %q", etag)
 	}
 }
 

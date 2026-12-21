@@ -8,6 +8,12 @@ import (
 	"strings"
 )
 
+var (
+	bigOne    = big.NewInt(1)
+	big100    = big.NewInt(100)
+	bigRat100 = big.NewRat(100, 1)
+)
+
 // calcAnimationKey 复刻 twscrape 的 load_keys + cacl_anim_key。
 func calcAnimationKey(animationPaths []string, indices []int, verification []byte) (string, error) {
 	if len(animationPaths) == 0 {
@@ -37,8 +43,10 @@ func calcAnimationKey(animationPaths []string, indices []int, verification []byt
 	}
 
 	frameTime := new(big.Int).SetInt64(1)
+	modVal := new(big.Int)
 	for _, idx := range indices[1:] {
-		frameTime.Mul(frameTime, big.NewInt(int64(int(verification[idx])%16)))
+		modVal.SetInt64(int64(int(verification[idx]) % 16))
+		frameTime.Mul(frameTime, modVal)
 	}
 	// 与 JS Math.round(frame_time / 10) * 10 一致（frame_time 非负）。
 	frameFloat, _ := new(big.Float).SetInt(frameTime).Float64()
@@ -208,7 +216,7 @@ func roundTo2(v float64) float64 {
 	if r == nil {
 		return v
 	}
-	r.Mul(r, big.NewRat(100, 1))
+	r.Mul(r, bigRat100)
 
 	num := new(big.Int).Set(r.Num())
 	den := new(big.Int).Set(r.Denom())
@@ -219,22 +227,22 @@ func roundTo2(v float64) float64 {
 	switch cmp := twiceRem.Cmp(den); {
 	case cmp > 0:
 		if r.Sign() >= 0 {
-			q.Add(q, big.NewInt(1))
+			q.Add(q, bigOne)
 		} else {
-			q.Sub(q, big.NewInt(1))
+			q.Sub(q, bigOne)
 		}
 	case cmp == 0:
 		// 恰好一半：向偶数舍入。
 		if new(big.Int).Abs(q).Bit(0) == 1 {
 			if r.Sign() >= 0 {
-				q.Add(q, big.NewInt(1))
+				q.Add(q, bigOne)
 			} else {
-				q.Sub(q, big.NewInt(1))
+				q.Sub(q, bigOne)
 			}
 		}
 	}
 
-	out, _ := new(big.Rat).SetFrac(q, big.NewInt(100)).Float64()
+	out, _ := new(big.Rat).SetFrac(q, big100).Float64()
 	return out
 }
 

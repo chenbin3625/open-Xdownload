@@ -42,6 +42,21 @@ func TestStaleGraceFallbackOnRefreshErrorAndTimeout(t *testing.T) {
 		t.Fatal("expected non-empty transaction id from stale fallback")
 	}
 
+	// Wait for the background stale-while-revalidate refresh to finish before mutating gen.client.
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		gen.mu.Lock()
+		done := gen.init == nil && gen.lastErr != nil
+		gen.mu.Unlock()
+		if done {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("background stale-while-revalidate refresh did not finish in time")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
 	// Also verify caller DeadlineExceeded during a slow refresh falls back to stale keys.
 	gate := make(chan struct{})
 	slowServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -49,6 +64,7 @@ func TestStaleGraceFallbackOnRefreshErrorAndTimeout(t *testing.T) {
 		w.WriteHeader(http.StatusServiceUnavailable)
 	}))
 	defer func() {
+		gen.Invalidate()
 		close(gate)
 		slowServer.Close()
 	}()

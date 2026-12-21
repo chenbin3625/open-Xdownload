@@ -184,7 +184,7 @@ func TestSuspendedMemberDoesNotBlockBatchOrOwner(t *testing.T) {
 	if err != nil || stats.Failed != 0 || stats.SuspendedUsers != 1 || len(visits) != 2 {
 		t.Fatalf("first batch = %+v, %v, visits = %v", stats, err, visits)
 	}
-	manager.completeArchive(ctx, job, stats, 0)
+	manager.completeArchive(ctx, job, stats)
 	owner, err := manager.store.GetJob(ctx, job.ID)
 	if err != nil || owner.TargetStatus != "available" || !strings.Contains(owner.Message, "已封禁 1（@alice）") {
 		t.Fatalf("owner = %+v, %v", owner, err)

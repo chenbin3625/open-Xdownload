@@ -7,6 +7,7 @@ import (
 	"log"
 	"net/url"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -45,59 +46,23 @@ func timelineModuleItemResult(item gjson.Result) (gjson.Result, bool) {
 	return gjson.Result{}, false
 }
 
-// extractGenericTimelineTweets 从常见 X GraphQL 时间线结构中提取推文条目和 Bottom 游标。
-func extractGenericTimelineTweets(payload []byte, instructionPaths ...string) ([]gjson.Result, string, error) {
+// extractGenericTimelineEntries 复用共享 timelineItemsFromInstructions 从常见 X GraphQL
+// 时间线结构中提取推文条目（保留 Pinned 标记与 recognized 校验）和 Bottom 游标。
+func extractGenericTimelineEntries(payload []byte, instructionPaths ...string) ([]FullTimelineTweet, string, error) {
 	root := gjson.ParseBytes(payload)
 	for _, path := range instructionPaths {
 		instructions := root.Get(path)
 		if !instructions.IsArray() {
 			continue
 		}
-		tweets := []gjson.Result{}
-		next := ""
-		for _, instruction := range instructions.Array() {
-			kind := instructionKind(instruction)
-			switch kind {
-			case "TimelineAddEntries", "TimelineReplaceEntry", "TimelinePinEntry":
-				entries := instruction.Get("entries").Array()
-				if e := instruction.Get("entry"); e.Exists() {
-					entries = append(entries, e)
-				}
-				for _, entry := range entries {
-					content := entry.Get("content")
-					entryType := contentKind(content)
-					switch entryType {
-					case "TimelineTimelineCursor":
-						if strings.EqualFold(content.Get("cursorType").String(), "bottom") ||
-							strings.EqualFold(content.Get("cursor_type").String(), "bottom") {
-							next = content.Get("value").String()
-						}
-					case "TimelineTimelineItem":
-						for _, p := range []string{"itemContent.tweet_results.result", "content.tweet_results.result"} {
-							if r := content.Get(p); r.Exists() {
-								tweets = append(tweets, r)
-								break
-							}
-						}
-					case "TimelineTimelineModule":
-						for _, item := range content.Get("items").Array() {
-							if r, ok := timelineModuleItemResult(item); ok {
-								tweets = append(tweets, r)
-							}
-						}
-					}
-				}
-			case "TimelineAddToModule":
-				for _, item := range instruction.Get("moduleItems").Array() {
-					if r, ok := timelineModuleItemResult(item); ok {
-						tweets = append(tweets, r)
-					}
-				}
-				for _, item := range instruction.Get("module_items").Array() {
-					if r, ok := timelineModuleItemResult(item); ok {
-						tweets = append(tweets, r)
-					}
-				}
+		items, next, err := timelineItemsFromInstructions(instructions, path)
+		if err != nil {
+			return nil, "", err
+		}
+		tweets := make([]FullTimelineTweet, 0, len(items))
+		for _, item := range items {
+			if r := item.content.Get("tweet_results.result"); r.Exists() {
+				tweets = append(tweets, FullTimelineTweet{Result: r, Pinned: item.pinned})
 			}
 		}
 		return tweets, next, nil
@@ -106,6 +71,19 @@ func extractGenericTimelineTweets(payload []byte, instructionPaths ...string) ([
 		return nil, "", unavailableUserError(result)
 	}
 	return nil, "", errors.New("未在 X 接口响应中找到有效时间线结构")
+}
+
+// extractGenericTimelineTweets 保留旧返回值形状，供既有测试与只需原始结果的调用方复用。
+func extractGenericTimelineTweets(payload []byte, instructionPaths ...string) ([]gjson.Result, string, error) {
+	entries, next, err := extractGenericTimelineEntries(payload, instructionPaths...)
+	if err != nil {
+		return nil, "", err
+	}
+	tweets := make([]gjson.Result, len(entries))
+	for i, entry := range entries {
+		tweets[i] = entry.Result
+	}
+	return tweets, next, nil
 }
 
 func walkGenericTweetTimeline(
@@ -125,6 +103,10 @@ func walkGenericTweetTimeline(
 	seen := map[string]bool{}
 	seenCursors := map[string]bool{}
 	consecutiveEmpty := 0
+	parseCandidates := 0
+	failedParseCount := 0
+	parsedTweets := 0
+	skippedIDs := []string{}
 	ceiling := headCeiling{}
 	for page := 0; page < maxPages; page++ {
 		if err := ctx.Err(); err != nil {
@@ -144,28 +126,41 @@ func walkGenericTweetTimeline(
 			}
 			return err
 		}
-		rawTweets, next, err := extractGenericTimelineTweets(payload, instructionPaths...)
+		rawTweets, next, err := extractGenericTimelineEntries(payload, instructionPaths...)
 		if err != nil {
 			return err
 		}
 		batch := TweetTimelinePage{Tweets: []parser.TweetData{}, HeadID: head}
 		reachedStop := false
+		lastTweetID := ""
 		for _, res := range rawTweets {
-			tweet, err := parser.TweetFromGraphQLResultWithOptions("", "", "", res, options.Parse)
+			rawID := TweetResultID(res.Result)
+			if rawID != "" && !res.Pinned {
+				lastTweetID = rawID
+			}
+			if res.Pinned && options.StopID != "" && !TweetIDNewerThan(rawID, options.StopID) {
+				continue
+			}
+			tweet, err := parser.TweetFromGraphQLResultWithOptions("", "", "", res.Result, options.Parse)
 			if errors.Is(err, parser.ErrTweetUnavailable) {
 				continue
 			}
+			parseCandidates++
 			if err != nil {
-				id := TweetResultID(res)
-				log.Printf("xapi: 跳过无法解析的时间线推文 %s: %v", id, err)
-				ceiling.parseFailed(id, options.StopID)
+				failedParseCount++
+				skippedIDs = append(skippedIDs, rawID)
+				log.Printf("xapi: 跳过无法解析的时间线推文 %s: %v", rawID, err)
+				ceiling.parseFailed(rawID, options.StopID)
 				continue
 			}
+			parsedTweets++
 			if tweet.ID == "" {
 				continue
 			}
 			if options.StopID != "" && !TweetIDNewerThan(tweet.ID, options.StopID) {
-				reachedStop = true
+				if !res.Pinned {
+					reachedStop = true
+				}
 				continue
 			}
 			if seen[tweet.ID] {
@@ -175,6 +170,20 @@ func walkGenericTweetTimeline(
 			head = MaxTweetID(head, tweet.ID)
 			batch.Tweets = append(batch.Tweets, tweet)
 		}
+		if page == 0 && options.StopID != "" {
+			if reachedStop && TweetIDNewerThan(lastTweetID, options.StopID) {
+				reachedStop = false
+			} else if !reachedStop && lastTweetID != "" && !TweetIDNewerThan(lastTweetID, options.StopID) {
+				reachedStop = true
+				filtered := batch.Tweets[:0]
+				for _, tw := range batch.Tweets {
+					if TweetIDNewerThan(tw.ID, options.StopID) {
+						filtered = append(filtered, tw)
+					}
+				}
+				batch.Tweets = filtered
+			}
+		}
 		batch.HeadID = ceiling.cap(head)
 		batch.Cursor = next
 		if len(batch.Tweets) == 0 {
@@ -183,6 +192,10 @@ func walkGenericTweetTimeline(
 			consecutiveEmpty = 0
 		}
 		batch.Complete = reachedStop || next == "" || next == cursor || seenCursors[next] || consecutiveEmpty >= MaxConsecutiveEmptyPages
+		if batch.Complete && parsedTweets == 0 && failedParseCount > 0 && failedParseCount == parseCandidates {
+			return fmt.Errorf("时间线返回了 %d 条推文但全部解析失败（跳过的推文: %s）",
+				failedParseCount, strings.Join(skippedIDs, ", "))
+		}
 		if err := save(batch); err != nil {
 			return err
 		}
@@ -277,7 +290,7 @@ func FetchTweetThread(ctx context.Context, requester Requester, tweetID string, 
 		if err != nil {
 			return nil, err
 		}
-		rawTweets, next, err := extractGenericTimelineTweets(
+		rawTweets, next, err := extractGenericTimelineEntries(
 			payload,
 			"data.threaded_conversation_with_injections_v2.instructions",
 			"data.threaded_conversation_with_injections.instructions",
@@ -286,15 +299,24 @@ func FetchTweetThread(ctx context.Context, requester Requester, tweetID string, 
 			return nil, err
 		}
 		for _, res := range rawTweets {
-			tweet, err := parser.TweetFromGraphQLResultWithOptions("", "", "", res, options)
+			rawID := TweetResultID(res.Result)
+			tweet, err := parser.TweetFromGraphQLResultWithOptions("", "", "", res.Result, options)
 			if errors.Is(err, parser.ErrTweetUnavailable) {
 				continue
 			}
 			if err != nil {
-				return nil, err
+				if rawID == tweetID {
+					return nil, err
+				}
+				log.Printf("xapi: 长串跳过无法解析的非目标推文 %s (focal=%s): %v", rawID, tweetID, err)
+				continue
 			}
 			if tweet.ID == "" {
-				return nil, errors.New("长串推文缺少 ID")
+				if rawID == tweetID {
+					return nil, errors.New("长串推文缺少 ID")
+				}
+				log.Printf("xapi: 长串跳过缺少 ID 的非目标推文 (focal=%s)", tweetID)
+				continue
 			}
 			if tweet.ID == tweetID {
 				focalAuthorID = tweet.Author.ID
@@ -333,6 +355,11 @@ func FetchTweetThread(ctx context.Context, requester Requester, tweetID string, 
 	sort.SliceStable(result, func(i, j int) bool {
 		if !result[i].CreatedAt.Equal(result[j].CreatedAt) {
 			return result[i].CreatedAt.Before(result[j].CreatedAt)
+		}
+		ai, errA := strconv.ParseUint(result[i].ID, 10, 64)
+		bi, errB := strconv.ParseUint(result[j].ID, 10, 64)
+		if errA == nil && errB == nil {
+			return ai < bi
 		}
 		return result[i].ID < result[j].ID
 	})
