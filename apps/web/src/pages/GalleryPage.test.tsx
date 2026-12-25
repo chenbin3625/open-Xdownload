@@ -1355,7 +1355,7 @@ it("scopes Shift+Click capture to checkbox wrapper, warns on mixed ZIP export, c
   vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = new URL(String(input), "http://localhost");
     if (url.pathname === "/api/export/media-zip") {
-      return new Response(new Blob(["zip"]), { status: 200 });
+      return new Response("zip", { status: 200 });
     }
     if (url.pathname === "/api/library/downloads/11" && init?.method === "DELETE") {
       currentItems = currentItems.filter((item) => item.id !== 11);
