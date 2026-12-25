@@ -17,10 +17,10 @@ func TestGraphQLQueryIDsRotatedValues(t *testing.T) {
 		got  string
 		want string
 	}{
-		{"Likes", GraphQLQueryIDs.Likes, "IohM3gxQHfvWePH5E3KuNA"},
-		{"Bookmarks", GraphQLQueryIDs.Bookmarks, "qToeLeMs43Q8cr7tRYXmaQ"},
-		{"BookmarkFolderTimeline", GraphQLQueryIDs.BookmarkFolderTimeline, "8HoabOvl7jl9IC1Aixj-vg"},
-		{"SearchTimeline", GraphQLQueryIDs.SearchTimeline, "flaR-PUMshxFWZWPNpq4zA"},
+		{"Likes", GraphQLQueryIDs.Likes, "T3d9dQSqYsXq277yhUgNJQ"},
+		{"Bookmarks", GraphQLQueryIDs.Bookmarks, "-o3LMml9J5Q8INq3-2dxlw"},
+		{"BookmarkFolderTimeline", GraphQLQueryIDs.BookmarkFolderTimeline, "IBPR7BliC4dF-i_sAv8c8A"},
+		{"SearchTimeline", GraphQLQueryIDs.SearchTimeline, "sWZ1gDRWJeyq091NSuyu8A"},
 	} {
 		if tc.got != tc.want {
 			t.Errorf("%s queryId = %q, want %q", tc.name, tc.got, tc.want)

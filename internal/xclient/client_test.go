@@ -136,7 +136,7 @@ func TestPoolRateLimitErrorYieldsToAnotherCookie(t *testing.T) {
 	if pool.clients[0].isDisabled() {
 		t.Fatal("rate-limit response disabled a valid primary client")
 	}
-	if !pool.clients[0].limiter.wouldBlock("/i/api/graphql/xmU6X_CKVnQ5lSrCbAmJsg/UserByScreenName") {
+	if !pool.clients[0].limiter.wouldBlock(xapi.UserByScreenNamePath) {
 		t.Fatal("rate-limit response did not block the primary client")
 	}
 }

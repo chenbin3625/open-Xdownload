@@ -323,7 +323,7 @@ legacy 实现（`xclient.Pool`）直接实现该接口；其工厂 `xclient.NewS
   - 判定：200 时取 `is_auth_valid=true` 的条目（优先 `user_id` 与 `twid` Cookie 一致的那条），`is_suspended=true` 视为确认失效；401、错误码 32/64/89/215/326、403+353 视为确认失效；其余无法判断。
   - `xapi.HomeProber` 保留原名，判定规则写在 `internal/xapi/probe.go`。legacy 的 `/home` 自检不在本次范围内改动。
 - **请求中遇到 HTTP 401 的处置顺序**：先用探测确认（2 分钟内确认过有效的账号不重复探测）。探测成功说明是目标/接口级 401，原样返回 `HTTPError`（`IsUnauthorized` 为真）；确认失效则 `DeactivateXAccount` 并换号；无法判断则锁 `*` 5 分钟并换号。错误码 32/64/89/215/326 出现在非 401 响应里时直接停用。
-- **queryId 自动发现只是尽力而为。** 当前未登录首页已换成 x-web（Vite + Relay persisted query），不再引用 `responsive-web/client-web/main.*.js`，新 bundle 里也没有 `UserByScreenName`、`UserMedia` 等 operation 名。发现失败时使用内置表；内置 queryId 目前仍可用（2026-11-13 用 guest token 请求 `UserByScreenName` 返回 200）。优先级：环境变量覆盖 > 发现结果 > 内置表。
+- **queryId 自动发现适配新 x-web（2026-12-25 更新）。** 未登录首页是 x-web（Vite + Relay persisted query），入口脚本通过 `modulepreload` 与相对 import 加载 `startup-*` 和路由 chunk；个人页（`/x`）HTML 内嵌该路由所需 chunk 清单。发现逻辑现在会跟随模块引用抓取脚本，解析旧格式 `queryId`/`operationName` 与新 Relay 格式 `params:{id:\`...\`,metadata:{},name:\`...\`}`，且新格式只允许已确认变量/响应契约一致的 `UserOriginalsTimeline` 覆盖内置表（避免同名新操作 `UserByScreenName`/`UserTweets` 覆盖 responsive-web 契约）。发现失败时使用内置表。优先级：环境变量覆盖 > 发现结果 > 内置表。
 - **环境变量账号用 `Store.SyncEnvXAccounts` 同步**：`OPEN_XDOWNLOAD_AUTH_TOKEN`/`OPEN_XDOWNLOAD_CT0` 是主账号，`OPEN_XDOWNLOAD_ADDITIONAL_COOKIES` 按 `config.ParseCookiePairs` 逐条导入为非主账号。不再出现在环境变量里的 env 账号会被删除；同一组 Cookie 重启时保留 active/error_msg，换了 ct0 才重新启用。
 - **爬虫开关**由 `jobs.ScraperMode()` 解析（`jobs.EnvScraper`、`jobs.ScraperLegacy`、`jobs.ScraperXScrape`）：未设置或空值用 `xscrape`，只有显式 `legacy`（大小写不敏感）才退回旧实现；其他未识别的值按默认 `xscrape` 处理并告警一次。
 - **legacy 账号池从 x_accounts 构建**：只使用 active=1 的账号，主账号（is_primary=1 且 active）排第一位。主账号停用或不存在时 legacy 池没有主账号（`HasPrimary()` 为 false，主账号专用操作返回错误），不会把备用账号当主账号用。账号级 proxy、user_agent、extra_cookies 在 legacy 里同样生效。没有任何 active 账号时退回 guest 推文抓取，且不再读取已废弃的 `cfg.AuthToken`。legacy 的禁用状态仍只在内存里，不写回 x_accounts。
@@ -397,3 +397,14 @@ Playwright：`x-accounts.spec.ts` 12/12 通过（6 个项目 × 导入编辑检�
 - `WalkUserTweets` 把「`next == cursor` 且未命中 StopID」当成异常返回错误。走完整条时间线的用户必然命中，于是该用户的 `tweet_sync` 停在最后 66 字节游标上、状态 `failed`，每轮归档都在同一处重试并失败；`archiveBoth` 的媒体补齐阶段也永远到不了。实测 12 条推文的 @chenbin3625 第 2 页即复现，说明与账号大小无关。
 - 修复：与 `WalkUserMedia`、`GetFollowing`/`GetListMembers` 的语义对齐——游标不再前进（重复或回退到已见 cursor）即视为已到末尾，本页作为最后一页正常 `save(Complete=true)`。回归测试覆盖重复 cursor、回退 cursor、空 cursor 三种形态（`TestWalkUserTweetsEndOfTimelineRepeatingCursor`、`TestWalkUserTweetsEmptyCursorCompletes`）。
 - 附带观察：NAS 上 97 个用户 `tweet_sync` 的 HTTP 401 记录是 2026-11-13 旧 Cookie 的残留，换成 11-14 的新 Cookie 后同一批用户实测 200，不属于本次缺陷；`tweet_sync` 是每用户增量状态，重跑归档会覆盖。
+
+
+## 2026-12-25 接口变更修复（issue #94：连续采集失败 / UserTweets 很快触及每日上限）
+
+- **现象**：v0.53.0 归档用户时全文时间线失败或很快消耗完每日 1000 次 `UserTweets` 额度；浏览器 Network 里个人页时间线请求是 `api.x.com/graphql/<qid>/UserOriginalsTimeline`，而代码仍请求旧 `screenName` 版 `UserTweets`（`jiF1DduqwzFSPmvRffg82g`）。guest 实测旧 operation 只返回 `profile_with_replies_timeline_v2` 空壳（无 `timeline`/instructions），新 x-web `UserOriginalsTimeline`（`JPHh5YxR8-2_Y5zRE0FHrQ`，`screenName/count/cursor/sortByMostLiked` + 16 个 `__relay_internal__pv__*` 变量，不传 `features`）返回 `data.user_result_by_screen_name.result.profile_user_originals_timeline.timeline.instructions`，限流头 250/15min（旧 UserTweets 为 50/15min）。
+- **修复**：
+  - `UserTweetsPath()` 改走新 x-web `UserOriginalsTimeline`（环境变量 `OPEN_XDOWNLOAD_USER_TWEETS_QUERY_ID` 仍可覆盖）；`RequestQueue` 把 `UserOriginalsTimeline` 归并回 `UserTweets`，每日限额、统计与前端展示保持不变。
+  - `FullTimelineItems` 支持 `profile_user_originals_timeline` 等新 x-web 路径以及 `timeline`（无 `_v2`）路径；`ParseUser` 兼容新 x-web 无 `legacy` 的用户结构（`core/avatar/privacy/relationship_counts`，`rest_id` 缺失时从 Relay 全局 ID 解码兜底）。
+  - 内置 queryId 与 `TimelineFeatures` 更新为 2026-12-23 接口文档/当前部署核对值；`TweetResultByRestId` 保留已验证可用的旧 queryId。
+  - `queryId` 自动发现支持上述新 x-web 页面/模块爬取与 Relay 定义解析；发现结果只在白名单内覆盖内置表。
+- **验证**：guest 实测旧/新接口与文档 queryId；真实新 x-web 响应（jack 个人页，含置顶与新 schema `details.full_text`/`created_at_ms`/`media_entities2`/`quoted_tweet_results`）经 `FullTimelineItems` + parser 5/5 解析成功；真实网络运行 `discoverQueryIDs` 1.4s / 18 次请求内发现 `UserOriginalsTimeline=JPHh5YxR8-2_Y5zRE0FHrQ`；`go test ./internal/xapi ./internal/xscrape ./internal/xclient ./internal/parser ./internal/jobs ./internal/storage` 通过（1338 项）。未做真实登录 Cookie 的端到端验收（仓库无凭据），登录态分页行为待用户侧验证。

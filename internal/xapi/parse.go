@@ -1,6 +1,7 @@
 package xapi
 
 import (
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"log"
@@ -226,29 +227,57 @@ func ParseUser(raw gjson.Result) (User, error) {
 		return User{}, unavailableUserError(raw)
 	}
 	legacy := raw.Get("legacy")
-	if !legacy.Exists() {
-		return User{}, errors.New("响应中没有用户 legacy 数据")
-	}
+	// 新 x-web 响应不再返回 legacy 块（字段改在 core/avatar/privacy/relationship_counts），
+	// 这里不再强制要求 legacy 存在；以下所有字段都按新位置优先、legacy 兜底读取。
 	id := strings.TrimSpace(raw.Get("rest_id").String())
+	if id == "" {
+		id = strings.TrimSpace(legacy.Get("id_str").String())
+	}
+	if id == "" {
+		id = userIDFromRelayGlobalID(raw.Get("id").String())
+	}
 	if id == "" {
 		return User{}, errors.New("响应中没有用户 rest_id")
 	}
-	// X 已把部分字段从 legacy 迁到 core / privacy / relationship_perspectives，不同接口
-	// 返回的结构并不一致：新位置优先，旧位置兜底。
 	relationship := raw.Get("relationship_perspectives")
+	relationshipCounts := raw.Get("relationship_counts")
+	friendsCount := legacy.Get("friends_count")
+	if !friendsCount.Exists() {
+		friendsCount = relationshipCounts.Get("following")
+	}
 	return User{
 		ID:           id,
 		Name:         FirstString(raw.Get("core.name"), legacy.Get("name")),
 		ScreenName:   FirstString(raw.Get("core.screen_name"), legacy.Get("screen_name")),
 		AvatarURL:    NormalizeAvatarURL(FirstString(raw.Get("avatar.image_url"), legacy.Get("profile_image_url_https"))),
 		Protected:    FirstBool(raw.Get("privacy.protected"), legacy.Get("protected")),
-		FriendsCount: int(legacy.Get("friends_count").Int()),
+		FriendsCount: int(friendsCount.Int()),
 		MediaCount:   int(legacy.Get("media_count").Int()),
 		Muting:       FirstBool(relationship.Get("muting"), legacy.Get("muting")),
 		Blocking:     FirstBool(relationship.Get("blocking"), legacy.Get("blocking")),
 		Following:    FirstBool(relationship.Get("following"), legacy.Get("following")),
 		Requested:    FirstBool(relationship.Get("follow_request_sent"), legacy.Get("follow_request_sent")),
 	}, nil
+}
+
+// userIDFromRelayGlobalID 解析新 x-web Relay 的全局对象 ID（如 "VXNlcjoxMg==" → "12"）。
+// 新响应通常同时带 rest_id；这里只作为 legacy/rest_id 都缺失时的兜底。
+func userIDFromRelayGlobalID(raw string) string {
+	decoded, err := base64.StdEncoding.DecodeString(strings.TrimSpace(raw))
+	if err != nil {
+		return ""
+	}
+	_, id, ok := strings.Cut(string(decoded), ":")
+	if !ok {
+		return ""
+	}
+	id = strings.TrimSpace(id)
+	for _, r := range id {
+		if r < '0' || r > '9' {
+			return ""
+		}
+	}
+	return id
 }
 
 // unavailableUserError 把 X 的 UserUnavailable 响应翻译成可排查的中文错误。

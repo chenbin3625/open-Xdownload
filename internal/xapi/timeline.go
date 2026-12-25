@@ -247,17 +247,6 @@ func WalkUserMediaPages(ctx context.Context, requester Requester, user User, opt
 	return stats, errors.New("媒体时间线超过安全页数上限，保留进度以供继续")
 }
 
-var userTweetsRelayVars = map[string]bool{
-	"__relay_internal__pv__xclientsfeaturesappviewerisloggedinrelayprovider":                   true,
-	"__relay_internal__pv__xclientsfeaturestranslationgroktranslatedpostenabledrelayprovider":  true,
-	"__relay_internal__pv__replydownvoteenabledrelayprovider":                                  false,
-	"__relay_internal__pv__postctafetchenabledrelayprovider":                                   false,
-	"__relay_internal__pv__xclientsfeaturestweetcomponentsgrokanalyzepostrelayprovider":        false,
-	"__relay_internal__pv__xclientsfeaturestranslationnoteautotranslationenabledrelayprovider": false,
-	"__relay_internal__pv__liveeventpostcontextenabledrelayprovider":                           false,
-	"__relay_internal__pv__sportspostcontextenabledrelayprovider":                              false,
-}
-
 // WalkUserTweets 逐页抓取全文时间线。全文有独立的 operation 和持久化页边界，
 // 不能复用 UserMedia 的水位线。
 func WalkUserTweets(ctx context.Context, requester Requester, user User, options TweetTimelineOptions, save func(TweetTimelinePage) error) error {
@@ -289,15 +278,8 @@ func WalkUserTweets(ctx context.Context, requester Requester, user User, options
 			case <-time.After(PaginationPageDelay):
 			}
 		}
-		variables := make(map[string]any, len(userTweetsRelayVars)+4)
-		variables["screenName"] = user.ScreenName
-		variables["count"] = 100
-		variables["cursor"] = cursor
-		variables["sortByMostLiked"] = false
-		for key, value := range userTweetsRelayVars {
-			variables[key] = value
-		}
-		payload, err := requester.GraphQL(ctx, endpoint, url.Values{"variables": {EncodeVariables(variables)}})
+		values := UserOriginalsTimelineValues(user.ScreenName, cursor)
+		payload, err := requester.GraphQL(ctx, endpoint, values)
 		if err != nil {
 			if cursor != "" && isInvalidCursorError(err) {
 				return fmt.Errorf("%w: %v", ErrInvalidTimelineCursor, err)
@@ -446,14 +428,45 @@ func isTimelineTweetModuleItem(item gjson.Result) bool {
 	return false
 }
 
+// fullTimelineStandardPaths 是使用标准 entries/content 包裹结构的时间线路径，
+// 可交给通用 timelineItemsFromInstructions 解析；其余路径（profile_with_replies、
+// 新 x-web profile_user_*）的 entry.content 直接带 itemContent，沿用下面的嵌套解析
+// 逻辑以保留不可用占位条目的特殊处理。
+var fullTimelineStandardPaths = map[string]bool{
+	"data.user.result.timeline_v2.timeline.instructions":                true,
+	"data.user.result.timeline.timeline.instructions":                   true,
+	"data.user_result_by_rest_id.result.timeline.timeline.instructions": true,
+}
+
+var fullTimelineInstructionPaths = []string{
+	"data.user_result_by_screen_name.result.profile_with_replies_timeline_v2.timeline.instructions",
+	"data.user_result_by_screen_name.result.profile_user_originals_timeline.timeline.instructions",
+	"data.user_result_by_screen_name.result.profile_user_replies_timeline.timeline.instructions",
+	"data.user_result_by_screen_name.result.profile_user_video_timeline.timeline.instructions",
+	"data.user_result_by_screen_name.result.profile_user_photo_timeline.timeline.instructions",
+	"data.user_result_by_screen_name.result.profile_user_reposts_timeline.timeline.instructions",
+	"data.user_result_by_screen_name.result.profile_highlights_timeline.timeline.instructions",
+	"data.user_result_by_rest_id.result.profile_user_originals_timeline.timeline.instructions",
+	"data.user_result_by_rest_id.result.profile_user_replies_timeline.timeline.instructions",
+	"data.user_result_by_rest_id.result.profile_user_video_timeline.timeline.instructions",
+	"data.user_result_by_rest_id.result.profile_user_photo_timeline.timeline.instructions",
+	"data.user_result_by_rest_id.result.profile_user_reposts_timeline.timeline.instructions",
+	"data.user_result_by_rest_id.result.profile_highlights_timeline.timeline.instructions",
+	"data.user_result_by_screen_name.result.timeline.timeline.instructions",
+	"data.user_result_by_screen_name.result.timeline_v2.timeline.instructions",
+	"data.user.result.timeline_v2.timeline.instructions",
+	"data.user.result.timeline.timeline.instructions",
+	"data.user_result_by_rest_id.result.timeline.timeline.instructions",
+}
+
 func FullTimelineItems(payload []byte) ([]FullTimelineTweet, string, error) {
 	root := gjson.ParseBytes(payload)
-	for _, path := range []string{"data.user_result_by_screen_name.result.profile_with_replies_timeline_v2.timeline.instructions", "data.user.result.timeline_v2.timeline.instructions"} {
+	for _, path := range fullTimelineInstructionPaths {
 		instructions := root.Get(path)
 		if !instructions.IsArray() {
 			continue
 		}
-		if path == "data.user.result.timeline_v2.timeline.instructions" {
+		if fullTimelineStandardPaths[path] {
 			items, next, err := timelineItemsFromInstructions(instructions, path)
 			if err != nil {
 				return nil, "", err

@@ -121,11 +121,11 @@ func TestRefreshFor404IsRateLimited(t *testing.T) {
 func TestEnvQueryIDOverride(t *testing.T) {
 	t.Setenv("OPEN_XDOWNLOAD_TWEET_RESULT_QUERY_ID", "")
 	t.Setenv("OPEN_XDOWNLOAD_USER_TWEETS_QUERY_ID", "")
-	if envQueryIDOverride("TweetResultByRestId") || envQueryIDOverride("UserTweets") {
+	if envQueryIDOverride("TweetResultByRestId") || envQueryIDOverride("UserTweets") || envQueryIDOverride("UserOriginalsTimeline") {
 		t.Fatal("empty env values must not count as overrides")
 	}
 	t.Setenv("OPEN_XDOWNLOAD_USER_TWEETS_QUERY_ID", "abc")
-	if !envQueryIDOverride("UserTweets") || envQueryIDOverride("UserMedia") {
+	if !envQueryIDOverride("UserTweets") || !envQueryIDOverride("UserOriginalsTimeline") || envQueryIDOverride("UserMedia") {
 		t.Fatal("unexpected env override classification")
 	}
 }
@@ -220,5 +220,61 @@ func TestRefreshFor404WaiterJoinsInflightDiscoveryAndSurvivesLeaderCancel(t *tes
 	}
 	if got := table.operationID("UserMedia"); got != "freshMediaId123" {
 		t.Fatalf("UserMedia queryId = %q, want freshMediaId123", got)
+	}
+}
+
+func TestScanRelayQueryIDsParsesNewBundleAndRespectsAllowlist(t *testing.T) {
+	ids := map[string]string{}
+	scanRelayQueryIDs([]byte("params:{id:`JPHh5YxR8-2_Y5zRE0FHrQ`,metadata:{},name:`UserOriginalsTimeline`,operationKind:`query`,text:null}"), ids)
+	if ids["UserOriginalsTimeline"] != "JPHh5YxR8-2_Y5zRE0FHrQ" {
+		t.Fatalf("ids = %v", ids)
+	}
+	// 同名新 x-web 操作（UserByScreenName）的变量/响应契约与 responsive-web 不同，
+	// 不能覆盖内置 queryId。
+	scanRelayQueryIDs([]byte("params:{id:`gFItwaarqCVk6mXBeVywRA`,metadata:{},name:`UserByScreenName`,operationKind:`query`}"), ids)
+	if _, ok := ids["UserByScreenName"]; ok {
+		t.Fatalf("unexpected overwrite for UserByScreenName: %v", ids)
+	}
+	ids = map[string]string{}
+	scanRelayQueryIDs([]byte(`params:{id:"Rmw8uYjnKGzhFtcqQVlvRQ",metadata:{},name:"UserOriginalsTimeline"}`), ids)
+	if ids["UserOriginalsTimeline"] != "Rmw8uYjnKGzhFtcqQVlvRQ" {
+		t.Fatalf("double-quote relay params not parsed: %v", ids)
+	}
+}
+
+func TestDiscoverQueryIDsFromXWebProfileChunks(t *testing.T) {
+	h := newHarness(t, func(h *testHarness, w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/":
+			w.Header().Set("Content-Type", "text/html")
+			_, _ = w.Write([]byte(`<html><link rel="modulepreload" href="/x-web/entry-client.js"></html>`))
+		case "/x":
+			w.Header().Set("Content-Type", "text/html")
+			_, _ = w.Write([]byte(`<html><script>const assets=["http://` + r.Host + `/x-web/assets/profile.js"];</script></html>`))
+		case "/x-web/entry-client.js":
+			_, _ = w.Write([]byte(`import{a as e}from"./assets/startup.js";`))
+		case "/x-web/assets/startup.js":
+			_, _ = w.Write([]byte("params:{id:`gFItwaarqCVk6mXBeVywRA`,metadata:{},name:`UserByScreenName`,operationKind:`query`}"))
+		case "/x-web/assets/profile.js":
+			_, _ = w.Write([]byte("params:{id:`JPHh5YxR8-2_Y5zRE0FHrQ`,metadata:{},name:`UserOriginalsTimeline`,operationKind:`query`}"))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	})
+	ids, err := discoverQueryIDs(context.Background(), h.engine, "")
+	if err != nil {
+		t.Fatalf("discoverQueryIDs: %v", err)
+	}
+	if ids["UserOriginalsTimeline"] != "JPHh5YxR8-2_Y5zRE0FHrQ" {
+		t.Fatalf("ids = %v, want UserOriginalsTimeline from profile route chunk", ids)
+	}
+	if _, ok := ids["UserByScreenName"]; ok {
+		t.Fatalf("new x-web UserByScreenName must not overwrite responsive queryId: %v", ids)
+	}
+	table := &queryIDTable{ids: ids}
+	got := table.rewrite(xapi.UserTweetsPath())
+	want := xapi.GraphQLPath("JPHh5YxR8-2_Y5zRE0FHrQ", "UserOriginalsTimeline")
+	if got != want {
+		t.Fatalf("rewrite = %q, want %q", got, want)
 	}
 }

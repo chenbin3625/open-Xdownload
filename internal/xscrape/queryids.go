@@ -10,7 +10,6 @@ import (
 	"regexp"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/chenbin3625/open-Xdownload/internal/xapi"
@@ -29,13 +28,27 @@ const (
 	queryID404RefreshInterval = 10 * time.Minute
 	// queryDiscoveryTimeout 是单次后台发现的超时。
 	queryDiscoveryTimeout = 45 * time.Second
-	// discoveryMaxScripts / discoveryMaxBytes 限制发现过程抓取的数据量。
-	discoveryMaxScripts  = 24
+	// discoveryMaxScripts / discoveryMaxBytes 限制发现过程抓取的数据量。新 x-web 把
+	// operation 分散在入口脚本引用的路由 chunk 中，需要跟随模块引用抓取更多脚本。
+	discoveryMaxScripts  = 96
 	discoveryMaxBytes    = 16 << 20
 	discoveryConcurrency = 4
 	// discoveryPairDistance 是 queryId 与 operationName 在压缩代码里的最大字符距离。
 	discoveryPairDistance = 600
 )
+
+// discoveryPages 是用于发现 queryId 的公开页面。新 x-web 首页只引用入口脚本，个人页
+// HTML 会内嵌该路由所需 chunk 列表（含 UserOriginalsTimeline 所在的 profile chunk），
+// 因此除首页外再抓一个稳定公开的个人页。
+var discoveryPages = []string{"/", "/x"}
+
+// relayQueryIDOperations 是已按新 x-web（Relay 操作定义 + screenName/Relay 变量契约）
+// 迁移、允许用其 queryId 覆盖内置表的 operation。新 x-web 里同名但变量/响应结构不同的
+// 操作（如 UserByScreenName、UserTweets）不能覆盖 responsive-web 的 queryId，否则会把
+// 旧变量契约的请求发到新 operation 上。
+var relayQueryIDOperations = map[string]bool{
+	"UserOriginalsTimeline": true,
+}
 
 // builtinQueryIDs 是内置表。环境变量覆盖优先于发现结果，发现结果优先于这里；
 // 环境变量只覆盖 TweetResultByRestId 和 UserTweets（由 xapi 的 Path 函数处理）。
@@ -52,6 +65,7 @@ var builtinQueryIDs = map[string]string{
 	"TweetDetail":            xapi.GraphQLQueryIDs.TweetDetail,
 	"SearchTimeline":         xapi.GraphQLQueryIDs.SearchTimeline,
 	"UserTweets":             xapi.GraphQLQueryIDs.UserTweets,
+	"UserOriginalsTimeline":  xapi.GraphQLQueryIDs.UserOriginalsTimeline,
 	"TweetResultByRestId":    xapi.GraphQLQueryIDs.TweetResultByRestId,
 }
 
@@ -242,7 +256,7 @@ func envQueryIDOverride(operation string) bool {
 	switch operation {
 	case "TweetResultByRestId":
 		return strings.TrimSpace(os.Getenv("OPEN_XDOWNLOAD_TWEET_RESULT_QUERY_ID")) != ""
-	case "UserTweets":
+	case "UserTweets", "UserOriginalsTimeline":
 		return strings.TrimSpace(os.Getenv("OPEN_XDOWNLOAD_USER_TWEETS_QUERY_ID")) != ""
 	default:
 		return false
@@ -250,12 +264,18 @@ func envQueryIDOverride(operation string) bool {
 }
 
 var (
-	scriptSrcPattern = regexp.MustCompile(`(?i)<script[^>]*\bsrc\s*=\s*["']([^"']+)["']`)
-	queryIDPattern   = regexp.MustCompile(`"?queryId"?\s*:\s*"([A-Za-z0-9_-]{10,40})"`)
-	operationPattern = regexp.MustCompile(`"?operationName"?\s*:\s*"([A-Za-z0-9_]+)"`)
+	scriptSrcPattern    = regexp.MustCompile(`(?i)<script[^>]*\bsrc\s*=\s*["']([^"']+)["']`)
+	linkTagPattern      = regexp.MustCompile(`(?i)<link\b[^>]*>`)
+	hrefAttrPattern     = regexp.MustCompile(`(?i)\bhref\s*=\s*["']([^"']+)["']`)
+	rawScriptURLPattern = regexp.MustCompile(`(?i)https?://[^\s"'<>\\]+?\.js(?:\?[^\s"'<>\\]*)?`)
+	jsImportPattern     = regexp.MustCompile("(?:from|import)\\s*\\(?\\s*[\"'`](\\.{1,2}/[^\"'`\\s]+?\\.js|/[^\"'`\\s]+?\\.js)[\"'`]")
+	queryIDPattern      = regexp.MustCompile(`"?queryId"?\s*:\s*"([A-Za-z0-9_-]{10,40})"`)
+	operationPattern    = regexp.MustCompile(`"?operationName"?\s*:\s*"([A-Za-z0-9_]+)"`)
+	// 新 x-web Relay 参数：params:{id:`<queryId>`,metadata:{},name:`<operation>`,operationKind:`query`}
+	relayQueryPattern = regexp.MustCompile("\\bid\\s*:\\s*[`'\"]([A-Za-z0-9_-]{10,40})[`'\"]\\s*,\\s*metadata\\s*:\\s*\\{\\s*\\}\\s*,\\s*name\\s*:\\s*[`'\"]([A-Za-z0-9_]+)[`'\"]")
 )
 
-// discoverQueryIDs 抓取 x.com 首页及其引用的 JS，尽力解析 queryId/operationName。
+// discoverQueryIDs 抓取 x.com 首页、公开个人页及其引用的 JS，尽力解析 queryId/operationName。
 // 抓到的 HTML/JS 都是不可信数据：只做正则解析，绝不执行。
 func discoverQueryIDs(ctx context.Context, e *Engine, proxy string) (map[string]string, error) {
 	transport, err := e.transport(proxy)
@@ -263,31 +283,61 @@ func discoverQueryIDs(ctx context.Context, e *Engine, proxy string) (map[string]
 		return nil, err
 	}
 	client := newHTTPClient(e.assetRoundTripper(proxy, transport))
-	homeURL := e.baseURL + "/"
-	request, err := http.NewRequestWithContext(ctx, http.MethodGet, homeURL, nil)
-	if err != nil {
-		return nil, err
-	}
-	request.Header.Set("User-Agent", xapi.UserAgent)
-	request.Header.Set("Accept", "text/html,application/xhtml+xml")
-	reply := doRequestLimited(client, request, discoveryMaxBytes)
-	if reply.err != nil {
-		return nil, reply.err
-	}
-	if reply.status >= 400 {
-		return nil, fmt.Errorf("X 首页返回 HTTP %d", reply.status)
-	}
 
 	ids := map[string]string{}
-	scanQueryIDs(reply.payload, ids)
-	// 首页内联脚本通常已包含全部 operation；此时跳过后续脚本抓取（每个最多 16MiB）。
-	if allQueryIDsFound(ids) {
-		return ids, nil
+	seenScripts := map[string]bool{}
+	scripts := []string{}
+	addScript := func(reference string) {
+		if reference == "" || seenScripts[reference] {
+			return
+		}
+		seenScripts[reference] = true
+		scripts = append(scripts, reference)
 	}
 
-	scripts := scriptURLs(reply.payload, homeURL)
-	if len(scripts) > discoveryMaxScripts {
-		scripts = scripts[:discoveryMaxScripts]
+	base := strings.TrimRight(e.baseURL, "/")
+	pageLimit := 1
+	for index := 0; index < pageLimit && index < len(discoveryPages); index++ {
+		pagePath := discoveryPages[index]
+		pageURL := base + pagePath
+		request, err := http.NewRequestWithContext(ctx, http.MethodGet, pageURL, nil)
+		if err != nil {
+			if index == 0 {
+				return nil, err
+			}
+			continue
+		}
+		request.Header.Set("User-Agent", xapi.UserAgent)
+		request.Header.Set("Accept", "text/html,application/xhtml+xml")
+		reply := doRequestLimited(client, request, discoveryMaxBytes)
+		if reply.err != nil {
+			if index == 0 {
+				return nil, reply.err
+			}
+			continue
+		}
+		if reply.status >= 400 {
+			if index == 0 {
+				return nil, fmt.Errorf("X 首页返回 HTTP %d", reply.status)
+			}
+			continue
+		}
+		scanQueryIDs(reply.payload, ids)
+		scanRelayQueryIDs(reply.payload, ids)
+		for _, script := range scriptURLs(reply.payload, pageURL) {
+			addScript(script)
+		}
+		// 只有首页确实是新 x-web 客户端时才继续抓公开个人页：个人页 HTML 内嵌路由
+		// chunk 清单（含 UserOriginalsTimeline）。旧响应式页面/测试桩不会多打一条请求。
+		if index == 0 && isXWebPage(reply.payload) {
+			pageLimit = len(discoveryPages)
+		}
+	}
+	// 首页内联脚本通常已包含全部 operation；此时跳过后续脚本抓取（每个最多 16MiB）。
+	// 新 x-web 页面只需发现已迁移的 Relay operation（如 UserOriginalsTimeline），
+	// 找到后也不必把个人页所有路由 chunk 都抓完。
+	if allQueryIDsFound(ids) || allRelayQueryIDsFound(ids) {
+		return ids, nil
 	}
 	if len(scripts) == 0 {
 		return ids, nil
@@ -296,56 +346,54 @@ func discoverQueryIDs(ctx context.Context, e *Engine, proxy string) (map[string]
 	defer cancel()
 
 	var (
-		mu           sync.Mutex
-		nextIdx      atomic.Int64
-		fetchedOK    atomic.Int64
+		fetchedOK    int
 		lastFetchErr error
-		wg           sync.WaitGroup
+		done         bool
 	)
-	workers := min(discoveryConcurrency, len(scripts))
-	wg.Add(workers)
-	for range workers {
-		go func() {
-			defer wg.Done()
-			for {
-				if fetchCtx.Err() != nil {
-					return
-				}
-				index := int(nextIdx.Add(1) - 1)
-				if index >= len(scripts) {
-					return
-				}
-				body, err := fetchScript(fetchCtx, client, scripts[index])
-				if err != nil {
-					mu.Lock()
-					lastFetchErr = err
-					mu.Unlock()
-					continue
-				}
-				fetchedOK.Add(1)
-				local := map[string]string{}
-				scanQueryIDs(body, local)
-				if len(local) == 0 {
-					continue
-				}
-				mu.Lock()
-				for op, qid := range local {
-					ids[op] = qid
-				}
-				done := allQueryIDsFound(ids)
-				mu.Unlock()
-				if done {
-					cancel()
-					return
-				}
+	for len(scripts) > 0 && fetchedOK < discoveryMaxScripts && !done {
+		batchSize := min(discoveryConcurrency, len(scripts), discoveryMaxScripts-fetchedOK)
+		batch := scripts[:batchSize]
+		scripts = scripts[batchSize:]
+		type fetchResult struct {
+			url  string
+			body []byte
+			err  error
+		}
+		results := make([]fetchResult, batchSize)
+		var wg sync.WaitGroup
+		wg.Add(batchSize)
+		for i, scriptURL := range batch {
+			go func(i int, scriptURL string) {
+				defer wg.Done()
+				body, err := fetchScript(fetchCtx, client, scriptURL)
+				results[i] = fetchResult{url: scriptURL, body: body, err: err}
+			}(i, scriptURL)
+		}
+		wg.Wait()
+		if fetchCtx.Err() != nil {
+			break
+		}
+		for _, result := range results {
+			if result.err != nil {
+				lastFetchErr = result.err
+				continue
 			}
-		}()
+			fetchedOK++
+			scanQueryIDs(result.body, ids)
+			scanRelayQueryIDs(result.body, ids)
+			if allQueryIDsFound(ids) || allRelayQueryIDsFound(ids) {
+				done = true
+				break
+			}
+			for _, reference := range scriptReferences(result.body, result.url) {
+				addScript(reference)
+			}
+		}
 	}
-	wg.Wait()
 	if err := ctx.Err(); err != nil {
 		return ids, err
 	}
-	if len(ids) == 0 && fetchedOK.Load() == 0 && lastFetchErr != nil {
+	if len(ids) == 0 && fetchedOK == 0 && lastFetchErr != nil {
 		return ids, lastFetchErr
 	}
 	return ids, nil
@@ -361,24 +409,89 @@ func allQueryIDsFound(ids map[string]string) bool {
 	return true
 }
 
-// scriptURLs 提取首页引用的脚本，只保留 X/Twitter 静态资源主机上的 .js，
-// 并跳过明显的语言包/polyfill/vendor 块以减少无效下载。
+// allRelayQueryIDsFound 报告已迁移到新 x-web Relay 契约的 operation 是否全部找到。
+// 新 x-web 页面不会提供 responsive-web 旧格式的 queryId/operationName，因此找到
+// 这些 operation 后即可结束发现，不必继续下载其余路由 chunk。
+func allRelayQueryIDsFound(ids map[string]string) bool {
+	if len(relayQueryIDOperations) == 0 {
+		return false
+	}
+	for operation := range relayQueryIDOperations {
+		if ids[operation] == "" {
+			return false
+		}
+	}
+	return true
+}
+
+// isXWebPage 判断页面是否属于新 x-web 客户端（Vite 入口与资源都在 /x-web/ 下）。
+func isXWebPage(payload []byte) bool {
+	return bytes.Contains(payload, []byte("/x-web/")) || bytes.Contains(payload, []byte("x-web/x-web"))
+}
+
+// scriptURLs 提取页面引用的脚本（script src、link href 以及内嵌资源清单里的绝对 .js
+// URL），只保留 X/Twitter 静态资源主机或同源 .js，并跳过明显的语言包/polyfill/vendor 块。
 func scriptURLs(payload []byte, base string) []string {
 	baseURL, _ := url.Parse(base)
 	seen := map[string]bool{}
 	scripts := []string{}
-	for _, match := range scriptSrcPattern.FindAllSubmatch(payload, -1) {
-		reference := strings.TrimSpace(string(match[1]))
+	add := func(reference string) {
+		reference = strings.TrimSpace(reference)
 		if reference == "" {
-			continue
+			return
 		}
 		parsed, err := url.Parse(reference)
 		if err != nil {
-			continue
+			return
 		}
 		if baseURL != nil {
 			parsed = baseURL.ResolveReference(parsed)
 		}
+		if !allowedScriptURL(parsed, baseURL) {
+			return
+		}
+		if !strings.HasSuffix(strings.ToLower(parsed.Path), ".js") {
+			return
+		}
+		if isNonGraphQLScriptPath(parsed.Path) {
+			return
+		}
+		value := parsed.String()
+		if seen[value] {
+			return
+		}
+		seen[value] = true
+		scripts = append(scripts, value)
+	}
+	for _, match := range scriptSrcPattern.FindAllSubmatch(payload, -1) {
+		add(string(match[1]))
+	}
+	for _, tag := range linkTagPattern.FindAll(payload, -1) {
+		if match := hrefAttrPattern.FindSubmatch(tag); len(match) == 2 {
+			add(string(match[1]))
+		}
+	}
+	for _, match := range rawScriptURLPattern.FindAll(payload, -1) {
+		add(string(match))
+	}
+	return scripts
+}
+
+// scriptReferences 提取脚本内静态/动态 import 的 JS 相对路径，并解析成绝对 URL。
+func scriptReferences(payload []byte, scriptURL string) []string {
+	baseURL, err := url.Parse(scriptURL)
+	if err != nil {
+		return nil
+	}
+	seen := map[string]bool{}
+	references := []string{}
+	for _, match := range jsImportPattern.FindAllSubmatch(payload, -1) {
+		reference := strings.TrimSpace(string(match[1]))
+		parsed, err := url.Parse(reference)
+		if err != nil {
+			continue
+		}
+		parsed = baseURL.ResolveReference(parsed)
 		if !allowedScriptURL(parsed, baseURL) {
 			continue
 		}
@@ -393,9 +506,9 @@ func scriptURLs(payload []byte, base string) []string {
 			continue
 		}
 		seen[value] = true
-		scripts = append(scripts, value)
+		references = append(references, value)
 	}
-	return scripts
+	return references
 }
 
 func isNonGraphQLScriptPath(scriptPath string) bool {
@@ -404,7 +517,9 @@ func isNonGraphQLScriptPath(scriptPath string) bool {
 		strings.Contains(lower, "polyfill") ||
 		strings.Contains(lower, "emoji") ||
 		strings.Contains(lower, "/vendor.") ||
-		strings.Contains(lower, "/vendor-")
+		strings.Contains(lower, "/vendor-") ||
+		strings.Contains(lower, "/startup-vendor") ||
+		strings.Contains(lower, "/startup-dynamic")
 }
 
 func allowedScriptURL(parsed, baseURL *url.URL) bool {
@@ -438,6 +553,17 @@ func fetchScript(ctx context.Context, client *http.Client, scriptURL string) ([]
 		return nil, fmt.Errorf("脚本返回 HTTP %d", reply.status)
 	}
 	return reply.payload, nil
+}
+
+// isResponsiveQueryIDOperation 报告 operation 是否属于旧 responsive-web 的旧格式
+// queryId/operationName 配对扫描范围。新 x-web 的 UserOriginalsTimeline 使用不同变量
+// 契约，只能由 scanRelayQueryIDs 从 Relay 操作定义里识别，不能被旧格式扫描覆盖。
+func isResponsiveQueryIDOperation(operation string) bool {
+	if operation == "UserOriginalsTimeline" {
+		return false
+	}
+	_, ok := builtinQueryIDs[operation]
+	return ok
 }
 
 // scanQueryIDs 在同一段脚本里把 queryId 与最近的 operationName 配对。压缩包中
@@ -474,12 +600,29 @@ func scanQueryIDs(data []byte, ids map[string]string) {
 		if opIdx < len(operations) {
 			consider(operations[opIdx])
 		}
-		if _, known := builtinQueryIDs[bestOperation]; !known {
+		if !isResponsiveQueryIDOperation(bestOperation) {
 			continue
 		}
 		if bestDistance <= discoveryPairDistance {
 			ids[bestOperation] = queryID
 		}
+	}
+}
+
+// scanRelayQueryIDs 从新 x-web 的 Relay 操作定义（params:{id:`...`,metadata:{},
+// name:`...`,operationKind:`query`}）里提取 queryId。只接受已确认请求契约一致的
+// operation 白名单，避免同名新操作覆盖 responsive-web 的 queryId。
+func scanRelayQueryIDs(data []byte, ids map[string]string) {
+	if !bytes.Contains(data, []byte("metadata:")) {
+		return
+	}
+	for _, match := range relayQueryPattern.FindAllSubmatch(data, -1) {
+		queryID := string(match[1])
+		operation := string(match[2])
+		if !relayQueryIDOperations[operation] {
+			continue
+		}
+		ids[operation] = queryID
 	}
 }
 

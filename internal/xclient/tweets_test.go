@@ -63,8 +63,8 @@ func TestUserTweetsUsesAPIGraphQLPath(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.HasPrefix(path, "/i/api/graphql/") || !strings.HasSuffix(path, "/UserTweets") {
-		t.Fatalf("UserTweets path = %q", path)
+	if !strings.HasPrefix(path, "/i/api/graphql/") || !strings.HasSuffix(path, "/UserOriginalsTimeline") {
+		t.Fatalf("UserTweets path = %q, want new x-web UserOriginalsTimeline", path)
 	}
 }
 

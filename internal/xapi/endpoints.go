@@ -15,7 +15,7 @@ const (
 )
 
 // TimelineFeatures 是时间线类接口共用的 features 参数。
-const TimelineFeatures = `{"rweb_tipjar_consumption_enabled":true,"responsive_web_graphql_exclude_directive_enabled":true,"verified_phone_label_enabled":false,"creator_subscriptions_tweet_preview_api_enabled":true,"responsive_web_graphql_timeline_navigation_enabled":true,"responsive_web_graphql_skip_user_profile_image_extensions_enabled":false,"communities_web_enable_tweet_community_results_fetch":true,"c9s_tweet_anatomy_moderator_badge_enabled":true,"articles_preview_enabled":true,"tweetypie_unmention_optimization_enabled":true,"responsive_web_edit_tweet_api_enabled":true,"graphql_is_translatable_rweb_tweet_is_translatable_enabled":true,"view_counts_everywhere_api_enabled":true,"longform_notetweets_consumption_enabled":true,"responsive_web_twitter_article_tweet_consumption_enabled":true,"tweet_awards_web_tipping_enabled":false,"creator_subscriptions_quote_tweet_preview_enabled":false,"freedom_of_speech_not_reach_fetch_enabled":true,"standardized_nudges_misinfo":true,"tweet_with_visibility_results_prefer_gql_limited_actions_policy_enabled":true,"rweb_video_timestamps_enabled":true,"longform_notetweets_rich_text_read_enabled":true,"longform_notetweets_inline_media_enabled":true,"responsive_web_enhance_cards_enabled":false}`
+const TimelineFeatures = `{"rweb_video_screen_enabled":false,"rweb_cashtags_enabled":true,"responsive_web_jetfuel_supplementary_frame_enabled":false,"profile_label_improvements_pcf_label_in_post_enabled":true,"responsive_web_profile_redirect_enabled":true,"rweb_tipjar_consumption_enabled":false,"verified_phone_label_enabled":false,"creator_subscriptions_tweet_preview_api_enabled":true,"responsive_web_graphql_timeline_navigation_enabled":true,"premium_content_api_read_enabled":false,"communities_web_enable_tweet_community_results_fetch":true,"c9s_tweet_anatomy_moderator_badge_enabled":true,"responsive_web_grok_analyze_button_fetch_trends_enabled":false,"responsive_web_grok_analyze_post_followups_enabled":true,"rweb_cashtags_composer_attachment_enabled":true,"responsive_web_jetfuel_frame":true,"rweb_sports_post_context_enabled":true,"x_elections_post_context_enabled":true,"responsive_web_grok_share_attachment_enabled":true,"responsive_web_grok_annotations_enabled":true,"articles_preview_enabled":true,"responsive_web_edit_tweet_api_enabled":true,"rweb_conversational_replies_downvote_enabled":false,"graphql_is_translatable_rweb_tweet_is_translatable_enabled":true,"view_counts_everywhere_api_enabled":true,"longform_notetweets_consumption_enabled":true,"responsive_web_twitter_article_tweet_consumption_enabled":true,"content_disclosure_indicator_enabled":true,"content_disclosure_ai_generated_indicator_enabled":true,"responsive_web_grok_show_grok_translated_post":true,"responsive_web_grok_analysis_button_from_backend":true,"post_ctas_fetch_enabled":true,"freedom_of_speech_not_reach_fetch_enabled":true,"standardized_nudges_misinfo":true,"tweet_with_visibility_results_prefer_gql_limited_actions_policy_enabled":true,"longform_notetweets_rich_text_read_enabled":true,"longform_notetweets_inline_media_enabled":false,"responsive_web_nested_quote_preview_enabled":true,"responsive_web_grok_image_annotation_enabled":true,"responsive_web_grok_imagine_annotation_enabled":true,"responsive_web_grok_community_note_auto_translation_is_enabled":true,"responsive_web_enhance_cards_enabled":false}`
 
 // GraphQLQueryIDs 集中管理 X GraphQL 的 queryId。X 轮换 queryId 时只需改这一处；
 // 请求如果因 queryId 失效返回 404，会得到 ErrQueryIDStale（不自动猜测新 id）。
@@ -32,20 +32,25 @@ var GraphQLQueryIDs = struct {
 	TweetDetail            string
 	SearchTimeline         string
 	UserTweets             string
+	UserOriginalsTimeline  string
 	TweetResultByRestId    string
 }{
-	UserMedia:              "MOLbHrtk8Ovu7DUNOLcXiA",
-	UserByRestId:           "CO4_gU4G_MRREoqfiTh6Hg",
-	UserByScreenName:       "xmU6X_CKVnQ5lSrCbAmJsg",
-	ListByRestId:           "ZMQOSpxDo0cP5Cdt8MgEVA",
-	ListMembers:            "3dQPyRyAj6Lslp4e0ClXzg",
-	Following:              "7FEKOPNAvxWASt6v9gfCXw",
-	Bookmarks:              "qToeLeMs43Q8cr7tRYXmaQ",
-	BookmarkFolderTimeline: "8HoabOvl7jl9IC1Aixj-vg",
-	Likes:                  "IohM3gxQHfvWePH5E3KuNA",
-	TweetDetail:            "nBS-WpgA6ZG0CyNHD517JQ",
-	SearchTimeline:         "flaR-PUMshxFWZWPNpq4zA",
-	UserTweets:             "jiF1DduqwzFSPmvRffg82g",
+	// 2026-12-25 从当前 X 前端部署/接口文档核对后的 queryId。UserTweets 是仍被
+	// responsive-web 记录的 userId 版操作；全文归档改走新 x-web 的
+	// UserOriginalsTimeline（screenName 版，见 UserTweetsPath）。
+	UserMedia:              "o3AFZstutfMe1EMu7T_Rqg",
+	UserByRestId:           "mxaYWwt52eAb6OAzYHMVzg",
+	UserByScreenName:       "AMIBMjtxEEATh4z8V9GtRg",
+	ListByRestId:           "T-YE5ZY0cd0UVtWu8AP04Q",
+	ListMembers:            "OIEG37iplCmNuZ89h_jMeg",
+	Following:              "28TzLNUpOoduwH1w8n3vlw",
+	Bookmarks:              "-o3LMml9J5Q8INq3-2dxlw",
+	BookmarkFolderTimeline: "IBPR7BliC4dF-i_sAv8c8A",
+	Likes:                  "T3d9dQSqYsXq277yhUgNJQ",
+	TweetDetail:            "lAupyVZsL-_LtGuRfwzAaQ",
+	SearchTimeline:         "sWZ1gDRWJeyq091NSuyu8A",
+	UserTweets:             "mN2hRhHZqFTDnh7vOo1O7A",
+	UserOriginalsTimeline:  "JPHh5YxR8-2_Y5zRE0FHrQ",
 	TweetResultByRestId:    "m6saLeawhcvnYmZi1Zzgmw",
 }
 
@@ -189,21 +194,32 @@ func TweetResultPath() string {
 	return GraphQLPath(queryID, "TweetResultByRestId")
 }
 
-// UserTweetsPath 返回全文时间线接口路径。queryId 可用环境变量
+// UserTweetsPath 返回全文时间线接口路径。X 已将个人页全文时间线迁移到新 x-web 的
+// UserOriginalsTimeline（screenName 变量、新响应结构，限流 250/15min；旧的
+// screenName 版 UserTweets 对部分账号只回空时间线壳）。queryId 可用环境变量
 // OPEN_XDOWNLOAD_USER_TWEETS_QUERY_ID 覆盖。
 func UserTweetsPath() string {
 	queryID := strings.TrimSpace(os.Getenv("OPEN_XDOWNLOAD_USER_TWEETS_QUERY_ID"))
 	if queryID == "" {
-		queryID = GraphQLQueryIDs.UserTweets
+		queryID = GraphQLQueryIDs.UserOriginalsTimeline
 	}
 	// X 已不再接受裸 /graphql/ 前缀（一律 401），必须与其他接口一样走 /i/api/graphql/。
-	return GraphQLPath(queryID, "UserTweets")
+	return GraphQLPath(queryID, "UserOriginalsTimeline")
+}
+
+// operationQueueAliases 把新的 GraphQL operation 归并到稳定的统计/限额队列名，
+// 避免切换实现后每日 UserTweets 预算与前端展示失效。
+var operationQueueAliases = map[string]string{
+	"UserOriginalsTimeline": "UserTweets",
 }
 
 // RequestQueue 返回跨 query ID 稳定的 GraphQL operation 或 REST 请求路径。
 func RequestQueue(path string) string {
 	if graphql, ok := strings.CutPrefix(path, "/i/api/graphql/"); ok {
 		if queryID, operation, ok := strings.Cut(graphql, "/"); ok && queryID != "" && operation != "" && !strings.Contains(operation, "/") {
+			if alias, exists := operationQueueAliases[operation]; exists {
+				return alias
+			}
 			return operation
 		}
 	}
@@ -211,6 +227,48 @@ func RequestQueue(path string) string {
 		return trimmed
 	}
 	return path
+}
+
+// newXWebRelayVars 是新 x-web Relay 操作（UserOriginalsTimeline 等）所需的
+// __relay_internal__pv__ 特性开关。X 要求变量声明齐全，缺失会返回 422
+// GRAPHQL_VALIDATION_FAILED；这些开关只影响客户端特性展示，服务端时间线数据与
+// 登录鉴权不依赖它们。http 请求没传 features 参数，对应新 x-web 的调用方式。
+var newXWebRelayVars = []string{
+	"__relay_internal__pv__brandpartnerlabelenabledrelayprovider",
+	"__relay_internal__pv__brandpartnerreviewenabledrelayprovider",
+	"__relay_internal__pv__brandpartnertaggingenabledrelayprovider",
+	"__relay_internal__pv__composerv2enabledrelayprovider",
+	"__relay_internal__pv__replydownvoteenabledrelayprovider",
+	"__relay_internal__pv__timelineuserbioautotranslationrelayprovider",
+	"__relay_internal__pv__xclientsfeaturesappviewercansendmoneyrelayprovider",
+	"__relay_internal__pv__xclientsfeaturesappviewerisloggedinrelayprovider",
+	"__relay_internal__pv__xclientsfeaturestranslationgroktranslatedpostenabledrelayprovider",
+	"__relay_internal__pv__xclientsfeaturestranslationnoteautotranslationenabledrelayprovider",
+	"__relay_internal__pv__xclientsfeaturestweetcomponentsgrokanalyzepostrelayprovider",
+	"__relay_internal__pv__xclientsfeaturestweetcomponentsmediavideochaptersfetchenabledrelayprovider",
+	"__relay_internal__pv__xclientsfeaturestweetcomponentspostctapostctafetchenabledrelayprovider",
+	"__relay_internal__pv__xclientsfeaturestweetcomponentssupplementaryframeenabledrelayprovider",
+	"__relay_internal__pv__xclientsfeaturestweetliveeventpostcontextliveeventpostcontextenabledrelayprovider",
+	"__relay_internal__pv__xclientsfeaturestweetsportspostcontextenabledrelayprovider",
+}
+
+// UserOriginalsTimelineValues 构造新 x-web 个人页全文时间线（UserOriginalsTimeline）
+// 一页的查询参数。新接口不传 features，使用 screenName + Relay 开关；cursor 为空时
+// 显式传 null（X 要求声明的变量必须出现，null 表示从首页开始）。
+func UserOriginalsTimelineValues(screenName, cursor string) url.Values {
+	variables := make(map[string]any, len(newXWebRelayVars)+4)
+	variables["screenName"] = screenName
+	variables["count"] = 100
+	if cursor == "" {
+		variables["cursor"] = nil
+	} else {
+		variables["cursor"] = cursor
+	}
+	variables["sortByMostLiked"] = false
+	for _, key := range newXWebRelayVars {
+		variables[key] = false
+	}
+	return url.Values{"variables": {EncodeVariables(variables)}}
 }
 
 // BookmarksValues 构造书签时间线分页的查询参数。
