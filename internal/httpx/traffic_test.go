@@ -10,6 +10,19 @@ import (
 	"time"
 )
 
+// waitForTraffic 等待收发计数都落账：meteredConn 在读写返回后才累加计数，而
+// HTTP/1.1 的写循环与读循环是并发 goroutine，响应读完时 TX 可能尚未加完。
+func waitForTraffic(proxyURL string, wantRX int64) (int64, int64) {
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		rx, tx := PeekTraffic(proxyURL)
+		if (tx > 0 && rx >= wantRX) || time.Now().After(deadline) {
+			return rx, tx
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
 func TestTransportMetersProxyTraffic(t *testing.T) {
 	const payload = "hello-proxy-traffic-payload"
 	proxyServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -31,7 +44,7 @@ func TestTransportMetersProxyTraffic(t *testing.T) {
 	if err != nil || string(body) != payload {
 		t.Fatalf("body = %q, err = %v", body, err)
 	}
-	rx, tx := PeekTraffic(proxyURL)
+	rx, tx := waitForTraffic(proxyURL, int64(len(payload)))
 	if tx <= 0 {
 		t.Fatalf("tx bytes = %d, want > 0", tx)
 	}
@@ -148,6 +161,7 @@ func TestClonedTransportMetersTrafficAfterPruneProxies(t *testing.T) {
 	_, _ = io.Copy(io.Discard, resp.Body)
 	_ = resp.Body.Close()
 
+	waitForTraffic(proxyURL, int64(len(payload)))
 	if taken := TakeTraffic()[proxyURL]; taken.RX < int64(len(payload)) || taken.TX <= 0 {
 		t.Fatalf("before prune traffic = %+v, want RX>=%d TX>0", taken, len(payload))
 	}
@@ -163,7 +177,7 @@ func TestClonedTransportMetersTrafficAfterPruneProxies(t *testing.T) {
 	_, _ = io.Copy(io.Discard, resp.Body)
 	_ = resp.Body.Close()
 
-	rx, tx := PeekTraffic(proxyURL)
+	rx, tx := waitForTraffic(proxyURL, int64(len(payload)))
 	if rx < int64(len(payload)) || tx <= 0 {
 		t.Fatalf("after prune PeekTraffic = (rx=%d, tx=%d), want rx>=%d tx>0", rx, tx, len(payload))
 	}
