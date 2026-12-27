@@ -800,6 +800,11 @@ func (s *Server) parseTweetLink(w http.ResponseWriter, r *http.Request) {
 	// 一致地走代理（httpx.Client 空代理时尊重环境变量）。
 	parseOpts := parserOptionsFromConfig(cfg)
 	tweet, err := s.parser.ParseTweetLinkWithClient(r.Context(), req.URL, httpx.Client(cfg.ProxyURL, 20*time.Second), parseOpts)
+	if err != nil && r.Context().Err() == nil {
+		if fallback, fxErr := s.parser.ParseFxTwitterWithClient(r.Context(), req.URL, httpx.Client(cfg.ProxyURL, 20*time.Second), parseOpts); fxErr == nil {
+			tweet, err = fallback, nil
+		}
+	}
 	if err != nil && r.Context().Err() == nil && s.manager != nil {
 		if _, tweetID, idErr := parser.ExtractTweetURL(req.URL); idErr == nil && tweetID != "" {
 			if fallback, fbErr := s.manager.FetchTweetWithAuth(r.Context(), cfg, tweetID, parseOpts); fbErr == nil {

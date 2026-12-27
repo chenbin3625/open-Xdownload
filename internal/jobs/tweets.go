@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
+	"strings"
 	"time"
 
 	"github.com/chenbin3625/open-Xdownload/internal/config"
@@ -151,31 +153,79 @@ func (m *Manager) archiveFullTimeline(ctx, saveCtx context.Context, job storage.
 		return nil
 	}
 	startCursor := state.Cursor
-	for attempt := 0; attempt < 2; attempt++ {
-		pagesSaved := 0
-		err = pool.WalkUserTweets(ctx, user, xapi.TweetTimelineOptions{Cursor: state.Cursor, StopID: stopID, HeadID: state.HeadID, Parse: parseOptions}, func(page xapi.TweetTimelinePage) error {
-			if saveErr := savePage(page); saveErr != nil {
-				return saveErr
+	skipX := false
+	var fxFallbackErr error
+	if fxTwitterTimelineEnabled() && !user.Protected && strings.TrimSpace(user.ID) != "" {
+		originalCursor, originalHead := state.Cursor, state.HeadID
+		_, hasFxCursor := fxTimelineCursor(originalCursor)
+		if !hasFxCursor {
+			// 旧 X 游标与 FxTwitter 游标不兼容；从头扫描，已归档内容由推文/媒体去重跳过。
+			state.Cursor, state.HeadID = "", ""
+		}
+		fxPages, fxErr := m.walkFxTwitterUserTweets(ctx, cfg, user, &state, stopID, parseOptions, savePage)
+		switch {
+		case fxErr == nil:
+			skipX = true
+			err = nil
+		case fxPages > 0:
+			// 已通过 FxTwitter 保存了部分页与游标：保留进度直接结束该用户，避免回退 X
+			// 从头重扫覆盖游标。下次运行会从 fx: 游标续跑。
+			err = fxErr
+			skipX = true
+		case ctx.Err() != nil || errors.Is(fxErr, errYieldExecution):
+			err = fxErr
+			skipX = true
+		default:
+			fxFallbackErr = fxErr
+			log.Printf("FxTwitter 时间线不可用 @%s，回退 X GraphQL: %v", fallbackUserName(user), fxErr)
+			if hasFxCursor {
+				state.Cursor, state.HeadID = "", ""
+			} else {
+				state.Cursor, state.HeadID = originalCursor, originalHead
 			}
-			pagesSaved++
-			return nil
-		})
-		if err == nil || attempt != 0 || startCursor == "" || pagesSaved > 0 {
-			break
+			if saveErr := m.store.SaveTweetSync(saveCtx, state); saveErr != nil {
+				return stats, saveErr
+			}
 		}
-		// 只有带着持久化游标续跑且首页即失效时才清空回第 0 页重扫；
-		// 全新扫描（startCursor == ""）或已翻过深页后出错必须保留当前游标，避免进度被清空。
-		// X 对失效的深翻页游标有时回 401 而非 400：Cookie 通过校验就当作游标失效。
-		staleCursor := xapi.IsInvalidTimelineCursor(err) ||
-			(xapi.IsUnauthorized(err) && pool.RecheckDisabledClients(ctx))
-		if !staleCursor {
-			break
+	}
+	if !skipX {
+		if _, isFxCursor := fxTimelineCursor(state.Cursor); isFxCursor {
+			state.Cursor, state.HeadID = "", ""
 		}
-		state.Cursor, state.HeadID, state.Count = "", "", 0
-		if err := m.store.SaveTweetSync(saveCtx, state); err != nil {
-			return stats, err
+		startCursor = state.Cursor
+		for attempt := 0; attempt < 2; attempt++ {
+			pagesSaved := 0
+			err = pool.WalkUserTweets(ctx, user, xapi.TweetTimelineOptions{Cursor: state.Cursor, StopID: stopID, HeadID: state.HeadID, Parse: parseOptions}, func(page xapi.TweetTimelinePage) error {
+				if saveErr := savePage(page); saveErr != nil {
+					return saveErr
+				}
+				pagesSaved++
+				return nil
+			})
+			if err == nil || attempt != 0 || startCursor == "" || pagesSaved > 0 {
+				break
+			}
+			// 只有带着持久化游标续跑且首页即失效时才清空回第 0 页重扫；
+			// 全新扫描（startCursor == ""）或已翻过深页后出错必须保留当前游标，避免进度被清空。
+			// X 对失效的深翻页游标有时回 401 而非 400：Cookie 通过校验就当作游标失效。
+			staleCursor := xapi.IsInvalidTimelineCursor(err) ||
+				(xapi.IsUnauthorized(err) && pool.RecheckDisabledClients(ctx))
+			if !staleCursor {
+				break
+			}
+			state.Cursor, state.HeadID, state.Count = "", "", 0
+			if err := m.store.SaveTweetSync(saveCtx, state); err != nil {
+				return stats, err
+			}
+			startCursor = ""
 		}
-		startCursor = ""
+		if fxFallbackErr != nil && err != nil && ctx.Err() == nil && !errors.Is(err, errYieldExecution) {
+			// FxTwitter 失败后回退 X 又遇到账号池限流/无可用账号时，不让单个用户把整个
+			// 公开账号批次拖回每日预算等待：改为普通错误，标记该用户失败并继续下一个。
+			if _, limited := xapi.RateLimitRetryAt(err); limited {
+				err = fmt.Errorf("%w；回退 X 时间线同样受限: %v", fxFallbackErr, err)
+			}
+		}
 	}
 	if err != nil {
 		state.Status = "failed"
