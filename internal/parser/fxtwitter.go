@@ -34,6 +34,7 @@ const (
 var (
 	// ErrFxTwitterDisabled 表示通过环境变量关闭了 FxTwitter 回退通路。
 	ErrFxTwitterDisabled    = errors.New("FxTwitter 数据源已禁用")
+	errFxTwitterNotFound    = errors.New("FxTwitter 返回 404")
 	fxTwitterTweetIDPattern = regexp.MustCompile(`^[0-9]{1,20}$`)
 	fxTwitterPacing         struct {
 		mu        sync.Mutex
@@ -114,9 +115,10 @@ func markFxTwitterSlow() {
 
 // FxUserStatusesPage 是一页 FxTwitter v2 用户状态列表（已按作者过滤并映射为 TweetData）。
 type FxUserStatusesPage struct {
-	Tweets   []TweetData
-	Cursor   string
-	RawCount int
+	Tweets    []TweetData
+	Cursor    string
+	RawCount  int
+	FailedIDs []string
 }
 
 // FxTwitterBaseURL 返回 FxTwitter API 的基地址。默认使用公开实例 api.fxtwitter.com；
@@ -185,18 +187,25 @@ func (s *Service) FetchFxUserStatusesPage(ctx context.Context, userID, cursor st
 	}
 	results := payload.Get("results").Array()
 	tweets := make([]TweetData, 0, len(results))
+	failedIDs := []string{}
 	for _, item := range results {
 		kind := strings.ToLower(strings.TrimSpace(item.Get("type").String()))
 		if kind == "tombstone" || (kind != "" && kind != "status") {
 			continue
 		}
-		if authorID := strings.TrimSpace(item.Get("author.id").String()); authorID != "" && authorID != userID {
+		authorID := strings.TrimSpace(item.Get("author.id").String())
+		if authorID != "" && authorID != userID {
 			continue
 		}
 		tweet, parseErr := fxTwitterTweetFromResult("", item.Get("id").String(), item, options, 0)
 		if parseErr != nil {
-			if !errors.Is(parseErr, ErrTweetUnavailable) {
-				log.Printf("FxTwitter 跳过无法解析的推文 %s: %v", item.Get("id").String(), parseErr)
+			if errors.Is(parseErr, ErrTweetUnavailable) {
+				continue
+			}
+			itemID := strings.TrimSpace(item.Get("id").String())
+			log.Printf("FxTwitter 跳过无法解析的推文 %s: %v", itemID, parseErr)
+			if authorID == userID && itemID != "" {
+				failedIDs = append(failedIDs, itemID)
 			}
 			continue
 		}
@@ -209,13 +218,18 @@ func (s *Service) FetchFxUserStatusesPage(ctx context.Context, userID, cursor st
 		tweets = append(tweets, tweet)
 	}
 	return FxUserStatusesPage{
-		Tweets:   tweets,
-		Cursor:   strings.TrimSpace(payload.Get("cursor.bottom").String()),
-		RawCount: len(results),
+		Tweets:    tweets,
+		Cursor:    strings.TrimSpace(payload.Get("cursor.bottom").String()),
+		RawCount:  len(results),
+		FailedIDs: failedIDs,
 	}, nil
 }
 
 func (s *Service) parseFxTwitter(ctx context.Context, fallbackUsername, tweetID string, client *http.Client, options ParseOptions) (TweetData, error) {
+	tweetID = strings.TrimSpace(tweetID)
+	if !fxTwitterTweetIDPattern.MatchString(tweetID) {
+		return TweetData{}, fmt.Errorf("无效推文 ID: %s", tweetID)
+	}
 	payload, err := fxTwitterGetJSON(ctx, "/2/status/"+tweetID, nil, client, fxTwitterStatusAttempts, false)
 	if err != nil {
 		return TweetData{}, err
@@ -285,6 +299,7 @@ func fxTwitterGetJSON(ctx context.Context, path string, query url.Values, client
 		client = httpx.Client("", fxTwitterRequestTimeout)
 	}
 	var lastErr error
+	notFoundAttempts := 0
 	for attempt := 1; attempt <= attempts; attempt++ {
 		if err := ctx.Err(); err != nil {
 			return gjson.Result{}, err
@@ -296,6 +311,13 @@ func fxTwitterGetJSON(ctx context.Context, path string, query url.Values, client
 			return payload, nil
 		}
 		lastErr = callErr
+		if errors.Is(callErr, errFxTwitterNotFound) {
+			// 404 通常表示用户不存在/受保护/空时间线，最多重试一次，避免白等整个重试周期。
+			notFoundAttempts++
+			if notFoundAttempts >= 2 {
+				break
+			}
+		}
 		if !retry || attempt == attempts {
 			break
 		}
@@ -344,7 +366,7 @@ func fxTwitterGetJSONOnce(ctx context.Context, endpoint, allowedHost string, cli
 		return gjson.Result{}, false, fmt.Errorf("%w: FxTwitter 返回 401（私密或受限）", ErrTweetUnavailable)
 	}
 	if response.StatusCode == http.StatusNotFound {
-		return gjson.Result{}, retryNotFound, fmt.Errorf("%w: FxTwitter 返回 404", ErrTweetUnavailable)
+		return gjson.Result{}, retryNotFound, fmt.Errorf("%w: %w", ErrTweetUnavailable, errFxTwitterNotFound)
 	}
 	if response.StatusCode >= 400 {
 		return gjson.Result{}, false, fmt.Errorf("FxTwitter 请求失败: HTTP %d", response.StatusCode)
@@ -366,7 +388,7 @@ func fxTwitterGetJSONOnce(ctx context.Context, endpoint, allowedHost string, cli
 	case code == http.StatusUnauthorized:
 		return gjson.Result{}, false, fmt.Errorf("%w: FxTwitter 返回 401（私密或受限）", ErrTweetUnavailable)
 	case code == http.StatusNotFound:
-		return gjson.Result{}, retryNotFound, fmt.Errorf("%w: FxTwitter 返回 404", ErrTweetUnavailable)
+		return gjson.Result{}, retryNotFound, fmt.Errorf("%w: %w", ErrTweetUnavailable, errFxTwitterNotFound)
 	case code >= 500:
 		return gjson.Result{}, true, fmt.Errorf("FxTwitter 返回失败状态 %d", code)
 	case code != 0 && code != http.StatusOK:
@@ -435,7 +457,7 @@ func fxTwitterTweetFromResult(fallbackUsername, fallbackID string, tweet gjson.R
 		}
 	}
 
-	replyTo := firstString(tweet.Get("replying_to_status"), tweet.Get("replying_to.post"))
+	replyTo := firstString(tweet.Get("replying_to_status"), tweet.Get("replying_to.status"), tweet.Get("replying_to.post"))
 	result := TweetData{
 		ID:        id,
 		URL:       canonicalTweetURL(author.ScreenName, id),
@@ -597,9 +619,46 @@ func fxTwitterMediaItem(item gjson.Result) (Media, bool) {
 		}
 		return media, true
 	case "video", "gif":
-		bestURL := strings.TrimSpace(item.Get("url").String())
-		if !isTwimgMediaURL(bestURL) {
-			return Media{}, false
+		variants := []MediaVariant{}
+		for _, format := range item.Get("formats").Array() {
+			rawURL := strings.TrimSpace(format.Get("url").String())
+			if !isTwimgMediaURL(rawURL) {
+				continue
+			}
+			container := strings.ToLower(strings.TrimSpace(format.Get("container").String()))
+			if container != "" && container != "mp4" {
+				continue
+			}
+			contentType := strings.TrimSpace(format.Get("content_type").String())
+			if contentType == "" {
+				contentType = "video/mp4"
+			}
+			variants = append(variants, MediaVariant{
+				URL:         rawURL,
+				ContentType: contentType,
+				Bitrate:     format.Get("bitrate").Int(),
+				Quality:     qualityFromURL(rawURL),
+			})
+		}
+		topURL := strings.TrimSpace(item.Get("url").String())
+		if len(variants) == 0 && isTwimgMediaURL(topURL) {
+			contentType := strings.TrimSpace(item.Get("format").String())
+			if contentType == "" {
+				contentType = "video/mp4"
+			}
+			variants = append(variants, MediaVariant{
+				URL:         topURL,
+				ContentType: contentType,
+				Quality:     qualityFromURL(topURL),
+			})
+		}
+		best := BestVariant(variants)
+		bestURL := best.URL
+		if bestURL == "" {
+			if !isTwimgMediaURL(topURL) {
+				return Media{}, false
+			}
+			bestURL = topURL
 		}
 		thumbnailURL := strings.TrimSpace(item.Get("thumbnail_url").String())
 		if !isTwimgMediaURL(thumbnailURL) {
@@ -609,10 +668,6 @@ func fxTwitterMediaItem(item gjson.Result) (Media, bool) {
 		if kind == "gif" {
 			mediaType = MediaGIF
 		}
-		contentType := strings.TrimSpace(item.Get("format").String())
-		if contentType == "" {
-			contentType = "video/mp4"
-		}
 		media := Media{
 			ID:         mediaID,
 			Type:       mediaType,
@@ -621,11 +676,7 @@ func fxTwitterMediaItem(item gjson.Result) (Media, bool) {
 			BestURL:    bestURL,
 			Width:      width,
 			Height:     height,
-			Variants: []MediaVariant{{
-				URL:         bestURL,
-				ContentType: contentType,
-				Quality:     qualityFromURL(bestURL),
-			}},
+			Variants:   variants,
 		}
 		if media.ID == "" {
 			media.ID = stableMediaID(mediaIdentityURL(media))

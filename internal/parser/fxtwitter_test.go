@@ -31,7 +31,7 @@ func TestParseFxTwitterMapsTweetMediaQuotePollAndMetrics(t *testing.T) {
 			"bookmarks": 7,
 			"views": 890,
 			"created_timestamp": 1700000000,
-			"replying_to_status": "123",
+			"replying_to": {"screen_name": "bob", "status": "123"},
 			"media": {
 				"all": [
 					{
@@ -48,7 +48,12 @@ func TestParseFxTwitterMapsTweetMediaQuotePollAndMetrics(t *testing.T) {
 						"thumbnail_url": "https://pbs.twimg.com/ext_tw_video_thumb/1/pu/img/v.jpg",
 						"width": 1280,
 						"height": 720,
-						"format": "video/mp4"
+						"format": "video/mp4",
+						"formats": [
+							{"url": "https://video.twimg.com/ext_tw_video/1/pl/playlist.m3u8", "container": "m3u8"},
+							{"url": "https://video.twimg.com/ext_tw_video/1/pu/vid/640x360/low.mp4", "bitrate": 500000, "container": "mp4"},
+							{"url": "https://video.twimg.com/ext_tw_video/1/pu/vid/1280x720/v.mp4", "bitrate": 2000000, "container": "mp4"}
+						]
 					},
 					{
 						"type": "gif",
@@ -124,6 +129,9 @@ func TestParseFxTwitterMapsTweetMediaQuotePollAndMetrics(t *testing.T) {
 	if video.Type != MediaVideo || video.BestURL != "https://video.twimg.com/ext_tw_video/1/pu/vid/1280x720/v.mp4" || video.PreviewURL != "https://pbs.twimg.com/ext_tw_video_thumb/1/pu/img/v.jpg" {
 		t.Fatalf("video = %+v", video)
 	}
+	if len(video.Variants) != 2 || video.Variants[0].URL != "https://video.twimg.com/ext_tw_video/1/pu/vid/640x360/low.mp4" || video.Variants[1].Bitrate != 2000000 {
+		t.Fatalf("video variants = %+v, want mp4 formats sorted by bitrate", video.Variants)
+	}
 	if gif.Type != MediaGIF || gif.BestURL != "https://video.twimg.com/tweet_video/g.mp4" {
 		t.Fatalf("gif = %+v", gif)
 	}
@@ -189,7 +197,7 @@ func TestFetchFxUserStatusesPageFiltersAndRetries(t *testing.T) {
 		{"type":"tombstone","id":"298"},
 		{"type":"status","id":"297","text":"own reply","created_timestamp":1700000000,
 		 "author":{"id":"42","name":"Alice","screen_name":"alice"},
-		 "replying_to":{"screen_name":"bob","post":"296"}}
+		 "replying_to":{"screen_name":"bob","status":"296"}}
 	],"cursor":{"bottom":"CUR1"}}`
 	attempts := 0
 	var gotQuery url.Values
@@ -258,5 +266,61 @@ func TestParseFxTwitterArticle(t *testing.T) {
 	}
 	if tweet.Text != "Long title" {
 		t.Fatalf("text = %q, want article title fallback", tweet.Text)
+	}
+}
+
+func TestFetchFxUserStatusesPageStopsAfterTwoNotFoundAttempts(t *testing.T) {
+	attempts := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		attempts++
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = w.Write([]byte(`{"code":404,"results":[],"cursor":{"top":null,"bottom":null}}`))
+	}))
+	defer server.Close()
+	t.Setenv("OPEN_XDOWNLOAD_FXTWITTER_BASE_URL", server.URL)
+
+	_, err := NewService().FetchFxUserStatusesPage(context.Background(), "42", "", server.Client(), ParseOptions{})
+	if !errors.Is(err, ErrTweetUnavailable) {
+		t.Fatalf("err = %v, want ErrTweetUnavailable", err)
+	}
+	if attempts != 2 {
+		t.Fatalf("attempts = %d, want 2 (404 不参与完整 8 次重试)", attempts)
+	}
+}
+
+func TestParseFxTwitterRejectsOversizedTweetID(t *testing.T) {
+	hits := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits++
+		_, _ = w.Write([]byte(`{"code":200,"status":{"id":"1","text":"x","author":{"id":"1","screen_name":"a"}}}`))
+	}))
+	defer server.Close()
+	t.Setenv("OPEN_XDOWNLOAD_FXTWITTER_BASE_URL", server.URL)
+
+	_, err := NewService().ParseFxTwitterWithClient(context.Background(), "https://x.com/alice/status/123456789012345678901", server.Client(), ParseOptions{})
+	if err == nil || hits != 0 {
+		t.Fatalf("err = %v hits = %d, want ID validation error before request", err, hits)
+	}
+}
+
+func TestFetchFxUserStatusesPageRecordsFailedOwnTweetIDs(t *testing.T) {
+	const payload = `{"code":200,"results":[
+		{"type":"status","id":"250","text":"broken date","created_at":"not-a-date",
+		 "author":{"id":"42","name":"Alice","screen_name":"alice"}},
+		{"type":"status","id":"249","text":"other author broken","created_at":"not-a-date",
+		 "author":{"id":"7","name":"Bob","screen_name":"bob"}}
+	],"cursor":{"bottom":""}}`
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(payload))
+	}))
+	defer server.Close()
+	t.Setenv("OPEN_XDOWNLOAD_FXTWITTER_BASE_URL", server.URL)
+
+	page, err := NewService().FetchFxUserStatusesPage(context.Background(), "42", "", server.Client(), ParseOptions{})
+	if err != nil {
+		t.Fatalf("FetchFxUserStatusesPage: %v", err)
+	}
+	if len(page.FailedIDs) != 1 || page.FailedIDs[0] != "250" {
+		t.Fatalf("FailedIDs = %v, want [250] (仅目标作者解析失败计入)", page.FailedIDs)
 	}
 }

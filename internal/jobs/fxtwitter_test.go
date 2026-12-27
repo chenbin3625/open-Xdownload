@@ -83,7 +83,7 @@ func TestWalkFxTwitterUserTweetsPaginatesAndFiltersAuthors(t *testing.T) {
 		 "author":{"id":"7","name":"Bob","screen_name":"bob"}},
 		{"type":"status","id":"290","text":"own reply","created_timestamp":1700000000,
 		 "author":{"id":"42","name":"Alice","screen_name":"alice"},
-		 "replying_to":{"screen_name":"bob","post":"289"}}
+		 "replying_to":{"screen_name":"bob","status":"289"}}
 	],"cursor":{"bottom":"C1"}}`
 	const pageTwo = `{"code":200,"results":[
 		{"type":"status","id":"280","text":"own older","created_timestamp":1699999000,
@@ -156,7 +156,7 @@ func TestArchiveFullTimelineUsesFxTwitterForPublicUser(t *testing.T) {
 			 "author":{"id":"42","name":"Alice","screen_name":"alice"}},
 			{"type":"status","id":"199","text":"reply from fxtwitter","created_timestamp":1699999900,
 			 "author":{"id":"42","name":"Alice","screen_name":"alice"},
-			 "replying_to":{"screen_name":"bob","post":"198"}}
+			 "replying_to":{"screen_name":"bob","status":"198"}}
 		],"cursor":{"bottom":""}}`))
 	}))
 	defer server.Close()
@@ -204,5 +204,87 @@ func TestArchiveFullTimelineUsesFxTwitterForPublicUser(t *testing.T) {
 	}
 	if syncState.Status != "completed" || syncState.LastID != "200" || syncState.Cursor != "" {
 		t.Fatalf("tweet sync = %+v", syncState)
+	}
+}
+
+func TestWalkFxTwitterUserTweetsDoesNotStopOnMixedOrderPage(t *testing.T) {
+	const pageOne = `{"code":200,"results":[
+		{"type":"status","id":"240","text":"older own tweet","created_timestamp":1700000000,
+		 "author":{"id":"42","name":"Alice","screen_name":"alice"}},
+		{"type":"status","id":"300","text":"newer own tweet after inversion","created_timestamp":1700000100,
+		 "author":{"id":"42","name":"Alice","screen_name":"alice"}}
+	],"cursor":{"bottom":"C1"}}`
+	const pageTwo = `{"code":200,"results":[
+		{"type":"status","id":"230","text":"old own tweet page two","created_timestamp":1699999000,
+		 "author":{"id":"42","name":"Alice","screen_name":"alice"}}
+	],"cursor":{"bottom":""}}`
+	var cursors []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		cursors = append(cursors, r.URL.Query().Get("cursor"))
+		if r.URL.Query().Get("cursor") == "" {
+			_, _ = w.Write([]byte(pageOne))
+			return
+		}
+		_, _ = w.Write([]byte(pageTwo))
+	}))
+	defer server.Close()
+	t.Setenv("OPEN_XDOWNLOAD_FXTWITTER_BASE_URL", server.URL)
+
+	manager := &Manager{parser: parser.NewService()}
+	state := storage.TweetSync{UserID: "42"}
+	var pages []xapi.TweetTimelinePage
+	savePage := func(page xapi.TweetTimelinePage) error {
+		pages = append(pages, page)
+		return nil
+	}
+	saved, err := manager.walkFxTwitterUserTweets(context.Background(), config.AppConfig{}, xapi.User{ID: "42", ScreenName: "alice"}, &state, "250", parser.ParseOptions{}, savePage)
+	if err != nil {
+		t.Fatalf("walkFxTwitterUserTweets: %v", err)
+	}
+	if saved != 2 || len(pages) != 2 {
+		t.Fatalf("saved=%d pages=%d cursors=%v, want continue to page 2 because page 1 contains newer tweet", saved, len(pages), cursors)
+	}
+	if len(cursors) != 2 || cursors[1] != "C1" {
+		t.Fatalf("cursors = %v", cursors)
+	}
+	if pages[0].Complete {
+		t.Fatalf("page0 must not complete early: %+v", pages[0])
+	}
+	if len(pages[0].Tweets) != 1 || pages[0].Tweets[0].ID != "300" {
+		t.Fatalf("page0 tweets = %+v, want only newer tweet 300", pages[0].Tweets)
+	}
+	if !pages[1].Complete || len(pages[1].Tweets) != 0 {
+		t.Fatalf("page1 = complete:%v tweets:%+v, want all older -> complete with no new tweets", pages[1].Complete, pages[1].Tweets)
+	}
+}
+
+func TestWalkFxTwitterUserTweetsCapsHeadIDOnFailedOwnTweet(t *testing.T) {
+	const payload = `{"code":200,"results":[
+		{"type":"status","id":"300","text":"newest good","created_timestamp":1700000100,
+		 "author":{"id":"42","name":"Alice","screen_name":"alice"}},
+		{"type":"status","id":"250","text":"broken date","created_at":"not-a-date",
+		 "author":{"id":"42","name":"Alice","screen_name":"alice"}}
+	],"cursor":{"bottom":""}}`
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(payload))
+	}))
+	defer server.Close()
+	t.Setenv("OPEN_XDOWNLOAD_FXTWITTER_BASE_URL", server.URL)
+
+	manager := &Manager{parser: parser.NewService()}
+	state := storage.TweetSync{UserID: "42"}
+	var pages []xapi.TweetTimelinePage
+	saved, err := manager.walkFxTwitterUserTweets(context.Background(), config.AppConfig{}, xapi.User{ID: "42", ScreenName: "alice"}, &state, "", parser.ParseOptions{}, func(page xapi.TweetTimelinePage) error {
+		pages = append(pages, page)
+		return nil
+	})
+	if err != nil || saved != 1 || len(pages) != 1 {
+		t.Fatalf("saved=%d err=%v pages=%d", saved, err, len(pages))
+	}
+	if pages[0].HeadID != "249" {
+		t.Fatalf("HeadID = %q, want 249 capped below failed tweet 250 (seen %d tweets)", pages[0].HeadID, len(pages[0].Tweets))
+	}
+	if len(pages[0].Tweets) != 1 || pages[0].Tweets[0].ID != "300" {
+		t.Fatalf("tweets = %+v", pages[0].Tweets)
 	}
 }

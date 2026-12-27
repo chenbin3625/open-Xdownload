@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -58,6 +59,7 @@ func (m *Manager) walkFxTwitterUserTweets(ctx context.Context, cfg config.AppCon
 
 	cursor, _ := fxTimelineCursor(state.Cursor)
 	head := state.HeadID
+	ceiling := fxHeadCeiling{}
 	seen := map[string]bool{}
 	seenCursors := map[string]bool{}
 	if cursor != "" {
@@ -80,8 +82,11 @@ func (m *Manager) walkFxTwitterUserTweets(ctx context.Context, cfg config.AppCon
 		if fetchErr != nil {
 			return pagesSaved, fmt.Errorf("FxTwitter 时间线 @%s: %w", fallbackUserName(user), fetchErr)
 		}
+		for _, failedID := range pageData.FailedIDs {
+			ceiling.parseFailed(failedID, stopID)
+		}
 		batch := xapi.TweetTimelinePage{HeadID: head}
-		reached := false
+		pageNewestOwn := ""
 		for _, tweet := range pageData.Tweets {
 			if tweet.ID == "" {
 				continue
@@ -89,8 +94,8 @@ func (m *Manager) walkFxTwitterUserTweets(ctx context.Context, cfg config.AppCon
 			if tweet.Author.ID != "" && tweet.Author.ID != user.ID {
 				continue
 			}
+			pageNewestOwn = xapi.MaxTweetID(pageNewestOwn, tweet.ID)
 			if stopID != "" && !xapi.TweetIDNewerThan(tweet.ID, stopID) {
-				reached = true
 				continue
 			}
 			if seen[tweet.ID] {
@@ -105,13 +110,16 @@ func (m *Manager) walkFxTwitterUserTweets(ctx context.Context, cfg config.AppCon
 		if rawNext != "" {
 			next = fxTimelineCursorPrefix + rawNext
 		}
-		batch.HeadID = head
+		batch.HeadID = ceiling.cap(head)
 		batch.Cursor = next
-		if pageData.RawCount == 0 {
+		if len(pageData.Tweets) == 0 {
 			consecutiveEmpty++
 		} else {
 			consecutiveEmpty = 0
 		}
+		// 页面内部不保证严格按 ID 降序（实测存在逆序点且无 pinned 标记），因此只有
+		// 整页目标推文都不新于 stopID 时才结束增量扫描；混合页继续翻下一页，避免漏抓。
+		reached := stopID != "" && pageNewestOwn != "" && !xapi.TweetIDNewerThan(pageNewestOwn, stopID)
 		batch.Complete = reached || rawNext == "" || rawNext == cursor || seenCursors[rawNext] || consecutiveEmpty >= xapi.MaxConsecutiveEmptyPages
 		if !batch.Complete {
 			seenCursors[rawNext] = true
@@ -127,4 +135,44 @@ func (m *Manager) walkFxTwitterUserTweets(ctx context.Context, cfg config.AppCon
 		}
 	}
 	return pagesSaved, errors.New("FxTwitter 时间线超过安全页数上限，保留进度以供继续补抓")
+}
+
+// fxHeadCeiling 与 xapi.headCeiling 语义一致：当页面中存在无法解析的目标推文时，
+// 限制本轮 HeadID/LastID 不越过该推文，确保下一轮增量归档会重新覆盖它。
+type fxHeadCeiling struct {
+	set   bool
+	value string
+}
+
+func (c *fxHeadCeiling) parseFailed(id, stopID string) {
+	limit := stopID
+	if value, err := strconv.ParseUint(id, 10, 64); err == nil {
+		if stopID != "" && !xapi.TweetIDNewerThan(id, stopID) {
+			return
+		}
+		limit = ""
+		if value > 0 {
+			limit = strconv.FormatUint(value-1, 10)
+		}
+	}
+	switch {
+	case !c.set:
+		c.set, c.value = true, limit
+	case c.value == "":
+	case limit == "" || xapi.TweetIDNewerThan(c.value, limit):
+		c.value = limit
+	}
+}
+
+func (c fxHeadCeiling) cap(head string) string {
+	if !c.set || head == "" {
+		return head
+	}
+	if c.value == "" {
+		return ""
+	}
+	if xapi.TweetIDNewerThan(head, c.value) {
+		return c.value
+	}
+	return head
 }

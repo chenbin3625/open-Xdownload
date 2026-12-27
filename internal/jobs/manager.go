@@ -3737,7 +3737,13 @@ func (m *Manager) archiveUserTasksWithPrimary(ctx context.Context, users []xapi.
 		tasks[index].missingMedia = missingMedia
 		tasks[index].primaryOnly = user.Protected && user.Following
 	}
+	fxTimeline := fxTwitterTimelineEnabled()
 	sort.SliceStable(tasks, func(i, j int) bool {
+		if fxTimeline && tasks[i].user.Protected != tasks[j].user.Protected {
+			// 公开账号可走 FxTwitter，不依赖 X 每日 UserTweets 预算；先处理它们，
+			// 受保护账号（必须走 X 登录态）排在后面，避免其配额耗尽时卡住整批公开账号。
+			return !tasks[i].user.Protected
+		}
 		if tasks[i].primaryOnly != tasks[j].primaryOnly {
 			return tasks[i].primaryOnly
 		}
@@ -3830,17 +3836,6 @@ func (m *Manager) archiveUserWithBudget(ctx context.Context, saveCtx context.Con
 		stats.merge(part)
 		stats.runIncremental, stats.runPrior = part.runIncremental, part.runPrior
 		if err != nil {
-			if fxTwitterTimelineEnabled() && !isCancellation(ctx, err) {
-				var limited *xapi.RateLimitedError
-				if errors.As(err, &limited) && limited.DailyBudget {
-					// 每日预算耗尽时只跳过必须走 X 登录态的用户（如受保护账号），继续处理
-					// 其余可走 FxTwitter 的公开账号，避免一个用户卡住整批归档。
-					stats.Failed++
-					stats.addIssue(fmt.Sprintf("读取 @%s 的推文时间线失败（需 X 登录态，等待每日配额恢复）: %v", fallbackUserName(user), err))
-					stats.runStatus = storage.ArchiveRunFailed
-					return stats, nil
-				}
-			}
 			var databaseError interface{ Code() int }
 			if isCancellation(ctx, err) || shouldAbortArchiveUsers(err) || errors.Is(err, xapi.ErrTargetSuspended) || errors.Is(err, errYieldExecution) || errors.As(err, &databaseError) || xapi.IsUnauthorized(err) {
 				return stats, err

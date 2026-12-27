@@ -156,11 +156,11 @@ func (m *Manager) archiveFullTimeline(ctx, saveCtx context.Context, job storage.
 	skipX := false
 	var fxFallbackErr error
 	if fxTwitterTimelineEnabled() && !user.Protected && strings.TrimSpace(user.ID) != "" {
-		originalCursor, originalHead := state.Cursor, state.HeadID
+		originalCursor, originalHead, originalCount := state.Cursor, state.HeadID, state.Count
 		_, hasFxCursor := fxTimelineCursor(originalCursor)
 		if !hasFxCursor {
 			// 旧 X 游标与 FxTwitter 游标不兼容；从头扫描，已归档内容由推文/媒体去重跳过。
-			state.Cursor, state.HeadID = "", ""
+			state.Cursor, state.HeadID, state.Count = "", "", 0
 		}
 		fxPages, fxErr := m.walkFxTwitterUserTweets(ctx, cfg, user, &state, stopID, parseOptions, savePage)
 		switch {
@@ -179,9 +179,9 @@ func (m *Manager) archiveFullTimeline(ctx, saveCtx context.Context, job storage.
 			fxFallbackErr = fxErr
 			log.Printf("FxTwitter 时间线不可用 @%s，回退 X GraphQL: %v", fallbackUserName(user), fxErr)
 			if hasFxCursor {
-				state.Cursor, state.HeadID = "", ""
+				state.Cursor, state.HeadID, state.Count = "", "", 0
 			} else {
-				state.Cursor, state.HeadID = originalCursor, originalHead
+				state.Cursor, state.HeadID, state.Count = originalCursor, originalHead, originalCount
 			}
 			if saveErr := m.store.SaveTweetSync(saveCtx, state); saveErr != nil {
 				return stats, saveErr
@@ -190,7 +190,7 @@ func (m *Manager) archiveFullTimeline(ctx, saveCtx context.Context, job storage.
 	}
 	if !skipX {
 		if _, isFxCursor := fxTimelineCursor(state.Cursor); isFxCursor {
-			state.Cursor, state.HeadID = "", ""
+			state.Cursor, state.HeadID, state.Count = "", "", 0
 		}
 		startCursor = state.Cursor
 		for attempt := 0; attempt < 2; attempt++ {
