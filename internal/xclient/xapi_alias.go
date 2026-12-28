@@ -54,10 +54,11 @@ const (
 )
 
 var (
-	userMediaPath        = xapi.UserMediaPath
-	userByScreenNamePath = xapi.UserByScreenNamePath
-	listMembersPath      = xapi.ListMembersPath
-	followingPath        = xapi.FollowingPath
+	userMediaPath         = xapi.UserPhotoTimelinePath
+	userVideoTimelinePath = xapi.UserVideoTimelinePath
+	userByScreenNamePath  = xapi.UserByScreenNamePath
+	listMembersPath       = xapi.ListMembersPath
+	followingPath         = xapi.FollowingPath
 )
 
 // requesterAdapter 把包内 timelineRequester（未导出的 graphQL 方法）适配成

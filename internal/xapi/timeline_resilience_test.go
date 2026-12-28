@@ -74,27 +74,27 @@ func TestWalkUserTweetsSkipsSinglePoisonPillAndFailsWhenAllBroken(t *testing.T) 
 
 func TestWalkUserMediaPagesPageZeroDeletedStopIDAndUntaggedPinned(t *testing.T) {
 	makeEntry := func(id string) string {
-		return fmt.Sprintf(`{"content":{"entryType":"TimelineTimelineItem","itemContent":{"tweet_results":{"result":{"rest_id":%q,"core":{"user_results":{"result":{"rest_id":"u1","legacy":{"screen_name":"alice","name":"Alice"}}}},"legacy":{"id_str":%q,"full_text":"hi","extended_entities":{"media":[{"id_str":"m%s","type":"photo","media_url_https":"https://pbs.twimg.com/media/%s.jpg"}]}}}}}}}`, id, id, id, id)
+		return fmt.Sprintf(`{"content":{"__typename":"TimelineTimelineItem","itemContent":{"tweet_results":{"result":{"rest_id":%q,"core":{"user_results":{"result":{"rest_id":"u1","legacy":{"screen_name":"alice","name":"Alice"}}}},"legacy":{"id_str":%q,"full_text":"hi","extended_entities":{"media":[{"id_str":"m%s","type":"photo","media_url_https":"https://pbs.twimg.com/media/%s.jpg"}]}}}}}}}`, id, id, id, id)
 	}
 	makePage := func(entries []string, next string) string {
 		all := append([]string(nil), entries...)
 		if next != "" {
-			all = append(all, fmt.Sprintf(`{"content":{"entryType":"TimelineTimelineCursor","cursorType":"Bottom","value":%q}}`, next))
+			all = append(all, fmt.Sprintf(`{"content":{"__typename":"TimelineTimelineCursor","cursorType":"Bottom","value":%q}}`, next))
 		}
-		return fmt.Sprintf(`{"data":{"user":{"result":{"timeline_v2":{"timeline":{"instructions":[{"type":"TimelineAddEntries","entries":[%s]}]}}}}}}`, strings.Join(all, ","))
+		return fmt.Sprintf(`{"data":{"user_result_by_screen_name":{"result":{"profile_user_photo_timeline":{"timeline":{"instructions":[{"__typename":"TimelineAddEntries","entries":[%s]}]}}}}}}`, strings.Join(all, ","))
 	}
 
 	t.Run("stops on page 0 when StopID was deleted", func(t *testing.T) {
-		req := &fakeRequester{pages: []string{
+		req := newMediaTimelineRequester([]string{
 			makePage([]string{makeEntry("120"), makeEntry("90"), makeEntry("80")}, "cursor-page-2"),
 			makePage([]string{makeEntry("70")}, ""),
-		}}
+		}, nil)
 		tweets, stats, err := GetUserTimelineWithStats(context.Background(), req, User{ID: "u1", ScreenName: "alice"}, parser.ParseOptions{StopAtTweetID: "100"})
 		if err != nil {
 			t.Fatalf("GetUserTimelineWithStats: %v", err)
 		}
-		if req.calls != 1 || stats.Pages != 1 {
-			t.Fatalf("expected early stop on page 0 without fetching page 1, calls=%d pages=%d", req.calls, stats.Pages)
+		if len(req.photoCursors) != 1 || len(req.videoCursors) != 1 || stats.Requests != 2 || stats.Pages != 2 {
+			t.Fatalf("expected early stop on photo page 0 without fetching page 1, photo requests=%d video requests=%d stats=%+v", len(req.photoCursors), len(req.videoCursors), stats)
 		}
 		if len(tweets) != 1 || tweets[0].ID != "120" {
 			t.Fatalf("tweets = %+v, want only [120]", tweets)
@@ -102,16 +102,16 @@ func TestWalkUserMediaPagesPageZeroDeletedStopIDAndUntaggedPinned(t *testing.T) 
 	})
 
 	t.Run("continues to page 1 when untagged pinned old tweet precedes newer tweets", func(t *testing.T) {
-		req := &fakeRequester{pages: []string{
+		req := newMediaTimelineRequester([]string{
 			makePage([]string{makeEntry("50"), makeEntry("200"), makeEntry("150")}, "cursor-page-2"),
 			makePage([]string{makeEntry("120"), makeEntry("90")}, ""),
-		}}
+		}, nil)
 		tweets, stats, err := GetUserTimelineWithStats(context.Background(), req, User{ID: "u1", ScreenName: "alice"}, parser.ParseOptions{StopAtTweetID: "100"})
 		if err != nil {
 			t.Fatalf("GetUserTimelineWithStats: %v", err)
 		}
-		if req.calls != 2 || stats.Pages != 2 {
-			t.Fatalf("expected 2 pages when untagged pinned old tweet precedes newer posts, calls=%d pages=%d", req.calls, stats.Pages)
+		if len(req.photoCursors) != 2 || len(req.videoCursors) != 1 || stats.Requests != 3 || stats.Pages != 3 {
+			t.Fatalf("expected 2 photo pages and 1 empty video page, photo=%d video=%d stats=%+v", len(req.photoCursors), len(req.videoCursors), stats)
 		}
 		if len(tweets) < 3 {
 			t.Fatalf("tweets = %+v, want newer tweets 200, 150, 120 kept", tweets)
@@ -214,15 +214,15 @@ func TestWalkUserTweetsAllParseFailedNotBypassedByStopID(t *testing.T) {
 }
 
 func TestWalkUserMediaPagesAllParseFailedNotBypassedByDeletedStopID(t *testing.T) {
-	brokenNew := `{"content":{"entryType":"TimelineTimelineItem","itemContent":{"tweet_results":{"result":{"rest_id":"120"}}}}}`
+	brokenNew := `{"content":{"__typename":"TimelineTimelineItem","itemContent":{"tweet_results":{"result":{"rest_id":"120"}}}}}`
 	validMedia := func(id string) string {
-		return fmt.Sprintf(`{"content":{"entryType":"TimelineTimelineItem","itemContent":{"tweet_results":{"result":{"rest_id":%q,"legacy":{"id_str":%q,"full_text":"hi","extended_entities":{"media":[{"id_str":"m%s","type":"photo","media_url_https":"https://pbs.twimg.com/media/%s.jpg"}]}}}}}}}`, id, id, id, id)
+		return fmt.Sprintf(`{"content":{"__typename":"TimelineTimelineItem","itemContent":{"tweet_results":{"result":{"rest_id":%q,"legacy":{"id_str":%q,"full_text":"hi","extended_entities":{"media":[{"id_str":"m%s","type":"photo","media_url_https":"https://pbs.twimg.com/media/%s.jpg"}]}}}}}}}`, id, id, id, id)
 	}
 	validText := func(id string) string {
-		return fmt.Sprintf(`{"content":{"entryType":"TimelineTimelineItem","itemContent":{"tweet_results":{"result":{"rest_id":%q,"legacy":{"id_str":%q,"full_text":"old text"}}}}}}`, id, id)
+		return fmt.Sprintf(`{"content":{"__typename":"TimelineTimelineItem","itemContent":{"tweet_results":{"result":{"rest_id":%q,"legacy":{"id_str":%q,"full_text":"old text"}}}}}}`, id, id)
 	}
 	wrap := func(entries ...string) string {
-		return fmt.Sprintf(`{"data":{"user":{"result":{"timeline_v2":{"timeline":{"instructions":[{"type":"TimelineAddEntries","entries":[%s]}]}}}}}}`, strings.Join(entries, ","))
+		return fmt.Sprintf(`{"data":{"user_result_by_screen_name":{"result":{"profile_user_photo_timeline":{"timeline":{"instructions":[{"__typename":"TimelineAddEntries","entries":[%s]}]}}}}}}`, strings.Join(entries, ","))
 	}
 
 	for _, tc := range []struct {
@@ -235,7 +235,7 @@ func TestWalkUserMediaPagesAllParseFailedNotBypassedByDeletedStopID(t *testing.T
 				brokenNew,
 				validMedia("90"),
 				validText("80"),
-				`{"content":{"entryType":"TimelineTimelineCursor","cursorType":"Bottom","value":"page-2"}}`,
+				`{"content":{"__typename":"TimelineTimelineCursor","cursorType":"Bottom","value":"page-2"}}`,
 			),
 		},
 		{

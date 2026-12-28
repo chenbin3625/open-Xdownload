@@ -200,18 +200,18 @@ func TestFetchTweetThreadStopsOnConsecutiveEmptyPages(t *testing.T) {
 
 func TestWalkersSeedResumedCursorInSeenCursors(t *testing.T) {
 	t.Run("WalkUserMediaPages", func(t *testing.T) {
-		req := &fakeRequester{pages: []string{
+		req := newMediaTimelineRequester([]string{
 			mediaPage([]string{"300"}, "c2"),
 			mediaPage([]string{"200"}, "c1"),
 			mediaPage([]string{"100"}, ""),
-		}}
+		}, nil)
 		var last UserMediaTimelinePage
-		_, err := WalkUserMediaPages(context.Background(), req, User{ID: "u1"}, UserMediaTimelineOptions{Cursor: "c1"}, func(p UserMediaTimelinePage) error {
+		_, err := WalkUserMediaPages(context.Background(), req, User{ID: "u1", ScreenName: "u"}, UserMediaTimelineOptions{Cursor: "c1"}, func(p UserMediaTimelinePage) error {
 			last = p
 			return nil
 		})
-		if err != nil || req.calls != 2 || !last.Complete {
-			t.Fatalf("WalkUserMediaPages did not stop on bounce-back cursor: calls=%d last=%+v err=%v", req.calls, last, err)
+		if err != nil || len(req.photoCursors) != 2 || !last.Complete {
+			t.Fatalf("WalkUserMediaPages did not stop on bounce-back cursor: photo calls=%d last=%+v err=%v", len(req.photoCursors), last, err)
 		}
 	})
 

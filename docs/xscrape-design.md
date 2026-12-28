@@ -285,7 +285,7 @@ type Source interface {
 - `GetUserByIDAsPrimary`：用主账号查询用户，受保护账号的 `following`/`muting` 等关系字段必须由主账号视角读取。
 - `FollowUserAsPrimary`：用主账号关注用户，不经过账号轮换。
 - `FetchTweet`：由账号池选中的账号抓取单条推文，受账号池限流与轮换约束；未配置 Cookie 时 legacy 仍以 guest/public 身份请求（无池可选的回退）。
-- `WalkUserMedia`：逐页抓取 `UserMedia` 媒体时间线，每页解析/早停后回调 `save`，由调用方持久化游标。
+- `WalkUserMedia`：交替逐页抓取新 x-web 个人页图片/视频时间线（`UserPhotoTimeline` + `UserVideoTimeline`），每页解析/早停后回调 `save`，由调用方持久化包含两条时间线进度的合并游标。
 - `WalkUserTweets`：逐页抓取全文时间线（独立 operation 与游标，不复用媒体时间线水位线）。
 - `GetListMembersPage`：抓取列表成员一页；`viewerKey` 非空时固定使用该账号，保证私有列表视角一致。
 - `GetFollowingPage`：抓取关注列表一页；受保护用户固定使用主账号视角。
@@ -408,3 +408,13 @@ Playwright：`x-accounts.spec.ts` 12/12 通过（6 个项目 × 导入编辑检�
   - 内置 queryId 与 `TimelineFeatures` 更新为 2026-12-23 接口文档/当前部署核对值；`TweetResultByRestId` 保留已验证可用的旧 queryId。
   - `queryId` 自动发现支持上述新 x-web 页面/模块爬取与 Relay 定义解析；发现结果只在白名单内覆盖内置表。
 - **验证**：guest 实测旧/新接口与文档 queryId；真实新 x-web 响应（jack 个人页，含置顶与新 schema `details.full_text`/`created_at_ms`/`media_entities2`/`quoted_tweet_results`）经 `FullTimelineItems` + parser 5/5 解析成功；真实网络运行 `discoverQueryIDs` 1.4s / 18 次请求内发现 `UserOriginalsTimeline=JPHh5YxR8-2_Y5zRE0FHrQ`；`go test ./internal/xapi ./internal/xscrape ./internal/xclient ./internal/parser ./internal/jobs ./internal/storage` 通过（1338 项）。未做真实登录 Cookie 的端到端验收（仓库无凭据），登录态分页行为待用户侧验证。
+
+## 2026-12-28 接口变更修复（issue #96：仅媒体归档全部失败）
+
+- **现象**：v0.53.1 所有 `archiveMode=media` 用户归档第一步即失败：`读取 @<account> 的媒体时间线失败: 无法解析 timeline instructions（data.user.result.timeline_v2.timeline.instructions）`，下载 0 个文件；`archiveMode=both` 正常，说明账号池/Cookie/代理正常。
+- **根因**：x-web 个人页媒体标签已改为两条 Relay 操作，旧的 responsive-web `UserMedia`（userId 版 `o3AFZstutfMe1EMu7T_Rqg`）不再返回 `data.user.result.timeline_v2`。当前前端使用 `UserPhotoTimeline`（`2pYYeC3MBq5qhG_Xl6PsZw`，响应 `data.user_result_by_screen_name.result.profile_user_photo_timeline.timeline.instructions`）与 `UserVideoTimeline`（`lY-ZPVeACOA3-6jxhfq17w`，`profile_user_video_timeline`），请求变量与 `UserOriginalsTimeline` 同类：`screenName/count/cursor`（首页显式 `cursor:null`）+ Relay 开关，不传 `features`。
+- **修复**：
+  - `internal/xapi` 新增 `UserPhotoTimeline` / `UserVideoTimeline` queryId、路径与变量构造；`RequestQueue` 将两个新 operation 归并回 `UserMedia` 队列，保持账号限流锁、每日额度与统计口径。
+  - `WalkUserMediaPages` 交替逐页抓取图片/视频时间线：每页成功解析后立即调用 `save` 并持久化合并游标（JSON 状态 + `media:v2:` 前缀，分别记录两条时间线的 cursor/done）；图片与视频共用的推文按 tweet ID 去重；`StopID` 早停、置顶、空页、连续不可用页暂停与全量解析失败保护对两条时间线分别生效，两条都结束后才返回 `Complete: true`。旧版单流原始游标兼容映射为图片流游标，失效时仍按 `ErrInvalidTimelineCursor` 交由上层清空重扫。
+  - `internal/xscrape` queryId 自动发现的内置表与 Relay 白名单加入两个新 operation；懒加载分包不阻塞发现提前结束。
+- **验证**：新增/更新 `internal/xapi` 单测覆盖新路径/变量契约、双时间线分页与合并游标续跑、跨流去重、`StopID` 对两流分别生效、旧游标兼容、不可用用户错误；同步更新 `xclient` / `jobs` / `xscrape` 相关测试与 fixtures。`go test ./internal/xapi ./internal/xclient ./internal/xscrape ./internal/parser ./internal/storage ./internal/jobs` 全部通过。当前环境没有登录态 Cookie，未做真实 X 登录账号的线上分页验收；已用公开前端 bundle 核对两个 operation 的 queryId、变量声明与响应字段路径。

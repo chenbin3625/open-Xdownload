@@ -16,6 +16,14 @@ func TestQueryIDRewritePrecedence(t *testing.T) {
 	if got, want := table.rewrite(xapi.UserMediaPath), xapi.GraphQLPath("discoveredUserMedia1", "UserMedia"); got != want {
 		t.Fatalf("rewrite = %q, want %q", got, want)
 	}
+	table.ids["UserPhotoTimeline"] = "discoveredPhoto1"
+	if got, want := table.rewrite(xapi.UserPhotoTimelinePath), xapi.GraphQLPath("discoveredPhoto1", "UserPhotoTimeline"); got != want {
+		t.Fatalf("photo rewrite = %q, want %q", got, want)
+	}
+	table.ids["UserVideoTimeline"] = "discoveredVideo1"
+	if got, want := table.rewrite(xapi.UserVideoTimelinePath), xapi.GraphQLPath("discoveredVideo1", "UserVideoTimeline"); got != want {
+		t.Fatalf("video rewrite = %q, want %q", got, want)
+	}
 	if got := table.rewrite("/i/api/1.1/account/multi/list.json"); got != "/i/api/1.1/account/multi/list.json" {
 		t.Fatalf("non-graphql path changed: %q", got)
 	}
@@ -239,6 +247,15 @@ func TestScanRelayQueryIDsParsesNewBundleAndRespectsAllowlist(t *testing.T) {
 	scanRelayQueryIDs([]byte(`params:{id:"Rmw8uYjnKGzhFtcqQVlvRQ",metadata:{},name:"UserOriginalsTimeline"}`), ids)
 	if ids["UserOriginalsTimeline"] != "Rmw8uYjnKGzhFtcqQVlvRQ" {
 		t.Fatalf("double-quote relay params not parsed: %v", ids)
+	}
+	ids = map[string]string{}
+	scanRelayQueryIDs([]byte("params:{id:`2pYYeC3MBq5qhG_Xl6PsZw`,metadata:{},name:`UserPhotoTimeline`,operationKind:`query`}"), ids)
+	scanRelayQueryIDs([]byte("params:{id:`lY-ZPVeACOA3-6jxhfq17w`,metadata:{},name:`UserVideoTimeline`,operationKind:`query`}"), ids)
+	if ids["UserPhotoTimeline"] != "2pYYeC3MBq5qhG_Xl6PsZw" || ids["UserVideoTimeline"] != "lY-ZPVeACOA3-6jxhfq17w" {
+		t.Fatalf("media relay operations not discovered: %v", ids)
+	}
+	if isResponsiveQueryIDOperation("UserPhotoTimeline") || isResponsiveQueryIDOperation("UserVideoTimeline") {
+		t.Fatal("media relay operations must only be discovered from Relay definitions")
 	}
 }
 

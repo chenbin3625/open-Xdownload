@@ -21,6 +21,8 @@ const TimelineFeatures = `{"rweb_video_screen_enabled":false,"rweb_cashtags_enab
 // 请求如果因 queryId 失效返回 404，会得到 ErrQueryIDStale（不自动猜测新 id）。
 var GraphQLQueryIDs = struct {
 	UserMedia              string
+	UserPhotoTimeline      string
+	UserVideoTimeline      string
 	UserByRestId           string
 	UserByScreenName       string
 	ListByRestId           string
@@ -35,10 +37,14 @@ var GraphQLQueryIDs = struct {
 	UserOriginalsTimeline  string
 	TweetResultByRestId    string
 }{
-	// 2026-12-25 从当前 X 前端部署/接口文档核对后的 queryId。UserTweets 是仍被
-	// responsive-web 记录的 userId 版操作；全文归档改走新 x-web 的
-	// UserOriginalsTimeline（screenName 版，见 UserTweetsPath）。
+	// 2026-12-25 从当前 X 前端部署/接口文档核对后的 queryId；2026-12-28 补充
+	// 新 x-web 个人页图片/视频时间线。UserTweets 是仍被 responsive-web 记录的
+	// userId 版操作；全文归档改走新 x-web 的 UserOriginalsTimeline（screenName 版，
+	// 见 UserTweetsPath）。媒体归档使用 UserPhotoTimeline + UserVideoTimeline
+	// （screenName 版，旧的 userId 版 UserMedia 已不再返回 timeline_v2 结构）。
 	UserMedia:              "o3AFZstutfMe1EMu7T_Rqg",
+	UserPhotoTimeline:      "2pYYeC3MBq5qhG_Xl6PsZw",
+	UserVideoTimeline:      "lY-ZPVeACOA3-6jxhfq17w",
 	UserByRestId:           "mxaYWwt52eAb6OAzYHMVzg",
 	UserByScreenName:       "AMIBMjtxEEATh4z8V9GtRg",
 	ListByRestId:           "T-YE5ZY0cd0UVtWu8AP04Q",
@@ -60,17 +66,21 @@ func GraphQLPath(queryID, operation string) string {
 }
 
 var (
-	UserMediaPath        = GraphQLPath(GraphQLQueryIDs.UserMedia, "UserMedia")
-	UserByRestIDPath     = GraphQLPath(GraphQLQueryIDs.UserByRestId, "UserByRestId")
-	UserByScreenNamePath = GraphQLPath(GraphQLQueryIDs.UserByScreenName, "UserByScreenName")
-	ListByRestIDPath     = GraphQLPath(GraphQLQueryIDs.ListByRestId, "ListByRestId")
-	ListMembersPath      = GraphQLPath(GraphQLQueryIDs.ListMembers, "ListMembers")
-	FollowingPath        = GraphQLPath(GraphQLQueryIDs.Following, "Following")
-	BookmarksPath        = GraphQLPath(GraphQLQueryIDs.Bookmarks, "Bookmarks")
-	BookmarkFolderPath   = GraphQLPath(GraphQLQueryIDs.BookmarkFolderTimeline, "BookmarkFolderTimeline")
-	LikesPath            = GraphQLPath(GraphQLQueryIDs.Likes, "Likes")
-	TweetDetailPath      = GraphQLPath(GraphQLQueryIDs.TweetDetail, "TweetDetail")
-	SearchTimelinePath   = GraphQLPath(GraphQLQueryIDs.SearchTimeline, "SearchTimeline")
+	// UserMediaPath 是旧 responsive-web UserMedia 操作路径（已失效，仅保留兼容）。
+	UserMediaPath = GraphQLPath(GraphQLQueryIDs.UserMedia, "UserMedia")
+	// UserPhotoTimelinePath / UserVideoTimelinePath 是新 x-web 个人页图片/视频时间线。
+	UserPhotoTimelinePath = GraphQLPath(GraphQLQueryIDs.UserPhotoTimeline, "UserPhotoTimeline")
+	UserVideoTimelinePath = GraphQLPath(GraphQLQueryIDs.UserVideoTimeline, "UserVideoTimeline")
+	UserByRestIDPath      = GraphQLPath(GraphQLQueryIDs.UserByRestId, "UserByRestId")
+	UserByScreenNamePath  = GraphQLPath(GraphQLQueryIDs.UserByScreenName, "UserByScreenName")
+	ListByRestIDPath      = GraphQLPath(GraphQLQueryIDs.ListByRestId, "ListByRestId")
+	ListMembersPath       = GraphQLPath(GraphQLQueryIDs.ListMembers, "ListMembers")
+	FollowingPath         = GraphQLPath(GraphQLQueryIDs.Following, "Following")
+	BookmarksPath         = GraphQLPath(GraphQLQueryIDs.Bookmarks, "Bookmarks")
+	BookmarkFolderPath    = GraphQLPath(GraphQLQueryIDs.BookmarkFolderTimeline, "BookmarkFolderTimeline")
+	LikesPath             = GraphQLPath(GraphQLQueryIDs.Likes, "Likes")
+	TweetDetailPath       = GraphQLPath(GraphQLQueryIDs.TweetDetail, "TweetDetail")
+	SearchTimelinePath    = GraphQLPath(GraphQLQueryIDs.SearchTimeline, "SearchTimeline")
 )
 
 // EncodeVariables 用 encoding/json 构造 GraphQL variables：%q 是 Go 字面量转义，
@@ -108,7 +118,7 @@ func ListByIDValues(id string) url.Values {
 	return values
 }
 
-// UserMediaValues 构造 UserMedia 时间线一页的查询参数。
+// UserMediaValues 构造旧 UserMedia 时间线一页的查询参数（已失效，仅保留兼容）。
 func UserMediaValues(userID, cursor string) url.Values {
 	values := url.Values{}
 	values.Set("variables", EncodeVariables(map[string]any{
@@ -211,6 +221,10 @@ func UserTweetsPath() string {
 // 避免切换实现后每日 UserTweets 预算与前端展示失效。
 var operationQueueAliases = map[string]string{
 	"UserOriginalsTimeline": "UserTweets",
+	// 媒体归档拆分为图片/视频两个新 operation，统一归并回 UserMedia 队列，
+	// 保持账号限流锁、每日额度与前端统计口径不变。
+	"UserPhotoTimeline": "UserMedia",
+	"UserVideoTimeline": "UserMedia",
 }
 
 // RequestQueue 返回跨 query ID 稳定的 GraphQL operation 或 REST 请求路径。
@@ -252,10 +266,10 @@ var newXWebRelayVars = []string{
 	"__relay_internal__pv__xclientsfeaturestweetsportspostcontextenabledrelayprovider",
 }
 
-// UserOriginalsTimelineValues 构造新 x-web 个人页全文时间线（UserOriginalsTimeline）
-// 一页的查询参数。新接口不传 features，使用 screenName + Relay 开关；cursor 为空时
-// 显式传 null（X 要求声明的变量必须出现，null 表示从首页开始）。
-func UserOriginalsTimelineValues(screenName, cursor string) url.Values {
+// newXWebTimelineValues 构造新 x-web 个人页时间线（全文/图片/视频）一页的查询参数。
+// 新接口不传 features，使用 screenName + Relay 开关；cursor 为空时显式传 null
+// （X 要求声明的变量必须出现，null 表示从首页开始）。
+func newXWebTimelineValues(screenName, cursor string, includeSortByMostLiked bool) url.Values {
 	variables := make(map[string]any, len(newXWebRelayVars)+4)
 	variables["screenName"] = screenName
 	variables["count"] = 100
@@ -264,11 +278,29 @@ func UserOriginalsTimelineValues(screenName, cursor string) url.Values {
 	} else {
 		variables["cursor"] = cursor
 	}
-	variables["sortByMostLiked"] = false
+	if includeSortByMostLiked {
+		variables["sortByMostLiked"] = false
+	}
 	for _, key := range newXWebRelayVars {
 		variables[key] = false
 	}
 	return url.Values{"variables": {EncodeVariables(variables)}}
+}
+
+// UserOriginalsTimelineValues 构造新 x-web 个人页全文时间线（UserOriginalsTimeline）
+// 一页的查询参数。
+func UserOriginalsTimelineValues(screenName, cursor string) url.Values {
+	return newXWebTimelineValues(screenName, cursor, true)
+}
+
+// UserPhotoTimelineValues 构造新 x-web 个人页图片时间线（UserPhotoTimeline）一页的查询参数。
+func UserPhotoTimelineValues(screenName, cursor string) url.Values {
+	return newXWebTimelineValues(screenName, cursor, false)
+}
+
+// UserVideoTimelineValues 构造新 x-web 个人页视频时间线（UserVideoTimeline）一页的查询参数。
+func UserVideoTimelineValues(screenName, cursor string) url.Values {
+	return newXWebTimelineValues(screenName, cursor, false)
 }
 
 // BookmarksValues 构造书签时间线分页的查询参数。

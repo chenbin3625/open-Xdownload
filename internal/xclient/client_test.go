@@ -230,21 +230,30 @@ func TestPoolSelectErrorsWhenAllClientsDisabled(t *testing.T) {
 	}
 }
 
-// fakeTimelineRequester 依次返回预置的 timeline 页面，记录请求次数。
+// fakeTimelineRequester 依次返回预置的图片 timeline 页面，记录请求次数；视频
+// 时间线默认返回空时间线（既有单流测试无需单独构造视频页）。
 type fakeTimelineRequester struct {
 	pages []string
 	errs  []error
 	calls int
 }
 
-func (f *fakeTimelineRequester) graphQL(_ context.Context, _ string, _ url.Values) ([]byte, error) {
+func (f *fakeTimelineRequester) graphQL(_ context.Context, path string, _ url.Values) ([]byte, error) {
+	if strings.HasSuffix(path, "/UserVideoTimeline") {
+		if f.calls < len(f.errs) && f.errs[f.calls] != nil {
+			err := f.errs[f.calls]
+			f.calls++
+			return nil, err
+		}
+		return []byte(`{"data":{"user_result_by_screen_name":{"result":{"profile_user_video_timeline":{"timeline":{"instructions":[]}}}}}}`), nil
+	}
 	if f.calls < len(f.errs) && f.errs[f.calls] != nil {
 		err := f.errs[f.calls]
 		f.calls++
 		return nil, err
 	}
 	if f.calls >= len(f.pages) {
-		return []byte(`{"data":{"user":{"result":{"timeline_v2":{"timeline":{"instructions":[]}}}}}}`), nil
+		return []byte(`{"data":{"user_result_by_screen_name":{"result":{"profile_user_photo_timeline":{"timeline":{"instructions":[]}}}}}}`), nil
 	}
 	page := f.pages[f.calls]
 	f.calls++
@@ -264,8 +273,8 @@ func TestWalkUserMediaSavesPageCursorAndResumesFromIt(t *testing.T) {
 	if err == nil {
 		t.Fatal("walk should have stopped at the simulated rate limit")
 	}
-	if len(saved) != 1 || saved[0].Cursor != "page-2" || saved[0].Complete {
-		t.Fatalf("saved pages = %+v, want one unfinished page with cursor page-2", saved)
+	if len(saved) != 1 || !strings.Contains(saved[0].Cursor, `"page-2"`) || saved[0].Complete {
+		t.Fatalf("saved pages = %+v, want one unfinished page with photo cursor page-2", saved)
 	}
 
 	second := &fakeTimelineRequester{pages: []string{
@@ -282,7 +291,7 @@ func TestWalkUserMediaSavesPageCursorAndResumesFromIt(t *testing.T) {
 	if second.calls != 1 {
 		t.Fatalf("resume requests = %d, want 1", second.calls)
 	}
-	if len(resumed) != 1 || !resumed[0].Complete || len(resumed[0].Tweets) != 1 || resumed[0].Tweets[0].ID != "200" {
+	if len(resumed) != 2 || len(resumed[0].Tweets) != 1 || resumed[0].Tweets[0].ID != "200" || !resumed[len(resumed)-1].Complete {
 		t.Fatalf("resumed pages = %+v", resumed)
 	}
 }
@@ -302,21 +311,21 @@ func TestWalkUserMediaClassifiesStaleCursor(t *testing.T) {
 	}
 }
 
-// timelinePagePayload 构造一页 UserMedia timeline：按给定推文 ID 生成带图片媒体的条目，
-// 可选附带 Bottom 游标。
+// timelinePagePayload 构造一页新 x-web 图片 timeline：按给定推文 ID 生成带图片媒体
+// 的条目，可选附带 Bottom 游标。
 func timelinePagePayload(tweetIDs []string, cursor string) string {
 	entries := make([]string, 0, len(tweetIDs)+1)
 	for _, id := range tweetIDs {
 		entries = append(entries, fmt.Sprintf(
-			`{"content":{"entryType":"TimelineTimelineItem","itemContent":{"tweet_results":{"result":{"rest_id":%q,"legacy":{"full_text":"tweet %s","extended_entities":{"media":[{"id_str":"m-%s","type":"photo","media_url_https":"https://pbs.twimg.com/media/%s.jpg"}]}}}}}}}`,
+			`{"content":{"__typename":"TimelineTimelineItem","itemContent":{"__typename":"TimelineTweet","tweet_results":{"result":{"rest_id":%q,"legacy":{"full_text":"tweet %s","extended_entities":{"media":[{"id_str":"m-%s","type":"photo","media_url_https":"https://pbs.twimg.com/media/%s.jpg"}]}}}}}}}`,
 			id, id, id, id))
 	}
 	if cursor != "" {
 		entries = append(entries, fmt.Sprintf(
-			`{"content":{"entryType":"TimelineTimelineCursor","cursorType":"Bottom","value":%q}}`, cursor))
+			`{"content":{"__typename":"TimelineTimelineCursor","cursorType":"Bottom","value":%q}}`, cursor))
 	}
 	return fmt.Sprintf(
-		`{"data":{"user":{"result":{"timeline_v2":{"timeline":{"instructions":[{"type":"TimelineAddEntries","entries":[%s]}]}}}}}}`,
+		`{"data":{"user_result_by_screen_name":{"result":{"profile_user_photo_timeline":{"timeline":{"instructions":[{"__typename":"TimelineAddEntries","entries":[%s]}]}}}}}}`,
 		strings.Join(entries, ","))
 }
 
@@ -334,9 +343,9 @@ func TestUserTimelineContinuesAfterEmptyCursorPage(t *testing.T) {
 func TestUserTimelineSkipsMalformedTweetWithoutFailing(t *testing.T) {
 	// 毒丸修复：单条推文解析失败只计数跳过，不再让整个用户时间线失败；
 	// 后续合法推文仍应被返回，且 stats.LastSeenTweetID 覆盖被跳过的条目。
-	malformed := `{"content":{"entryType":"TimelineTimelineItem","itemContent":{"tweet_results":{"result":{"rest_id":"999","__typename":"Tweet"}}}}}`
-	valid := `{"content":{"entryType":"TimelineTimelineItem","itemContent":{"tweet_results":{"result":{"rest_id":"123","legacy":{"full_text":"ok","extended_entities":{"media":[{"id_str":"m1","type":"photo","media_url_https":"https://pbs.twimg.com/media/a.jpg"}]}}}}}}}`
-	page := fmt.Sprintf(`{"data":{"user":{"result":{"timeline_v2":{"timeline":{"instructions":[{"type":"TimelineAddEntries","entries":[%s,%s]}]}}}}}}`, malformed, valid)
+	malformed := `{"content":{"__typename":"TimelineTimelineItem","itemContent":{"tweet_results":{"result":{"rest_id":"999","__typename":"Tweet"}}}}}`
+	valid := `{"content":{"__typename":"TimelineTimelineItem","itemContent":{"tweet_results":{"result":{"rest_id":"123","legacy":{"full_text":"ok","extended_entities":{"media":[{"id_str":"m1","type":"photo","media_url_https":"https://pbs.twimg.com/media/a.jpg"}]}}}}}}}`
+	page := fmt.Sprintf(`{"data":{"user_result_by_screen_name":{"result":{"profile_user_photo_timeline":{"timeline":{"instructions":[{"__typename":"TimelineAddEntries","entries":[%s,%s]}]}}}}}}`, malformed, valid)
 	requester := &fakeTimelineRequester{pages: []string{page}}
 	tweets, stats, err := getUserTimelineWithStats(context.Background(), requester, User{ID: "u", ScreenName: "user"}, parser.ParseOptions{})
 	if err != nil {
@@ -869,6 +878,7 @@ func TestClientSendsCookiesCSRFAndBearerHeaders(t *testing.T) {
 
 type captureRequester struct {
 	path    string
+	paths   []string
 	values  url.Values
 	payload string
 	err     error
@@ -876,6 +886,7 @@ type captureRequester struct {
 
 func (c *captureRequester) graphQL(_ context.Context, path string, values url.Values) ([]byte, error) {
 	c.path, c.values = path, values
+	c.paths = append(c.paths, path)
 	return []byte(c.payload), c.err
 }
 
@@ -895,15 +906,15 @@ func TestGraphQLPathsComeFromQueryIDTableAndVariablesAreJSON(t *testing.T) {
 		t.Fatal("variables/features not valid JSON")
 	}
 
-	mediaRequester := &captureRequester{payload: `{"data":{"user":{"result":{"timeline_v2":{"timeline":{"instructions":[]}}}}}}`}
+	mediaRequester := &captureRequester{payload: `{"data":{"user_result_by_screen_name":{"result":{"profile_user_photo_timeline":{"timeline":{"instructions":[]}},"profile_user_video_timeline":{"timeline":{"instructions":[]}}}}}}`}
 	if _, err := getUserTimeline(context.Background(), mediaRequester, User{ID: "u1", ScreenName: "alice"}, parser.ParseOptions{}); err != nil {
 		t.Fatalf("getUserTimeline: %v", err)
 	}
-	if mediaRequester.path != userMediaPath {
-		t.Fatalf("user media path = %q, want %q", mediaRequester.path, userMediaPath)
+	if len(mediaRequester.paths) != 2 || mediaRequester.paths[0] != userMediaPath || mediaRequester.paths[1] != userVideoTimelinePath {
+		t.Fatalf("user media paths = %q, want [%q %q]", mediaRequester.paths, userMediaPath, userVideoTimelinePath)
 	}
 	mediaVars := gjson.Parse(mediaRequester.values.Get("variables"))
-	if mediaVars.Get("userId").String() != "u1" || mediaVars.Get("count").Int() != 100 || !gjson.Valid(mediaRequester.values.Get("variables")) {
+	if mediaVars.Get("screenName").String() != "alice" || mediaVars.Get("count").Int() != 100 || mediaVars.Get("userId").Exists() || !gjson.Valid(mediaRequester.values.Get("variables")) {
 		t.Fatalf("user media variables = %s", mediaRequester.values.Get("variables"))
 	}
 
@@ -1265,9 +1276,9 @@ func TestListMembersDeduplicatesUsers(t *testing.T) {
 
 func TestTimelineParsingErrorsDoNotFailTheUser(t *testing.T) {
 	// 毒丸场景：最新一条推文解析失败，但其他推文仍应返回、任务成功。
-	malformed := `{"content":{"entryType":"TimelineTimelineItem","itemContent":{"tweet_results":{"result":{"rest_id":"999","__typename":"Tweet"}}}}}`
+	malformed := `{"content":{"__typename":"TimelineTimelineItem","itemContent":{"tweet_results":{"result":{"rest_id":"999","__typename":"Tweet"}}}}}`
 	valid := `{"content":{"entryType":"TimelineTimelineItem","itemContent":{"tweet_results":{"result":{"rest_id":"100","legacy":{"full_text":"ok","extended_entities":{"media":[{"id_str":"m1","type":"photo","media_url_https":"https://pbs.twimg.com/media/a.jpg"}]}}}}}}}`
-	page := fmt.Sprintf(`{"data":{"user":{"result":{"timeline_v2":{"timeline":{"instructions":[{"type":"TimelineAddEntries","entries":[%s,%s]}]}}}}}}`, malformed, valid)
+	page := fmt.Sprintf(`{"data":{"user_result_by_screen_name":{"result":{"profile_user_photo_timeline":{"timeline":{"instructions":[{"__typename":"TimelineAddEntries","entries":[%s,%s]}]}}}}}}`, malformed, valid)
 	requester := &fakeTimelineRequester{pages: []string{page}}
 	tweets, err := getUserTimeline(context.Background(), requester, User{ID: "u", ScreenName: "user"}, parser.ParseOptions{})
 	if err != nil || len(tweets) != 1 || tweets[0].ID != "100" {
@@ -1319,7 +1330,7 @@ func TestFollowingPoolUsesBackupWhenPrimaryDisabled(t *testing.T) {
 
 func TestTimelineUnknownInstructionShapeReturnsError(t *testing.T) {
 	// X 改 timeline 结构（instructions 类型全未知）时必须报错，而不是静默当成"没有推文"。
-	page := `{"data":{"user":{"result":{"timeline_v2":{"timeline":{"instructions":[{"type":"TimelineSomethingNew","entries":[]}]}}}}}}`
+	page := `{"data":{"user_result_by_screen_name":{"result":{"profile_user_photo_timeline":{"timeline":{"instructions":[{"__typename":"TimelineSomethingNew","entries":[]}]}}}}}}`
 	requester := &fakeTimelineRequester{pages: []string{page}}
 	_, err := getUserTimeline(context.Background(), requester, User{ID: "u", ScreenName: "user"}, parser.ParseOptions{})
 	if err == nil || !strings.Contains(err.Error(), "无法识别 timeline 结构") {

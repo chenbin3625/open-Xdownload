@@ -11,18 +11,19 @@ import (
 )
 
 func TestMediaTimelinePausesAfterConsecutiveUnavailablePages(t *testing.T) {
-	req := &fakeRequester{}
+	var photoPages []string
 	for i := 0; i < MaxConsecutiveEmptyPages; i++ {
 		result := `{"__typename":"TweetUnavailable"}`
 		if i == 1 {
 			result = `{"rest_id":"99","legacy":{"full_text":"RT","retweeted_status_results":{"result":{"__typename":"TweetTombstone","rest_id":"88"}}}}`
 		}
-		req.pages = append(req.pages, fmt.Sprintf(`{"data":{"user":{"result":{"timeline_v2":{"timeline":{"instructions":[{"type":"TimelineAddEntries","entries":[
-			{"content":{"entryType":"TimelineTimelineItem","itemContent":{"tweet_results":{"result":%s}}}},
-			{"content":{"entryType":"TimelineTimelineCursor","cursorType":"Bottom","value":"next-%d"}}
+		photoPages = append(photoPages, fmt.Sprintf(`{"data":{"user_result_by_screen_name":{"result":{"profile_user_photo_timeline":{"timeline":{"instructions":[{"__typename":"TimelineAddEntries","entries":[
+			{"content":{"__typename":"TimelineTimelineItem","itemContent":{"tweet_results":{"result":%s}}}},
+			{"content":{"__typename":"TimelineTimelineCursor","cursorType":"Bottom","value":"next-%d"}}
 		]}]}}}}}}`, result, i+1))
 	}
-	req.pages = append(req.pages, mediaPage([]string{"77"}, ""))
+	photoPages = append(photoPages, mediaPage([]string{"77"}, ""))
+	req := newMediaTimelineRequester(photoPages, nil)
 	user := User{ID: "u1", ScreenName: "owner"}
 	opts := UserMediaTimelineOptions{Parse: parser.ParseOptions{IncludeNestedTweets: true}}
 	var last UserMediaTimelinePage
@@ -31,12 +32,16 @@ func TestMediaTimelinePausesAfterConsecutiveUnavailablePages(t *testing.T) {
 		return nil
 	}
 	_, err := WalkUserMediaPages(t.Context(), req, user, opts, save)
-	if err == nil || req.calls != MaxConsecutiveEmptyPages || last.Complete || last.Cursor != fmt.Sprintf("next-%d", MaxConsecutiveEmptyPages) {
-		t.Fatalf("expected resumable pause, calls=%d last=%+v err=%v", req.calls, last, err)
+	wantCursor := fmt.Sprintf("next-%d", MaxConsecutiveEmptyPages)
+	if err == nil || len(req.photoCursors) != MaxConsecutiveEmptyPages || len(req.videoCursors) != 1 || last.Complete || !strings.Contains(last.Cursor, `"`+wantCursor+`"`) {
+		t.Fatalf("expected resumable pause, photo requests=%d video requests=%d last=%+v err=%v", len(req.photoCursors), len(req.videoCursors), last, err)
 	}
 	opts.Cursor = last.Cursor
 	if _, err := WalkUserMediaPages(t.Context(), req, user, opts, save); err != nil || !last.Complete || len(last.Tweets) != 1 || last.Tweets[0].ID != "77" {
 		t.Fatalf("resume lost older media: %+v err=%v", last, err)
+	}
+	if len(req.photoCursors) != MaxConsecutiveEmptyPages+1 || req.photoCursors[len(req.photoCursors)-1] != wantCursor {
+		t.Fatalf("resumed photo cursors = %q, want final %q", req.photoCursors, wantCursor)
 	}
 }
 
@@ -92,10 +97,10 @@ func TestUserMediaTimelineParseFailureAccounting(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			entries := make([]string, 0, len(tc.results))
 			for _, result := range tc.results {
-				entries = append(entries, fmt.Sprintf(`{"content":{"entryType":"TimelineTimelineItem","itemContent":{"tweet_results":{"result":%s}}}}`, result))
+				entries = append(entries, fmt.Sprintf(`{"content":{"__typename":"TimelineTimelineItem","itemContent":{"tweet_results":{"result":%s}}}}`, result))
 			}
-			payload := fmt.Sprintf(`{"data":{"user":{"result":{"timeline_v2":{"timeline":{"instructions":[{"type":"TimelineAddEntries","entries":[%s]}]}}}}}}`, strings.Join(entries, ","))
-			requester := &fakeRequester{pages: []string{payload}}
+			payload := fmt.Sprintf(`{"data":{"user_result_by_screen_name":{"result":{"profile_user_photo_timeline":{"timeline":{"instructions":[{"__typename":"TimelineAddEntries","entries":[%s]}]}}}}}}`, strings.Join(entries, ","))
+			requester := newMediaTimelineRequester([]string{payload}, nil)
 
 			tweets, stats, err := GetUserTimelineWithStats(context.Background(), requester,
 				User{ID: "u1", ScreenName: "owner"}, parser.ParseOptions{StopAtTweetID: tc.stopID})
@@ -113,8 +118,12 @@ func TestUserMediaTimelineParseFailureAccounting(t *testing.T) {
 			if stats.SkippedTweets != len(tc.skippedIDs) || !reflect.DeepEqual(stats.SkippedTweetIDs, tc.skippedIDs) {
 				t.Errorf("incorrect skipped tweet accounting: %+v, want IDs %v", stats, tc.skippedIDs)
 			}
-			if requester.calls != 1 || stats.Requests != 1 || stats.Pages != 1 {
-				t.Errorf("unexpected pagination: calls=%d stats=%+v", requester.calls, stats)
+			wantRequests := 2
+			if tc.wantError {
+				wantRequests = 1
+			}
+			if stats.Requests != wantRequests || stats.Pages != wantRequests || len(requester.photoCursors) != 1 {
+				t.Errorf("unexpected pagination: stats=%+v photo requests=%d video requests=%d", stats, len(requester.photoCursors), len(requester.videoCursors))
 			}
 		})
 	}
