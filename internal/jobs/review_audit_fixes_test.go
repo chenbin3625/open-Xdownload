@@ -237,13 +237,17 @@ func TestArchiveMediaTimelineDoesNotAdvanceWatermarkOnMidScanFailure(t *testing.
 
 	// Poison page: entry has rest_id="500" (so WalkUserMedia records LastSeenTweetID="500")
 	// with missing legacy fields, causing WalkUserMedia to fail the whole page.
-	poisonPayload := `{"data":{"user":{"result":{"timeline_v2":{"timeline":{"instructions":[{"type":"TimelineAddEntries","entries":[{"content":{"entryType":"TimelineTimelineItem","itemContent":{"tweet_results":{"result":{"rest_id":"500"}}}}}]}]}}}}}}`
+	poisonPayload := `{"data":{"user_result_by_screen_name":{"result":{"profile_user_photo_timeline":{"timeline":{"instructions":[{"__typename":"TimelineAddEntries","entries":[{"content":{"__typename":"TimelineTimelineItem","itemContent":{"tweet_results":{"result":{"rest_id":"500"}}}}}]}]}}}}}}`
 
 	png := archiveTestPNG(t)
 	pool := archiveSingleClientPool(t, &cfg, func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasPrefix(r.URL.Path, "/media/") {
 			w.Header().Set("Content-Type", "image/png")
 			_, _ = w.Write(png)
+			return
+		}
+		if strings.HasSuffix(r.URL.Path, "/UserVideoTimeline") {
+			fmt.Fprint(w, mediaVideoTimelinePayload(nil, ""))
 			return
 		}
 		if failPage.Load() {
@@ -434,6 +438,10 @@ func TestArchiveMediaTimelineFreshScanDoesNotWipeOnPage2InvalidCursor(t *testing
 			_, _ = w.Write(png)
 			return
 		}
+		if strings.HasSuffix(r.URL.Path, "/UserVideoTimeline") {
+			fmt.Fprint(w, mediaVideoTimelinePayload(nil, ""))
+			return
+		}
 		cursor := timelineCursor(t, r)
 		calls = append(calls, cursor)
 		if cursor == "" {
@@ -459,8 +467,8 @@ func TestArchiveMediaTimelineFreshScanDoesNotWipeOnPage2InvalidCursor(t *testing
 		t.Fatalf("calls = %q, want [\"\" page-2]", calls)
 	}
 	state, err := store.GetMediaSync(ctx, mediaSyncKey(job.ID, user.ID))
-	if err != nil || state.Cursor != "page-2" || state.Count != 1 {
-		t.Fatalf("media_sync state = %+v, %v (expected preserved page-2, count 1)", state, err)
+	if err != nil || !strings.Contains(state.Cursor, `"page-2"`) || state.Cursor == "page-2" || state.Count != 1 {
+		t.Fatalf("media_sync state = %+v, %v (expected encoded preserved page-2, count 1)", state, err)
 	}
 }
 

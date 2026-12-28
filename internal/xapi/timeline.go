@@ -2,6 +2,7 @@ package xapi
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -44,9 +45,121 @@ func GetUserTimelineWithStats(ctx context.Context, requester Requester, user Use
 	return tweets, stats, err
 }
 
-// WalkUserMediaPages 逐页抓取 UserMedia 时间线，并在每页解析/早停判断完成后调用 save。
-// 调用方可以在 save 里处理本页媒体并持久化 page.Cursor；与 GetUserTimelineWithStats
-// 的"先攒完整条时间线再返回"不同，这里的内存占用只与本页大小相关。
+const mediaTimelineCursorPrefix = "media:v2:"
+
+type mediaTimelineStreamState struct {
+	Cursor string `json:"cursor,omitempty"`
+	Done   bool   `json:"done,omitempty"`
+}
+
+type mediaTimelineCursorState struct {
+	Version int                      `json:"version"`
+	Photo   mediaTimelineStreamState `json:"photo"`
+	Video   mediaTimelineStreamState `json:"video"`
+}
+
+func encodeMediaTimelineCursor(photo, video mediaTimelineStreamState) string {
+	raw, err := json.Marshal(mediaTimelineCursorState{Version: 2, Photo: photo, Video: video})
+	if err != nil {
+		return ""
+	}
+	return mediaTimelineCursorPrefix + string(raw)
+}
+
+func decodeMediaTimelineCursor(cursor string) (mediaTimelineCursorState, error) {
+	if cursor == "" {
+		return mediaTimelineCursorState{Version: 2}, nil
+	}
+	if !strings.HasPrefix(cursor, mediaTimelineCursorPrefix) {
+		// 兼容旧版单时间线游标：视为图片流游标（旧游标在新接口上通常会被服务端判为
+		// 失效，由上层清空后从第一页重扫；已下载媒体由去重跳过）。
+		return mediaTimelineCursorState{
+			Version: 2,
+			Photo:   mediaTimelineStreamState{Cursor: cursor},
+		}, nil
+	}
+	var state mediaTimelineCursorState
+	if err := json.Unmarshal([]byte(strings.TrimPrefix(cursor, mediaTimelineCursorPrefix)), &state); err != nil || state.Version != 2 {
+		return mediaTimelineCursorState{}, fmt.Errorf("%w: 无法解析媒体时间线游标", ErrInvalidTimelineCursor)
+	}
+	return state, nil
+}
+
+type mediaTimelineStreamDefinition struct {
+	name             string
+	path             string
+	instructionsPath string
+	values           func(screenName, cursor string) url.Values
+}
+
+var mediaTimelineStreamDefinitions = [...]mediaTimelineStreamDefinition{
+	{
+		name:             "photo",
+		path:             UserPhotoTimelinePath,
+		instructionsPath: "data.user_result_by_screen_name.result.profile_user_photo_timeline.timeline.instructions",
+		values:           UserPhotoTimelineValues,
+	},
+	{
+		name:             "video",
+		path:             UserVideoTimelinePath,
+		instructionsPath: "data.user_result_by_screen_name.result.profile_user_video_timeline.timeline.instructions",
+		values:           UserVideoTimelineValues,
+	},
+}
+
+type mediaTimelineStream struct {
+	def              mediaTimelineStreamDefinition
+	cursor           string
+	done             bool
+	seenCursors      map[string]struct{}
+	pagesProcessed   int
+	emptyPages       int
+	unavailablePages int
+	parseCandidates  int
+	failedParse      int
+	parsedTweets     int
+	skippedIDs       []string
+	reachedStop      bool
+}
+
+func newMediaTimelineStream(def mediaTimelineStreamDefinition, state mediaTimelineStreamState) *mediaTimelineStream {
+	stream := &mediaTimelineStream{
+		def:         def,
+		cursor:      state.Cursor,
+		done:        state.Done,
+		seenCursors: map[string]struct{}{},
+	}
+	if stream.cursor != "" {
+		stream.seenCursors[stream.cursor] = struct{}{}
+	}
+	return stream
+}
+
+func (s *mediaTimelineStream) state() mediaTimelineStreamState {
+	return mediaTimelineStreamState{Cursor: s.cursor, Done: s.done}
+}
+
+// parseMediaTimelinePage 解析新 x-web 个人页图片/视频时间线的一页。响应结构与全文
+// 时间线一致，只是字段名分别为 profile_user_photo_timeline / profile_user_video_timeline。
+func parseMediaTimelinePage(payload []byte, stream mediaTimelineStreamDefinition) ([]timelineItem, string, error) {
+	root := gjson.ParseBytes(payload)
+	path := stream.instructionsPath
+	if instructions := root.Get(path); instructions.Exists() {
+		return timelineItemsFromInstructions(instructions, path)
+	}
+	for _, resultPath := range []string{"data.user_result_by_screen_name.result", "data.user.result"} {
+		if result := root.Get(resultPath); result.Get("__typename").String() == "UserUnavailable" {
+			return nil, "", unavailableUserError(result)
+		}
+	}
+	return nil, "", fmt.Errorf("无法解析 timeline instructions（%s）", path)
+}
+
+// WalkUserMediaPages 逐页抓取用户媒体时间线，并在每页解析/早停判断完成后调用 save。
+// 新 x-web 个人页把媒体拆成图片（UserPhotoTimeline）与视频（UserVideoTimeline）两条
+// 独立时间线：这里按页交替抓取，每成功解析一页就保存包含两条时间线进度的合并游标，
+// 保证新游标可以分别续跑两条时间线；图片/视频共用的推文按 tweet ID 去重，增量早停
+// （StopID）对两条时间线分别生效，只有两条都结束才算整轮完成。
 //
 // 早停、置顶、空页、cursor 不前进等语义与旧实现完全一致，便于既有测试与行为保持。
 func WalkUserMediaPages(ctx context.Context, requester Requester, user User, options UserMediaTimelineOptions, save func(UserMediaTimelinePage) error) (MediaFetchStats, error) {
@@ -54,197 +167,217 @@ func WalkUserMediaPages(ctx context.Context, requester Requester, user User, opt
 	if !user.Visible() {
 		return stats, nil
 	}
-	cursor := options.Cursor
-	seenCursor := map[string]struct{}{}
-	if cursor != "" {
-		seenCursor[cursor] = struct{}{}
+	cursorState, err := decodeMediaTimelineCursor(options.Cursor)
+	if err != nil {
+		return stats, err
+	}
+	photo := newMediaTimelineStream(mediaTimelineStreamDefinitions[0], cursorState.Photo)
+	video := newMediaTimelineStream(mediaTimelineStreamDefinitions[1], cursorState.Video)
+	streams := [...]*mediaTimelineStream{photo, video}
+	if photo.done && video.done {
+		return stats, nil
 	}
 	seenTweetIDs := map[string]struct{}{}
-	parseCandidates := 0
-	failedParseCount := 0
-	parsedTweets := 0
-	emptyPages := 0
-	unavailablePages := 0
-	// 首页命中的 stopID 可能是置顶项；页尾仍比 stopID 新时必须继续翻页。
-	// 为空时全程翻页（全量扫描）。
-	reachedStop := false
-	for page := 0; page < 1000; page++ {
-		if page > 0 {
-			// 翻页间微小间隔，防止连续高频请求触发 X 接口短时限流与 WAF
-			select {
-			case <-ctx.Done():
-				return stats, ctx.Err()
-			case <-time.After(PaginationPageDelay):
-			}
-		}
-		values := UserMediaValues(user.ID, cursor)
-		requestStarted := time.Now()
-		payload, err := requester.GraphQL(ctx, UserMediaPath, values)
-		stats.Requests++
-		stats.APITime += time.Since(requestStarted)
-		if err != nil {
-			// 恢复用的游标可能已过期（用户删推/服务端分页令牌轮换）。显式分类后由上层
-			// 清空游标、退回第 0 页重翻；已下载媒体会被去重跳过。
-			if cursor != "" && isInvalidCursorError(err) {
-				return stats, fmt.Errorf("%w: %v", ErrInvalidTimelineCursor, err)
-			}
+	for {
+		if err := ctx.Err(); err != nil {
 			return stats, err
 		}
-		items, next, err := timelineItems(payload, "data.user.result.timeline_v2.timeline.instructions")
-		if err != nil {
-			return stats, err
-		}
-		stats.Pages++
-		if len(items) == 0 {
-			if next == "" {
-				// 没有更多条目：本页即结束。
-			} else {
-				// 空页但 cursor 仍在前进：连续多次才停，避免单页被服务端过滤就提前结束；
-				// 同时防止异常响应让单个用户翻满 1000 页。
-				emptyPages++
-				if emptyPages >= MaxConsecutiveEmptyPages {
-					log.Printf("xclient: 时间线连续 %d 页为空但 cursor 仍在前进，停止翻页 (user=%s)", emptyPages, user.ID)
-					next = ""
-				}
-			}
-		} else {
-			emptyPages = 0
-		}
-		lastTweetID := ""
-		pageTweets := []parser.TweetData{}
-		unavailable := 0
-		for _, item := range items {
-			result := item.content.Get("tweet_results.result")
-			if !result.Exists() {
+		madeProgress := false
+		for _, stream := range streams {
+			if stream.done {
 				continue
 			}
-			// 先判断早停（在 media/parse 跳过之前）：直接从 rest_id 取 ID，使无媒体或解析
-			// 失败的停止推文仍能触发早停，避免切换 IncludeNestedTweetMedia 或停止推文被删
-			// 时全量重翻页、空耗 X API 配额。
-			id := TweetResultID(result)
-			if id != "" {
-				if !item.pinned {
-					lastTweetID = id
-				}
-				stats.LastSeenTweetID = MaxTweetID(stats.LastSeenTweetID, id)
-				if item.pinned && options.StopID != "" && !TweetIDNewerThan(id, options.StopID) {
-					continue
-				}
-				if _, ok := seenTweetIDs[id]; ok {
-					// 翻页边界/置顶重复返回同一条推文：只保留一份。
-					continue
-				}
-				seenTweetIDs[id] = struct{}{}
+			if stats.Requests >= 1000 {
+				return stats, errors.New("媒体时间线超过安全页数上限，保留进度以供继续")
 			}
-			if options.StopID != "" && !reachedStop && !item.pinned && ShouldStopAt(id, options.StopID, page) {
-				// 不能立即 return：page 0 的精确命中可能落在置顶推文上——上次归档时它恰为
-				// 最新推文（newestTweetID 游标就是它），而其后仍排着本次新增的推文。继续
-				// 扫完本页，只保留数值更新的项，再根据页尾判断是否继续翻页。
-				reachedStop = true
-			}
-			if reachedStop {
-				// 已到上次归档位置：数值不新于 stopID 的推文均已归档（含 stopID 本身），跳过；
-				// 仅保留比 stopID 新的（置顶命中场景）。
-				if !TweetIDNewerThan(id, options.StopID) {
-					continue
+			if stats.Requests > 0 {
+				// 翻页间微小间隔，防止连续高频请求触发 X 接口短时限流与 WAF
+				select {
+				case <-ctx.Done():
+					return stats, ctx.Err()
+				case <-time.After(PaginationPageDelay):
 				}
 			}
-			archived := options.StopID != "" && id != "" && !TweetIDNewerThan(id, options.StopID)
-			tweet, err := parser.TweetFromGraphQLResultWithOptions("", user.ScreenName, "", result, options.Parse)
-			if errors.Is(err, parser.ErrTweetUnavailable) {
-				unavailable++
-				continue
-			}
+			values := stream.def.values(user.ScreenName, stream.cursor)
+			requestStarted := time.Now()
+			payload, err := requester.GraphQL(ctx, stream.def.path, values)
+			stats.Requests++
+			stats.APITime += time.Since(requestStarted)
 			if err != nil {
-				if archived {
-					continue
+				// 恢复用的游标可能已过期（用户删推/服务端分页令牌轮换）。显式分类后由上层
+				// 清空游标、退回第 0 页重翻；已下载媒体会被去重跳过。
+				if stream.cursor != "" && isInvalidCursorError(err) {
+					return stats, fmt.Errorf("%w: %v", ErrInvalidTimelineCursor, err)
 				}
-				parseCandidates++
-				// 单条推文解析失败只跳过并计数：不再让整个用户的时间线归档失败
-				// （否则一条无法解析的推文会让增量游标永远无法推进）。
-				stats.SkippedTweets++
-				failedParseCount++
-				stats.SkippedTweetIDs = append(stats.SkippedTweetIDs, id)
-				log.Printf("xclient: 跳过无法解析的推文 %s (user=%s): %v", id, user.ID, err)
-				continue
+				return stats, err
 			}
-			if !archived && options.StopID != "" && tweet.ID != "" && !TweetIDNewerThan(tweet.ID, options.StopID) {
-				archived = true
+			items, next, err := parseMediaTimelinePage(payload, stream.def)
+			if err != nil {
+				return stats, err
 			}
-			if !archived {
-				parseCandidates++
-			}
-			if len(tweet.Media) == 0 {
-				// 转推外层仍可解析，但原推可能只剩 ID。不要把普通无媒体推文计入。
-				if options.Parse.IncludeNestedTweets && tweet.RetweetedTweetID != "" && len(tweet.Related) == 0 {
-					unavailable++
-				}
-				continue
-			}
-			pageTweets = append(pageTweets, tweet)
-		}
-		if page == 0 && options.StopID != "" {
-			if reachedStop && lastTweetID != "" && TweetIDNewerThan(lastTweetID, options.StopID) {
-				reachedStop = false
-			} else if !reachedStop && lastTweetID != "" && !TweetIDNewerThan(lastTweetID, options.StopID) {
-				// StopID 推文已被删除导致首页未精确命中，但页尾非置顶推文已不新于 StopID：
-				// 直接在首页早停并滤掉不新于 StopID 的已归档推文，避免多余翻页。
-				reachedStop = true
-				filtered := pageTweets[:0]
-				for _, tw := range pageTweets {
-					if TweetIDNewerThan(tw.ID, options.StopID) {
-						filtered = append(filtered, tw)
+			stats.Pages++
+			if len(items) == 0 {
+				if next != "" {
+					// 空页但 cursor 仍在前进：连续多次才停，避免单页被服务端过滤就提前结束；
+					// 同时防止异常响应让单个用户翻满 1000 页。
+					stream.emptyPages++
+					if stream.emptyPages >= MaxConsecutiveEmptyPages {
+						log.Printf("xclient: 时间线连续 %d 页为空但 cursor 仍在前进，停止翻页 (user=%s, stream=%s)", stream.emptyPages, user.ID, stream.def.name)
+						next = ""
 					}
 				}
-				pageTweets = filtered
+			} else {
+				stream.emptyPages = 0
 			}
-		}
-		complete := reachedStop || next == ""
-		if !complete {
-			if next == cursor {
-				// 服务端没有推进 cursor：立即结束，避免死循环。
-				complete = true
-			} else if _, seen := seenCursor[next]; seen {
-				// 回退到已见过的游标：同样结束，避免循环。
-				complete = true
+			lastTweetID := ""
+			pageTweets := []parser.TweetData{}
+			unavailable := 0
+			for _, item := range items {
+				result := item.content.Get("tweet_results.result")
+				if !result.Exists() {
+					continue
+				}
+				// 先判断早停（在 media/parse 跳过之前）：直接从 rest_id 取 ID，使无媒体或解析
+				// 失败的停止推文仍能触发早停，避免切换 IncludeNestedTweetMedia 或停止推文被删
+				// 时全量重翻页、空耗 X API 配额。
+				id := TweetResultID(result)
+				if id != "" {
+					if !item.pinned {
+						lastTweetID = id
+					}
+					stats.LastSeenTweetID = MaxTweetID(stats.LastSeenTweetID, id)
+					if item.pinned && options.StopID != "" && !TweetIDNewerThan(id, options.StopID) {
+						continue
+					}
+					if _, ok := seenTweetIDs[id]; ok {
+						// 翻页边界/置顶/图片与视频时间线重复返回同一条推文：只保留一份。
+						continue
+					}
+					seenTweetIDs[id] = struct{}{}
+				}
+				if options.StopID != "" && !stream.reachedStop && !item.pinned && ShouldStopAt(id, options.StopID, stream.pagesProcessed) {
+					// 不能立即 return：page 0 的精确命中可能落在置顶推文上——上次归档时它恰为
+					// 最新推文（newestTweetID 游标就是它），而其后仍排着本次新增的推文。继续
+					// 扫完本页，只保留数值更新的项，再根据页尾判断是否继续翻页。
+					stream.reachedStop = true
+				}
+				if stream.reachedStop {
+					// 已到上次归档位置：数值不新于 stopID 的推文均已归档（含 stopID 本身），跳过；
+					// 仅保留比 stopID 新的（置顶命中场景）。
+					if !TweetIDNewerThan(id, options.StopID) {
+						continue
+					}
+				}
+				archived := options.StopID != "" && id != "" && !TweetIDNewerThan(id, options.StopID)
+				tweet, err := parser.TweetFromGraphQLResultWithOptions("", user.ScreenName, "", result, options.Parse)
+				if errors.Is(err, parser.ErrTweetUnavailable) {
+					unavailable++
+					continue
+				}
+				if err != nil {
+					if archived {
+						continue
+					}
+					stream.parseCandidates++
+					// 单条推文解析失败只跳过并计数：不再让整个用户的时间线归档失败
+					// （否则一条无法解析的推文会让增量游标永远无法推进）。
+					stats.SkippedTweets++
+					stream.failedParse++
+					stream.skippedIDs = append(stream.skippedIDs, id)
+					stats.SkippedTweetIDs = append(stats.SkippedTweetIDs, id)
+					log.Printf("xclient: 跳过无法解析的推文 %s (user=%s): %v", id, user.ID, err)
+					continue
+				}
+				if !archived && options.StopID != "" && tweet.ID != "" && !TweetIDNewerThan(tweet.ID, options.StopID) {
+					archived = true
+				}
+				if !archived {
+					stream.parseCandidates++
+				}
+				if len(tweet.Media) == 0 {
+					// 转推外层仍可解析，但原推可能只剩 ID。不要把普通无媒体推文计入。
+					if options.Parse.IncludeNestedTweets && tweet.RetweetedTweetID != "" && len(tweet.Related) == 0 {
+						unavailable++
+					}
+					continue
+				}
+				pageTweets = append(pageTweets, tweet)
 			}
-		}
-		for _, tw := range pageTweets {
-			if options.StopID == "" || TweetIDNewerThan(tw.ID, options.StopID) {
-				parsedTweets++
+			if stream.pagesProcessed == 0 && options.StopID != "" {
+				if stream.reachedStop && lastTweetID != "" && TweetIDNewerThan(lastTweetID, options.StopID) {
+					stream.reachedStop = false
+				} else if !stream.reachedStop && lastTweetID != "" && !TweetIDNewerThan(lastTweetID, options.StopID) {
+					// StopID 推文已被删除导致首页未精确命中，但页尾非置顶推文已不新于 StopID：
+					// 直接在首页早停并滤掉不新于 StopID 的已归档推文，避免多余翻页。
+					stream.reachedStop = true
+					filtered := pageTweets[:0]
+					for _, tw := range pageTweets {
+						if TweetIDNewerThan(tw.ID, options.StopID) {
+							filtered = append(filtered, tw)
+						}
+					}
+					pageTweets = filtered
+				}
 			}
-		}
-		if complete {
-			// 安全检查：timeline 返回了推文条目但全部被解析失败跳过。这通常意味着 X 改了
-			// 推文结构或 legacy 字段缺失，而非"该用户没有媒体推文"。若当成正常空结果返回，
-			// 上层会推进增量游标，导致这些推文的媒体被永久跳过。
-			// 必须在 save(batch) 之前执行，防止把 Complete: true 持久化后才报错。
-			if parsedTweets == 0 && failedParseCount > 0 && failedParseCount == parseCandidates {
-				return stats, fmt.Errorf("时间线返回了 %d 条推文但全部解析失败（user=%s，跳过的推文: %s）",
-					stats.SkippedTweets, user.ID, strings.Join(stats.SkippedTweetIDs, ", "))
+			complete := stream.reachedStop || next == ""
+			if !complete {
+				if next == stream.cursor {
+					// 服务端没有推进 cursor：立即结束，避免死循环。
+					complete = true
+				} else if _, seen := stream.seenCursors[next]; seen {
+					// 回退到已见过的游标：同样结束，避免循环。
+					complete = true
+				}
 			}
+			for _, tw := range pageTweets {
+				if options.StopID == "" || TweetIDNewerThan(tw.ID, options.StopID) {
+					stream.parsedTweets++
+				}
+			}
+			if complete {
+				// 安全检查：timeline 返回了推文条目但全部被解析失败跳过。这通常意味着 X 改了
+				// 推文结构或 legacy 字段缺失，而非"该用户没有媒体推文"。若当成正常空结果返回，
+				// 上层会推进增量游标，导致这些推文的媒体被永久跳过。
+				// 必须在 save(batch) 之前执行，防止把 Complete: true 持久化后才报错。
+				if stream.parsedTweets == 0 && stream.failedParse > 0 && stream.failedParse == stream.parseCandidates {
+					return stats, fmt.Errorf("时间线返回了 %d 条推文但全部解析失败（user=%s，跳过的推文: %s）",
+						stream.failedParse, user.ID, strings.Join(stream.skippedIDs, ", "))
+				}
+			}
+			stream.pagesProcessed++
+			stream.cursor = next
+			stream.done = complete
+			if !complete {
+				stream.seenCursors[next] = struct{}{}
+			}
+			allDone := photo.done && video.done
+			batch := UserMediaTimelinePage{
+				Tweets:   pageTweets,
+				Cursor:   encodeMediaTimelineCursor(photo.state(), video.state()),
+				Complete: allDone,
+			}
+			if err := save(batch); err != nil {
+				return stats, err
+			}
+			if allDone {
+				return stats, nil
+			}
+			// 全是失效条目的页面仍有 items，无法触发空页保护。保留刚保存的下一页游标，
+			// 暂停该用户，本轮继续归档其他人，避免把尚未读取的旧媒体标记为已同步。
+			if len(items) > 0 && unavailable > 0 && unavailable == len(items) {
+				stream.unavailablePages++
+				if stream.unavailablePages >= MaxConsecutiveEmptyPages {
+					return stats, fmt.Errorf("媒体时间线连续 %d 页只有不可用推文或缺失原文的转推，保留游标稍后继续", stream.unavailablePages)
+				}
+			} else {
+				stream.unavailablePages = 0
+			}
+			madeProgress = true
 		}
-		batch := UserMediaTimelinePage{Tweets: pageTweets, Cursor: next, Complete: complete}
-		if err := save(batch); err != nil {
-			return stats, err
-		}
-		if complete {
+		if !madeProgress {
 			return stats, nil
 		}
-		// 全是失效条目的页面仍有 items，无法触发空页保护。保留刚保存的下一页游标，
-		// 暂停该用户，本轮继续归档其他人，避免把尚未读取的旧媒体标记为已同步。
-		if unavailable > 0 && unavailable == len(items) {
-			unavailablePages++
-			if unavailablePages >= MaxConsecutiveEmptyPages {
-				return stats, fmt.Errorf("媒体时间线连续 %d 页只有不可用推文或缺失原文的转推，保留游标稍后继续", unavailablePages)
-			}
-		} else {
-			unavailablePages = 0
-		}
-		seenCursor[next] = struct{}{}
-		cursor = next
 	}
-	return stats, errors.New("媒体时间线超过安全页数上限，保留进度以供继续")
 }
 
 // WalkUserTweets 逐页抓取全文时间线。全文有独立的 operation 和持久化页边界，
