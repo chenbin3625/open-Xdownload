@@ -54,19 +54,31 @@ func archiveSingleClientPool(t *testing.T, cfg *config.AppConfig, handler http.H
 }
 
 func mediaTimelinePayload(tweetIDs []string, cursor string) string {
+	return mediaTimelinePayloadForField("profile_user_photo_timeline", tweetIDs, cursor)
+}
+
+func mediaVideoTimelinePayload(tweetIDs []string, cursor string) string {
+	return mediaTimelinePayloadForField("profile_user_video_timeline", tweetIDs, cursor)
+}
+
+func mediaTimelinePayloadForField(field string, tweetIDs []string, cursor string) string {
 	entries := make([]string, 0, len(tweetIDs)+1)
 	for _, id := range tweetIDs {
 		entries = append(entries, fmt.Sprintf(
-			`{"content":{"entryType":"TimelineTimelineItem","itemContent":{"tweet_results":{"result":{"rest_id":%q,"legacy":{"full_text":"tweet %s","extended_entities":{"media":[{"id_str":"m-%s","type":"photo","media_url_https":"https://pbs.twimg.com/media/%s.jpg"}]}}}}}}}`,
+			`{"content":{"__typename":"TimelineTimelineItem","itemContent":{"__typename":"TimelineTweet","tweet_results":{"result":{"rest_id":%q,"legacy":{"full_text":"tweet %s","extended_entities":{"media":[{"id_str":"m-%s","type":"photo","media_url_https":"https://pbs.twimg.com/media/%s.jpg"}]}}}}}}}`,
 			id, id, id, id))
 	}
 	if cursor != "" {
 		entries = append(entries, fmt.Sprintf(
-			`{"content":{"entryType":"TimelineTimelineCursor","cursorType":"Bottom","value":%q}}`, cursor))
+			`{"content":{"__typename":"TimelineTimelineCursor","cursorType":"Bottom","value":%q}}`, cursor))
 	}
 	return fmt.Sprintf(
-		`{"data":{"user":{"result":{"timeline_v2":{"timeline":{"instructions":[{"type":"TimelineAddEntries","entries":[%s]}]}}}}}}`,
-		strings.Join(entries, ","))
+		`{"data":{"user_result_by_screen_name":{"result":{"%s":{"timeline":{"instructions":[{"__typename":"TimelineAddEntries","entries":[%s]}]}}}}}}`,
+		field, strings.Join(entries, ","))
+}
+
+func isMediaTimelinePath(path string) bool {
+	return strings.HasSuffix(path, "/UserPhotoTimeline") || strings.HasSuffix(path, "/UserVideoTimeline")
 }
 
 func timelineCursor(t *testing.T, r *http.Request) string {
@@ -102,8 +114,12 @@ func TestMediaTimelineResumesFromSavedPageAfterRateLimit(t *testing.T) {
 	var page2Limited atomic.Bool
 	handler := func(w http.ResponseWriter, r *http.Request) {
 		switch {
-		case strings.HasSuffix(r.URL.Path, "/UserMedia"):
+		case isMediaTimelinePath(r.URL.Path):
 			timelineRequests.Add(1)
+			if strings.HasSuffix(r.URL.Path, "/UserVideoTimeline") {
+				fmt.Fprint(w, mediaVideoTimelinePayload(nil, ""))
+				return
+			}
 			cursor := timelineCursor(t, r)
 			if cursor == "" {
 				fmt.Fprint(w, mediaTimelinePayload([]string{"300"}, "page-2"))
@@ -147,8 +163,8 @@ func TestMediaTimelineResumesFromSavedPageAfterRateLimit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if state.Cursor != "page-2" || state.Status != "interrupted" {
-		t.Fatalf("saved media cursor = %+v, want page-2/interrupted", state)
+	if !strings.Contains(state.Cursor, `"page-2"`) || state.Cursor == "page-2" || state.Status != "interrupted" {
+		t.Fatalf("saved media cursor = %+v, want encoded photo cursor page-2/interrupted", state)
 	}
 
 	// 账号限流跨 Pool 保留，等窗口结束后再模拟重启；store 仍保存页游标。
@@ -164,8 +180,8 @@ func TestMediaTimelineResumesFromSavedPageAfterRateLimit(t *testing.T) {
 	if got := resumedCursor.Load(); got != "page-2" {
 		t.Fatalf("resumed with cursor %v, want page-2", got)
 	}
-	if calls := timelineRequests.Load(); calls != 3 {
-		t.Fatalf("timeline requests = %d, want 3 (2 pages + 1 rate-limited retry)", calls)
+	if calls := timelineRequests.Load(); calls != 4 {
+		t.Fatalf("timeline requests = %d, want 4 (photo page 1 + video probe + rate-limited page 2 + retry)", calls)
 	}
 	state, err = store.GetMediaSync(ctx, mediaSyncKey(job.ID, user.ID))
 	if err != nil {
@@ -187,8 +203,8 @@ func TestMediaTimelineResumesFromSavedPageAfterRateLimit(t *testing.T) {
 	if !ok {
 		t.Fatal("job metrics were not recorded")
 	}
-	if metrics.APIRequests != 3 || metrics.Pages != 2 || metrics.APITime <= 0 || metrics.DownloadTime <= 0 {
-		t.Fatalf("job metrics = %+v, want 3 requests, 2 pages, non-zero api/download time", metrics)
+	if metrics.APIRequests != 4 || metrics.Pages != 3 || metrics.APITime <= 0 || metrics.DownloadTime <= 0 {
+		t.Fatalf("job metrics = %+v, want 4 requests, 3 pages, non-zero api/download time", metrics)
 	}
 }
 
@@ -208,8 +224,12 @@ func TestInvalidMediaCursorRestartsFromFirstPage(t *testing.T) {
 	var requests atomic.Int64
 	handler := func(w http.ResponseWriter, r *http.Request) {
 		switch {
-		case strings.HasSuffix(r.URL.Path, "/UserMedia"):
+		case isMediaTimelinePath(r.URL.Path):
 			requests.Add(1)
+			if strings.HasSuffix(r.URL.Path, "/UserVideoTimeline") {
+				fmt.Fprint(w, mediaVideoTimelinePayload(nil, ""))
+				return
+			}
 			cursor := timelineCursor(t, r)
 			if cursor == "stale" {
 				w.WriteHeader(http.StatusBadRequest)
@@ -243,8 +263,8 @@ func TestInvalidMediaCursorRestartsFromFirstPage(t *testing.T) {
 	if stats.Downloaded != 1 {
 		t.Fatalf("downloads = %d, want 1", stats.Downloaded)
 	}
-	if calls := requests.Load(); calls != 2 {
-		t.Fatalf("timeline requests = %d, want 2 (stale cursor + page 0)", calls)
+	if calls := requests.Load(); calls != 3 {
+		t.Fatalf("timeline requests = %d, want 3 (stale cursor + photo page 0 + video page 0)", calls)
 	}
 }
 
@@ -263,8 +283,12 @@ func TestMediaTimelineYieldsAtPageBoundary(t *testing.T) {
 	var requests atomic.Int64
 	handler := func(w http.ResponseWriter, r *http.Request) {
 		switch {
-		case strings.HasSuffix(r.URL.Path, "/UserMedia"):
+		case isMediaTimelinePath(r.URL.Path):
 			requests.Add(1)
+			if strings.HasSuffix(r.URL.Path, "/UserVideoTimeline") {
+				fmt.Fprint(w, mediaVideoTimelinePayload(nil, ""))
+				return
+			}
 			if timelineCursor(t, r) == "" {
 				fmt.Fprint(w, mediaTimelinePayload([]string{"300"}, "page-2"))
 			} else {
@@ -301,14 +325,14 @@ func TestMediaTimelineYieldsAtPageBoundary(t *testing.T) {
 	if err != nil {
 		t.Fatalf("resume: %v", err)
 	}
-	if stats.Downloaded != 1 || requests.Load() != 2 {
-		t.Fatalf("resume = %+v, requests=%d; want the second page only", stats, requests.Load())
+	if stats.Downloaded != 1 || requests.Load() != 3 {
+		t.Fatalf("resume = %+v, requests=%d; want photo page 2 + empty video page", stats, requests.Load())
 	}
 	manager.metricsMu.Lock()
 	metrics := manager.metrics[job.ID]
 	manager.metricsMu.Unlock()
-	if metrics.Pages != 2 || metrics.APIRequests != 2 {
-		t.Fatalf("metrics = %+v, want two pages across both slices", metrics)
+	if metrics.Pages != 3 || metrics.APIRequests != 3 {
+		t.Fatalf("metrics = %+v, want three pages across both slices", metrics)
 	}
 }
 
@@ -340,9 +364,11 @@ func TestScheduledArchiveSkipsUnchangedMediaCountAndPeriodicallyFullScans(t *tes
 				switch {
 				case strings.HasSuffix(r.URL.Path, "/UserByScreenName"):
 					fmt.Fprintf(w, `{"data":{"user":{"result":{"rest_id":"u1","legacy":{"name":"Alice","screen_name":"alice","media_count":%d}}}}}`, tc.mediaCount)
-				case strings.HasSuffix(r.URL.Path, "/UserMedia"):
+				case strings.HasSuffix(r.URL.Path, "/UserPhotoTimeline"):
 					timelineRequests.Add(1)
 					fmt.Fprint(w, mediaTimelinePayload(nil, ""))
+				case strings.HasSuffix(r.URL.Path, "/UserVideoTimeline"):
+					fmt.Fprint(w, mediaVideoTimelinePayload(nil, ""))
 				default:
 					http.NotFound(w, r)
 				}

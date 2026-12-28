@@ -31,6 +31,12 @@ type fakeRequester struct {
 
 func (f *fakeRequester) GraphQL(_ context.Context, path string, values url.Values) ([]byte, error) {
 	f.path, f.values = path, values
+	if strings.HasSuffix(path, "/UserPhotoTimeline") {
+		return f.nextMediaPage("profile_user_photo_timeline")
+	}
+	if strings.HasSuffix(path, "/UserVideoTimeline") {
+		return f.nextMediaPage("profile_user_video_timeline")
+	}
 	if f.calls < len(f.errs) && f.errs[f.calls] != nil {
 		err := f.errs[f.calls]
 		f.calls++
@@ -44,20 +50,44 @@ func (f *fakeRequester) GraphQL(_ context.Context, path string, values url.Value
 	return []byte(page), nil
 }
 
+// nextMediaPage 默认让 fakeRequester 能兼容媒体双时间线：预置 pages 按序返回给
+// 图片时间线，视频时间线在队列耗尽后返回空时间线。
+func (f *fakeRequester) nextMediaPage(field string) ([]byte, error) {
+	if f.calls < len(f.errs) && f.errs[f.calls] != nil {
+		err := f.errs[f.calls]
+		f.calls++
+		return nil, err
+	}
+	if f.calls >= len(f.pages) {
+		return []byte(`{"data":{"user_result_by_screen_name":{"result":{"` + field + `":{"timeline":{"instructions":[]}}}}}}`), nil
+	}
+	page := f.pages[f.calls]
+	f.calls++
+	return []byte(page), nil
+}
+
 func mediaPage(tweetIDs []string, cursor string) string {
+	return mediaPageForField("profile_user_photo_timeline", tweetIDs, cursor)
+}
+
+func mediaVideoPage(tweetIDs []string, cursor string) string {
+	return mediaPageForField("profile_user_video_timeline", tweetIDs, cursor)
+}
+
+func mediaPageForField(field string, tweetIDs []string, cursor string) string {
 	entries := make([]string, 0, len(tweetIDs)+1)
 	for _, id := range tweetIDs {
 		entries = append(entries, fmt.Sprintf(
-			`{"content":{"entryType":"TimelineTimelineItem","itemContent":{"tweet_results":{"result":{"rest_id":%q,"legacy":{"full_text":"tweet %s","extended_entities":{"media":[{"id_str":"m-%s","type":"photo","media_url_https":"https://pbs.twimg.com/media/%s.jpg"}]}}}}}}}`,
+			`{"content":{"__typename":"TimelineTimelineItem","itemContent":{"__typename":"TimelineTweet","tweet_results":{"result":{"rest_id":%q,"legacy":{"full_text":"tweet %s","extended_entities":{"media":[{"id_str":"m-%s","type":"photo","media_url_https":"https://pbs.twimg.com/media/%s.jpg"}]}}}}}}}`,
 			id, id, id, id))
 	}
 	if cursor != "" {
 		entries = append(entries, fmt.Sprintf(
-			`{"content":{"entryType":"TimelineTimelineCursor","cursorType":"Bottom","value":%q}}`, cursor))
+			`{"content":{"__typename":"TimelineTimelineCursor","cursorType":"Bottom","value":%q}}`, cursor))
 	}
 	return fmt.Sprintf(
-		`{"data":{"user":{"result":{"timeline_v2":{"timeline":{"instructions":[{"type":"TimelineAddEntries","entries":[%s]}]}}}}}}`,
-		strings.Join(entries, ","))
+		`{"data":{"user_result_by_screen_name":{"result":{"%s":{"timeline":{"instructions":[{"__typename":"TimelineAddEntries","entries":[%s]}]}}}}}}`,
+		field, strings.Join(entries, ","))
 }
 
 func TestParseUserReadsRelocatedFields(t *testing.T) {
@@ -192,7 +222,7 @@ func TestWalkUserMediaSavesPageAndResumes(t *testing.T) {
 	if err == nil {
 		t.Fatal("walk should stop at the simulated rate limit")
 	}
-	if len(saved) != 1 || saved[0].Cursor != "page-2" || saved[0].Complete {
+	if len(saved) != 1 || !strings.Contains(saved[0].Cursor, `"page-2"`) || saved[0].Complete {
 		t.Fatalf("saved pages = %+v", saved)
 	}
 
@@ -202,7 +232,7 @@ func TestWalkUserMediaSavesPageAndResumes(t *testing.T) {
 		resumed = append(resumed, page)
 		return nil
 	})
-	if err != nil || second.calls != 1 || len(resumed) != 1 || !resumed[0].Complete {
+	if err != nil || second.calls != 1 || len(resumed) != 2 || len(resumed[0].Tweets) != 1 || resumed[0].Tweets[0].ID != "200" || !resumed[len(resumed)-1].Complete {
 		t.Fatalf("resume: err=%v calls=%d pages=%+v", err, second.calls, resumed)
 	}
 }
@@ -238,7 +268,7 @@ func TestWalkUserMediaClassifiesStaleCursor(t *testing.T) {
 }
 
 func TestWalkUserMediaRejectsUnknownTimelineShape(t *testing.T) {
-	page := `{"data":{"user":{"result":{"timeline_v2":{"timeline":{"instructions":[{"type":"TimelineSomethingNew","entries":[]}]}}}}}}`
+	page := `{"data":{"user_result_by_screen_name":{"result":{"profile_user_photo_timeline":{"timeline":{"instructions":[{"__typename":"TimelineSomethingNew","entries":[]}]}}}}}}`
 	requester := &fakeRequester{pages: []string{page}}
 	_, _, err := GetUserTimelineWithStats(context.Background(), requester, User{ID: "u", ScreenName: "user"}, parser.ParseOptions{})
 	if err == nil || !strings.Contains(err.Error(), "无法识别 timeline 结构") {
@@ -248,9 +278,9 @@ func TestWalkUserMediaRejectsUnknownTimelineShape(t *testing.T) {
 
 func TestWalkUserMediaAllParseFailedGuardIgnoresUnavailableAndRunsBeforeSave(t *testing.T) {
 	// Page has 1 unavailable tombstone + 1 broken tweet (missing legacy/id) -> all real candidates fail.
-	page := `{"data":{"user":{"result":{"timeline_v2":{"timeline":{"instructions":[{"type":"TimelineAddEntries","entries":[` +
-		`{"content":{"entryType":"TimelineTimelineItem","itemContent":{"tweet_results":{"result":{"__typename":"TweetTombstone"}}}}},` +
-		`{"content":{"entryType":"TimelineTimelineItem","itemContent":{"tweet_results":{"result":{"__typename":"Tweet","rest_id":"999"}}}}} ` +
+	page := `{"data":{"user_result_by_screen_name":{"result":{"profile_user_photo_timeline":{"timeline":{"instructions":[{"__typename":"TimelineAddEntries","entries":[` +
+		`{"content":{"__typename":"TimelineTimelineItem","itemContent":{"tweet_results":{"result":{"__typename":"TweetTombstone"}}}}},` +
+		`{"content":{"__typename":"TimelineTimelineItem","itemContent":{"tweet_results":{"result":{"__typename":"Tweet","rest_id":"999"}}}}} ` +
 		`]}]}}}}}}`
 	requester := &fakeRequester{pages: []string{page}}
 	saveCalled := false
@@ -592,28 +622,28 @@ func mediaPageWithPin(pinnedID string, tweetIDs []string, cursor string) string 
 	entries := make([]string, 0, len(tweetIDs)+1)
 	for _, id := range tweetIDs {
 		entries = append(entries, fmt.Sprintf(
-			`{"content":{"entryType":"TimelineTimelineItem","itemContent":{"tweet_results":{"result":{"rest_id":%q,"legacy":{"full_text":"tweet %s","extended_entities":{"media":[{"id_str":"m-%s","type":"photo","media_url_https":"https://pbs.twimg.com/media/%s.jpg"}]}}}}}}}`,
+			`{"content":{"__typename":"TimelineTimelineItem","itemContent":{"__typename":"TimelineTweet","tweet_results":{"result":{"rest_id":%q,"legacy":{"full_text":"tweet %s","extended_entities":{"media":[{"id_str":"m-%s","type":"photo","media_url_https":"https://pbs.twimg.com/media/%s.jpg"}]}}}}}}}`,
 			id, id, id, id))
 	}
 	if cursor != "" {
 		entries = append(entries, fmt.Sprintf(
-			`{"content":{"entryType":"TimelineTimelineCursor","cursorType":"Bottom","value":%q}}`, cursor))
+			`{"content":{"__typename":"TimelineTimelineCursor","cursorType":"Bottom","value":%q}}`, cursor))
 	}
-	instructions := fmt.Sprintf(`{"type":"TimelineAddEntries","entries":[%s]}`, strings.Join(entries, ","))
+	instructions := fmt.Sprintf(`{"__typename":"TimelineAddEntries","entries":[%s]}`, strings.Join(entries, ","))
 	if pinnedID != "" {
 		pin := fmt.Sprintf(
-			`{"type":"TimelinePinEntry","entry":{"content":{"entryType":"TimelineTimelineItem","itemContent":{"tweet_results":{"result":{"rest_id":%q,"legacy":{"full_text":"pinned %s","extended_entities":{"media":[{"id_str":"m-%s","type":"photo","media_url_https":"https://pbs.twimg.com/media/%s.jpg"}]}}}}}}}}`,
+			`{"__typename":"TimelinePinEntry","entry":{"content":{"__typename":"TimelineTimelineItem","itemContent":{"__typename":"TimelineTweet","tweet_results":{"result":{"rest_id":%q,"legacy":{"full_text":"pinned %s","extended_entities":{"media":[{"id_str":"m-%s","type":"photo","media_url_https":"https://pbs.twimg.com/media/%s.jpg"}]}}}}}}}}`,
 			pinnedID, pinnedID, pinnedID, pinnedID)
 		instructions = pin + "," + instructions
 	}
-	return fmt.Sprintf(`{"data":{"user":{"result":{"timeline_v2":{"timeline":{"instructions":[%s]}}}}}`, instructions)
+	return fmt.Sprintf(`{"data":{"user_result_by_screen_name":{"result":{"profile_user_photo_timeline":{"timeline":{"instructions":[%s]}}}}}}`, instructions)
 }
 
 func TestWalkUserMediaPinnedStopIDContinuesToNextPage(t *testing.T) {
-	requester := &fakeRequester{pages: []string{
+	requester := newMediaTimelineRequester([]string{
 		mediaPageWithPin("200", []string{"400", "350"}, "cursor-2"),
 		mediaPage([]string{"300", "250", "200", "150"}, "cursor-3"),
-	}}
+	}, nil)
 	tweets, _, err := GetUserTimelineWithStats(context.Background(), requester, User{ID: "u1", ScreenName: "u"}, parser.ParseOptions{StopAtTweetID: "200"})
 	if err != nil {
 		t.Fatalf("GetUserTimeline: %v", err)
@@ -625,17 +655,17 @@ func TestWalkUserMediaPinnedStopIDContinuesToNextPage(t *testing.T) {
 	if got := strings.Join(ids, ","); got != "400,350,300,250" {
 		t.Fatalf("tweet IDs = %q, want 400,350,300,250", got)
 	}
-	if requester.calls != 2 {
-		t.Fatalf("calls = %d, want 2", requester.calls)
+	if len(requester.photoCursors) != 2 {
+		t.Fatalf("photo calls = %d, want 2", len(requester.photoCursors))
 	}
 }
 
 func TestWalkUserMediaPinnedStopIDDoesNotMaskPage1Stop(t *testing.T) {
-	requester := &fakeRequester{pages: []string{
+	requester := newMediaTimelineRequester([]string{
 		mediaPageWithPin("200", []string{"400", "350"}, "cursor-2"),
 		mediaPage([]string{"300", "200"}, "cursor-3"),
 		mediaPage([]string{"150"}, ""),
-	}}
+	}, nil)
 	tweets, _, err := GetUserTimelineWithStats(context.Background(), requester, User{ID: "u1", ScreenName: "u"}, parser.ParseOptions{StopAtTweetID: "200"})
 	if err != nil {
 		t.Fatalf("GetUserTimeline: %v", err)
@@ -647,7 +677,7 @@ func TestWalkUserMediaPinnedStopIDDoesNotMaskPage1Stop(t *testing.T) {
 	if got := strings.Join(ids, ","); got != "400,350,300" {
 		t.Fatalf("tweet IDs = %q, want 400,350,300", got)
 	}
-	if requester.calls != 2 {
-		t.Fatalf("calls = %d, want 2 (should stop on page 1 at 200)", requester.calls)
+	if len(requester.photoCursors) != 2 {
+		t.Fatalf("photo calls = %d, want 2 (should stop on page 1 at 200)", len(requester.photoCursors))
 	}
 }

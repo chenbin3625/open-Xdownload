@@ -80,7 +80,7 @@ func TestArchiveProtectedUsersUsesPrimaryRelationships(t *testing.T) {
 		following, muted, autoFollow     bool
 		status, wantTimeline, wantFailed int
 	}{
-		{name: "primary follows despite backup mute", following: true, muted: true, wantTimeline: 1},
+		{name: "primary follows despite backup mute", following: true, muted: true, wantTimeline: 2},
 		{name: "only backup follows", following: false},
 		{name: "primary auto-follow is rate limited", autoFollow: true},
 		{name: "primary metadata failure", following: true, status: http.StatusForbidden, wantFailed: 1},
@@ -120,7 +120,11 @@ func TestArchiveProtectedUsersUsesPrimaryRelationships(t *testing.T) {
 					return
 				}
 				timelineCalls.Add(1)
-				fmt.Fprint(w, `{"data":{"user":{"result":{"timeline_v2":{"timeline":{"instructions":[]}}}}}}`)
+				if strings.HasSuffix(r.URL.Path, "/UserVideoTimeline") {
+					fmt.Fprint(w, mediaVideoTimelinePayload(nil, ""))
+					return
+				}
+				fmt.Fprint(w, mediaTimelinePayload(nil, ""))
 			})
 			job, err := store.CreateJob(ctx, storage.JobKindUser, "alice", "alice")
 			if err != nil {
@@ -158,7 +162,11 @@ func TestArchiveUserPreservesUnresolvableMediaIssue(t *testing.T) {
 	ctx := context.Background()
 	cfg := config.AppConfig{DownloadDir: t.TempDir(), StorageType: config.StorageLocal}
 	pool := archiveTestPool(t, &cfg, func(w http.ResponseWriter, r *http.Request) {
-		fmt.Fprint(w, `{"data":{"user":{"result":{"timeline_v2":{"timeline":{"instructions":[{"type":"TimelineAddEntries","entries":[{"content":{"entryType":"TimelineTimelineItem","itemContent":{"tweet_results":{"result":{"rest_id":"300","legacy":{"full_text":"video","extended_entities":{"media":[{"id_str":"m1","type":"video","media_url_https":"https://pbs.twimg.com/thumb.jpg"}]}}}}}}}]}]}}}}}}`)
+		if strings.HasSuffix(r.URL.Path, "/UserVideoTimeline") {
+			fmt.Fprint(w, mediaVideoTimelinePayload(nil, ""))
+			return
+		}
+		fmt.Fprint(w, `{"data":{"user_result_by_screen_name":{"result":{"profile_user_photo_timeline":{"timeline":{"instructions":[{"__typename":"TimelineAddEntries","entries":[{"content":{"__typename":"TimelineTimelineItem","itemContent":{"__typename":"TimelineTweet","tweet_results":{"result":{"rest_id":"300","legacy":{"full_text":"video","extended_entities":{"media":[{"id_str":"m1","type":"video","media_url_https":"https://pbs.twimg.com/thumb.jpg"}]}}}}}}}]}]}}}}}}`)
 	})
 	job, err := store.CreateJob(ctx, storage.JobKindUser, "alice", "alice")
 	if err != nil {

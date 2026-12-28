@@ -925,7 +925,7 @@ func TestWalkUserMediaUsesPrimaryForProtectedFollowingUser(t *testing.T) {
 	var token string
 	h := newHarness(t, func(h *testHarness, w http.ResponseWriter, r *http.Request) {
 		token = requestAuthToken(r)
-		writeJSON(w, http.StatusOK, `{"data":{"user":{"result":{"timeline_v2":{"timeline":{"instructions":[]}}}}}}`)
+		writeJSON(w, http.StatusOK, `{"data":{"user_result_by_screen_name":{"result":{"profile_user_photo_timeline":{"timeline":{"instructions":[]}},"profile_user_video_timeline":{"timeline":{"instructions":[]}}}}}}`)
 	})
 	h.account("primary-token", "ct0-1", "")
 	h.account("backup-token", "ct0-2", "")

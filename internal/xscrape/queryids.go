@@ -48,12 +48,24 @@ var discoveryPages = []string{"/", "/x"}
 // 旧变量契约的请求发到新 operation 上。
 var relayQueryIDOperations = map[string]bool{
 	"UserOriginalsTimeline": true,
+	"UserPhotoTimeline":     true,
+	"UserVideoTimeline":     true,
+}
+
+// discoveryRequiredRelayOperations 是首页/个人页初始路由 chunk 中能稳定发现的
+// Relay operation。图片/视频时间线 chunk 属于懒加载分包，不在个人页初始 chunk
+// 清单里；发现它们不是停止后续脚本抓取的前置条件，否则每次发现都会白抓大量
+// 无关路由分包。若在已抓取脚本中遇到它们，scanRelayQueryIDs 仍会记录。
+var discoveryRequiredRelayOperations = map[string]bool{
+	"UserOriginalsTimeline": true,
 }
 
 // builtinQueryIDs 是内置表。环境变量覆盖优先于发现结果，发现结果优先于这里；
 // 环境变量只覆盖 TweetResultByRestId 和 UserTweets（由 xapi 的 Path 函数处理）。
 var builtinQueryIDs = map[string]string{
 	"UserMedia":              xapi.GraphQLQueryIDs.UserMedia,
+	"UserPhotoTimeline":      xapi.GraphQLQueryIDs.UserPhotoTimeline,
+	"UserVideoTimeline":      xapi.GraphQLQueryIDs.UserVideoTimeline,
 	"UserByRestId":           xapi.GraphQLQueryIDs.UserByRestId,
 	"UserByScreenName":       xapi.GraphQLQueryIDs.UserByScreenName,
 	"ListByRestId":           xapi.GraphQLQueryIDs.ListByRestId,
@@ -409,14 +421,14 @@ func allQueryIDsFound(ids map[string]string) bool {
 	return true
 }
 
-// allRelayQueryIDsFound 报告已迁移到新 x-web Relay 契约的 operation 是否全部找到。
-// 新 x-web 页面不会提供 responsive-web 旧格式的 queryId/operationName，因此找到
-// 这些 operation 后即可结束发现，不必继续下载其余路由 chunk。
+// allRelayQueryIDsFound 报告初始路由 chunk 可稳定发现的 Relay operation 是否全部
+// 找到。新 x-web 页面不会提供 responsive-web 旧格式的 queryId/operationName，因此
+// 找到这些 operation 后即可结束发现，不必继续下载其余路由 chunk。
 func allRelayQueryIDsFound(ids map[string]string) bool {
-	if len(relayQueryIDOperations) == 0 {
+	if len(discoveryRequiredRelayOperations) == 0 {
 		return false
 	}
-	for operation := range relayQueryIDOperations {
+	for operation := range discoveryRequiredRelayOperations {
 		if ids[operation] == "" {
 			return false
 		}
@@ -556,10 +568,11 @@ func fetchScript(ctx context.Context, client *http.Client, scriptURL string) ([]
 }
 
 // isResponsiveQueryIDOperation 报告 operation 是否属于旧 responsive-web 的旧格式
-// queryId/operationName 配对扫描范围。新 x-web 的 UserOriginalsTimeline 使用不同变量
-// 契约，只能由 scanRelayQueryIDs 从 Relay 操作定义里识别，不能被旧格式扫描覆盖。
+// queryId/operationName 配对扫描范围。新 x-web Relay operation（UserOriginalsTimeline、
+// UserPhotoTimeline、UserVideoTimeline）使用不同变量契约，只能由 scanRelayQueryIDs
+// 从 Relay 操作定义里识别，不能被旧格式扫描覆盖。
 func isResponsiveQueryIDOperation(operation string) bool {
-	if operation == "UserOriginalsTimeline" {
+	if relayQueryIDOperations[operation] {
 		return false
 	}
 	_, ok := builtinQueryIDs[operation]

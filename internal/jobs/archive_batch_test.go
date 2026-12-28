@@ -170,10 +170,16 @@ func TestArchiveUsersBatchSizeIgnoredForMediaMode(t *testing.T) {
 	cfg := config.AppConfig{DownloadDir: t.TempDir(), StorageType: config.StorageLocal}
 	var mediaCalls int
 	pool := archiveTestPool(t, &cfg, func(w http.ResponseWriter, r *http.Request) {
-		if strings.HasSuffix(r.URL.Path, "/UserMedia") {
+		if strings.HasSuffix(r.URL.Path, "/UserPhotoTimeline") {
 			mediaCalls++
+			fmt.Fprint(w, mediaTimelinePayload(nil, ""))
+			return
 		}
-		fmt.Fprint(w, mediaTimelinePayload(nil, ""))
+		if strings.HasSuffix(r.URL.Path, "/UserVideoTimeline") {
+			fmt.Fprint(w, mediaVideoTimelinePayload(nil, ""))
+			return
+		}
+		http.NotFound(w, r)
 	})
 	job := seedArchiveBatchJob(t, store, storage.ArchiveMedia)
 	users := []xapi.User{

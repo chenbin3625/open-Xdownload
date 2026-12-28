@@ -151,9 +151,11 @@ func TestListResumeUsesCheckpointWithoutFetchingMembers(t *testing.T) {
 		case strings.HasSuffix(r.URL.Path, "/ListMembers"):
 			memberCalls.Add(1)
 			fmt.Fprint(w, `{"data":{"list":{"members_timeline":{"timeline":{"instructions":[]}}}}}`)
-		case strings.HasSuffix(r.URL.Path, "/UserMedia"):
+		case strings.HasSuffix(r.URL.Path, "/UserPhotoTimeline"):
 			timelineCalls.Add(1)
-			fmt.Fprint(w, `{"data":{"user":{"result":{"timeline_v2":{"timeline":{"instructions":[]}}}}}}`)
+			fmt.Fprint(w, mediaTimelinePayload(nil, ""))
+		case strings.HasSuffix(r.URL.Path, "/UserVideoTimeline"):
+			fmt.Fprint(w, mediaVideoTimelinePayload(nil, ""))
 		default:
 			http.NotFound(w, r)
 		}
