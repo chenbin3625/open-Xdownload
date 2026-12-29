@@ -196,6 +196,9 @@ OPEN_XDOWNLOAD_DOWNLOAD_DIR=/path/to/downloads \
 | `OPEN_XDOWNLOAD_DATA_DIR` | `data` | 数据库目录，保存配置、任务和归档记录。 |
 | `OPEN_XDOWNLOAD_DOWNLOAD_DIR` | `downloads` | 媒体下载目录。Docker 镜像中默认为 `/downloads`。 |
 | `OPEN_XDOWNLOAD_PROXY_URL` | 空 | 代理地址；设置后优先于 Web 界面中的代理配置。 |
+| `OPEN_XDOWNLOAD_FXTWITTER_BASE_URL` | `https://api.fxtwitter.com` | FxTwitter API 地址；可指向自建实例，设为 `off` 时关闭 FxTwitter 回退与时间线源。 |
+| `OPEN_XDOWNLOAD_FXTWITTER_USER_AGENT` | `open-Xdownload (...)` | 请求 FxTwitter 时使用的自定义 User-Agent。 |
+| `OPEN_XDOWNLOAD_FXTWITTER_TIMELINE` | 空（开启） | 设为 `off` 时关闭公开账号时间线优先走 FxTwitter，保留单推解析/媒体刷新回退。 |
 
 ## 首次配置
 
@@ -364,6 +367,13 @@ Docker 部署对应宿主机的 `./data` 和 `./downloads` 两个目录。备份
 ### 为什么下载速度变慢了？
 
 X 会对登录态接口限流。归档量较大时，请给账号池补充更多账号，并避免同时运行过多大任务。任务队列默认串行执行，这是为了降低触发限流的概率。
+
+### FxTwitter 回退和时间线源
+
+- 单推解析失败、媒体签名过期/403 刷新、失败推文重试以及无可用 X 账号时的推文归档，会先尝试公开的 FxTwitter API，再回退到已登录 GraphQL。
+- 公开账号的「推文」/「推文与媒体」时间线归档会优先使用 FxTwitter v2 主页推文接口分页抓取，不消耗 `UserTweets` 每日请求预算；受保护账号或 FxTwitter 失败时仍回退到 X 登录态接口。
+- FxTwitter 是第三方公共服务，接口偶发 500 会自动重试并在主域名与 canary 域名间切换；也可以自建实例并通过 `OPEN_XDOWNLOAD_FXTWITTER_BASE_URL` 指向它。
+- 设置 `OPEN_XDOWNLOAD_FXTWITTER_TIMELINE=off` 可关闭时间线源，只保留单推回退。
 
 ### 下载目录里的文件属主不对 / 无法删除？
 

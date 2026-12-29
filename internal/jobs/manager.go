@@ -989,9 +989,9 @@ func (m *Manager) processTweetLink(ctx context.Context, saveCtx context.Context,
 	if job.ArchiveMode == storage.ArchiveMedia {
 		archived, archiveErr = m.store.GetTweet(saveCtx, tweetID)
 		// Signed video URLs expire. Refresh the payload for every media retry;
-		// fall back to authenticated GraphQL when public syndication fails or returns
-		// no downloadable media (e.g. protected/NSFW tweets), and retain the archived
-		// copy only when both refresh paths are unavailable.
+		// fall back to public FxTwitter and then authenticated GraphQL when public
+		// syndication fails or returns no downloadable media (e.g. protected/NSFW
+		// tweets), and retain the archived copy only when all refresh paths fail.
 		syndicationCfg, proxyErr := m.resolveAPIProxy(cfg)
 		if proxyErr != nil {
 			err = proxyErr
@@ -1001,6 +1001,16 @@ func (m *Manager) processTweetLink(ctx context.Context, saveCtx context.Context,
 		if isCancellation(ctx, err) {
 			m.handleInterrupt(ctx, saveCtx, job)
 			return
+		}
+		if (err != nil || downloadableMediaCount(tweet) == 0) && tweetID != "" {
+			if fallback, fxErr := m.FetchTweetWithFxTwitter(ctx, cfg, tweetID, parseOpts); fxErr == nil && downloadableMediaCount(fallback) > 0 {
+				if err != nil || downloadableMediaCount(fallback) > downloadableMediaCount(tweet) {
+					tweet, err = fallback, nil
+				}
+			} else if isCancellation(ctx, fxErr) {
+				m.handleInterrupt(ctx, saveCtx, job)
+				return
+			}
 		}
 		if (err != nil || downloadableMediaCount(tweet) == 0) && tweetID != "" {
 			if fallback, fbErr := m.FetchTweetWithAuth(ctx, cfg, tweetID, parseOpts); fbErr == nil {
@@ -1027,6 +1037,11 @@ func (m *Manager) processTweetLink(ctx context.Context, saveCtx context.Context,
 			err = sourceErr
 		} else {
 			tweet, err = source.FetchTweet(ctx, tweetID, options)
+		}
+		if err != nil && !isCancellation(ctx, err) {
+			if fallback, fxErr := m.FetchTweetWithFxTwitter(ctx, cfg, tweetID, options); fxErr == nil {
+				tweet, err = fallback, nil
+			}
 		}
 	}
 	if err != nil {
@@ -1553,7 +1568,7 @@ type mediaDownloadResult struct {
 }
 
 // FetchTweetWithAuth 在账号池存在可用 X 账号时通过已认证 GraphQL 拉取单条推文，
-// 用作公开 syndication 接口失败（私密推文/年龄限制/视频签名过期）时的回退路径。
+// 用作公开 syndication 与 FxTwitter 接口失败（私密推文/年龄限制/视频签名过期）时的回退路径。
 func (m *Manager) FetchTweetWithAuth(ctx context.Context, cfg config.AppConfig, tweetID string, options parser.ParseOptions) (parser.TweetData, error) {
 	if strings.TrimSpace(tweetID) == "" {
 		return parser.TweetData{}, errors.New("推文 ID 不能为空")
@@ -1566,6 +1581,23 @@ func (m *Manager) FetchTweetWithAuth(ctx context.Context, cfg config.AppConfig, 
 		return parser.TweetData{}, errors.New("没有可用 X Cookie")
 	}
 	return source.FetchTweet(ctx, tweetID, options)
+}
+
+// FetchTweetWithFxTwitter 通过 FxTwitter API 拉取单条推文，用作公开 syndication 与
+// 已登录 GraphQL 之间的回退，不消耗账号池配额。未启用或请求失败时返回错误，由调用方
+// 继续回退到已登录通道。
+func (m *Manager) FetchTweetWithFxTwitter(ctx context.Context, cfg config.AppConfig, tweetID string, options parser.ParseOptions) (parser.TweetData, error) {
+	if m.parser == nil {
+		return parser.TweetData{}, errors.New("推文解析服务不可用")
+	}
+	if strings.TrimSpace(tweetID) == "" {
+		return parser.TweetData{}, errors.New("推文 ID 不能为空")
+	}
+	resolved, err := m.resolveAPIProxy(cfg)
+	if err != nil {
+		return parser.TweetData{}, err
+	}
+	return m.parser.ParseFxTwitterByIDWithClient(ctx, tweetID, httpx.Client(resolved.ProxyURL, 20*time.Second), options)
 }
 
 func (m *Manager) downloadMedia(ctx context.Context, saveCtx context.Context, job storage.Job, cfg config.AppConfig, mediaURL string, tweetID string, dir string, filenameHint string, largePhoto bool, modTime time.Time, previewURLs ...string) (mediaDownloadResult, error) {
@@ -2437,7 +2469,11 @@ func (m *Manager) downloadMediaFromCDNWithOptions(ctx context.Context, cfg confi
 }
 
 func (m *Manager) refreshForbiddenMediaURL(ctx context.Context, cfg config.AppConfig, mediaURL string, failedURL *url.URL, tweetID string, tweetHint *parser.TweetData) string {
-	fresh, err := m.FetchTweetWithAuth(ctx, cfg, tweetID, parserOptionsFromConfig(cfg))
+	parseOpts := parserOptionsFromConfig(cfg)
+	fresh, err := m.FetchTweetWithFxTwitter(ctx, cfg, tweetID, parseOpts)
+	if err != nil || fresh.ID != tweetID || downloadableMediaCount(fresh) == 0 {
+		fresh, err = m.FetchTweetWithAuth(ctx, cfg, tweetID, parseOpts)
+	}
 	if err != nil || fresh.ID != tweetID {
 		return ""
 	}
@@ -3701,7 +3737,13 @@ func (m *Manager) archiveUserTasksWithPrimary(ctx context.Context, users []xapi.
 		tasks[index].missingMedia = missingMedia
 		tasks[index].primaryOnly = user.Protected && user.Following
 	}
+	fxTimeline := fxTwitterTimelineEnabled()
 	sort.SliceStable(tasks, func(i, j int) bool {
+		if fxTimeline && tasks[i].user.Protected != tasks[j].user.Protected {
+			// 公开账号可走 FxTwitter，不依赖 X 每日 UserTweets 预算；先处理它们，
+			// 受保护账号（必须走 X 登录态）排在后面，避免其配额耗尽时卡住整批公开账号。
+			return !tasks[i].user.Protected
+		}
 		if tasks[i].primaryOnly != tasks[j].primaryOnly {
 			return tasks[i].primaryOnly
 		}
@@ -4410,6 +4452,12 @@ func (m *Manager) retryFailedTweets(ctx context.Context, saveCtx context.Context
 				} else if _, limited := xapi.RateLimitRetryAt(refreshErr); limited {
 					return retried, refreshErr
 				}
+			}
+		}
+		if !refreshedMedia && ctx.Err() == nil && strings.TrimSpace(tweet.ID) != "" {
+			if fresh, refreshErr := m.FetchTweetWithFxTwitter(ctx, cfg, tweet.ID, parseOpts); refreshErr == nil && downloadableMediaCount(fresh) > 0 {
+				tweet.Media = mergeRefreshedMedia(tweet.Media, fresh.Media)
+				refreshedMedia = true
 			}
 		}
 		if !refreshedMedia && ctx.Err() == nil && strings.TrimSpace(tweet.ID) != "" {
