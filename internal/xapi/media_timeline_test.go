@@ -387,3 +387,69 @@ func TestWalkUserMediaPagesInvalidCursorClassifiedPerStream(t *testing.T) {
 		t.Fatalf("err = %v, want ErrInvalidTimelineCursor", err)
 	}
 }
+
+func TestWalkUserMediaPagesStopsOnPinnedOrDuplicateTailWithMutatingCursor(t *testing.T) {
+	photoPages := make([]string, 0, MaxConsecutiveEmptyPages+2)
+	for i := 1; i <= MaxConsecutiveEmptyPages+2; i++ {
+		photoPages = append(photoPages, mediaPageWithPin("200", nil, fmt.Sprintf("photo-cur-%d", i)))
+	}
+	videoPages := make([]string, 0, MaxConsecutiveEmptyPages+3)
+	for i := 1; i <= MaxConsecutiveEmptyPages+3; i++ {
+		videoPages = append(videoPages, newXWebMediaPage("profile_user_video_timeline", []string{"300"}, "video", fmt.Sprintf("video-cur-%d", i)))
+	}
+	req := newMediaTimelineRequester(photoPages, videoPages)
+	var got []parser.TweetData
+	var last UserMediaTimelinePage
+	_, err := WalkUserMediaPages(context.Background(), req, User{ID: "42", ScreenName: "author"}, UserMediaTimelineOptions{}, func(page UserMediaTimelinePage) error {
+		last = page
+		got = append(got, page.Tweets...)
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("WalkUserMediaPages: %v", err)
+	}
+	if !last.Complete || len(req.photoCursors) != MaxConsecutiveEmptyPages || len(req.videoCursors) != 1+MaxConsecutiveEmptyPages {
+		t.Fatalf("last=%+v photoCalls=%d videoCalls=%d, want Complete=true photo=%d video=%d",
+			last, len(req.photoCursors), len(req.videoCursors), MaxConsecutiveEmptyPages, 1+MaxConsecutiveEmptyPages)
+	}
+	if len(got) != 2 || got[0].ID != "200" || got[1].ID != "300" {
+		t.Fatalf("tweets = %+v, want [200 300]", got)
+	}
+}
+
+func TestWalkUserMediaPagesCrossStreamOverlapDoesNotTruncate(t *testing.T) {
+	overlapIDs := make([]string, 0, MaxConsecutiveEmptyPages+1)
+	videoPages := make([]string, 0, MaxConsecutiveEmptyPages+2)
+	for i := 0; i < MaxConsecutiveEmptyPages+1; i++ {
+		id := fmt.Sprintf("%d", 300-i)
+		overlapIDs = append(overlapIDs, id)
+		videoPages = append(videoPages, newXWebMediaPage("profile_user_video_timeline", []string{id}, "video", fmt.Sprintf("video-cur-%d", i+1)))
+	}
+	videoPages = append(videoPages, newXWebMediaPage("profile_user_video_timeline", []string{"250"}, "video", ""))
+	photoPages := []string{
+		newXWebMediaPage("profile_user_photo_timeline", overlapIDs, "photo", ""),
+	}
+	req := newMediaTimelineRequester(photoPages, videoPages)
+	var got []parser.TweetData
+	var last UserMediaTimelinePage
+	_, err := WalkUserMediaPages(context.Background(), req, User{ID: "42", ScreenName: "author"}, UserMediaTimelineOptions{}, func(page UserMediaTimelinePage) error {
+		last = page
+		got = append(got, page.Tweets...)
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("WalkUserMediaPages: %v", err)
+	}
+	if !last.Complete || len(req.videoCursors) != len(videoPages) {
+		t.Fatalf("video stream truncated early: last=%+v videoCalls=%d want=%d", last, len(req.videoCursors), len(videoPages))
+	}
+	foundFinal := false
+	for _, tw := range got {
+		if tw.ID == "250" {
+			foundFinal = true
+		}
+	}
+	if !foundFinal {
+		t.Fatalf("missing unique video tweet 250 in %+v", got)
+	}
+}

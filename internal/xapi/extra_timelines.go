@@ -101,6 +101,7 @@ func walkGenericTweetTimeline(
 	}
 	cursor, head := options.Cursor, options.HeadID
 	seen := map[string]bool{}
+	seenTimelineIDs := map[string]bool{}
 	seenCursors := map[string]bool{}
 	if cursor != "" {
 		seenCursors[cursor] = true
@@ -138,8 +139,16 @@ func walkGenericTweetTimeline(
 		reachedStop := false
 		lastTweetID := ""
 		unavailableCount := 0
-		pageParsedValid := 0
+		nonPinnedItems := 0
+		nonPinnedParsedValid := 0
+		pageProgressed := false
 		for _, res := range rawTweets {
+			if res.Pinned && cursor != "" {
+				continue
+			}
+			if !res.Pinned {
+				nonPinnedItems++
+			}
 			rawID := TweetResultID(res.Result)
 			if rawID != "" && !res.Pinned {
 				lastTweetID = rawID
@@ -150,10 +159,18 @@ func walkGenericTweetTimeline(
 			archived := options.StopID != "" && rawID != "" && !TweetIDNewerThan(rawID, options.StopID)
 			tweet, err := parser.TweetFromGraphQLResultWithOptions("", "", "", res.Result, options.Parse)
 			if errors.Is(err, parser.ErrTweetUnavailable) {
-				unavailableCount++
+				if !res.Pinned {
+					unavailableCount++
+				}
 				continue
 			}
 			if err != nil {
+				if !res.Pinned && (rawID == "" || !seenTimelineIDs[rawID]) {
+					if rawID != "" {
+						seenTimelineIDs[rawID] = true
+					}
+					pageProgressed = true
+				}
 				if archived {
 					if !res.Pinned {
 						reachedStop = true
@@ -181,7 +198,13 @@ func walkGenericTweetTimeline(
 			}
 			parseCandidates++
 			parsedTweets++
-			pageParsedValid++
+			if !res.Pinned {
+				nonPinnedParsedValid++
+				if !seenTimelineIDs[tweet.ID] {
+					seenTimelineIDs[tweet.ID] = true
+					pageProgressed = true
+				}
+			}
 			if seen[tweet.ID] {
 				continue
 			}
@@ -205,7 +228,8 @@ func walkGenericTweetTimeline(
 		}
 		batch.HeadID = ceiling.cap(head)
 		batch.Cursor = next
-		if len(rawTweets) == 0 {
+		allUnavailable := nonPinnedItems > 0 && unavailableCount > 0 && (unavailableCount == nonPinnedItems || nonPinnedParsedValid == 0)
+		if !pageProgressed && !allUnavailable {
 			consecutiveEmpty++
 		} else {
 			consecutiveEmpty = 0
@@ -221,7 +245,7 @@ func walkGenericTweetTimeline(
 		if batch.Complete {
 			return nil
 		}
-		if len(rawTweets) > 0 && unavailableCount > 0 && (unavailableCount == len(rawTweets) || pageParsedValid == 0) {
+		if allUnavailable {
 			unavailablePages++
 			if unavailablePages >= MaxConsecutiveEmptyPages {
 				return fmt.Errorf("时间线连续 %d 页只有不可用推文，保留游标稍后继续", unavailablePages)
@@ -326,11 +350,7 @@ func FetchTweetThread(ctx context.Context, requester Requester, tweetID string, 
 		if err != nil {
 			return nil, err
 		}
-		if len(rawTweets) == 0 {
-			consecutiveEmpty++
-		} else {
-			consecutiveEmpty = 0
-		}
+		pageNew := 0
 		for _, res := range rawTweets {
 			rawID := TweetResultID(res.Result)
 			tweet, err := parser.TweetFromGraphQLResultWithOptions("", "", "", res.Result, options)
@@ -361,7 +381,13 @@ func FetchTweetThread(ctx context.Context, requester Requester, tweetID string, 
 			}
 			if _, ok := seen[tweet.ID]; !ok {
 				seen[tweet.ID] = tweet
+				pageNew++
 			}
+		}
+		if pageNew == 0 {
+			consecutiveEmpty++
+		} else {
+			consecutiveEmpty = 0
 		}
 		if next == "" || next == cursor || seenCursors[next] || consecutiveEmpty >= MaxConsecutiveEmptyPages {
 			break

@@ -256,3 +256,73 @@ func TestWalkersSeedResumedCursorInSeenCursors(t *testing.T) {
 		}
 	})
 }
+
+func TestGenericTimelineStopsOnPinnedOrDuplicateTailWithMutatingCursor(t *testing.T) {
+	tweetEntry := func(id string) string {
+		return `{"content":{"__typename":"TimelineTimelineItem","itemContent":{"tweet_results":{"result":{"rest_id":"` + id + `","core":{"user_results":{"result":{"rest_id":"u1","core":{"name":"Alice","screen_name":"alice"}}}},"legacy":{"full_text":"hi","created_at":"Tue Nov 10 12:00:00 +0000 2026"}}}}}}`
+	}
+
+	t.Run("pinned only tail", func(t *testing.T) {
+		calls := 0
+		req := stubRequester(func(context.Context, string, url.Values) ([]byte, error) {
+			calls++
+			entries := `{"content":{"__typename":"TimelineTimelineCursor","cursorType":"Bottom","value":"cur-` + string(rune('0'+calls)) + `"}}`
+			if calls == 1 {
+				entries = tweetEntry("501") + `,` + entries
+			}
+			return []byte(`{"instructions":[` +
+				`{"__typename":"TimelinePinEntry","entry":` + tweetEntry("500") + `},` +
+				`{"__typename":"TimelineAddEntries","entries":[` + entries + `]}` +
+				`]}`), nil
+		})
+		var got []parser.TweetData
+		var last TweetTimelinePage
+		err := walkGenericTweetTimeline(t.Context(), req, BookmarksPath, BookmarksValues, []string{"instructions"}, TweetTimelineOptions{}, 20, func(p TweetTimelinePage) error {
+			last = p
+			got = append(got, p.Tweets...)
+			return nil
+		})
+		if err != nil || !last.Complete || calls != 1+MaxConsecutiveEmptyPages || len(got) != 2 {
+			t.Fatalf("calls=%d last=%+v tweets=%+v err=%v, want %d calls, Complete=true, 2 tweets", calls, last, got, err, 1+MaxConsecutiveEmptyPages)
+		}
+	})
+
+	t.Run("duplicate non-pinned tail", func(t *testing.T) {
+		calls := 0
+		req := stubRequester(func(context.Context, string, url.Values) ([]byte, error) {
+			calls++
+			return []byte(`{"instructions":[{"__typename":"TimelineAddEntries","entries":[` +
+				tweetEntry("501") + `,` +
+				`{"content":{"__typename":"TimelineTimelineCursor","cursorType":"Bottom","value":"cur-` + string(rune('0'+calls)) + `"}}` +
+				`]}]}`), nil
+		})
+		var got []parser.TweetData
+		var last TweetTimelinePage
+		err := walkGenericTweetTimeline(t.Context(), req, BookmarksPath, BookmarksValues, []string{"instructions"}, TweetTimelineOptions{}, 20, func(p TweetTimelinePage) error {
+			last = p
+			got = append(got, p.Tweets...)
+			return nil
+		})
+		if err != nil || !last.Complete || calls != 1+MaxConsecutiveEmptyPages || len(got) != 1 {
+			t.Fatalf("calls=%d last=%+v tweets=%+v err=%v, want %d calls, Complete=true, 1 tweet", calls, last, got, err, 1+MaxConsecutiveEmptyPages)
+		}
+	})
+}
+
+func TestFetchTweetThreadStopsOnDuplicateOnlyPagesWithMutatingCursor(t *testing.T) {
+	calls := 0
+	req := stubRequester(func(context.Context, string, url.Values) ([]byte, error) {
+		calls++
+		return []byte(`{"data":{"threaded_conversation_with_injections_v2":{"instructions":[{"__typename":"TimelineAddEntries","entries":[` +
+			`{"content":{"__typename":"TimelineTimelineItem","itemContent":{"tweet_results":{"result":{"rest_id":"701","core":{"user_results":{"result":{"rest_id":"u1","core":{"name":"Alice","screen_name":"alice"}}}},"legacy":{"full_text":"focal","conversation_id_str":"701","created_at":"Tue Nov 10 12:00:00 +0000 2026"}}}}}},` +
+			`{"content":{"__typename":"TimelineTimelineCursor","cursorType":"Bottom","value":"cur-` + string(rune('0'+calls)) + `"}}` +
+			`]}]}}}`), nil
+	})
+	tweets, err := FetchTweetThread(context.Background(), req, "701", true, parser.ParseOptions{})
+	if err != nil {
+		t.Fatalf("FetchTweetThread: %v", err)
+	}
+	if calls != 1+MaxConsecutiveEmptyPages || len(tweets) != 1 || tweets[0].ID != "701" {
+		t.Fatalf("calls=%d tweets=%+v, want %d calls and focal tweet 701", calls, tweets, 1+MaxConsecutiveEmptyPages)
+	}
+}

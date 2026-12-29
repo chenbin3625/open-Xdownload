@@ -112,6 +112,7 @@ type mediaTimelineStream struct {
 	cursor           string
 	done             bool
 	seenCursors      map[string]struct{}
+	seenIDs          map[string]struct{}
 	pagesProcessed   int
 	emptyPages       int
 	unavailablePages int
@@ -128,6 +129,7 @@ func newMediaTimelineStream(def mediaTimelineStreamDefinition, state mediaTimeli
 		cursor:      state.Cursor,
 		done:        state.Done,
 		seenCursors: map[string]struct{}{},
+		seenIDs:     map[string]struct{}{},
 	}
 	if stream.cursor != "" {
 		stream.seenCursors[stream.cursor] = struct{}{}
@@ -216,33 +218,30 @@ func WalkUserMediaPages(ctx context.Context, requester Requester, user User, opt
 				return stats, err
 			}
 			stats.Pages++
-			if len(items) == 0 {
-				if next != "" {
-					// 空页但 cursor 仍在前进：连续多次才停，避免单页被服务端过滤就提前结束；
-					// 同时防止异常响应让单个用户翻满 1000 页。
-					stream.emptyPages++
-					if stream.emptyPages >= MaxConsecutiveEmptyPages {
-						log.Printf("xclient: 时间线连续 %d 页为空但 cursor 仍在前进，停止翻页 (user=%s, stream=%s)", stream.emptyPages, user.ID, stream.def.name)
-						next = ""
-					}
-				}
-			} else {
-				stream.emptyPages = 0
-			}
 			lastTweetID := ""
 			pageTweets := []parser.TweetData{}
+			nonPinnedItems := 0
+			pageProgressed := false
 			unavailable := 0
 			for _, item := range items {
+				if item.pinned && stream.cursor != "" {
+					continue
+				}
 				result := item.content.Get("tweet_results.result")
 				if !result.Exists() {
 					continue
+				}
+				if !item.pinned {
+					nonPinnedItems++
 				}
 				// 先判断早停（在 media/parse 跳过之前）：直接从 rest_id 取 ID，使无媒体或解析
 				// 失败的停止推文仍能触发早停，避免切换 IncludeNestedTweetMedia 或停止推文被删
 				// 时全量重翻页、空耗 X API 配额。
 				id := TweetResultID(result)
+				seenInStream := false
 				if id != "" {
 					if !item.pinned {
+						_, seenInStream = stream.seenIDs[id]
 						lastTweetID = id
 					}
 					stats.LastSeenTweetID = MaxTweetID(stats.LastSeenTweetID, id)
@@ -250,10 +249,17 @@ func WalkUserMediaPages(ctx context.Context, requester Requester, user User, opt
 						continue
 					}
 					if _, ok := seenTweetIDs[id]; ok {
+						if !item.pinned && !seenInStream {
+							stream.seenIDs[id] = struct{}{}
+							pageProgressed = true
+						}
 						// 翻页边界/置顶/图片与视频时间线重复返回同一条推文：只保留一份。
 						continue
 					}
 					seenTweetIDs[id] = struct{}{}
+					if !item.pinned && !seenInStream {
+						stream.seenIDs[id] = struct{}{}
+					}
 				}
 				if options.StopID != "" && !stream.reachedStop && !item.pinned && ShouldStopAt(id, options.StopID, stream.pagesProcessed) {
 					// 不能立即 return：page 0 的精确命中可能落在置顶推文上——上次归档时它恰为
@@ -271,10 +277,15 @@ func WalkUserMediaPages(ctx context.Context, requester Requester, user User, opt
 				archived := options.StopID != "" && id != "" && !TweetIDNewerThan(id, options.StopID)
 				tweet, err := parser.TweetFromGraphQLResultWithOptions("", user.ScreenName, "", result, options.Parse)
 				if errors.Is(err, parser.ErrTweetUnavailable) {
-					unavailable++
+					if !item.pinned {
+						unavailable++
+					}
 					continue
 				}
 				if err != nil {
+					if !item.pinned && !seenInStream {
+						pageProgressed = true
+					}
 					if archived {
 						continue
 					}
@@ -297,9 +308,36 @@ func WalkUserMediaPages(ctx context.Context, requester Requester, user User, opt
 				if len(tweet.Media) == 0 {
 					// 转推外层仍可解析，但原推可能只剩 ID。不要把普通无媒体推文计入。
 					if options.Parse.IncludeNestedTweets && tweet.RetweetedTweetID != "" && len(tweet.Related) == 0 {
-						unavailable++
+						if !item.pinned {
+							unavailable++
+						}
+						continue
+					}
+					if !item.pinned {
+						if id != "" {
+							if !seenInStream {
+								pageProgressed = true
+							}
+						} else if tweet.ID != "" {
+							if _, ok := stream.seenIDs[tweet.ID]; !ok {
+								stream.seenIDs[tweet.ID] = struct{}{}
+								pageProgressed = true
+							}
+						}
 					}
 					continue
+				}
+				if !item.pinned {
+					if id != "" {
+						if !seenInStream {
+							pageProgressed = true
+						}
+					} else if tweet.ID != "" {
+						if _, ok := stream.seenIDs[tweet.ID]; !ok {
+							stream.seenIDs[tweet.ID] = struct{}{}
+							pageProgressed = true
+						}
+					}
 				}
 				pageTweets = append(pageTweets, tweet)
 			}
@@ -318,6 +356,22 @@ func WalkUserMediaPages(ctx context.Context, requester Requester, user User, opt
 					}
 					pageTweets = filtered
 				}
+			}
+			allUnavailable := nonPinnedItems > 0 && unavailable > 0 && unavailable == nonPinnedItems
+			if !allUnavailable {
+				if !pageProgressed {
+					if next != "" {
+						stream.emptyPages++
+						if stream.emptyPages >= MaxConsecutiveEmptyPages {
+							log.Printf("xclient: 时间线连续 %d 页无有效推进但 cursor 仍在前进，停止翻页 (user=%s, stream=%s)", stream.emptyPages, user.ID, stream.def.name)
+							next = ""
+						}
+					}
+				} else {
+					stream.emptyPages = 0
+				}
+			} else {
+				stream.emptyPages = 0
 			}
 			complete := stream.reachedStop || next == ""
 			if !complete {
@@ -364,7 +418,7 @@ func WalkUserMediaPages(ctx context.Context, requester Requester, user User, opt
 			}
 			// 全是失效条目的页面仍有 items，无法触发空页保护。保留刚保存的下一页游标，
 			// 暂停该用户，本轮继续归档其他人，避免把尚未读取的旧媒体标记为已同步。
-			if len(items) > 0 && unavailable > 0 && unavailable == len(items) {
+			if allUnavailable {
 				stream.unavailablePages++
 				if stream.unavailablePages >= MaxConsecutiveEmptyPages {
 					return stats, fmt.Errorf("媒体时间线连续 %d 页只有不可用推文或缺失原文的转推，保留游标稍后继续", stream.unavailablePages)
@@ -389,6 +443,7 @@ func WalkUserTweets(ctx context.Context, requester Requester, user User, options
 	endpoint := UserTweetsPath()
 	cursor, head := options.Cursor, options.HeadID
 	seen := map[string]bool{}
+	seenTimelineIDs := map[string]bool{}
 	seenCursors := map[string]bool{}
 	if cursor != "" {
 		seenCursors[cursor] = true
@@ -427,16 +482,32 @@ func WalkUserTweets(ctx context.Context, requester Requester, user User, options
 		reached := false
 		lastOwnerID := ""
 		unavailableCount := 0
-		pageParsedValid := 0
+		nonPinnedItems := 0
+		nonPinnedParsedValid := 0
+		pageProgressed := false
 		for _, result := range items {
+			if result.Pinned && cursor != "" {
+				continue
+			}
+			if !result.Pinned {
+				nonPinnedItems++
+			}
 			rawID := TweetResultID(result.Result)
 			archived := options.StopID != "" && rawID != "" && !TweetIDNewerThan(rawID, options.StopID)
 			tweet, err := parser.TweetFromGraphQLResultWithOptions("", user.ScreenName, "", result.Result, options.Parse)
 			if errors.Is(err, parser.ErrTweetUnavailable) {
-				unavailableCount++
+				if !result.Pinned {
+					unavailableCount++
+				}
 				continue
 			}
 			if err != nil {
+				if !result.Pinned && (rawID == "" || !seenTimelineIDs[rawID]) {
+					if rawID != "" {
+						seenTimelineIDs[rawID] = true
+					}
+					pageProgressed = true
+				}
 				if archived {
 					continue
 				}
@@ -451,6 +522,10 @@ func WalkUserTweets(ctx context.Context, requester Requester, user User, options
 				continue
 			}
 			if tweet.Author.ID == "" {
+				if !result.Pinned && !seenTimelineIDs[tweet.ID] {
+					seenTimelineIDs[tweet.ID] = true
+					pageProgressed = true
+				}
 				if options.StopID != "" && !TweetIDNewerThan(tweet.ID, options.StopID) {
 					continue
 				}
@@ -462,10 +537,16 @@ func WalkUserTweets(ctx context.Context, requester Requester, user User, options
 				continue
 			}
 			if tweet.Author.ID != user.ID {
+				if !result.Pinned && !seenTimelineIDs[tweet.ID] {
+					seenTimelineIDs[tweet.ID] = true
+					pageProgressed = true
+				}
 				if options.StopID == "" || TweetIDNewerThan(tweet.ID, options.StopID) {
 					parseCandidates++
 					parsedValid++
-					pageParsedValid++
+					if !result.Pinned {
+						nonPinnedParsedValid++
+					}
 				}
 				continue
 			}
@@ -481,7 +562,13 @@ func WalkUserTweets(ctx context.Context, requester Requester, user User, options
 			}
 			parseCandidates++
 			parsedValid++
-			pageParsedValid++
+			if !result.Pinned {
+				nonPinnedParsedValid++
+				if !seenTimelineIDs[tweet.ID] {
+					seenTimelineIDs[tweet.ID] = true
+					pageProgressed = true
+				}
+			}
 			if seen[tweet.ID] {
 				continue
 			}
@@ -495,7 +582,8 @@ func WalkUserTweets(ctx context.Context, requester Requester, user User, options
 		}
 		batch.HeadID = ceiling.cap(head)
 		batch.Cursor = next
-		if len(items) == 0 {
+		allUnavailable := nonPinnedItems > 0 && unavailableCount > 0 && (unavailableCount == nonPinnedItems || nonPinnedParsedValid == 0)
+		if !pageProgressed && !allUnavailable {
 			consecutiveEmpty++
 		} else {
 			consecutiveEmpty = 0
@@ -518,7 +606,7 @@ func WalkUserTweets(ctx context.Context, requester Requester, user User, options
 		if batch.Complete {
 			return nil
 		}
-		if len(items) > 0 && unavailableCount > 0 && (unavailableCount == len(items) || pageParsedValid == 0) {
+		if allUnavailable {
 			unavailablePages++
 			if unavailablePages >= MaxConsecutiveEmptyPages {
 				return fmt.Errorf("全文时间线连续 %d 页只有不可用推文，保留游标稍后继续", unavailablePages)
@@ -748,18 +836,7 @@ func GetListMembers(ctx context.Context, requester Requester, list List) ([]User
 		if err != nil {
 			return nil, err
 		}
-		if len(items) == 0 {
-			if next == "" {
-				break
-			}
-			emptyPages++
-			if emptyPages >= MaxConsecutiveEmptyPages {
-				log.Printf("xclient: 列表成员连续 %d 页为空但 cursor 仍在前进，停止翻页 (list=%s)", emptyPages, list.ID)
-				break
-			}
-		} else {
-			emptyPages = 0
-		}
+		added := 0
 		for _, item := range items {
 			user, err := ParseUser(item.Get("user_results"))
 			if err != nil || user.ID == "" {
@@ -770,6 +847,19 @@ func GetListMembers(ctx context.Context, requester Requester, list List) ([]User
 			}
 			seenUserIDs[user.ID] = struct{}{}
 			users = append(users, user)
+			added++
+		}
+		if added == 0 {
+			if next == "" {
+				break
+			}
+			emptyPages++
+			if emptyPages >= MaxConsecutiveEmptyPages {
+				log.Printf("xclient: 列表成员连续 %d 页无新增用户但 cursor 仍在前进，停止翻页 (list=%s)", emptyPages, list.ID)
+				break
+			}
+		} else {
+			emptyPages = 0
 		}
 		if next == "" {
 			break
@@ -809,18 +899,7 @@ func GetFollowing(ctx context.Context, requester Requester, user User) ([]User, 
 		if err != nil {
 			return nil, err
 		}
-		if len(items) == 0 {
-			if next == "" {
-				break
-			}
-			emptyPages++
-			if emptyPages >= MaxConsecutiveEmptyPages {
-				log.Printf("xclient: 关注列表连续 %d 页为空但 cursor 仍在前进，停止翻页 (user=%s)", emptyPages, user.ID)
-				break
-			}
-		} else {
-			emptyPages = 0
-		}
+		added := 0
 		for _, item := range items {
 			parsed, err := ParseUser(item.Get("user_results"))
 			if err != nil || parsed.ID == "" {
@@ -831,6 +910,19 @@ func GetFollowing(ctx context.Context, requester Requester, user User) ([]User, 
 			}
 			seenUserIDs[parsed.ID] = struct{}{}
 			users = append(users, parsed)
+			added++
+		}
+		if added == 0 {
+			if next == "" {
+				break
+			}
+			emptyPages++
+			if emptyPages >= MaxConsecutiveEmptyPages {
+				log.Printf("xclient: 关注列表连续 %d 页无新增用户但 cursor 仍在前进，停止翻页 (user=%s)", emptyPages, user.ID)
+				break
+			}
+		} else {
+			emptyPages = 0
 		}
 		if next == "" {
 			break
