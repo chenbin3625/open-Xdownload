@@ -259,3 +259,136 @@ func TestWalkUserMediaPagesAllParseFailedNotBypassedByDeletedStopID(t *testing.T
 		})
 	}
 }
+
+func TestWalkUserTweetsStopsOnPinnedOnlyTailWithMutatingCursor(t *testing.T) {
+	pages := []string{
+		fullTweetPage(`[{"__typename":"TimelinePinEntry","entry":` + fullTweetEntry("200", "42") + `},{"__typename":"TimelineAddEntries","entries":[` + fullTweetEntry("300", "42") + `,{"content":{"__typename":"TimelineTimelineCursor","cursor_type":"Bottom","value":"cur-1"}}]}]`),
+	}
+	for i := 2; i <= MaxConsecutiveEmptyPages+3; i++ {
+		pages = append(pages, fullTweetPage(fmt.Sprintf(`[{"__typename":"TimelinePinEntry","entry":%s},{"__typename":"TimelineAddEntries","entries":[{"content":{"__typename":"TimelineTimelineCursor","cursor_type":"Bottom","value":"cur-%d"}}]}]`, fullTweetEntry("200", "42"), i)))
+	}
+	req := &fakeRequester{pages: pages}
+	var got []parser.TweetData
+	var last TweetTimelinePage
+	err := WalkUserTweets(context.Background(), req, User{ID: "42", ScreenName: "author"}, TweetTimelineOptions{}, func(p TweetTimelinePage) error {
+		last = p
+		got = append(got, p.Tweets...)
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("WalkUserTweets: %v", err)
+	}
+	if req.calls != 1+MaxConsecutiveEmptyPages || !last.Complete || last.HeadID != "300" {
+		t.Fatalf("calls=%d last=%+v, want %d calls, Complete=true, HeadID=300", req.calls, last, 1+MaxConsecutiveEmptyPages)
+	}
+	if len(got) != 2 || got[0].ID != "200" || got[1].ID != "300" {
+		t.Fatalf("tweets = %+v, want pinned 200 and body 300 once", got)
+	}
+}
+
+func TestWalkUserTweetsResumedCursorSkipsPinnedAndCompletesOnPinnedOnlyTail(t *testing.T) {
+	pages := make([]string, 0, MaxConsecutiveEmptyPages+2)
+	for i := 1; i <= MaxConsecutiveEmptyPages+2; i++ {
+		pages = append(pages, fullTweetPage(fmt.Sprintf(`[{"__typename":"TimelinePinEntry","entry":%s},{"__typename":"TimelineAddEntries","entries":[{"content":{"__typename":"TimelineTimelineCursor","cursor_type":"Bottom","value":"cur-%d"}}]}]`, fullTweetEntry("2115150764268273882", "2103324937985617920"), i)))
+	}
+	req := &fakeRequester{pages: pages}
+	var got []parser.TweetData
+	var last TweetTimelinePage
+	err := WalkUserTweets(context.Background(), req, User{ID: "2103324937985617920", ScreenName: "Sqandllh"}, TweetTimelineOptions{
+		Cursor: "saved-cur",
+		HeadID: "2135440735197712788",
+	}, func(p TweetTimelinePage) error {
+		last = p
+		got = append(got, p.Tweets...)
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("WalkUserTweets: %v", err)
+	}
+	if req.calls != MaxConsecutiveEmptyPages || !last.Complete || last.HeadID != "2135440735197712788" || len(got) != 0 {
+		t.Fatalf("calls=%d last=%+v tweets=%+v, want %d calls, Complete=true, HeadID preserved, 0 tweets", req.calls, last, got, MaxConsecutiveEmptyPages)
+	}
+}
+
+func TestWalkUserTweetsStopsOnDuplicateNonPinnedTailWithMutatingCursor(t *testing.T) {
+	pages := make([]string, 0, MaxConsecutiveEmptyPages+3)
+	for i := 1; i <= MaxConsecutiveEmptyPages+3; i++ {
+		pages = append(pages, fullTweetPage(fmt.Sprintf(`[{"__typename":"TimelineAddEntries","entries":[%s,{"content":{"__typename":"TimelineTimelineCursor","cursor_type":"Bottom","value":"cur-%d"}}]}]`, fullTweetEntry("100", "42"), i)))
+	}
+	req := &fakeRequester{pages: pages}
+	var got []parser.TweetData
+	var last TweetTimelinePage
+	err := WalkUserTweets(context.Background(), req, User{ID: "42", ScreenName: "author"}, TweetTimelineOptions{}, func(p TweetTimelinePage) error {
+		last = p
+		got = append(got, p.Tweets...)
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("WalkUserTweets: %v", err)
+	}
+	if req.calls != 1+MaxConsecutiveEmptyPages || !last.Complete || len(got) != 1 || got[0].ID != "100" {
+		t.Fatalf("calls=%d last=%+v tweets=%+v, want %d calls, Complete=true, [100]", req.calls, last, got, 1+MaxConsecutiveEmptyPages)
+	}
+}
+
+func TestWalkUserTweetsSinglePinnedOnlyUserStillSavesAndCompletes(t *testing.T) {
+	pages := make([]string, 0, MaxConsecutiveEmptyPages+2)
+	for i := 1; i <= MaxConsecutiveEmptyPages+2; i++ {
+		pages = append(pages, fullTweetPage(fmt.Sprintf(`[{"__typename":"TimelinePinEntry","entry":%s},{"__typename":"TimelineAddEntries","entries":[{"content":{"__typename":"TimelineTimelineCursor","cursor_type":"Bottom","value":"cur-%d"}}]}]`, fullTweetEntry("200", "42"), i)))
+	}
+	req := &fakeRequester{pages: pages}
+	var got []parser.TweetData
+	var last TweetTimelinePage
+	err := WalkUserTweets(context.Background(), req, User{ID: "42", ScreenName: "author"}, TweetTimelineOptions{}, func(p TweetTimelinePage) error {
+		last = p
+		got = append(got, p.Tweets...)
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("WalkUserTweets: %v", err)
+	}
+	if req.calls != MaxConsecutiveEmptyPages || !last.Complete || last.HeadID != "200" || len(got) != 1 || got[0].ID != "200" {
+		t.Fatalf("calls=%d last=%+v tweets=%+v, want %d calls, Complete=true, HeadID=200, [200]", req.calls, last, got, MaxConsecutiveEmptyPages)
+	}
+}
+
+func TestGetFollowingAndListMembersStopOnDuplicateOnlyPagesWithMutatingCursor(t *testing.T) {
+	makeUsersPage := func(rootField string, ids []string, next string) string {
+		entries := make([]string, 0, len(ids)+1)
+		for _, id := range ids {
+			entries = append(entries, fmt.Sprintf(`{"content":{"entryType":"TimelineTimelineItem","itemContent":{"user_results":{"result":{"rest_id":%q,"legacy":{"screen_name":"u%s","name":"U%s"}}}}}}`, id, id, id))
+		}
+		entries = append(entries, fmt.Sprintf(`{"content":{"entryType":"TimelineTimelineCursor","cursorType":"Bottom","value":%q}}`, next))
+		return fmt.Sprintf(`{"data":{%s:{"timeline":{"instructions":[{"type":"TimelineAddEntries","entries":[%s]}]}}}}`, rootField, strings.Join(entries, ","))
+	}
+
+	t.Run("GetFollowing", func(t *testing.T) {
+		pages := make([]string, 0, MaxConsecutiveEmptyPages+3)
+		for i := 1; i <= MaxConsecutiveEmptyPages+3; i++ {
+			pages = append(pages, makeUsersPage(`"user":{"result":{"timeline"`, []string{"u1"}, fmt.Sprintf("cur-%d", i))+`}}`)
+		}
+		req := &fakeRequester{pages: pages}
+		users, err := GetFollowing(context.Background(), req, User{ID: "owner"})
+		if err != nil {
+			t.Fatalf("GetFollowing: %v", err)
+		}
+		if req.calls != 1+MaxConsecutiveEmptyPages || len(users) != 1 || users[0].ID != "u1" {
+			t.Fatalf("calls=%d users=%+v, want %d calls and [u1]", req.calls, users, 1+MaxConsecutiveEmptyPages)
+		}
+	})
+
+	t.Run("GetListMembers", func(t *testing.T) {
+		pages := make([]string, 0, MaxConsecutiveEmptyPages+3)
+		for i := 1; i <= MaxConsecutiveEmptyPages+3; i++ {
+			pages = append(pages, makeUsersPage(`"list":{"members_timeline"`, []string{"u1"}, fmt.Sprintf("cur-%d", i))+`}`)
+		}
+		req := &fakeRequester{pages: pages}
+		users, err := GetListMembers(context.Background(), req, List{ID: "list1"})
+		if err != nil {
+			t.Fatalf("GetListMembers: %v", err)
+		}
+		if req.calls != 1+MaxConsecutiveEmptyPages || len(users) != 1 || users[0].ID != "u1" {
+			t.Fatalf("calls=%d users=%+v, want %d calls and [u1]", req.calls, users, 1+MaxConsecutiveEmptyPages)
+		}
+	})
+}

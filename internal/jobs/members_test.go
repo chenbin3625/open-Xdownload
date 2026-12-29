@@ -2,6 +2,7 @@ package jobs
 
 import (
 	"context"
+	"fmt"
 	"path/filepath"
 	"testing"
 
@@ -48,5 +49,40 @@ func TestCollectArchiveMembersTreatsStalledCursorAsComplete(t *testing.T) {
 	}
 	if len(users) != 2 || users[0].ID != "1" || users[1].ID != "2" {
 		t.Fatalf("users = %+v, want both pages", users)
+	}
+}
+
+func TestCollectArchiveMembersStopsOnDuplicateOnlyPagesWithMutatingCursor(t *testing.T) {
+	store, err := storage.Open(filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	ctx := context.Background()
+	job, err := store.CreateJob(ctx, storage.JobKindList, "1", "list")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	oldDelay := memberPageDelay
+	memberPageDelay = 0
+	defer func() { memberPageDelay = oldDelay }()
+
+	calls := 0
+	fetch := func(cursor, viewer string) (xapi.UserPage, error) {
+		calls++
+		return xapi.UserPage{
+			Users:  []xapi.User{{ID: "1"}},
+			Cursor: fmt.Sprintf("cur-%d", calls),
+		}, nil
+	}
+
+	manager := &Manager{store: store}
+	users, err := manager.collectArchiveMembers(ctx, ctx, job, fetch)
+	if err != nil {
+		t.Fatalf("collectArchiveMembers: %v", err)
+	}
+	if calls != 1+xapi.MaxConsecutiveEmptyPages || len(users) != 1 || users[0].ID != "1" {
+		t.Fatalf("calls=%d users=%+v, want %d calls and [1]", calls, users, 1+xapi.MaxConsecutiveEmptyPages)
 	}
 }
